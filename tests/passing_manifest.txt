@@ -1,0 +1,2 @@
+# Monotonic Passing Manifest (upstream git-2.39.5 t/ 5-char IDs, e.g. t0001)
+# Add newly passing tXXXX IDs here, one per line, sorted ascending.
