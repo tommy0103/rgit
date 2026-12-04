@@ -49,6 +49,9 @@ pub fn parse_header(data: &[u8]) -> Result<ObjectHeader> {
     if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::BadNumber(size_text.to_string()));
     }
+    if size_text.len() > 1 && size_text.starts_with('0') {
+        return Err(Error::BadNumber(size_text.to_string()));
+    }
     let size = size_text
         .parse::<u64>()
         .map_err(|_| Error::BadNumber(size_text.to_string()))?;
@@ -71,9 +74,15 @@ pub fn serialize_object(kind: ObjectKind, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Object id of `(kind, payload)`: SHA-1 over the canonical object byte string.
+///
+/// Streams header and payload directly into [`rgit_hash_zlib::Sha1`] without allocating a copy
+/// of the payload.
 pub fn hash_object(kind: ObjectKind, payload: &[u8]) -> ObjectId {
-    let buf = serialize_object(kind, payload);
-    ObjectId::from_bytes(rgit_hash_zlib::sha1(&buf))
+    let mut hasher = rgit_hash_zlib::Sha1::new();
+    let header = format!("{} {}\0", kind.as_str(), payload.len());
+    hasher.update(header.as_bytes());
+    hasher.update(payload);
+    ObjectId::from_bytes(hasher.finish())
 }
 
 /// A fully parsed object.
@@ -115,9 +124,35 @@ impl Object {
         serialize_object(self.kind(), &self.payload())
     }
 
+    /// Parses a payload of known `kind` (without the leading `"<kind> <size>\0"` header).
+    pub fn parse_payload(kind: ObjectKind, payload: &[u8]) -> Result<Self> {
+        match kind {
+            ObjectKind::Blob => Ok(Object::Blob(payload.to_vec())),
+            ObjectKind::Tree => Ok(Object::Tree(Tree::parse(payload)?)),
+            ObjectKind::Commit => Ok(Object::Commit(Commit::parse(payload)?)),
+            ObjectKind::Tag => Ok(Object::Tag(Tag::parse(payload)?)),
+        }
+    }
+
     /// Parses a canonical object byte string (header + payload).
-    pub fn parse(_data: &[u8]) -> Result<Self> {
-        Err(Error::Unimplemented("Object::parse"))
+    ///
+    /// Verifies that the actual payload length matches the size declared in the header.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let header = parse_header(data)?;
+        let payload = &data[header.header_len()..];
+        if payload.len() as u64 != header.size() {
+            return Err(Error::Corrupt(format!(
+                "object payload length {} does not match header size {}",
+                payload.len(),
+                header.size()
+            )));
+        }
+        Self::parse_payload(header.kind(), payload)
+    }
+
+    /// Computes the object id of this object.
+    pub fn id(&self) -> ObjectId {
+        hash_object(self.kind(), &self.payload())
     }
 }
 
@@ -150,5 +185,108 @@ mod tests {
         let raw = serialize_object(ObjectKind::Blob, b"");
         assert_eq!(raw, b"blob 0\0".to_vec());
         assert_eq!(parse_header(&raw).expect("header").size(), 0);
+    }
+
+    #[test]
+    fn hash_object_matches_host_git_known_vectors() {
+        assert_eq!(
+            hash_object(ObjectKind::Blob, b"").to_hex(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            hash_object(ObjectKind::Blob, b"hello\n").to_hex(),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+        assert_eq!(
+            hash_object(ObjectKind::Tree, b"").to_hex(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+        let commit_payload = concat!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+            "author A U Thor <author@example.com> 1112911993 -0700\n",
+            "committer C O Mitter <committer@example.com> 1112911993 -0700\n",
+            "\n",
+            "initial\n",
+        );
+        assert_eq!(
+            hash_object(ObjectKind::Commit, commit_payload.as_bytes()).to_hex(),
+            "66fe8b3f2df5c2a6e67944af865f3a0893093d69"
+        );
+    }
+
+    #[test]
+    fn object_parse_and_serialize_round_trip_all_kinds() {
+        // Blob
+        let raw_blob = serialize_object(ObjectKind::Blob, b"hello\n");
+        let blob = Object::parse(&raw_blob).expect("parse blob");
+        assert_eq!(blob, Object::Blob(b"hello\n".to_vec()));
+        assert_eq!(blob.serialize(), raw_blob);
+        assert_eq!(blob.id().to_hex(), "ce013625030ba8dba906f756967f9e9ca394464a");
+
+        // Empty tree
+        let raw_tree = serialize_object(ObjectKind::Tree, b"");
+        let tree = Object::parse(&raw_tree).expect("parse empty tree");
+        assert_eq!(tree, Object::Tree(Tree::new()));
+        assert_eq!(tree.serialize(), raw_tree);
+        assert_eq!(tree.id().to_hex(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+
+        // Commit
+        let commit_payload = concat!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+            "author A U Thor <author@example.com> 1112911993 -0700\n",
+            "committer C O Mitter <committer@example.com> 1112911993 -0700\n",
+            "\n",
+            "initial\n",
+        );
+        let raw_commit = serialize_object(ObjectKind::Commit, commit_payload.as_bytes());
+        let commit = Object::parse(&raw_commit).expect("parse commit");
+        assert_eq!(commit.kind(), ObjectKind::Commit);
+        assert_eq!(commit.serialize(), raw_commit);
+        assert_eq!(
+            commit.id().to_hex(),
+            "66fe8b3f2df5c2a6e67944af865f3a0893093d69"
+        );
+
+        // Tag
+        let tag_payload = concat!(
+            "object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+            "type tree\n",
+            "tag v0.1\n",
+            "tagger T Agger <tagger@example.com> 1112911993 -0700\n",
+            "\n",
+            "release v0.1\n",
+        );
+        let raw_tag = serialize_object(ObjectKind::Tag, tag_payload.as_bytes());
+        let tag = Object::parse(&raw_tag).expect("parse tag");
+        assert_eq!(tag.kind(), ObjectKind::Tag);
+        assert_eq!(tag.serialize(), raw_tag);
+        assert_eq!(
+            tag.id().to_hex(),
+            "dc7d50490b20a27f836dcfcce0e9305402bfd843"
+        );
+    }
+
+    #[test]
+    fn object_parse_rejects_size_mismatch_and_bad_headers() {
+        // Declared size > actual payload
+        assert!(matches!(
+            Object::parse(b"blob 10\0hello"),
+            Err(Error::Corrupt(_))
+        ));
+        // Declared size < actual payload
+        assert!(matches!(
+            Object::parse(b"blob 2\0hello"),
+            Err(Error::Corrupt(_))
+        ));
+        // Leading zero in non-zero size
+        assert!(matches!(
+            parse_header(b"blob 05\0hello"),
+            Err(Error::BadNumber(_))
+        ));
+        // Bad kind
+        assert!(matches!(
+            Object::parse(b"weird 0\0"),
+            Err(Error::BadKind(_))
+        ));
     }
 }

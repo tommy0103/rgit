@@ -26,9 +26,9 @@ pub mod tree;
 
 pub use commit::Commit;
 pub use error::{Error, Result};
-pub use ident::{Signature, Timestamp};
+pub use ident::{sanitize_ident_field, Signature, Timestamp};
 pub use kind::ObjectKind;
 pub use object::{hash_object, parse_header, serialize_object, Object, ObjectHeader};
 pub use oid::ObjectId;
 pub use tag::Tag;
-pub use tree::{FileMode, Tree, TreeEntry};
+pub use tree::{compare_tree_names, FileMode, Tree, TreeEntry};
