@@ -24,13 +24,14 @@ pub mod pathspec;
 pub mod refname;
 pub mod refs;
 pub mod repo;
+mod wildmatch;
 
 pub use attributes::{AttributeStack, AttributeValue};
-pub use config::{Config, ConfigScope};
+pub use config::{Config, ConfigOriginEntry, ConfigScope, IncludeContext};
 pub use error::{Error, Result};
-pub use ignore::{IgnoreStack, MatchResult};
+pub use ignore::{IgnoreMatch, IgnoreStack, MatchResult};
 pub use lockfile::LockFile;
 pub use pathspec::{Pathspec, PathspecOptions};
-pub use refname::RefName;
+pub use refname::{CheckRefFormatOptions, RefName};
 pub use refs::{Head, PackRefsOptions, RefEntry, RefStore, RefValue, ReflogEntry};
 pub use repo::{RepoOverrides, RepoPaths};
