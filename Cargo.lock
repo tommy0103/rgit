@@ -7,8 +7,78 @@ name = "rgit-cli"
 version = "0.1.0"
 dependencies = [
  "rgit-hash-zlib",
+ "rgit-index-worktree",
+ "rgit-merge-rebase",
+ "rgit-object",
+ "rgit-odb-pack",
+ "rgit-refs-config",
+ "rgit-revwalk-diff",
+ "rgit-transport",
 ]
 
 [[package]]
 name = "rgit-hash-zlib"
 version = "0.1.0"
+
+[[package]]
+name = "rgit-index-worktree"
+version = "0.1.0"
+dependencies = [
+ "rgit-object",
+ "rgit-odb-pack",
+ "rgit-refs-config",
+ "rgit-revwalk-diff",
+]
+
+[[package]]
+name = "rgit-merge-rebase"
+version = "0.1.0"
+dependencies = [
+ "rgit-index-worktree",
+ "rgit-object",
+ "rgit-odb-pack",
+ "rgit-refs-config",
+ "rgit-revwalk-diff",
+]
+
+[[package]]
+name = "rgit-object"
+version = "0.1.0"
+dependencies = [
+ "rgit-hash-zlib",
+]
+
+[[package]]
+name = "rgit-odb-pack"
+version = "0.1.0"
+dependencies = [
+ "rgit-hash-zlib",
+ "rgit-object",
+ "rgit-refs-config",
+]
+
+[[package]]
+name = "rgit-refs-config"
+version = "0.1.0"
+dependencies = [
+ "rgit-object",
+]
+
+[[package]]
+name = "rgit-revwalk-diff"
+version = "0.1.0"
+dependencies = [
+ "rgit-object",
+ "rgit-odb-pack",
+ "rgit-refs-config",
+]
+
+[[package]]
+name = "rgit-transport"
+version = "0.1.0"
+dependencies = [
+ "rgit-hash-zlib",
+ "rgit-object",
+ "rgit-odb-pack",
+ "rgit-refs-config",
+]

@@ -10,3 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 rgit-hash-zlib = { path = "../rgit-hash-zlib" }
+rgit-object = { path = "../rgit-object" }
+rgit-refs-config = { path = "../rgit-refs-config" }
+rgit-odb-pack = { path = "../rgit-odb-pack" }
+rgit-revwalk-diff = { path = "../rgit-revwalk-diff" }
+rgit-index-worktree = { path = "../rgit-index-worktree" }
+rgit-merge-rebase = { path = "../rgit-merge-rebase" }
+rgit-transport = { path = "../rgit-transport" }

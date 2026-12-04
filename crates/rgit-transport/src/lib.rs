@@ -1,0 +1,37 @@
+//! Wire protocol and remote transport: pkt-line framing, sideband multiplexing, protocol v1
+//! and v2 negotiation, `upload-pack` / `receive-pack` (client and server), local, `file://`,
+//! Smart HTTP and SSH transports, refspecs and remotes.
+//!
+//! Hidden invariants:
+//! - pkt-line framing is exact: 4 hex length bytes including themselves, `0000` flush,
+//!   `0001` delim, `0002` response-end; oversized packets (`> 65520` bytes) must be rejected
+//!   exactly like upstream.
+//! - Sideband demultiplexing routes band 1 to stdout, band 2 to stderr and band 3 to a fatal
+//!   error, in both directions.
+//! - `pull` is **not** implemented here: fetching lives in this crate and merging in
+//!   `rgit-merge-rebase`, so the CLI composes `pull`.
+//! - The only place in the workspace allowed to spawn a process is [`ssh`], and it may spawn
+//!   only an SSH client (`GIT_SSH_COMMAND` via `/bin/sh -c`, `GIT_SSH`, or `ssh`).
+
+#![forbid(unsafe_code)]
+#![allow(dead_code)]
+
+pub mod error;
+pub mod ops;
+pub mod pktline;
+pub mod protocol;
+pub mod remote;
+pub mod server;
+pub mod ssh;
+pub mod transports;
+pub mod url;
+
+pub use error::{Error, Result};
+pub use ops::{clone, fetch, ls_remote, push, CloneOptions, FetchOptions, PushOptions};
+pub use pktline::{Packet, PktLineReader, PktLineWriter, SidebandReader, SidebandWriter};
+pub use protocol::{Capability, ProtocolVersion};
+pub use remote::{parse_refspec, RefSpec, Remote};
+pub use server::{receive_pack, upload_pack, ReceivePackOptions, UploadPackOptions};
+pub use ssh::{build_invocation, SshCommand, SshInvocation};
+pub use transports::{connect, HttpTransport, LocalTransport, RemoteRef, Transport};
+pub use url::{parse_url, Url};

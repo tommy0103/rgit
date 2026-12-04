@@ -1,0 +1,10 @@
+[package]
+name = "rgit-revwalk-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rgit-object = { path = "../rgit-object" }
+rgit-refs-config = { path = "../rgit-refs-config" }
+rgit-odb-pack = { path = "../rgit-odb-pack" }

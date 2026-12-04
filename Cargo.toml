@@ -2,6 +2,13 @@
 resolver = "2"
 members = [
     "crates/rgit-hash-zlib",
+    "crates/rgit-object",
+    "crates/rgit-refs-config",
+    "crates/rgit-odb-pack",
+    "crates/rgit-revwalk-diff",
+    "crates/rgit-index-worktree",
+    "crates/rgit-merge-rebase",
+    "crates/rgit-transport",
     "crates/rgit-cli",
 ]
 
