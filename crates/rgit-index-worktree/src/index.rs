@@ -42,6 +42,10 @@ pub struct ReadTreeOptions {
     pub merge: bool,
     /// Keep the current index content for unmerged paths (`--reset` inverts).
     pub reset: bool,
+    /// Perform aggressive 3-way trivial merge resolution (`--aggressive`), resolving
+    /// deletion cases (both deleted, or one side deleted while the other is unchanged from base)
+    /// directly instead of leaving unmerged stages.
+    pub aggressive: bool,
     /// Read into the index under this prefix (`--prefix=<dir>`).
     pub prefix: Option<String>,
     /// Update the worktree to match (`-u`).
@@ -840,7 +844,14 @@ impl Index {
                 let base_id = options.trees[0];
                 let ours_id = options.trees[1];
                 let theirs_id = options.trees[2];
-                self.read_tree_three_way(odb, &base_id, &ours_id, &theirs_id, options.reset)
+                self.read_tree_three_way(
+                    odb,
+                    &base_id,
+                    &ours_id,
+                    &theirs_id,
+                    options.reset,
+                    options.aggressive,
+                )
             }
             n => Err(Error::Other(format!(
                 "read-tree: expected 0..=3 trees, got {}",
@@ -976,12 +987,20 @@ impl Index {
         Ok(())
     }
 
-    /// Standard Git 3-way merge (`read-tree -m <base> <ours> <theirs>`):
-    /// - Resolves trivial 3-way cases cleanly at stage 0 (preserving local index stat cache when
-    ///   the resolved result matches the current index entry).
-    /// - Records non-trivial conflicts with stage 1 (base), stage 2 (ours), stage 3 (theirs).
-    /// - Handles directory/file (D/F) conflicts by retaining conflicting file & directory paths
-    ///   as unmerged entries at their respective stages rather than falsely collapsing them.
+    /// Standard Git 3-way merge (`read-tree -m [--aggressive] <base> <ours> <theirs>`),
+    /// matching upstream Git's `threeway_merge` trivial merge table (`unpack-trees.c`):
+    /// - Rejects dirty stage-0 index entries that differ from `ours` (unless `reset` is true, or
+    ///   the path resolves trivially to `theirs` with `base == ours` and the index already
+    ///   matches `theirs`).
+    /// - Non-aggressive (`aggressive == false`): preserves conflict stages for deletion cases
+    ///   (both deleted -> stage 1; ours deleted with `base == theirs` -> stages 1 & 3;
+    ///   theirs deleted with `base == ours` -> stages 1 & 2).
+    /// - Aggressive (`aggressive == true`): cleanly resolves those three deletion cases by
+    ///   dropping the path from the index.
+    /// - Resolves trivial non-deletion cases cleanly at stage 0 (preserving local index stat
+    ///   cache when the resolved result matches the current index entry).
+    /// - Records non-trivial conflicts and directory/file (D/F) conflicts with stage 1 (base),
+    ///   stage 2 (ours), stage 3 (theirs).
     fn read_tree_three_way(
         &mut self,
         odb: &Odb,
@@ -989,6 +1008,7 @@ impl Index {
         ours_id: &ObjectId,
         theirs_id: &ObjectId,
         reset: bool,
+        aggressive: bool,
     ) -> Result<()> {
         if !reset && self.has_conflicts() {
             return Err(Error::Other(
@@ -1031,41 +1051,98 @@ impl Index {
                 || (theirs.is_some() && ours_dirs.contains(path))
                 || has_ancestor_file(path, &ours_map, &theirs_map);
 
-            if !df_conflict {
-                let b_eq_o = flat_opt_eq(base, ours);
-                let b_eq_t = flat_opt_eq(base, theirs);
-                let o_eq_t = flat_opt_eq(ours, theirs);
+            let b_eq_o = flat_opt_eq(base, ours);
+            let b_eq_t = flat_opt_eq(base, theirs);
+            let o_eq_t = flat_opt_eq(ours, theirs);
 
-                // Trivial resolution rules (Git's `threeway_merge`):
-                // - Both sides identical (including both deleted): take `ours` (or delete if None).
-                // - Only ours changed (`base == theirs`): take `ours`.
-                // - Only theirs changed (`base == ours`): take `theirs`.
-                let resolved: Option<Option<&FlatTreeEntry>> = if o_eq_t || b_eq_t {
-                    Some(ours)
+            // Dirty stage-0 index check (upstream Git `threeway_merge` / `verify_uptodate`):
+            // When `!reset`, an existing stage-0 index entry that differs from `ours` is rejected
+            // EXCEPT when the merge trivially fast-forwards to `theirs` (`!df_conflict && b_eq_o`)
+            // and the index entry already matches `theirs` (`theirs.is_some()`).
+            if !reset {
+                if let Some(c) = cur {
+                    let matches_ours = index_matches_flat(Some(c), ours);
+                    if !matches_ours {
+                        let already_matches_theirs = !df_conflict
+                            && b_eq_o
+                            && theirs.is_some()
+                            && index_matches_flat(Some(c), theirs);
+                        if !already_matches_theirs {
+                            return Err(Error::ProtectedPath(
+                                String::from_utf8_lossy(path).into_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if !df_conflict {
+                // Trivial resolution rules (Git's `threeway_merge` in `unpack-trees.c`):
+                // - Deletion cases (`winner == None`):
+                //   * Both deleted (`base.is_some(), ours == None, theirs == None`)
+                //   * Ours deleted, theirs unchanged (`base == theirs, ours == None`)
+                //   * Theirs deleted, ours unchanged (`base == ours, theirs == None`)
+                //   In non-aggressive mode (`!aggressive`), upstream Git leaves conflict stages
+                //   in the index (stage 1; stages 1+3; stages 1+2). With `aggressive == true`,
+                //   these three deletion cases resolve cleanly to deletion (no entry).
+                // - Non-deletion trivial cases:
+                //   * `ours == theirs` (`Some(x), Some(x)`): take `ours` at stage 0.
+                //   * `base == theirs` (`ours` changed/added): take `ours` at stage 0.
+                //   * `base == ours` (`theirs` changed/added): take `theirs` at stage 0.
+                let resolved: Option<Option<&FlatTreeEntry>> = if o_eq_t {
+                    match ours {
+                        Some(w) => Some(Some(w)),
+                        None => {
+                            // Both deleted from base.
+                            if aggressive {
+                                Some(None)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                } else if b_eq_t {
+                    match ours {
+                        Some(w) => Some(Some(w)),
+                        None => {
+                            // Ours deleted, theirs unchanged from base.
+                            if aggressive {
+                                Some(None)
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 } else if b_eq_o {
-                    Some(theirs)
+                    match theirs {
+                        Some(w) => Some(Some(w)),
+                        None => {
+                            // Theirs deleted, ours unchanged from base.
+                            if aggressive {
+                                Some(None)
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 } else {
                     None
                 };
 
                 if let Some(winner) = resolved {
-                    match winner {
-                        Some(w) => {
-                            if index_matches_flat(cur, Some(w)) {
-                                result_entries.push(cur.unwrap().clone());
-                            } else {
-                                result_entries.push(entry_from_flat(path, w, 0));
-                            }
-                        }
-                        None => {
-                            // Cleanly deleted on both sides or deleted on one unchanged on the other.
+                    if let Some(w) = winner {
+                        if index_matches_flat(cur, Some(w)) {
+                            result_entries.push(cur.unwrap().clone());
+                        } else {
+                            result_entries.push(entry_from_flat(path, w, 0));
                         }
                     }
                     continue;
                 }
             }
 
-            // Non-trivial conflict (or D/F conflict): emit stages 1 (base), 2 (ours), 3 (theirs).
+            // Non-trivial conflict (or non-aggressive deletion, or D/F conflict):
+            // emit stages 1 (base), 2 (ours), 3 (theirs).
             if let Some(b) = base {
                 result_entries.push(entry_from_flat(path, b, 1));
             }
@@ -1077,12 +1154,15 @@ impl Index {
             }
         }
 
-        // Preserve untouched local index entries that don't appear in any of the three trees
-        // unless `--reset` was requested (and provided they don't collide D/F with result).
+        // Handle extra stage-0 index entries not present in any of the three trees:
+        // In upstream Git's 3-way merge (`!reset`), an extra staged entry differs from `ours`
+        // (which is None), so it is a dirty index entry and must be rejected unless `reset`.
         if !reset {
-            for (path, cur) in &idx_map {
+            for path in idx_map.keys() {
                 if !all_paths.contains(path) {
-                    result_entries.push(cur.clone());
+                    return Err(Error::ProtectedPath(
+                        String::from_utf8_lossy(path).into_owned(),
+                    ));
                 }
             }
         }
@@ -2923,5 +3003,253 @@ mod tests {
         assert_eq!(rep_second.needs_content_check, vec![b"mod.txt".to_vec()]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tree_three_way_non_aggressive_vs_aggressive_and_dirty_index_rejection() {
+        let tmp = temp_dir("read-tree-3way-conformance");
+        let odb = make_odb(&tmp);
+
+        let b_v1 = odb.write(ObjectKind::Blob, b"v1\n").unwrap();
+        let b_v2 = odb.write(ObjectKind::Blob, b"v2\n").unwrap();
+        let b_v3 = odb.write(ObjectKind::Blob, b"v3\n").unwrap();
+        let b_dirty = odb.write(ObjectKind::Blob, b"dirty\n").unwrap();
+
+        let mk_tree = |entries: &[(&str, ObjectId)]| -> ObjectId {
+            let mut idx = Index::new();
+            for &(p, id) in entries {
+                idx.insert(IndexEntry::new(
+                    StatData::default(),
+                    0o100644,
+                    id,
+                    0,
+                    p.as_bytes().to_vec(),
+                    EntryFlags::new(),
+                ));
+            }
+            idx.write_tree(&odb).unwrap()
+        };
+
+        // 1. Deletion cases:
+        //    - `both_del`: in base only (both sides deleted)
+        //    - `ours_del`: in base & theirs unchanged, deleted in ours
+        //    - `theirs_del`: in base & ours unchanged, deleted in theirs
+        //    - `mod_del`: modified in ours, deleted in theirs (ALWAYS conflict even under --aggressive)
+        let t_base = mk_tree(&[
+            ("both_del.txt", b_v1),
+            ("ours_del.txt", b_v1),
+            ("theirs_del.txt", b_v1),
+            ("mod_del.txt", b_v1),
+            ("keep.txt", b_v1),
+        ]);
+        let t_ours = mk_tree(&[
+            ("theirs_del.txt", b_v1),
+            ("mod_del.txt", b_v2),
+            ("keep.txt", b_v1),
+        ]);
+        let t_theirs = mk_tree(&[
+            ("ours_del.txt", b_v1),
+            ("keep.txt", b_v2),
+        ]);
+
+        // Start from an index matching `ours` (clean stage-0).
+        let mut idx_non_aggr = Index::new();
+        idx_non_aggr
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    trees: vec![t_ours],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Non-aggressive (`aggressive == false`): preserves conflict stages for all three deletion cases.
+        idx_non_aggr
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    merge: true,
+                    aggressive: false,
+                    trees: vec![t_base, t_ours, t_theirs],
+                    ..Default::default()
+                },
+            )
+            .expect("non-aggressive 3-way merge");
+
+        // `keep.txt` cleanly fast-forwarded to theirs (`b_v2`).
+        assert_eq!(idx_non_aggr.get(b"keep.txt", 0).unwrap().id(), &b_v2);
+        // `both_del.txt`: stage 1 only.
+        assert!(idx_non_aggr.get(b"both_del.txt", 0).is_none());
+        assert_eq!(idx_non_aggr.get(b"both_del.txt", 1).unwrap().id(), &b_v1);
+        assert!(idx_non_aggr.get(b"both_del.txt", 2).is_none());
+        assert!(idx_non_aggr.get(b"both_del.txt", 3).is_none());
+        // `ours_del.txt`: stages 1 and 3.
+        assert!(idx_non_aggr.get(b"ours_del.txt", 0).is_none());
+        assert_eq!(idx_non_aggr.get(b"ours_del.txt", 1).unwrap().id(), &b_v1);
+        assert!(idx_non_aggr.get(b"ours_del.txt", 2).is_none());
+        assert_eq!(idx_non_aggr.get(b"ours_del.txt", 3).unwrap().id(), &b_v1);
+        // `theirs_del.txt`: stages 1 and 2.
+        assert!(idx_non_aggr.get(b"theirs_del.txt", 0).is_none());
+        assert_eq!(idx_non_aggr.get(b"theirs_del.txt", 1).unwrap().id(), &b_v1);
+        assert_eq!(idx_non_aggr.get(b"theirs_del.txt", 2).unwrap().id(), &b_v1);
+        assert!(idx_non_aggr.get(b"theirs_del.txt", 3).is_none());
+        // `mod_del.txt`: stages 1 and 2.
+        assert_eq!(idx_non_aggr.get(b"mod_del.txt", 1).unwrap().id(), &b_v1);
+        assert_eq!(idx_non_aggr.get(b"mod_del.txt", 2).unwrap().id(), &b_v2);
+
+        // Aggressive (`aggressive == true`): resolves the three trivial deletion cases cleanly,
+        // while keeping genuine modify/delete conflict (`mod_del.txt`) as stages 1+2.
+        let mut idx_aggr = Index::new();
+        idx_aggr
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    trees: vec![t_ours],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        idx_aggr
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    merge: true,
+                    aggressive: true,
+                    trees: vec![t_base, t_ours, t_theirs],
+                    ..Default::default()
+                },
+            )
+            .expect("aggressive 3-way merge");
+
+        assert_eq!(idx_aggr.get(b"keep.txt", 0).unwrap().id(), &b_v2);
+        assert!(idx_aggr.entries().iter().all(|e| e.path() != b"both_del.txt"));
+        assert!(idx_aggr.entries().iter().all(|e| e.path() != b"ours_del.txt"));
+        assert!(idx_aggr.entries().iter().all(|e| e.path() != b"theirs_del.txt"));
+        assert_eq!(idx_aggr.get(b"mod_del.txt", 1).unwrap().id(), &b_v1);
+        assert_eq!(idx_aggr.get(b"mod_del.txt", 2).unwrap().id(), &b_v2);
+
+        // 2. Dirty stage-0 index rejection (differs from `ours`):
+        let tb = mk_tree(&[("a.txt", b_v1), ("b.txt", b_v1)]);
+        let to = mk_tree(&[("a.txt", b_v1), ("b.txt", b_v2)]);
+        let tt = mk_tree(&[("a.txt", b_v3), ("b.txt", b_v1)]);
+
+        // Dirty `b.txt` in index (differs from `ours` = b_v2) -> MUST fail without `reset`.
+        let mut idx_dirty = Index::new();
+        idx_dirty.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_v1,
+            0,
+            b"a.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx_dirty.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_dirty,
+            0,
+            b"b.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        let err = idx_dirty
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    merge: true,
+                    reset: false,
+                    trees: vec![tb, to, tt],
+                    ..Default::default()
+                },
+            )
+            .expect_err("dirty stage-0 entry differing from ours must be rejected");
+        assert!(matches!(err, Error::ProtectedPath(_)));
+
+        // Extra staged file not in `ours` -> also rejected without `reset`.
+        let mut idx_extra = Index::new();
+        idx_extra.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_v1,
+            0,
+            b"a.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx_extra.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_v2,
+            0,
+            b"b.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx_extra.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_dirty,
+            0,
+            b"extra.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        assert!(matches!(
+            idx_extra.read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    merge: true,
+                    reset: false,
+                    trees: vec![tb, to, tt],
+                    ..Default::default()
+                },
+            ),
+            Err(Error::ProtectedPath(_))
+        ));
+
+        // Same dirty index with `reset: true` succeeds and resolves cleanly.
+        idx_dirty
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    merge: true,
+                    reset: true,
+                    trees: vec![tb, to, tt],
+                    ..Default::default()
+                },
+            )
+            .expect("reset overrides dirty index rejection");
+        assert_eq!(idx_dirty.get(b"a.txt", 0).unwrap().id(), &b_v3);
+        assert_eq!(idx_dirty.get(b"b.txt", 0).unwrap().id(), &b_v2);
+
+        // Index entry that ALREADY matches `theirs` when `base == ours` is allowed (fast-forward).
+        let mut idx_already_theirs = Index::new();
+        idx_already_theirs.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_v3, // already matches theirs!
+            0,
+            b"a.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx_already_theirs.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_v2,
+            0,
+            b"b.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx_already_theirs
+            .read_tree(
+                &odb,
+                &ReadTreeOptions {
+                    merge: true,
+                    reset: false,
+                    trees: vec![tb, to, tt],
+                    ..Default::default()
+                },
+            )
+            .expect("index already matching theirs on fast-forward is accepted");
+        assert_eq!(idx_already_theirs.get(b"a.txt", 0).unwrap().id(), &b_v3);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
