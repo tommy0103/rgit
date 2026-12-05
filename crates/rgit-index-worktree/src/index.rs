@@ -2,10 +2,10 @@
 //! `write_tree`, `read_tree` (empty/1-way/2-way/3-way), and `apply_updates`.
 
 use crate::cache_tree::{CacheTree, CacheTreeEntry};
-use crate::entry::{EntryFlags, IndexEntry, StatData};
+use crate::entry::{canonical_mode_from_metadata, EntryFlags, IndexEntry, StatData};
 use crate::error::{Error, Result};
 use rgit_hash_zlib::Sha1;
-use rgit_object::{FileMode, ObjectId, ObjectKind, Tree, TreeEntry};
+use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind, Tree, TreeEntry};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::LockFile;
 use rgit_revwalk_diff::{IndexEntryView, IndexUpdate, IndexView};
@@ -13,8 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Magic header bytes for `.git/index` files.
 const DIRC_MAGIC: &[u8; 4] = b"DIRC";
@@ -1091,11 +1093,265 @@ impl Index {
         Ok(())
     }
 
-    /// Refreshes the stat cache from the worktree.
+    /// Refreshes the stat cache from the worktree in a single O(N) pass with at most one
+    /// `lstat` per entry.
     ///
-    /// Must not read file contents for entries whose cached `lstat` data still matches.
-    pub fn refresh(&mut self, _work_tree: &Path, _options: &RefreshOptions) -> Result<RefreshReport> {
-        Err(Error::Unimplemented("Index::refresh"))
+    /// Hard zero-redundant-read invariant:
+    /// - Entries whose cached `lstat` matches the worktree and are not racy are left completely
+    ///   untouched without reading file content.
+    /// - Only stat-mismatched or racy entries have their worktree bytes hashed via
+    ///   `hash_object(ObjectKind::Blob, &bytes)` (never opening loose objects in ODB).
+    /// - When the content hash matches `entry.id()` and the canonical mode matches `entry.mode()`,
+    ///   the cached `StatData` is updated (unless `options.dry_run` is set) and the path is
+    ///   recorded in `RefreshReport::updated`.
+    /// - When the content hash or mode differs (or when a file type changed), the path is
+    ///   recorded in `RefreshReport::needs_content_check`.
+    /// - Honours `options.dry_run`, `options.ignore_missing`, `options.ignore_unmerged`,
+    ///   `options.fix_racy`, `assume-unchanged`, `skip-worktree`, symlinks, and passive `160000`
+    ///   gitlinks.
+    pub fn refresh(&mut self, work_tree: &Path, options: &RefreshOptions) -> Result<RefreshReport> {
+        let mut report = RefreshReport::default();
+        let index_mtime = self.mtime_secs;
+        let index_mtime_nsecs = self.mtime_nsecs;
+
+        let mut i = 0;
+        while i < self.entries.len() {
+            // Skip unmerged entries (stages 1/2/3).
+            if self.entries[i].stage() != 0 {
+                if !options.ignore_unmerged {
+                    let path = self.entries[i].path().to_vec();
+                    // Deduplicate across stages 1/2/3 for the same path.
+                    if report.needs_content_check.last().map(|p| p.as_slice())
+                        != Some(path.as_slice())
+                    {
+                        report.needs_content_check.push(path);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            // Honour assume-unchanged and skip-worktree: never lstat or read worktree.
+            if self.entries[i].flags().assume_unchanged()
+                || self.entries[i].flags().skip_worktree()
+            {
+                i += 1;
+                continue;
+            }
+
+            // Intent-to-add entries are always dirty until staged; do not update their stat cache.
+            if self.entries[i].flags().intent_to_add() {
+                let fs_path = join_repo_path(work_tree, self.entries[i].path());
+                match fs::symlink_metadata(&fs_path) {
+                    Ok(_) => report
+                        .needs_content_check
+                        .push(self.entries[i].path().to_vec()),
+                    Err(e) if is_missing_io_error(&e) => {
+                        if !options.ignore_missing {
+                            report.missing.push(self.entries[i].path().to_vec());
+                        }
+                    }
+                    Err(e) => return Err(Error::Io(e)),
+                }
+                i += 1;
+                continue;
+            }
+
+            let fs_path = join_repo_path(work_tree, self.entries[i].path());
+            let meta = match fs::symlink_metadata(&fs_path) {
+                Ok(m) => m,
+                Err(e) if is_missing_io_error(&e) => {
+                    if !options.ignore_missing {
+                        report.missing.push(self.entries[i].path().to_vec());
+                    }
+                    i += 1;
+                    continue;
+                }
+                Err(e) => return Err(Error::Io(e)),
+            };
+
+            let entry_mode = self.entries[i].mode();
+
+            // Passive 160000 gitlinks: a directory on disk matches cleanly without reading inside.
+            if entry_mode == 0o160000 {
+                if meta.is_dir() {
+                    // Clean passive gitlink.
+                } else {
+                    report
+                        .needs_content_check
+                        .push(self.entries[i].path().to_vec());
+                }
+                i += 1;
+                continue;
+            }
+
+            let Some(disk_mode) = canonical_mode_from_metadata(&meta) else {
+                report
+                    .needs_content_check
+                    .push(self.entries[i].path().to_vec());
+                i += 1;
+                continue;
+            };
+
+            // Type change (e.g. file <-> symlink <-> dir) or mode bit change (100644 <-> 100755):
+            if disk_mode != entry_mode {
+                report
+                    .needs_content_check
+                    .push(self.entries[i].path().to_vec());
+                i += 1;
+                continue;
+            }
+
+            let disk_stat = StatData::from_metadata(&meta);
+            let cached_stat = *self.entries[i].stat();
+            let stat_matches = stat_matches_for_entry(&cached_stat, &disk_stat, entry_mode);
+            let is_racy = is_stat_racy(&cached_stat, index_mtime, index_mtime_nsecs);
+
+            // Fast zero-read path:
+            // - Always skip reading when stat matches AND entry is not racy.
+            // - When `options.fix_racy == false`, also skip reading stat-matching racy entries
+            //   (unless the entry is smudged / zeroed stat, which never matches `stat_matches`).
+            if stat_matches && (!is_racy || !options.fix_racy) {
+                i += 1;
+                continue;
+            }
+
+            // Slow path: stat differs or entry is racy/smudged -> hash worktree bytes directly.
+            let content_matches = match worktree_content_matches_oid(
+                &fs_path,
+                entry_mode,
+                self.entries[i].id(),
+            ) {
+                Ok(matched) => matched,
+                Err(e) if is_missing_io_error(&e) => {
+                    if !options.ignore_missing {
+                        report.missing.push(self.entries[i].path().to_vec());
+                    }
+                    i += 1;
+                    continue;
+                }
+                Err(e) => return Err(Error::Io(e)),
+            };
+
+            if content_matches {
+                // Content and mode match the index OID: refresh the cached stat data if it changed.
+                if cached_stat != disk_stat {
+                    if !options.dry_run {
+                        self.entries[i].set_stat(disk_stat);
+                    }
+                    report.updated.push(self.entries[i].path().to_vec());
+                }
+            } else {
+                report
+                    .needs_content_check
+                    .push(self.entries[i].path().to_vec());
+            }
+
+            i += 1;
+        }
+
+        Ok(report)
+    }
+
+    /// Checks a single stage-0 index entry against the worktree with zero redundant reads.
+    ///
+    /// Returns `(state, stat_updated)` where `stat_updated` is true only if `allow_stat_update`
+    /// is true and `entry`'s cached `StatData` was updated after verifying its content hash.
+    /// Never opens loose objects in ODB (computes `hash_object(ObjectKind::Blob, &bytes)` directly).
+    pub(crate) fn check_entry_worktree(
+        entry: &mut IndexEntry,
+        work_tree: &Path,
+        index_mtime_secs: Option<i64>,
+        index_mtime_nsecs: Option<u32>,
+        allow_stat_update: bool,
+        submodule_summary: bool,
+    ) -> Result<(WorktreeEntryChange, bool)> {
+        if entry.flags().assume_unchanged() || entry.flags().skip_worktree() {
+            return Ok((WorktreeEntryChange::Clean, false));
+        }
+
+        let fs_path = join_repo_path(work_tree, entry.path());
+        let meta = match fs::symlink_metadata(&fs_path) {
+            Ok(m) => m,
+            Err(e) if is_missing_io_error(&e) => {
+                return Ok((WorktreeEntryChange::Deleted, false));
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+
+        // Intent-to-add entries appear as Added in worktree if present on disk (or Deleted above).
+        if entry.flags().intent_to_add() {
+            return Ok((WorktreeEntryChange::IntentToAddPresent, false));
+        }
+
+        let entry_mode = entry.mode();
+
+        // Passive 160000 gitlink handling:
+        if entry_mode == 0o160000 {
+            if !meta.is_dir() {
+                return Ok((WorktreeEntryChange::TypeChanged, false));
+            }
+            if submodule_summary {
+                if let Some(sub_head) = read_gitlink_head(&fs_path) {
+                    if &sub_head != entry.id() {
+                        return Ok((WorktreeEntryChange::Modified, false));
+                    }
+                }
+            }
+            return Ok((WorktreeEntryChange::Clean, false));
+        }
+
+        // Regular file or symlink entry replaced by a directory on disk:
+        // Git reports a tracked file replaced by a directory as Deleted in worktree (` D path`).
+        if meta.is_dir() {
+            return Ok((WorktreeEntryChange::Deleted, false));
+        }
+
+        let Some(disk_mode) = canonical_mode_from_metadata(&meta) else {
+            return Ok((WorktreeEntryChange::TypeChanged, false));
+        };
+
+        // File <-> symlink type change (different S_IFMT).
+        if (disk_mode & 0o170000) != (entry_mode & 0o170000) {
+            return Ok((WorktreeEntryChange::TypeChanged, false));
+        }
+
+        // Executable bit changed (100644 <-> 100755): modified without needing to read file!
+        if disk_mode != entry_mode {
+            return Ok((WorktreeEntryChange::Modified, false));
+        }
+
+        let disk_stat = StatData::from_metadata(&meta);
+        let cached_stat = *entry.stat();
+        let stat_matches = stat_matches_for_entry(&cached_stat, &disk_stat, entry_mode);
+        let is_racy = is_stat_racy(&cached_stat, index_mtime_secs, index_mtime_nsecs);
+
+        // Zero-read fast path!
+        if stat_matches && !is_racy {
+            return Ok((WorktreeEntryChange::Clean, false));
+        }
+
+        // Stat differs or entry is racy/smudged: hash worktree content directly.
+        // Fast-reject size mismatch for regular files when disk size != cached size?
+        // Careful: cached size might be 0 (smudged), or truncated to 32-bit, so only trust
+        // full content hash comparison against `entry.id()`.
+        let content_matches = match worktree_content_matches_oid(&fs_path, entry_mode, entry.id()) {
+            Ok(m) => m,
+            Err(e) if is_missing_io_error(&e) => {
+                return Ok((WorktreeEntryChange::Deleted, false));
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+
+        if content_matches {
+            if allow_stat_update && cached_stat != disk_stat {
+                entry.set_stat(disk_stat);
+                return Ok((WorktreeEntryChange::Clean, true));
+            }
+            return Ok((WorktreeEntryChange::Clean, false));
+        }
+
+        Ok((WorktreeEntryChange::Modified, false))
     }
 
     /// True when `entry`'s cached timestamps are racy relative to `index_mtime_secs` (or when
@@ -1614,6 +1870,154 @@ fn check_df_collisions(entries: &[IndexEntry]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stat comparison, racy check, and worktree content hashing helpers
+// ---------------------------------------------------------------------------
+
+/// Worktree-side change classification for a single stage-0 index entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeEntryChange {
+    Clean,
+    Modified,
+    Deleted,
+    TypeChanged,
+    IntentToAddPresent,
+}
+
+/// Joins a repository-relative byte path onto `work_tree`.
+pub(crate) fn join_repo_path(work_tree: &Path, rel_path: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        work_tree.join(std::ffi::OsStr::from_bytes(rel_path))
+    }
+    #[cfg(not(unix))]
+    {
+        work_tree.join(String::from_utf8_lossy(rel_path).as_ref())
+    }
+}
+
+/// Returns true when an I/O error indicates the target path does not exist on disk
+/// (including `ENOTDIR` when a parent component was replaced by a regular file).
+pub(crate) fn is_missing_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) || err.raw_os_error() == Some(20) // ENOTDIR fallback
+}
+
+/// Compares cached index `StatData` against freshly `lstat`'d `StatData` following Git's
+/// `match_stat_data` rules (with `trust_ctime = true` and `check_stat = true`).
+///
+/// Key details:
+/// - Smudged (`is_zero()`) entries never match.
+/// - Subsecond nanoseconds are compared when both cached and disk timestamps carry non-zero
+///   nanoseconds (matching Git's `USE_NSEC` behavior where coarse/zero nsecs fall back to
+///   second granularity).
+/// - `size`, `mtime`, `ctime`, `ino`, `dev`, `uid`, `gid` are checked.
+pub(crate) fn stat_matches_for_entry(cached: &StatData, disk: &StatData, _mode: u32) -> bool {
+    if cached.is_zero() {
+        return false;
+    }
+    if cached.size() != disk.size() {
+        return false;
+    }
+    if cached.mtime_secs() != disk.mtime_secs() {
+        return false;
+    }
+    if cached.mtime_nsecs() != 0
+        && disk.mtime_nsecs() != 0
+        && cached.mtime_nsecs() != disk.mtime_nsecs()
+    {
+        return false;
+    }
+    if cached.ctime_secs() != disk.ctime_secs() {
+        return false;
+    }
+    if cached.ctime_nsecs() != 0
+        && disk.ctime_nsecs() != 0
+        && cached.ctime_nsecs() != disk.ctime_nsecs()
+    {
+        return false;
+    }
+    if cached.ino() != disk.ino()
+        || cached.dev() != disk.dev()
+        || cached.uid() != disk.uid()
+        || cached.gid() != disk.gid()
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns true when `cached` is smudged or racy relative to the index file's mtime.
+pub(crate) fn is_stat_racy(
+    cached: &StatData,
+    index_mtime_secs: Option<i64>,
+    index_mtime_nsecs: Option<u32>,
+) -> bool {
+    if cached.is_zero() {
+        return true;
+    }
+    let Some(idx_secs) = index_mtime_secs else {
+        return false;
+    };
+    if cached.mtime_secs() > idx_secs {
+        return true;
+    }
+    if cached.mtime_secs() == idx_secs {
+        if let Some(idx_nsecs) = index_mtime_nsecs {
+            if idx_nsecs != 0 && cached.mtime_nsecs() != 0 {
+                return cached.mtime_nsecs() >= idx_nsecs;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Computes the Git blob OID of a worktree entry (regular file or symlink target) directly
+/// using `hash_object(ObjectKind::Blob, &bytes)` and compares it to `expected_id`.
+///
+/// Never touches the object database (0 loose objects opened).
+pub(crate) fn worktree_content_matches_oid(
+    fs_path: &Path,
+    entry_mode: u32,
+    expected_id: &ObjectId,
+) -> std::io::Result<bool> {
+    let bytes = if entry_mode == 0o120000 {
+        let target = fs::read_link(fs_path)?;
+        #[cfg(unix)]
+        {
+            target.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            target.to_string_lossy().as_bytes().to_vec()
+        }
+    } else {
+        fs::read(fs_path)?
+    };
+    let actual_id = hash_object(ObjectKind::Blob, &bytes);
+    Ok(actual_id == *expected_id)
+}
+
+/// Attempts to resolve a nested submodule/gitlink's `HEAD` OID from `<dir>/.git`.
+/// Returns `None` for uninitialized gitlink directories (no `.git` file/dir) or unborn HEAD.
+pub(crate) fn read_gitlink_head(dir: &Path) -> Option<ObjectId> {
+    let dot_git = dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_file() {
+        rgit_refs_config::repo::parse_gitfile(&dot_git).ok()?
+    } else if meta.is_dir() {
+        dot_git
+    } else {
+        return None;
+    };
+    let paths = rgit_refs_config::RepoPaths::from_git_dir(git_dir, Some(dir.to_path_buf())).ok()?;
+    let refs = rgit_refs_config::RefStore::open(&paths).ok()?;
+    refs.resolve("HEAD").ok().flatten()
 }
 
 #[cfg(test)]
@@ -2329,5 +2733,195 @@ mod tests {
         let reserialized_v4 = parsed_v4.serialize(&opts).expect("serialize v4");
         assert_eq!(reserialized_v3, host_v3, "v3 serialization must match host git byte-for-byte");
         assert_eq!(reserialized_v4, host_v4, "v4 serialization must match host git byte-for-byte");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_honours_dry_run_ignore_missing_ignore_unmerged_symlinks_gitlinks_and_flags() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("refresh-options");
+
+        // Regular file (clean, stat-matched)
+        let f_clean = dir.join("clean.txt");
+        fs::write(&f_clean, b"clean\n").unwrap();
+        let clean_meta = fs::symlink_metadata(&f_clean).unwrap();
+        let clean_oid = hash_object(ObjectKind::Blob, b"clean\n");
+
+        // Regular file (smudged stat, matching content -> should update stat cache)
+        let f_smudged = dir.join("smudged.txt");
+        fs::write(&f_smudged, b"same\n").unwrap();
+        let smudged_oid = hash_object(ObjectKind::Blob, b"same\n");
+
+        // Regular file (modified content -> needs_content_check)
+        let f_mod = dir.join("mod.txt");
+        fs::write(&f_mod, b"modified!\n").unwrap();
+        let mod_oid = hash_object(ObjectKind::Blob, b"original\n");
+
+        // Symlink (smudged stat, matching target -> updates stat cache)
+        let f_link = dir.join("link");
+        symlink("target_a", &f_link).unwrap();
+        let link_oid = hash_object(ObjectKind::Blob, b"target_a");
+
+        // Passive gitlink (directory present -> clean)
+        fs::create_dir_all(dir.join("submod")).unwrap();
+
+        // Missing file
+        let missing_oid = hash_object(ObjectKind::Blob, b"gone");
+
+        // assume-unchanged and skip-worktree files (missing on disk, must be skipped)
+        let mut f_assume = EntryFlags::new();
+        f_assume.set_assume_unchanged(true);
+        let mut f_skip = EntryFlags::new();
+        f_skip.set_skip_worktree(true);
+
+        let mut idx = Index::new();
+        idx.insert(IndexEntry::new(
+            StatData::from_metadata(&clean_meta),
+            0o100644,
+            clean_oid,
+            0,
+            b"clean.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            smudged_oid,
+            0,
+            b"smudged.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            mod_oid,
+            0,
+            b"mod.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o120000,
+            link_oid,
+            0,
+            b"link".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o160000,
+            ObjectId::from_bytes([0x77; 20]),
+            0,
+            b"submod".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            missing_oid,
+            0,
+            b"missing.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            missing_oid,
+            0,
+            b"assume_missing.txt".to_vec(),
+            f_assume,
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            missing_oid,
+            0,
+            b"skip_missing.txt".to_vec(),
+            f_skip,
+        ));
+        // Unmerged entry (stages 2 and 3)
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            clean_oid,
+            2,
+            b"conflict.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            mod_oid,
+            3,
+            b"conflict.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        // Set index mtime strictly ahead so clean.txt is non-racy.
+        idx.set_mtime(clean_meta.mtime() + 10, 0);
+
+        // 1. dry_run = true: reports updates without mutating cached StatData.
+        let rep_dry = idx
+            .refresh(
+                &dir,
+                &RefreshOptions {
+                    dry_run: true,
+                    ignore_missing: false,
+                    ignore_unmerged: false,
+                    fix_racy: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rep_dry.updated,
+            vec![b"link".to_vec(), b"smudged.txt".to_vec()]
+        );
+        assert_eq!(
+            rep_dry.needs_content_check,
+            vec![b"conflict.txt".to_vec(), b"mod.txt".to_vec()]
+        );
+        assert_eq!(rep_dry.missing, vec![b"missing.txt".to_vec()]);
+        // Stat caches still zeroed because dry_run == true.
+        assert!(idx.get(b"smudged.txt", 0).unwrap().stat().is_zero());
+        assert!(idx.get(b"link", 0).unwrap().stat().is_zero());
+
+        // 2. dry_run = false, ignore_missing = true, ignore_unmerged = true:
+        let rep_real = idx
+            .refresh(
+                &dir,
+                &RefreshOptions {
+                    dry_run: false,
+                    ignore_missing: true,
+                    ignore_unmerged: true,
+                    fix_racy: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rep_real.updated,
+            vec![b"link".to_vec(), b"smudged.txt".to_vec()]
+        );
+        assert_eq!(rep_real.needs_content_check, vec![b"mod.txt".to_vec()]);
+        assert!(rep_real.missing.is_empty());
+        // Stat caches are now populated!
+        assert!(!idx.get(b"smudged.txt", 0).unwrap().stat().is_zero());
+        assert!(!idx.get(b"link", 0).unwrap().stat().is_zero());
+
+        // 3. Second refresh after stat caches populated -> updated is empty!
+        idx.set_mtime(clean_meta.mtime() + 100, 0);
+        let rep_second = idx
+            .refresh(
+                &dir,
+                &RefreshOptions {
+                    dry_run: false,
+                    ignore_missing: true,
+                    ignore_unmerged: true,
+                    fix_racy: true,
+                },
+            )
+            .unwrap();
+        assert!(rep_second.updated.is_empty());
+        assert_eq!(rep_second.needs_content_check, vec![b"mod.txt".to_vec()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
