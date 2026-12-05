@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 const HASHBASE: u32 = 107_927;
 /// Git's internal `MAX_SCORE` (`diff.h`).
 const MAX_SCORE: u64 = 60_000;
+/// Maximum candidate sources retained per destination in Git's `diffcore-rename.c`.
+const NUM_CANDIDATE_PER_DST: usize = 4;
 
 /// Rename/copy detection configuration.
 #[derive(Clone, Debug)]
@@ -99,16 +101,16 @@ impl SpanHashTable {
         }
     }
 
-    /// Computes Git's similarity percentage (`0..=100`) between `self` (source) and `dst`.
+    /// Computes Git's raw similarity score (`0..=MAX_SCORE`, where `MAX_SCORE = 60_000`)
+    /// between `self` (source) and `dst`, matching `diffcore-rename.c`'s `estimate_similarity`.
     ///
-    /// Returns `0` early if the raw size ratio makes `min_threshold` impossible to achieve.
-    fn similarity_pct(&self, dst: &SpanHashTable, min_threshold: u8) -> u8 {
+    /// Returns `0` early if the raw size ratio makes `min_score` impossible to achieve.
+    fn similarity_raw(&self, dst: &SpanHashTable, min_score: u64) -> u64 {
         let max_size = self.raw_len.max(dst.raw_len) as u64;
         if max_size == 0 {
-            return 100;
+            return MAX_SCORE;
         }
         let min_size = self.raw_len.min(dst.raw_len) as u64;
-        let min_score = (min_threshold as u64) * MAX_SCORE / 100;
         if min_score > 0 && min_size * MAX_SCORE < max_size * min_score {
             return 0;
         }
@@ -126,7 +128,15 @@ impl SpanHashTable {
             }
         }
 
-        let score = (src_copied * MAX_SCORE) / max_size;
+        (src_copied * MAX_SCORE) / max_size
+    }
+
+    /// Computes Git's similarity percentage (`0..=100`) between `self` (source) and `dst`.
+    ///
+    /// Returns `0` early if the raw size ratio makes `min_threshold` impossible to achieve.
+    fn similarity_pct(&self, dst: &SpanHashTable, min_threshold: u8) -> u8 {
+        let min_score = (min_threshold as u64) * MAX_SCORE / 100;
+        let score = self.similarity_raw(dst, min_score);
         let pct = (score * 100) / MAX_SCORE;
         pct.min(100) as u8
     }
@@ -163,13 +173,35 @@ fn basename(path: &[u8]) -> &[u8] {
     }
 }
 
-/// Returns the directory prefix (portion before the last `/`, or empty if top-level).
+/// Computes Git's `basename_same(one, two)` tie-break score in `diffcore-rename.c`:
+/// returns `0` if basenames differ, or the count of identical trailing path components
+/// (starting at the basename) when basenames match.
 #[inline]
-fn dirname(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&b| b == b'/') {
-        Some(pos) => &path[..pos],
-        None => b"",
+fn basename_same_score(a: &[u8], b: &[u8]) -> usize {
+    if basename(a) != basename(b) {
+        return 0;
     }
+    let mut score = 0usize;
+    let mut ai = a.len();
+    let mut bi = b.len();
+    while ai > 0 && bi > 0 {
+        let a_prev = a[..ai].iter().rposition(|&c| c == b'/');
+        let b_prev = b[..bi].iter().rposition(|&c| c == b'/');
+        let a_start = a_prev.map_or(0, |p| p + 1);
+        let b_start = b_prev.map_or(0, |p| p + 1);
+        if &a[a_start..ai] != &b[b_start..bi] {
+            break;
+        }
+        score += 1;
+        match (a_prev, b_prev) {
+            (Some(ap), Some(bp)) => {
+                ai = ap;
+                bi = bp;
+            }
+            _ => break,
+        }
+    }
+    score
 }
 
 /// Returns the canonical sort key path for a `DiffFile` (matching Git's `diff_rename` output
@@ -505,25 +537,79 @@ fn detect_renames_impl(
                     load_hash(dests[di].id)?;
                 }
 
-                // Build candidate score list `(score, same_basename, same_dirname, is_rename_elig, src_idx, dst_idx)`.
+                // Git `diffcore-rename.c` inexact rename/copy matrix:
+                // - Retains at most `NUM_CANDIDATE_PER_DST = 4` candidate sources per
+                //   destination via `record_if_better` (keeping `score` in `0..=MAX_SCORE`
+                //   and `name_score` via `basename_same_score`).
+                // - Sorts the flattened `dst_cnt * 4` matrix by `(score desc, name_score desc)`
+                //   (matching `score_compare` + stable sort) and greedily pairs entries meeting
+                //   the raw `minimum_score` threshold.
                 #[derive(Clone, Copy, Debug)]
-                struct ScoredPair {
-                    score: u8,
-                    same_basename: bool,
-                    same_dirname: bool,
-                    /// True when source can produce a rename (not copy_only and not yet consumed).
-                    prefer_rename: bool,
+                struct DiffScore {
                     src_idx: usize,
                     dst_idx: usize,
+                    /// Raw similarity in `0..=MAX_SCORE` (`60_000`).
+                    score: u64,
+                    /// `basename_same_score` tie-breaker.
+                    name_score: usize,
+                    /// `false` for unused slots (`dst < 0` in Git).
+                    used: bool,
                 }
 
-                let mut scored: Vec<ScoredPair> = Vec::new();
+                impl DiffScore {
+                    const EMPTY: Self = DiffScore {
+                        src_idx: 0,
+                        dst_idx: 0,
+                        score: 0,
+                        name_score: 0,
+                        used: false,
+                    };
+                }
+
+                /// Matches Git's `score_compare(a, b)`:
+                /// returns `Ordering::Greater` if `a` is WORSE than `b` (sorts after `b`),
+                /// `Ordering::Less` if `a` is BETTER than `b` (sorts before `b`),
+                /// and `Ordering::Equal` when `(score, name_score)` tie (or both are empty).
+                #[inline]
+                fn score_compare(a: &DiffScore, b: &DiffScore) -> std::cmp::Ordering {
+                    use std::cmp::Ordering;
+                    match (a.used, b.used) {
+                        (false, false) => Ordering::Equal,
+                        (false, true) => Ordering::Greater,
+                        (true, false) => Ordering::Less,
+                        (true, true) => b
+                            .score
+                            .cmp(&a.score)
+                            .then_with(|| b.name_score.cmp(&a.name_score)),
+                    }
+                }
+
+                /// Matches Git's `record_if_better(m, o)`: finds the first worst slot in
+                /// `m[0..NUM_CANDIDATE_PER_DST]` under strict `score_compare > 0` and replaces
+                /// it if `o` is strictly better.
+                #[inline]
+                fn record_if_better(m: &mut [DiffScore; NUM_CANDIDATE_PER_DST], o: DiffScore) {
+                    let mut worst = 0usize;
+                    for i in 1..NUM_CANDIDATE_PER_DST {
+                        if score_compare(&m[i], &m[worst]) == std::cmp::Ordering::Greater {
+                            worst = i;
+                        }
+                    }
+                    if score_compare(&m[worst], &o) == std::cmp::Ordering::Greater {
+                        m[worst] = o;
+                    }
+                }
+
+                let min_rename_score = (options.rename_threshold as u64) * MAX_SCORE / 100;
+                let min_copy_score = (options.copy_threshold as u64) * MAX_SCORE / 100;
+                let mut matrix: Vec<DiffScore> =
+                    Vec::with_capacity(remaining_dsts.len() * NUM_CANDIDATE_PER_DST);
+
                 for &di in &remaining_dsts {
                     let dst = &dests[di];
                     let dst_cat = mode_category(Some(dst.mode));
                     let dst_table = &hash_cache[&dst.id];
-                    let dst_base = basename(&dst.path);
-                    let dst_dir = dirname(&dst.path);
+                    let mut slots = [DiffScore::EMPTY; NUM_CANDIDATE_PER_DST];
 
                     for &si in &remaining_srcs {
                         let src = &sources[si];
@@ -531,65 +617,63 @@ fn detect_renames_impl(
                             continue;
                         }
                         let is_rename_cand = !src.copy_only && !src.consumed_as_rename;
-                        let min_thresh = if is_rename_cand {
-                            options.rename_threshold
+                        let min_score = if is_rename_cand {
+                            min_rename_score
                         } else {
-                            options.copy_threshold
+                            min_copy_score
                         };
                         let src_table = &hash_cache[&src.id];
-                        let pct = src_table.similarity_pct(dst_table, min_thresh);
-                        if pct >= min_thresh && pct > 0 {
-                            scored.push(ScoredPair {
-                                score: pct,
-                                same_basename: basename(&src.path) == dst_base,
-                                same_dirname: dirname(&src.path) == dst_dir,
-                                prefer_rename: is_rename_cand,
+                        let score = src_table.similarity_raw(dst_table, min_score);
+                        let name_score = basename_same_score(&src.path, &dst.path);
+                        record_if_better(
+                            &mut slots,
+                            DiffScore {
                                 src_idx: si,
                                 dst_idx: di,
-                            });
-                        }
+                                score,
+                                name_score,
+                                used: true,
+                            },
+                        );
                     }
+
+                    matrix.extend_from_slice(&slots);
                 }
 
-                // Sort descending by score, then prefer true rename over copy, then basename
-                // match, then dirname match, then deterministic `(dst.path, src.path)` order.
-                scored.sort_by(|a, b| {
-                    b.score
-                        .cmp(&a.score)
-                        .then_with(|| b.prefer_rename.cmp(&a.prefer_rename))
-                        .then_with(|| b.same_basename.cmp(&a.same_basename))
-                        .then_with(|| b.same_dirname.cmp(&a.same_dirname))
-                        .then_with(|| dests[a.dst_idx].path.cmp(&dests[b.dst_idx].path))
-                        .then_with(|| sources[a.src_idx].path.cmp(&sources[b.src_idx].path))
-                });
+                // Stable sort matching Git's `QSORT(mx, dst_cnt * NUM_CANDIDATE_PER_DST, score_compare)`.
+                matrix.sort_by(score_compare);
 
-                // Greedy best-score pairing:
+                // Greedy best-score pairing (`find_renames`):
                 // Prefer pairing unconsumed deleted sources as renames; if a deleted source
-                // was already consumed as a rename, it can still satisfy a copy when
-                // `detect_copies` is true and `score >= copy_threshold`.
-                for sp in scored {
+                // was already consumed as a rename (or is copy_only), it can still satisfy a
+                // copy when `detect_copies` is true and `score >= min_copy_score`.
+                for sp in matrix {
+                    if !sp.used || sp.score == 0 {
+                        break;
+                    }
                     if dests[sp.dst_idx].matched {
                         continue;
                     }
+                    let pct = ((sp.score * 100) / MAX_SCORE).min(100) as u8;
                     let src = &mut sources[sp.src_idx];
                     if !src.copy_only && !src.consumed_as_rename {
-                        if sp.score >= options.rename_threshold {
+                        if sp.score >= min_rename_score {
                             src.consumed_as_rename = true;
                             dests[sp.dst_idx].matched = true;
                             pairings.push(Pairing {
                                 src_idx: sp.src_idx,
                                 dst_idx: sp.dst_idx,
                                 is_copy: false,
-                                similarity: sp.score,
+                                similarity: pct,
                             });
                         }
-                    } else if detect_copies && sp.score >= options.copy_threshold {
+                    } else if detect_copies && sp.score >= min_copy_score {
                         dests[sp.dst_idx].matched = true;
                         pairings.push(Pairing {
                             src_idx: sp.src_idx,
                             dst_idx: sp.dst_idx,
                             is_copy: true,
-                            similarity: sp.score,
+                            similarity: pct,
                         });
                     }
                 }
@@ -1198,6 +1282,132 @@ mod tests {
         .unwrap();
         let renamed_2: Vec<_> = f2.iter().filter(|f| f.status == DiffStatus::Renamed).collect();
         assert_eq!(renamed_2.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_dst_top_4_candidate_cap_and_raw_score_precision() {
+        let (dir, odb) = temp_odb("top4_cap");
+
+        // Build 5 sources `s0..s4` and 5 destinations `d0..d4`:
+        // - `s0..s3` share 85% with `d_target` AND 95% with their dedicated `d0..d3`.
+        // - `s4` shares 75% with `d_target` (still well above 50%) and 0% with `d0..d3`.
+        // Under Git's `NUM_CANDIDATE_PER_DST = 4`, `d_target`'s top-4 slots are completely
+        // filled by `s0..s3` (85% > 75%), so `s4` is NOT retained for `d_target`. Once
+        // `s0..s3` are consumed by `d0..d3` (95%), `d_target` remains `Added` and `s4`
+        // remains `Deleted` (rather than greedily pairing `s4 -> d_target` at 75%).
+        let shared_85: String = (0..17)
+            .map(|i| format!("shared_common_line_{:02}_abcdef0123456789\n", i))
+            .collect();
+        let shared_75: String = (0..15)
+            .map(|i| format!("shared_common_line_{:02}_abcdef0123456789\n", i))
+            .collect();
+
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let unique_src: String = (0..3)
+                .map(|j| format!("unique_src_{}_{}_zzzzzzzzzzzzzzzzzzzz\n", i, j))
+                .collect();
+            let unique_dst: String = (0..2)
+                .map(|j| format!("unique_src_{}_{}_zzzzzzzzzzzzzzzzzzzz\n", i, j))
+                .chain(std::iter::once(format!(
+                    "unique_dst_tail_{}_yyyyyyyyyyyyyyyy\n",
+                    i
+                )))
+                .collect();
+            let s_id = odb
+                .write(ObjectKind::Blob, format!("{}{}", shared_85, unique_src).as_bytes())
+                .unwrap();
+            let d_id = odb
+                .write(ObjectKind::Blob, format!("{}{}", shared_85, unique_dst).as_bytes())
+                .unwrap();
+            files.push(make_deleted(format!("s{}.txt", i).as_bytes(), 0o100644, s_id));
+            files.push(make_added(format!("d{}.txt", i).as_bytes(), 0o100644, d_id));
+        }
+
+        let s4_tail: String = (0..5)
+            .map(|j| format!("s4_only_line_{}_xxxxxxxxxxxxxxxxxxxx\n", j))
+            .collect();
+        let dt_tail: String = (0..3)
+            .map(|j| format!("dt_only_line_{}_wwwwwwwwwwwwwwwwwwww\n", j))
+            .collect();
+        let s4_id = odb
+            .write(ObjectKind::Blob, format!("{}{}", shared_75, s4_tail).as_bytes())
+            .unwrap();
+        let dt_id = odb
+            .write(ObjectKind::Blob, format!("{}{}", shared_85, dt_tail).as_bytes())
+            .unwrap();
+        files.push(make_deleted(b"s4.txt", 0o100644, s4_id));
+        files.push(make_added(b"d_target.txt", 0o100644, dt_id));
+
+        detect_renames_with_odb(
+            &odb,
+            &mut files,
+            &[],
+            &RenameOptions::default(),
+            false,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+
+        let renames: Vec<_> = files
+            .iter()
+            .filter(|f| f.status == DiffStatus::Renamed)
+            .collect();
+        assert_eq!(renames.len(), 4);
+        assert!(files.iter().any(|f| {
+            f.status == DiffStatus::Deleted && f.old_path.as_deref() == Some(b"s4.txt".as_slice())
+        }));
+        assert!(files.iter().any(|f| {
+            f.status == DiffStatus::Added
+                && f.new_path.as_deref() == Some(b"d_target.txt".as_slice())
+        }));
+
+        // Verify `MAX_SCORE = 60_000` raw score precision distinguishes two candidates that
+        // both truncate to the same integer percentage (e.g. 50% vs 50%, where one has a
+        // slightly higher raw score in `0..=60_000`).
+        let dst_data: Vec<u8> = (0..200)
+            .flat_map(|i| format!("row_{:04}_payload_line\n", i).into_bytes())
+            .collect();
+        let src_lo_data: Vec<u8> = (0..100)
+            .flat_map(|i| format!("row_{:04}_payload_line\n", i).into_bytes())
+            .chain((100..200).flat_map(|i| format!("lo_diff_{:04}_changed\n", i).into_bytes()))
+            .collect();
+        let src_hi_data: Vec<u8> = (0..101)
+            .flat_map(|i| format!("row_{:04}_payload_line\n", i).into_bytes())
+            .chain((101..200).flat_map(|i| format!("hi_diff_{:04}_changed\n", i).into_bytes()))
+            .collect();
+        // Both truncate to 50% (`100/200 = 50.0%` vs `101/200 = 50.5%`), but raw `MAX_SCORE`
+        // gives `30_000` vs `30_300`, so `z_src_hi.txt` MUST beat `a_src_lo.txt` despite
+        // coming later alphabetically.
+        assert_eq!(similarity_score(&src_lo_data, &dst_data), 50);
+        assert_eq!(similarity_score(&src_hi_data, &dst_data), 50);
+
+        let dst_id = odb.write(ObjectKind::Blob, &dst_data).unwrap();
+        let lo_id = odb.write(ObjectKind::Blob, &src_lo_data).unwrap();
+        let hi_id = odb.write(ObjectKind::Blob, &src_hi_data).unwrap();
+        let mut prec_files = vec![
+            make_deleted(b"a_src_lo.txt", 0o100644, lo_id),
+            make_deleted(b"z_src_hi.txt", 0o100644, hi_id),
+            make_added(b"dest.txt", 0o100644, dst_id),
+        ];
+        detect_renames_with_odb(
+            &odb,
+            &mut prec_files,
+            &[],
+            &RenameOptions::default(),
+            false,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+        let ren = prec_files
+            .iter()
+            .find(|f| f.status == DiffStatus::Renamed)
+            .unwrap();
+        assert_eq!(ren.old_path.as_deref(), Some(b"z_src_hi.txt".as_slice()));
+        assert_eq!(ren.new_path.as_deref(), Some(b"dest.txt".as_slice()));
+        assert_eq!(ren.similarity, Some(50));
 
         let _ = fs::remove_dir_all(&dir);
     }

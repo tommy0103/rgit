@@ -435,17 +435,125 @@ struct MyersSplit {
     min_hi: bool,
 }
 
-fn myers_cost_limit(n: usize, m: usize) -> usize {
-    // Same sqrt-based heuristic cost cap as Git's `xdl_bogosqrt` + `XDL_MAX_COST_MIN`.
-    let total = n.saturating_add(m);
-    let mut s = 1usize;
-    let mut v = total;
-    while v > 1 {
-        s <<= 1;
-        v >>= 2;
+fn xdl_bogosqrt(mut n: usize) -> usize {
+    let mut i = 1usize;
+    while n > 0 {
+        i <<= 1;
+        n >>= 2;
     }
-    let c = s.saturating_mul(2);
-    c.max(XDL_HEUR_MIN_COST)
+    i
+}
+
+/// Computes `XDL_MAX_COST_MIN`-clamped heuristic cost cap matching Git's `xdl_recs_cmp`:
+/// `mxcost = max(xdl_bogosqrt(n1 + n2), XDL_MAX_COST_MIN)` (computed ONCE at top-level).
+fn myers_cost_limit(n: usize, m: usize) -> usize {
+    let total = n.saturating_add(m);
+    xdl_bogosqrt(total).max(XDL_HEUR_MIN_COST)
+}
+
+/// Runs Git's `xdl_cleanup_records` (`xdiff/xprepare.c`) on one file's trimmed subrange
+/// `[dstart..dend]` against the whole-subrange occurrence counts of the opposite file:
+/// - Records with 0 occurrences in the opposite file are definitely discarded (`1`).
+/// - Records with `>= mxcost` (`xdl_bogosqrt(nrec_full)`) occurrences in the opposite file are
+///   provisionally discardable (`2`).
+/// - All other records are kept (`0`).
+/// - For each provisional (`2`) record, Git checks the surrounding non-zero run within a radius
+///   of `XDL_CLEANUP_RADIUS = 100` records on each side (using the unmodified initial `rdis`
+///   classifications): if there is at least one definite (`1`) record on both the left and right
+///   sides (so leading/trailing provisional runs are preserved) and `nm / 4 > nreff` (where `nm`
+///   is total non-zero records in the clamped `[i - 100 ..= i + 100]` run window and `nreff` is
+///   provisional `2` records in that window), the record is promoted to discarded (`1`);
+///   otherwise it is kept (`0`).
+fn xdl_cleanup_side(
+    ids: &[u32],
+    dstart: usize,
+    dend: usize,
+    other_counts: &HashMap<u32, usize>,
+    nrec_full: usize,
+    changed: &mut [bool],
+) -> (Vec<u32>, Vec<usize>) {
+    const XDL_CLEANUP_RADIUS: usize = 100;
+    let mxcost = xdl_bogosqrt(nrec_full);
+    let len = dend.saturating_sub(dstart);
+    let mut rdis: Vec<u8> = vec![0; len];
+
+    for (rel, &id) in ids[dstart..dend].iter().enumerate() {
+        let cnt = other_counts.get(&id).copied().unwrap_or(0);
+        if cnt == 0 {
+            rdis[rel] = 1;
+        } else if cnt >= mxcost {
+            rdis[rel] = 2;
+        }
+    }
+
+    // Resolve provisional (2) entries using a read-only snapshot of the initial `rdis`
+    // classifications (matching `xdiff/xprepare.c` `xdl_cleanup_records`).
+    let orig = rdis.clone();
+    for i in 0..len {
+        if orig[i] != 2 {
+            continue;
+        }
+        // Scan left up to XDL_CLEANUP_RADIUS while within the same non-zero run.
+        let mut nm = 1usize;
+        let mut nreff = 1usize;
+        let mut has_one_left = false;
+        let mut j = i;
+        let mut steps = 0usize;
+        while j > 0 && steps < XDL_CLEANUP_RADIUS {
+            j -= 1;
+            let v = orig[j];
+            if v == 0 {
+                break;
+            }
+            nm += 1;
+            if v == 2 {
+                nreff += 1;
+            } else {
+                has_one_left = true;
+            }
+            steps += 1;
+        }
+        if !has_one_left {
+            rdis[i] = 0;
+            continue;
+        }
+        // Scan right up to XDL_CLEANUP_RADIUS while within the same non-zero run.
+        let mut has_one_right = false;
+        let mut j = i + 1;
+        let mut steps = 0usize;
+        while j < len && steps < XDL_CLEANUP_RADIUS {
+            let v = orig[j];
+            if v == 0 {
+                break;
+            }
+            nm += 1;
+            if v == 2 {
+                nreff += 1;
+            } else {
+                has_one_right = true;
+            }
+            j += 1;
+            steps += 1;
+        }
+        if has_one_right && nm / 4 > nreff {
+            rdis[i] = 1;
+        } else {
+            rdis[i] = 0;
+        }
+    }
+
+    let mut comp = Vec::with_capacity(len);
+    let mut map = Vec::with_capacity(len);
+    for (rel, &flag) in rdis.iter().enumerate() {
+        let orig_idx = dstart + rel;
+        if flag == 0 {
+            comp.push(ids[orig_idx]);
+            map.push(orig_idx);
+        } else {
+            changed[orig_idx] = true;
+        }
+    }
+    (comp, map)
 }
 
 /// Finds the middle snake of `a[off1..lim1]` vs `b[off2..lim2]` using bidirectional Myers.
@@ -459,6 +567,7 @@ fn myers_find_split(
     off2: usize,
     lim2: usize,
     minimal: bool,
+    max_cost: usize,
     kvdf: &mut [isize],
     kvdb: &mut [isize],
     v_offset: isize,
@@ -479,7 +588,6 @@ fn myers_find_split(
     kvdf[idx(fmid)] = off1 as isize;
     kvdb[idx(bmid)] = lim1 as isize;
 
-    let max_cost = myers_cost_limit(lim1 - off1, lim2 - off2);
     let mut ec: usize = 1;
 
     loop {
@@ -730,6 +838,7 @@ fn myers_recurse(
     mut off2: usize,
     mut lim2: usize,
     minimal: bool,
+    max_cost: usize,
     kvdf: &mut [isize],
     kvdb: &mut [isize],
     v_offset: isize,
@@ -760,7 +869,7 @@ fn myers_recurse(
     }
 
     let split = myers_find_split(
-        a, b, off1, lim1, off2, lim2, minimal, kvdf, kvdb, v_offset,
+        a, b, off1, lim1, off2, lim2, minimal, max_cost, kvdf, kvdb, v_offset,
     );
 
     myers_recurse(
@@ -771,6 +880,7 @@ fn myers_recurse(
         off2,
         split.i2,
         minimal || split.min_lo,
+        max_cost,
         kvdf,
         kvdb,
         v_offset,
@@ -785,6 +895,7 @@ fn myers_recurse(
         split.i2,
         lim2,
         minimal || split.min_hi,
+        max_cost,
         kvdf,
         kvdb,
         v_offset,
@@ -888,6 +999,7 @@ fn myers_diff_inner(
         let buf_len = (dmax - dmin + 5) as usize;
         let mut kvdf = vec![0isize; buf_len];
         let mut kvdb = vec![0isize; buf_len];
+        let max_cost = myers_cost_limit(e1 - s1, e2 - s2);
         myers_recurse(
             a,
             b,
@@ -896,6 +1008,7 @@ fn myers_diff_inner(
             s2,
             e2,
             minimal,
+            max_cost,
             &mut kvdf,
             &mut kvdb,
             v_offset,
@@ -905,43 +1018,51 @@ fn myers_diff_inner(
         return;
     }
 
-    // Compact away lines that do not occur on the other side (`xdl_cleanup_records`).
-    // Crucially, Git runs `xdl_prepare_env` -> `xdl_cleanup_records` over the full subrange
-    // `[off1..lim1]` x `[off2..lim2]` BEFORE `xdl_recs_cmp` strips common prefix/suffix.
-    // Preserving that exact order ensures `comp_a`/`comp_b` match Git's `dstart`/`dend`
-    // and tie-breaking in divide-and-conquer Myers (including Patience/Histogram fallback).
-    let mut in_b: HashMap<u32, ()> = HashMap::with_capacity(lim2 - off2);
-    for &id in &b[off2..lim2] {
-        in_b.insert(id, ());
-    }
-    let mut in_a: HashMap<u32, ()> = HashMap::with_capacity(lim1 - off1);
+    // Mirrors Git's `xdl_prepare_env` -> `xdl_trim_ends` + `xdl_cleanup_records`:
+    // 1. Count occurrences across the full subrange `[off1..lim1]` / `[off2..lim2]` (just as
+    //    `xdl_classify_record` counts whole-file occurrences before trimming).
+    let nrec1 = lim1 - off1;
+    let nrec2 = lim2 - off2;
+    let mut counts_a: HashMap<u32, usize> = HashMap::with_capacity(nrec1);
     for &id in &a[off1..lim1] {
-        if in_b.contains_key(&id) {
-            in_a.insert(id, ());
-        }
+        *counts_a.entry(id).or_insert(0) += 1;
+    }
+    let mut counts_b: HashMap<u32, usize> = HashMap::with_capacity(nrec2);
+    for &id in &b[off2..lim2] {
+        *counts_b.entry(id).or_insert(0) += 1;
     }
 
-    let mut comp_a: Vec<u32> = Vec::with_capacity(lim1 - off1);
-    let mut map_a: Vec<usize> = Vec::with_capacity(lim1 - off1);
-    for idx in off1..lim1 {
-        if in_a.contains_key(&a[idx]) {
-            comp_a.push(a[idx]);
-            map_a.push(idx);
-        } else {
-            old_changed[idx] = true;
+    // 2. Trim common prefix and suffix (`xdl_trim_ends`) to obtain `[dstart..dend]`.
+    let mut s1 = off1;
+    let mut e1 = lim1;
+    let mut s2 = off2;
+    let mut e2 = lim2;
+    while s1 < e1 && s2 < e2 && a[s1] == b[s2] {
+        s1 += 1;
+        s2 += 1;
+    }
+    while s1 < e1 && s2 < e2 && a[e1 - 1] == b[e2 - 1] {
+        e1 -= 1;
+        e2 -= 1;
+    }
+    if s1 == e1 {
+        for flag in &mut new_changed[s2..e2] {
+            *flag = true;
         }
+        return;
+    }
+    if s2 == e2 {
+        for flag in &mut old_changed[s1..e1] {
+            *flag = true;
+        }
+        return;
     }
 
-    let mut comp_b: Vec<u32> = Vec::with_capacity(lim2 - off2);
-    let mut map_b: Vec<usize> = Vec::with_capacity(lim2 - off2);
-    for idx in off2..lim2 {
-        if in_a.contains_key(&b[idx]) {
-            comp_b.push(b[idx]);
-            map_b.push(idx);
-        } else {
-            new_changed[idx] = true;
-        }
-    }
+    // 3. Compact `[s1..e1]` and `[s2..e2]` via `xdl_cleanup_records`, stripping both lines
+    //    absent from the other side and high-frequency provisional lines embedded in dense
+    //    change runs.
+    let (comp_a, map_a) = xdl_cleanup_side(a, s1, e1, &counts_b, nrec1, old_changed);
+    let (comp_b, map_b) = xdl_cleanup_side(b, s2, e2, &counts_a, nrec2, new_changed);
 
     if comp_a.is_empty() {
         for &idx in &map_b {
@@ -968,6 +1089,7 @@ fn myers_diff_inner(
     let buf_len = (dmax - dmin + 5) as usize;
     let mut kvdf = vec![0isize; buf_len];
     let mut kvdb = vec![0isize; buf_len];
+    let max_cost = myers_cost_limit(n1, n2);
 
     myers_recurse(
         &comp_a,
@@ -977,6 +1099,7 @@ fn myers_diff_inner(
         0,
         n2,
         minimal,
+        max_cost,
         &mut kvdf,
         &mut kvdb,
         v_offset,
@@ -3163,31 +3286,23 @@ pub fn format_rename_path(old_path: &[u8], new_path: &[u8]) -> String {
     }
 
     // Find longest common suffix starting at a `/` boundary (without overlapping prefix).
-    // Include the slash immediately preceding the suffix so `a/b/c` -> `a/c` yields `a/{b => }/c`.
+    // First handle the case where one remainder is a whole-component suffix of the other
+    // (preceded by a `/` in the longer remainder) when a non-empty common directory prefix
+    // exists (`pfx_end > 0`), e.g.:
+    //   `Lib/test/test_importlib/data03/namespace/resource1.txt` ->
+    //   `Lib/test/test_importlib/resources/data03/namespace/resource1.txt`
+    // yields `Lib/test/test_importlib/{ => resources}/data03/namespace/resource1.txt`,
+    // and `Lib/tkinter/test/test_ttk/test_widgets.py` -> `Lib/test/test_ttk/test_widgets.py`
+    // yields `Lib/{tkinter => }/test/test_ttk/test_widgets.py`.
+    // Note: when `pfx_end == 0` (e.g. `a.c` -> `sub/a.c`), Git emits `a.c => sub/a.c` (no
+    // empty-side brace compression at the root).
     let a_rem = &ab[pfx_end..];
     let b_rem = &bb[pfx_end..];
-    let mut sfx_len = 0usize;
-    let mut k = 0usize;
-    while k < a_rem.len() && k < b_rem.len() && a_rem[a_rem.len() - 1 - k] == b_rem[b_rem.len() - 1 - k]
-    {
-        if a_rem[a_rem.len() - 1 - k] == b'/' {
-            sfx_len = k + 1; // includes the leading '/' of the suffix
-        }
-        k += 1;
-    }
-
-    // Also handle the case where one remainder has no leading `/` because the common suffix
-    // equals the entire remainder of the shorter side, e.g. `p2/b/file.txt` -> `p2/file.txt`
-    // (`a_rem = "b/file.txt"`, `b_rem = "file.txt"`): `b_rem` matches after `/` in `a_rem`!
-    // Wait: check `a.c` -> `sub/a.c` (pfx_end=0): Git prints `a.c => sub/a.c`, NOT `{ => sub}/a.c`!
-    // Whereas `p2/b/file.txt` -> `p2/file.txt` (pfx_end=3, `"p2/"`): Git prints `p2/{b => }/file.txt`!
-    // And `p3/file.txt` -> `p3/b/file.txt` (pfx_end=3, `"p3/"`): Git prints `p3/{ => b}/file.txt`!
-    if sfx_len == 0 && pfx_end > 0 {
+    if pfx_end > 0 {
         if a_rem.len() > b_rem.len()
             && a_rem.ends_with(b_rem)
             && a_rem[a_rem.len() - b_rem.len() - 1] == b'/'
         {
-            // e.g. a_rem = "b/file.txt", b_rem = "file.txt"
             let mid_a = &a_rem[..a_rem.len() - b_rem.len() - 1];
             return format!(
                 "{}{{{} => }}/{}",
@@ -3200,7 +3315,6 @@ pub fn format_rename_path(old_path: &[u8], new_path: &[u8]) -> String {
             && b_rem.ends_with(a_rem)
             && b_rem[b_rem.len() - a_rem.len() - 1] == b'/'
         {
-            // e.g. a_rem = "file.txt", b_rem = "b/file.txt"
             let mid_b = &b_rem[..b_rem.len() - a_rem.len() - 1];
             return format!(
                 "{}{{ => {}}}/{}",
@@ -3209,6 +3323,16 @@ pub fn format_rename_path(old_path: &[u8], new_path: &[u8]) -> String {
                 String::from_utf8_lossy(a_rem)
             );
         }
+    }
+
+    let mut sfx_len = 0usize;
+    let mut k = 0usize;
+    while k < a_rem.len() && k < b_rem.len() && a_rem[a_rem.len() - 1 - k] == b_rem[b_rem.len() - 1 - k]
+    {
+        if a_rem[a_rem.len() - 1 - k] == b'/' {
+            sfx_len = k + 1; // includes the leading '/' of the suffix
+        }
+        k += 1;
     }
 
     if pfx_end == 0 && sfx_len == 0 {
@@ -3941,6 +4065,13 @@ pub fn format_stat_width(files: &[DiffFile], odb: Option<&Odb>, width: usize) ->
         }
 
         if r.binary {
+            // Git's `show_stats` prints `%*s` with `number_width` for `"Bin"`
+            // (so `"Bin"` is right-aligned within `number_width`, e.g. `"  Bin"` when
+            // `number_width == 5`).
+            let bin_pad = number_width.saturating_sub(3);
+            for _ in 0..bin_pad {
+                out.push(' ');
+            }
             if r.same_id {
                 out.push_str("Bin\n");
             } else if let (Some(os), Some(ns)) = (r.old_size, r.new_size) {
@@ -5188,6 +5319,22 @@ int bar(int y) {
                 "has\"q/new.txt",
                 "\"has\\\"q/old.txt\" => \"has\\\"q/new.txt\"",
             ),
+            // Empty-side brace compression with multi-component common suffix:
+            (
+                "Lib/test/test_importlib/data03/namespace/resource1.txt",
+                "Lib/test/test_importlib/resources/data03/namespace/resource1.txt",
+                "Lib/test/test_importlib/{ => resources}/data03/namespace/resource1.txt",
+            ),
+            (
+                "Modules/_sha3/clinic/sha3module.c.h",
+                "Modules/clinic/sha3module.c.h",
+                "Modules/{_sha3 => }/clinic/sha3module.c.h",
+            ),
+            (
+                "Lib/tkinter/test/test_ttk/test_widgets.py",
+                "Lib/test/test_ttk/test_widgets.py",
+                "Lib/{tkinter => }/test/test_ttk/test_widgets.py",
+            ),
         ];
         for (old, new, expected) in cases {
             assert_eq!(
@@ -5343,6 +5490,102 @@ int bar(int y) {
         );
         let got_unified = String::from_utf8(format_unified(&files, Some(&odb))).unwrap();
         assert_eq!(got_unified, expected_unified);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xdl_cleanup_provisional_high_freq_lines_matches_git() {
+        // High-frequency blank lines embedded in a dense run of unique changes
+        // (`>= 4` unique lines per blank) are provisionally discarded by LibXDiff's
+        // `xdl_cleanup_records` (`XDL_CLEANUP_RADIUS = 100`), merging the change across
+        // the blank line, whereas sparse changes (`< 4` unique lines per blank) keep the
+        // blank line as matched context.
+        let mut old = String::new();
+        let mut new = String::new();
+        // Establish >= 64 common blank lines so `""` exceeds `mlim = xdl_bogosqrt(nrec)`
+        // and is classified as provisional (`2`).
+        for i in 0..80 {
+            old.push_str(&format!("common_{}\n\n", i));
+            new.push_str(&format!("common_{}\n\n", i));
+        }
+        // Dense change region: 4 unique old lines + 1 blank + 4 unique old lines (nm = 9,
+        // nreff = 1 => nm / 4 = 2 > 1 -> blank is discarded and re-added).
+        old.push_str("H_DENSE\nA1\nA2\nA3\nA4\n\nA5\nA6\nA7\nA8\nT_DENSE\n");
+        new.push_str("H_DENSE\nB1\n\nB2\nT_DENSE\n");
+        // Sparse change region: 1 unique old line + 1 blank + 1 unique old line (nm = 3,
+        // nreff = 1 => nm / 4 = 0 <= 1 -> blank is kept as matched context).
+        old.push_str("H_SPARSE\nX1\n\nX2\nT_SPARSE\n");
+        new.push_str("H_SPARSE\nY1\n\nY2\nT_SPARSE\n");
+
+        let opts = DiffOptions {
+            algorithm: DiffAlgorithm::Minimal,
+            context: 0,
+            ..DiffOptions::default()
+        };
+        let hunks = diff_blobs(old.as_bytes(), new.as_bytes(), &opts).unwrap();
+
+        // Dense region should be a single hunk deleting the blank and re-adding it
+        // (9 deletions, 3 insertions), while sparse region keeps its blank as context
+        // (2 separate 1-del/1-ins hunks).
+        assert_eq!(hunks.len(), 3);
+        let dense_del = hunks[0]
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Removed)
+            .count();
+        let dense_ins = hunks[0]
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Added)
+            .count();
+        assert_eq!((dense_del, dense_ins), (9, 3));
+        assert_eq!(hunks[1].lines.len(), 2);
+        assert_eq!(hunks[2].lines.len(), 2);
+    }
+
+    #[test]
+    fn stat_aligns_bin_column_to_number_width() {
+        let (dir, odb) = temp_odb("stat_bin_pad");
+        let bin_old = odb.write(ObjectKind::Blob, b"\x00\x01").unwrap();
+        let bin_new = odb.write(ObjectKind::Blob, b"\x00\x01\x02\x03").unwrap();
+        let big_old = (0..1000).map(|i| format!("old_{}\n", i)).collect::<String>();
+        let big_new = (0..1000).map(|i| format!("new_{}\n", i)).collect::<String>();
+        let big_old_id = odb.write(ObjectKind::Blob, big_old.as_bytes()).unwrap();
+        let big_new_id = odb.write(ObjectKind::Blob, big_new.as_bytes()).unwrap();
+        let big_hunks = diff_blobs(big_old.as_bytes(), big_new.as_bytes(), &DiffOptions::default()).unwrap();
+
+        // `max_change = 2000` -> `number_width = 4`, so `"Bin"` must be padded by 1 leading space.
+        let files = vec![
+            DiffFile {
+                old_path: Some(b"a.bin".to_vec()),
+                new_path: Some(b"a.bin".to_vec()),
+                old_mode: Some(0o100644),
+                new_mode: Some(0o100644),
+                old_id: Some(bin_old),
+                new_id: Some(bin_new),
+                status: DiffStatus::Modified,
+                similarity: None,
+                hunks: Vec::new(),
+                binary: true,
+            },
+            DiffFile {
+                old_path: Some(b"big.txt".to_vec()),
+                new_path: Some(b"big.txt".to_vec()),
+                old_mode: Some(0o100644),
+                new_mode: Some(0o100644),
+                old_id: Some(big_old_id),
+                new_id: Some(big_new_id),
+                status: DiffStatus::Modified,
+                similarity: None,
+                hunks: big_hunks,
+                binary: false,
+            },
+        ];
+
+        let stat = format_stat_width(&files, Some(&odb), 80);
+        let first_line = stat.lines().next().unwrap();
+        assert_eq!(first_line, " a.bin   |  Bin 2 -> 4 bytes");
 
         let _ = fs::remove_dir_all(&dir);
     }
