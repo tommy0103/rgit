@@ -19,10 +19,21 @@ pub enum Error {
     Rejected(String),
     /// A URL could not be parsed or its scheme is unsupported.
     BadUrl(String),
+    /// A refspec could not be parsed or is invalid.
+    BadRefSpec(String),
+    /// An out-of-scope protocol feature (such as shallow or partial clone) was requested.
+    Unsupported(String),
     /// The remote hung up or the connection failed.
     Connection(String),
     /// A lower-layer error.
     Other(String),
+}
+
+impl Error {
+    /// True when this error wraps an `io::ErrorKind::UnexpectedEof`.
+    pub fn is_unexpected_eof(&self) -> bool {
+        matches!(self, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+    }
 }
 
 impl fmt::Display for Error {
@@ -33,6 +44,8 @@ impl fmt::Display for Error {
             Error::Protocol(msg) => write!(f, "protocol error: {}", msg),
             Error::Rejected(msg) => write!(f, "rejected: {}", msg),
             Error::BadUrl(url) => write!(f, "bad url: {}", url),
+            Error::BadRefSpec(spec) => write!(f, "invalid refspec '{}'", spec),
+            Error::Unsupported(msg) => write!(f, "unsupported: {}", msg),
             Error::Connection(msg) => write!(f, "connection failure: {}", msg),
             Error::Other(msg) => write!(f, "{}", msg),
         }
