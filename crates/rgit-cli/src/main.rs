@@ -14,14 +14,27 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+mod cli_util;
+mod cmd;
 mod dispatch;
 mod env_helper;
 mod global;
 mod repo;
 
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
+
+fn resolve_exec_dir(opts: &global::GlobalOpts) -> Result<PathBuf, String> {
+    if let Some(dir) = &opts.exec_path {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(env_dir) = env::var_os("GIT_EXEC_PATH").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(env_dir));
+    }
+    let exe = env::current_exe().map_err(|e| format!("unable to resolve current executable: {}", e))?;
+    Ok(exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf())
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -32,11 +45,19 @@ fn main() {
         .unwrap_or("git")
         .to_string();
 
-    // Busybox-style dispatch when invoked via git-upload-pack / git-receive-pack symlinks.
+    // Busybox-style dispatch when invoked via git-{upload-pack,receive-pack,upload-archive,shell}
+    // symlinks (and any other git-<subcommand> symlink).
     if let Some(dashed) = argv0_name.strip_prefix("git-") {
-        let service = dashed.to_string();
-        eprintln!("fatal: '{}' is not implemented yet", service);
-        process::exit(129);
+        let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+        match dashed {
+            "upload-pack" | "receive-pack" | "upload-archive" | "shell" => {
+                process::exit(cmd::transport::run_dashed(dashed, &rest));
+            }
+            other => {
+                let opts = global::GlobalOpts::default();
+                process::exit(dispatch::run(&opts, other, &rest));
+            }
+        }
     }
 
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
@@ -44,27 +65,37 @@ fn main() {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("fatal: {}", err.message);
-            process::exit(129);
+            process::exit(err.code);
         }
     };
 
-    // `--exec-path[=<dir>]` wins over everything else.
-    if let Some(dir) = &opts.exec_path {
-        println!("{}", dir);
-        process::exit(0);
-    }
-    if opts.print_exec_path {
-        match env::current_exe() {
-            Ok(exe) => {
-                let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    // `--exec-path` (bare) or `--exec-path=<dir>` without a subcommand prints the exec path and exits 0.
+    if opts.print_exec_path || (opts.exec_path.is_some() && command.is_none()) {
+        match resolve_exec_dir(&opts) {
+            Ok(dir) => {
                 println!("{}", dir.display());
                 process::exit(0);
             }
             Err(e) => {
-                eprintln!("fatal: unable to resolve current executable: {}", e);
+                eprintln!("fatal: {}", e);
                 process::exit(128);
             }
         }
+    }
+
+    if opts.show_html_path || opts.show_man_path || opts.show_info_path {
+        let base = resolve_exec_dir(&opts)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("/usr/local"));
+        if opts.show_html_path {
+            println!("{}", base.join("share/doc/git-doc").display());
+        } else if opts.show_man_path {
+            println!("{}", base.join("share/man").display());
+        } else if opts.show_info_path {
+            println!("{}", base.join("share/info").display());
+        }
+        process::exit(0);
     }
 
     if opts.show_version {
@@ -74,6 +105,11 @@ fn main() {
     }
 
     if opts.show_help {
+        if let Some(cmd_name) = command {
+            let mut help_args = vec![cmd_name];
+            help_args.extend(command_args);
+            process::exit(dispatch::run(&opts, "help", &help_args));
+        }
         println!("{}", global::USAGE);
         process::exit(0);
     }

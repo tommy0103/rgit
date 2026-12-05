@@ -1,0 +1,1763 @@
+//! Shared CLI utilities: structured errors with upstream exit codes, identity resolution,
+//! Git date parsing, C-style path quoting (`core.quotePath`), pathspec construction, and
+//! revision / treeish / abbreviation helpers.
+
+use crate::global::GlobalOpts;
+use crate::repo::Repo;
+use rgit_object::{sanitize_ident_field, ObjectId, ObjectKind, Signature, Timestamp};
+use rgit_odb_pack::Odb;
+use rgit_refs_config::{Config, Head, Pathspec};
+use rgit_revwalk_diff::{peel, resolve_single_object, IndexView};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ---------------------------------------------------------------------------
+// CliError & exit-code conventions
+// ---------------------------------------------------------------------------
+
+/// A CLI failure carrying the exact process exit code (`1`, `128`, or `129`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliError {
+    /// Human-readable error message (empty for silent exit codes).
+    pub message: String,
+    /// Process exit code (`1` = normal failure, `128` = fatal, `129` = usage/option error).
+    pub code: i32,
+}
+
+impl CliError {
+    /// Constructs an error with an explicit exit code and message.
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        CliError {
+            message: message.into(),
+            code,
+        }
+    }
+
+    /// Exit code `1` — ordinary command failure (e.g. diff found differences, grep no match).
+    pub fn fail(message: impl Into<String>) -> Self {
+        CliError::new(1, message)
+    }
+
+    /// Exit code `128` — fatal runtime or repository error.
+    pub fn fatal(message: impl Into<String>) -> Self {
+        CliError::new(128, message)
+    }
+
+    /// Exit code `129` — invalid CLI flag or usage error.
+    pub fn usage(message: impl Into<String>) -> Self {
+        CliError::new(129, message)
+    }
+
+    /// Silent exit with `code` (prints nothing to stderr).
+    pub fn silent(code: i32) -> Self {
+        CliError::new(code, String::new())
+    }
+
+    /// Prints the error message to stderr using Git's standard prefix conventions.
+    pub fn print(&self) {
+        if self.message.is_empty() {
+            return;
+        }
+        if self.message.starts_with("fatal:")
+            || self.message.starts_with("error:")
+            || self.message.starts_with("usage:")
+            || self.message.starts_with("git:")
+        {
+            eprintln!("{}", self.message);
+        } else if self.code == 128 {
+            eprintln!("fatal: {}", self.message);
+        } else {
+            eprintln!("error: {}", self.message);
+        }
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<io::Error> for CliError {
+    fn from(err: io::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        CliError::fatal(msg)
+    }
+}
+
+impl From<rgit_object::Error> for CliError {
+    fn from(err: rgit_object::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<rgit_refs_config::Error> for CliError {
+    fn from(err: rgit_refs_config::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<rgit_odb_pack::Error> for CliError {
+    fn from(err: rgit_odb_pack::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<rgit_revwalk_diff::Error> for CliError {
+    fn from(err: rgit_revwalk_diff::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<rgit_index_worktree::Error> for CliError {
+    fn from(err: rgit_index_worktree::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<rgit_merge_rebase::Error> for CliError {
+    fn from(err: rgit_merge_rebase::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+impl From<rgit_transport::Error> for CliError {
+    fn from(err: rgit_transport::Error) -> Self {
+        CliError::fatal(err.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity resolution (`IdentResolver`)
+// ---------------------------------------------------------------------------
+
+/// Which identity role is being resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentKind {
+    Author,
+    Committer,
+    Tagger,
+}
+
+/// Resolves author, committer, and tagger [`Signature`]s from CLI overrides, environment
+/// variables (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `EMAIL`), and layered Git config
+/// (`author.*`, `committer.*`, `user.*`).
+pub struct IdentResolver<'a> {
+    config: &'a Config,
+    env: EnvSource,
+    now_secs: i64,
+    default_tz: i16,
+}
+
+enum EnvSource {
+    Process,
+    Map(BTreeMap<String, String>),
+}
+
+impl EnvSource {
+    fn get(&self, key: &str) -> Option<String> {
+        match self {
+            EnvSource::Process => std::env::var(key).ok(),
+            EnvSource::Map(m) => m.get(key).cloned(),
+        }
+    }
+}
+
+impl<'a> IdentResolver<'a> {
+    /// Creates a resolver backed by the real process environment and wall clock.
+    pub fn new(config: &'a Config) -> Self {
+        let now_secs = current_unix_seconds();
+        let tz = local_tz_offset_minutes(now_secs);
+        IdentResolver {
+            config,
+            env: EnvSource::Process,
+            now_secs,
+            default_tz: tz,
+        }
+    }
+
+    /// Creates a deterministic resolver backed by an explicit environment map, timestamp, and tz.
+    pub fn with_env(
+        config: &'a Config,
+        env_map: BTreeMap<String, String>,
+        now_secs: i64,
+        default_tz: i16,
+    ) -> Self {
+        IdentResolver {
+            config,
+            env: EnvSource::Map(env_map),
+            now_secs,
+            default_tz,
+        }
+    }
+
+    /// Resolves the author signature, honouring optional `--author` and `--date` overrides.
+    pub fn resolve_author(
+        &self,
+        author_override: Option<&str>,
+        date_override: Option<&str>,
+    ) -> Result<Signature, CliError> {
+        self.resolve(IdentKind::Author, author_override, date_override)
+    }
+
+    /// Resolves the committer signature, honouring an optional explicit date override.
+    pub fn resolve_committer(&self, date_override: Option<&str>) -> Result<Signature, CliError> {
+        self.resolve(IdentKind::Committer, None, date_override)
+    }
+
+    /// Resolves the tagger signature (uses committer identity rules, matching upstream Git).
+    pub fn resolve_tagger(&self, date_override: Option<&str>) -> Result<Signature, CliError> {
+        self.resolve(IdentKind::Tagger, None, date_override)
+    }
+
+    /// Formats `<Name> <<email>> <ts> <tz>` for `git var GIT_{AUTHOR,COMMITTER}_IDENT`.
+    pub fn format_ident_var(&self, kind: IdentKind) -> Result<String, CliError> {
+        Ok(self.resolve(kind, None, None)?.format())
+    }
+
+    fn resolve(
+        &self,
+        kind: IdentKind,
+        explicit_override: Option<&str>,
+        date_override: Option<&str>,
+    ) -> Result<Signature, CliError> {
+        let use_config_only = self
+            .config
+            .get_bool("user.useconfigonly")
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+
+        let (name_env, email_env, date_env, role_section, role_label) = match kind {
+            IdentKind::Author => (
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_AUTHOR_DATE",
+                "author",
+                "Author",
+            ),
+            IdentKind::Committer | IdentKind::Tagger => (
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+                "GIT_COMMITTER_DATE",
+                "committer",
+                "Committer",
+            ),
+        };
+
+        let (raw_name, raw_email) = if let Some(ov) = explicit_override {
+            parse_author_override(ov)?
+        } else {
+            let name = self
+                .non_empty_env(name_env)
+                .or_else(|| self.config.get(&format!("{}.name", role_section)))
+                .or_else(|| self.config.get("user.name"))
+                .or_else(|| {
+                    if use_config_only {
+                        None
+                    } else {
+                        self.non_empty_env("USER")
+                            .or_else(|| self.non_empty_env("LOGNAME"))
+                    }
+                })
+                .ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "{} identity unknown\n\n*** Please tell me who you are.",
+                        role_label
+                    ))
+                })?;
+
+            let email = self
+                .non_empty_env(email_env)
+                .or_else(|| self.config.get(&format!("{}.email", role_section)))
+                .or_else(|| self.config.get("user.email"))
+                .or_else(|| self.non_empty_env("EMAIL"))
+                .or_else(|| {
+                    if use_config_only {
+                        None
+                    } else {
+                        let user = self
+                            .non_empty_env("USER")
+                            .or_else(|| self.non_empty_env("LOGNAME"))?;
+                        let host = self
+                            .non_empty_env("HOSTNAME")
+                            .or_else(read_system_hostname)
+                            .unwrap_or_else(|| "localhost".to_string());
+                        Some(format!("{}@{}", user, host))
+                    }
+                })
+                .ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "{} identity unknown\n\n*** Please tell me who you are.",
+                        role_label
+                    ))
+                })?;
+
+            (name, email)
+        };
+
+        let name = sanitize_ident_field(&raw_name);
+        let email = sanitize_ident_field(&raw_email);
+        if name.is_empty() {
+            return Err(CliError::fatal(format!(
+                "empty ident name (for <{}>) not allowed",
+                email
+            )));
+        }
+        if email.is_empty() {
+            return Err(CliError::fatal(format!(
+                "empty ident email (for {}) not allowed",
+                name
+            )));
+        }
+
+        let date_str = date_override
+            .map(str::to_string)
+            .or_else(|| self.non_empty_env(date_env));
+
+        let when = match date_str.as_deref() {
+            Some(s) => parse_git_date(s, self.now_secs, self.default_tz)?,
+            None => Timestamp::new(self.now_secs, self.default_tz),
+        };
+
+        Ok(Signature::new(name, email, when))
+    }
+
+    fn non_empty_env(&self, key: &str) -> Option<String> {
+        self.env.get(key).filter(|v| !v.is_empty())
+    }
+}
+
+/// Parses an `--author="Name <email>"` override string.
+pub fn parse_author_override(raw: &str) -> Result<(String, String), CliError> {
+    let lt = raw
+        .rfind('<')
+        .ok_or_else(|| CliError::fatal(format!("malformed --author parameter '{}'", raw)))?;
+    let gt = raw[lt + 1..]
+        .find('>')
+        .map(|i| lt + 1 + i)
+        .ok_or_else(|| CliError::fatal(format!("malformed --author parameter '{}'", raw)))?;
+    let name = raw[..lt].trim().to_string();
+    let email = raw[lt + 1..gt].trim().to_string();
+    Ok((name, email))
+}
+
+fn read_system_hostname() -> Option<String> {
+    let raw = fs::read_to_string("/etc/hostname").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Returns current wall-clock Unix seconds.
+pub fn current_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Timezone resolution (pure safe Rust: TZ env + TZif /etc/localtime)
+// ---------------------------------------------------------------------------
+
+/// Determines the local UTC offset in minutes (east positive) at `unix_secs`.
+///
+/// Honours `TZ` (UTC/GMT, numeric offsets, POSIX TZ strings like `EST5` / `CET-1`, and IANA
+/// zoneinfo names under `/usr/share/zoneinfo`), falling back to `/etc/localtime` and `+0000`.
+pub fn local_tz_offset_minutes(unix_secs: i64) -> i16 {
+    if let Ok(tz_env) = std::env::var("TZ") {
+        let trimmed = tz_env.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let spec = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        if let Some(off) = parse_tz_env_spec(spec, unix_secs) {
+            return off;
+        }
+    }
+    if let Ok(bytes) = fs::read("/etc/localtime") {
+        if let Some(off) = parse_tzif_offset_minutes(&bytes, unix_secs) {
+            return off;
+        }
+    }
+    0
+}
+
+fn parse_tz_env_spec(spec: &str, unix_secs: i64) -> Option<i16> {
+    let upper = spec.to_ascii_uppercase();
+    if matches!(upper.as_str(), "UTC" | "GMT" | "UTC0" | "GMT0" | "Z" | "UCT") {
+        return Some(0);
+    }
+    if let Some(off) = parse_numeric_tz(spec) {
+        return Some(off);
+    }
+    // Check IANA zoneinfo file (absolute path or under /usr/share/zoneinfo).
+    let zone_path = if spec.starts_with('/') {
+        Path::new(spec).to_path_buf()
+    } else {
+        Path::new("/usr/share/zoneinfo").join(spec)
+    };
+    if let Ok(bytes) = fs::read(&zone_path) {
+        if let Some(off) = parse_tzif_offset_minutes(&bytes, unix_secs) {
+            return Some(off);
+        }
+    }
+    // POSIX TZ syntax: `<STD>[+|-]<hh>[:<mm>[:<ss>]][<DST>...]`
+    // Note: POSIX TZ sign is inverted relative to ISO 8601 (EST5 means UTC-05:00; CET-1 means UTC+01:00).
+    parse_posix_tz_std_offset(spec)
+}
+
+fn parse_posix_tz_std_offset(spec: &str) -> Option<i16> {
+    let bytes = spec.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'<') {
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        i += 1;
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+    }
+    if i == 0 || i >= bytes.len() {
+        return None;
+    }
+    // POSIX offset: positive = west of UTC (negative ISO offset).
+    let sign = match bytes[i] {
+        b'+' => {
+            i += 1;
+            -1i16
+        }
+        b'-' => {
+            i += 1;
+            1i16
+        }
+        b'0'..=b'9' => -1i16,
+        _ => return None,
+    };
+    let (hh, next) = read_u32_digits(bytes, i, 2)?;
+    i = next;
+    let mut mm = 0u32;
+    if bytes.get(i) == Some(&b':') {
+        let (m, next2) = read_u32_digits(bytes, i + 1, 2)?;
+        mm = m;
+        let _ = next2;
+    }
+    if hh > 24 || mm >= 60 {
+        return None;
+    }
+    Some(sign * ((hh as i16) * 60 + (mm as i16)))
+}
+
+/// Minimal pure-safe TZif (v1/v2/v3) parser returning the UTC offset in minutes at `unix_secs`.
+fn parse_tzif_offset_minutes(data: &[u8], unix_secs: i64) -> Option<i16> {
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let read_be32 = |off: usize| -> Option<u32> {
+        let s = data.get(off..off + 4)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_be64 = |off: usize| -> Option<i64> {
+        let s = data.get(off..off + 8)?;
+        Some(i64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    };
+
+    // Parse v1 header to locate v2/v3 header if present.
+    let v1_isutcnt = read_be32(20)? as usize;
+    let v1_isstdcnt = read_be32(24)? as usize;
+    let v1_leapcnt = read_be32(28)? as usize;
+    let v1_timecnt = read_be32(32)? as usize;
+    let v1_typecnt = read_be32(36)? as usize;
+    let v1_charcnt = read_be32(40)? as usize;
+
+    let (hdr_off, use_64) = if version == b'2' || version == b'3' {
+        let v1_body = v1_timecnt * 4
+            + v1_timecnt
+            + v1_typecnt * 6
+            + v1_charcnt
+            + v1_leapcnt * 8
+            + v1_isstdcnt
+            + v1_isutcnt;
+        let v2_off = 44 + v1_body;
+        if data.get(v2_off..v2_off + 4) == Some(b"TZif") {
+            (v2_off, true)
+        } else {
+            (0, false)
+        }
+    } else {
+        (0, false)
+    };
+
+    let timecnt = read_be32(hdr_off + 32)? as usize;
+    let typecnt = read_be32(hdr_off + 36)? as usize;
+    if typecnt == 0 {
+        return None;
+    }
+    let body = hdr_off + 44;
+    let time_size = if use_64 { 8 } else { 4 };
+    let times_end = body + timecnt * time_size;
+    let indices_end = times_end + timecnt;
+    let ttinfo_end = indices_end + typecnt * 6;
+    if ttinfo_end > data.len() {
+        return None;
+    }
+
+    // Find the last transition <= unix_secs.
+    let mut chosen_type: usize = 0;
+    if timecnt > 0 {
+        let mut lo = 0usize;
+        let mut hi = timecnt;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let t = if use_64 {
+                read_be64(body + mid * 8)?
+            } else {
+                read_be32(body + mid * 4)? as i32 as i64
+            };
+            if t <= unix_secs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0 {
+            chosen_type = data[times_end + lo - 1] as usize;
+        }
+    }
+    if chosen_type >= typecnt {
+        chosen_type = 0;
+    }
+    let utoff_secs = read_be32(indices_end + chosen_type * 6)? as i32;
+    Some((utoff_secs / 60) as i16)
+}
+
+// ---------------------------------------------------------------------------
+// Git Date Parsing (`parse_git_date`)
+// ---------------------------------------------------------------------------
+
+/// Parses a Git date string using the current wall clock and local timezone as defaults.
+pub fn parse_git_date_now(input: &str) -> Result<Timestamp, CliError> {
+    let now = current_unix_seconds();
+    let tz = local_tz_offset_minutes(now);
+    parse_git_date(input, now, tz)
+}
+
+/// Parses Git date formats:
+/// - `"now"`
+/// - Raw Git internal format: `<unix-seconds> <+hhmm|-hhmm>`
+/// - Unix epoch prefix: `@<unix-seconds>[ <+hhmm|-hhmm>]`
+/// - ISO 8601 / ISO-like: `YYYY-MM-DD[T ]HH:MM[:SS][.frac][Z|+HH:MM|+HHMM]` and `YYYY-MM-DD`
+/// - RFC 2822: `[Day, ]DD Mon YYYY HH:MM[:SS] [tz]`
+/// - Default Git / ctime: `[Day ]Mon DD HH:MM[:SS] YYYY [tz]` and `Mon DD YYYY HH:MM[:SS] [tz]`
+/// - Relative / approxidate: `<N> <unit> ago`, `<N>.<unit>.ago`, `yesterday`, `today`,
+///   `noon`, `midnight`, `tea`, `last week|month|year|<weekday>`
+pub fn parse_git_date(input: &str, now: i64, default_tz_minutes: i16) -> Result<Timestamp, CliError> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(CliError::fatal("invalid date format: ''"));
+    }
+
+    // 1. Keyword "now"
+    if s.eq_ignore_ascii_case("now") {
+        return Ok(Timestamp::new(now, default_tz_minutes));
+    }
+
+    // 2. `@<seconds>[ <tz>]`
+    if let Some(rest) = s.strip_prefix('@') {
+        let mut parts = rest.split_whitespace();
+        let secs_str = parts
+            .next()
+            .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", input)))?;
+        let secs = secs_str
+            .parse::<i64>()
+            .map_err(|_| CliError::fatal(format!("invalid date format: '{}'", input)))?;
+        let tz = match parts.next() {
+            Some(tz_tok) => {
+                if parts.next().is_some() {
+                    return Err(CliError::fatal(format!("invalid date format: '{}'", input)));
+                }
+                parse_any_tz(tz_tok)
+                    .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", input)))?
+            }
+            None => default_tz_minutes,
+        };
+        return Ok(Timestamp::new(secs, tz));
+    }
+
+    // 3. Raw `<unix-seconds> <+hhmm|-hhmm>` (requires explicit tz token, matching Git)
+    if let Some(ts) = try_parse_raw_timestamp(s) {
+        return Ok(ts);
+    }
+
+    // 4. ISO 8601 / ISO-like (`YYYY-MM-DD...`, `YYYY/MM/DD...`, `YYYY.MM.DD...`)
+    if let Some(ts) = try_parse_iso_date(s, default_tz_minutes)? {
+        return Ok(ts);
+    }
+
+    // 5. RFC 2822 / ctime / named-month dates
+    if let Some(ts) = try_parse_named_month_date(s, default_tz_minutes)? {
+        return Ok(ts);
+    }
+
+    // 6. Relative / approxidate expressions
+    if let Some(ts) = try_parse_relative_date(s, now, default_tz_minutes) {
+        return Ok(ts);
+    }
+
+    Err(CliError::fatal(format!("invalid date format: '{}'", input)))
+}
+
+fn try_parse_raw_timestamp(s: &str) -> Option<Timestamp> {
+    let mut parts = s.split_whitespace();
+    let first = parts.next()?;
+    let second = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    // Avoid misinterpreting e.g. "2020 +0000" when first looks like plain digits; in Git,
+    // raw timestamp `<secs> <+hhmm>` is accepted for any integer >= 0 (or negative) with ±hhmm.
+    let secs = first.parse::<i64>().ok()?;
+    let tz = parse_numeric_tz(second)?;
+    Some(Timestamp::new(secs, tz))
+}
+
+fn try_parse_iso_date(s: &str, default_tz: i16) -> Result<Option<Timestamp>, CliError> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return Ok(None);
+    }
+    let sep = bytes[4];
+    if !matches!(sep, b'-' | b'/' | b'.') || bytes[7] != sep {
+        return Ok(None);
+    }
+    if !bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return Ok(None);
+    }
+
+    let year = s[0..4].parse::<i64>().unwrap();
+    let month = s[5..7].parse::<u32>().unwrap();
+    let day = s[8..10].parse::<u32>().unwrap();
+    validate_ymd(year, month, day, s)?;
+
+    let mut rest = &s[10..];
+    if rest.is_empty() {
+        let secs = civil_to_unix(year, month, day, 0, 0, 0, default_tz);
+        return Ok(Some(Timestamp::new(secs, default_tz)));
+    }
+
+    // Expect `T`, `t`, or whitespace before time.
+    let first = rest.as_bytes()[0];
+    if matches!(first, b'T' | b't' | b' ' | b'\t') {
+        rest = rest[1..].trim_start();
+    } else {
+        return Ok(None);
+    }
+
+    if rest.is_empty() {
+        let secs = civil_to_unix(year, month, day, 0, 0, 0, default_tz);
+        return Ok(Some(Timestamp::new(secs, default_tz)));
+    }
+
+    let (hour, min, sec, after_time) = parse_hms_prefix(rest)
+        .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", s)))?;
+    validate_hms(hour, min, sec, s)?;
+
+    let tz_part = after_time.trim();
+    let tz = if tz_part.is_empty() {
+        default_tz
+    } else {
+        parse_any_tz(tz_part)
+            .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", s)))?
+    };
+
+    let secs = civil_to_unix(year, month, day, hour, min, sec, tz);
+    Ok(Some(Timestamp::new(secs, tz)))
+}
+
+fn try_parse_named_month_date(s: &str, default_tz: i16) -> Result<Option<Timestamp>, CliError> {
+    // Strip optional leading weekday ("Mon,", "Thursday,", "Thu").
+    let tokens: Vec<&str> = s
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 3 {
+        return Ok(None);
+    }
+
+    let mut idx = 0;
+    if parse_weekday(tokens[0]).is_some() {
+        idx = 1;
+    }
+    let rem = &tokens[idx..];
+    if rem.len() < 3 {
+        return Ok(None);
+    }
+
+    // Form A (RFC 2822): `DD Mon YYYY [HH:MM[:SS]] [TZ]`
+    if let (Ok(day), Some(month), Ok(year)) = (
+        rem[0].parse::<u32>(),
+        parse_month(rem[1]),
+        rem[2].parse::<i64>(),
+    ) {
+        if year >= 100 {
+            validate_ymd(year, month, day, s)?;
+            let (hour, min, sec, tz) = parse_optional_time_and_tz(&rem[3..], default_tz, s)?;
+            let secs = civil_to_unix(year, month, day, hour, min, sec, tz);
+            return Ok(Some(Timestamp::new(secs, tz)));
+        }
+    }
+
+    // Form B (ctime / default git log): `Mon DD HH:MM[:SS] YYYY [TZ]`
+    // Form C: `Mon DD YYYY [HH:MM[:SS]] [TZ]`
+    if let (Some(month), Ok(day)) = (parse_month(rem[0]), rem[1].parse::<u32>()) {
+        if rem[2].contains(':') {
+            // `Mon DD HH:MM[:SS] YYYY [TZ]`
+            let (hour, min, sec, leftover) = parse_hms_prefix(rem[2])
+                .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", s)))?;
+            if !leftover.is_empty() {
+                return Err(CliError::fatal(format!("invalid date format: '{}'", s)));
+            }
+            validate_hms(hour, min, sec, s)?;
+            if rem.len() < 4 {
+                return Err(CliError::fatal(format!("invalid date format: '{}'", s)));
+            }
+            let year = rem[3]
+                .parse::<i64>()
+                .map_err(|_| CliError::fatal(format!("invalid date format: '{}'", s)))?;
+            validate_ymd(year, month, day, s)?;
+            let tz = match rem.get(4) {
+                None => default_tz,
+                Some(t) if rem.len() == 5 => parse_any_tz(t)
+                    .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", s)))?,
+                _ => return Err(CliError::fatal(format!("invalid date format: '{}'", s))),
+            };
+            let secs = civil_to_unix(year, month, day, hour, min, sec, tz);
+            return Ok(Some(Timestamp::new(secs, tz)));
+        } else if let Ok(year) = rem[2].parse::<i64>() {
+            validate_ymd(year, month, day, s)?;
+            let (hour, min, sec, tz) = parse_optional_time_and_tz(&rem[3..], default_tz, s)?;
+            let secs = civil_to_unix(year, month, day, hour, min, sec, tz);
+            return Ok(Some(Timestamp::new(secs, tz)));
+        }
+    }
+
+    Ok(None)
+}
+
+fn parse_optional_time_and_tz(
+    rem: &[&str],
+    default_tz: i16,
+    original: &str,
+) -> Result<(u32, u32, u32, i16), CliError> {
+    if rem.is_empty() {
+        return Ok((0, 0, 0, default_tz));
+    }
+    let (hour, min, sec, after_time) = parse_hms_prefix(rem[0])
+        .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", original)))?;
+    validate_hms(hour, min, sec, original)?;
+
+    let tz = if !after_time.is_empty() {
+        if rem.len() > 1 {
+            return Err(CliError::fatal(format!(
+                "invalid date format: '{}'",
+                original
+            )));
+        }
+        parse_any_tz(after_time)
+            .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", original)))?
+    } else if rem.len() == 1 {
+        default_tz
+    } else if rem.len() == 2 {
+        parse_any_tz(rem[1])
+            .ok_or_else(|| CliError::fatal(format!("invalid date format: '{}'", original)))?
+    } else {
+        return Err(CliError::fatal(format!(
+            "invalid date format: '{}'",
+            original
+        )));
+    };
+    Ok((hour, min, sec, tz))
+}
+
+fn try_parse_relative_date(s: &str, now: i64, default_tz: i16) -> Option<Timestamp> {
+    let lower = s.to_ascii_lowercase();
+    let norm = lower.replace(['.', ','], " ");
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let local_now = now + (default_tz as i64) * 60;
+    let (y, m, d, _hh, _mm, _ss) = unix_to_civil_utc(local_now);
+
+    match tokens.as_slice() {
+        ["yesterday"] => return Some(Timestamp::new(now - 86_400, default_tz)),
+        ["today"] => return Some(Timestamp::new(now, default_tz)),
+        ["noon"] => {
+            let secs = civil_to_unix(y, m, d, 12, 0, 0, default_tz);
+            return Some(Timestamp::new(secs, default_tz));
+        }
+        ["midnight"] => {
+            let secs = civil_to_unix(y, m, d, 0, 0, 0, default_tz);
+            return Some(Timestamp::new(secs, default_tz));
+        }
+        ["tea"] => {
+            let secs = civil_to_unix(y, m, d, 17, 0, 0, default_tz);
+            return Some(Timestamp::new(secs, default_tz));
+        }
+        ["last", unit] => {
+            if let Some(secs) = subtract_relative_unit(now, default_tz, 1, unit) {
+                return Some(Timestamp::new(secs, default_tz));
+            }
+            if let Some(target_wd) = parse_weekday(unit) {
+                // Days since epoch: 1970-01-01 was Thursday (4, with Sun=0).
+                let days = local_now.div_euclid(86_400);
+                let cur_wd = (days + 4).rem_euclid(7) as u32;
+                let mut diff = (cur_wd + 7 - target_wd) % 7;
+                if diff == 0 {
+                    diff = 7;
+                }
+                return Some(Timestamp::new(now - (diff as i64) * 86_400, default_tz));
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    // `<N> <unit> [<N> <unit> ...] ago`
+    if tokens.len() >= 3 && *tokens.last()? == "ago" {
+        let body = &tokens[..tokens.len() - 1];
+        let mut ts = now;
+        let mut i = 0;
+        let mut matched_any = false;
+        while i < body.len() {
+            if body[i] == "and" {
+                i += 1;
+                continue;
+            }
+            let count = if body[i] == "a" || body[i] == "an" {
+                1i64
+            } else {
+                body[i].parse::<i64>().ok()?
+            };
+            let unit = *body.get(i + 1)?;
+            ts = subtract_relative_unit(ts, default_tz, count, unit)?;
+            matched_any = true;
+            i += 2;
+        }
+        if matched_any {
+            return Some(Timestamp::new(ts, default_tz));
+        }
+    }
+
+    None
+}
+
+fn subtract_relative_unit(ts: i64, tz: i16, count: i64, unit: &str) -> Option<i64> {
+    match unit {
+        "sec" | "secs" | "second" | "seconds" => Some(ts - count),
+        "min" | "mins" | "minute" | "minutes" => Some(ts - count * 60),
+        "hr" | "hrs" | "hour" | "hours" => Some(ts - count * 3600),
+        "day" | "days" => Some(ts - count * 86_400),
+        "wk" | "wks" | "week" | "weeks" => Some(ts - count * 7 * 86_400),
+        "mon" | "mons" | "month" | "months" => {
+            let local = ts + (tz as i64) * 60;
+            let (mut y, m, d, hh, mm, ss) = unix_to_civil_utc(local);
+            let total_months = (y * 12 + (m as i64 - 1)) - count;
+            y = total_months.div_euclid(12);
+            let new_m = (total_months.rem_euclid(12) + 1) as u32;
+            let max_d = days_in_month(y, new_m);
+            let new_d = d.min(max_d);
+            Some(civil_to_unix(y, new_m, new_d, hh, mm, ss, tz))
+        }
+        "yr" | "yrs" | "year" | "years" => {
+            let local = ts + (tz as i64) * 60;
+            let (y, m, d, hh, mm, ss) = unix_to_civil_utc(local);
+            let new_y = y - count;
+            let max_d = days_in_month(new_y, m);
+            let new_d = d.min(max_d);
+            Some(civil_to_unix(new_y, m, new_d, hh, mm, ss, tz))
+        }
+        _ => None,
+    }
+}
+
+fn parse_hms_prefix(s: &str) -> Option<(u32, u32, u32, &str)> {
+    let bytes = s.as_bytes();
+    let (h, i1) = read_u32_digits(bytes, 0, 2)?;
+    if bytes.get(i1) != Some(&b':') {
+        return None;
+    }
+    let (m, i2) = read_u32_digits(bytes, i1 + 1, 2)?;
+    let (sec, mut i3) = if bytes.get(i2) == Some(&b':') {
+        read_u32_digits(bytes, i2 + 1, 2)?
+    } else {
+        (0, i2)
+    };
+    // Optional fractional seconds (`.123456` or `,123456`)
+    if matches!(bytes.get(i3), Some(b'.' | b',')) {
+        let mut j = i3 + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == i3 + 1 {
+            return None;
+        }
+        i3 = j;
+    }
+    Some((h, m, sec, &s[i3..]))
+}
+
+fn read_u32_digits(bytes: &[u8], start: usize, max_digits: usize) -> Option<(u32, usize)> {
+    let mut val = 0u32;
+    let mut i = start;
+    let end = (start + max_digits).min(bytes.len());
+    while i < end && bytes[i].is_ascii_digit() {
+        val = val * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+    }
+    if i == start {
+        None
+    } else {
+        Some((val, i))
+    }
+}
+
+fn parse_numeric_tz(s: &str) -> Option<i16> {
+    let b = s.as_bytes();
+    let sign = match *b.first()? {
+        b'+' => 1i16,
+        b'-' => -1i16,
+        _ => return None,
+    };
+    let (hh, mm) = if b.len() == 5 && b[1..].iter().all(|c| c.is_ascii_digit()) {
+        let h = ((b[1] - b'0') as i16) * 10 + (b[2] - b'0') as i16;
+        let m = ((b[3] - b'0') as i16) * 10 + (b[4] - b'0') as i16;
+        (h, m)
+    } else if b.len() == 6
+        && b[3] == b':'
+        && b[1..3].iter().all(|c| c.is_ascii_digit())
+        && b[4..6].iter().all(|c| c.is_ascii_digit())
+    {
+        let h = ((b[1] - b'0') as i16) * 10 + (b[2] - b'0') as i16;
+        let m = ((b[4] - b'0') as i16) * 10 + (b[5] - b'0') as i16;
+        (h, m)
+    } else {
+        return None;
+    };
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+fn parse_any_tz(s: &str) -> Option<i16> {
+    if let Some(n) = parse_numeric_tz(s) {
+        return Some(n);
+    }
+    match s.to_ascii_uppercase().as_str() {
+        "Z" | "UTC" | "GMT" | "UT" => Some(0),
+        "EST" | "CDT" => Some(-5 * 60),
+        "EDT" => Some(-4 * 60),
+        "CST" | "MDT" => Some(-6 * 60),
+        "MST" | "PDT" => Some(-7 * 60),
+        "PST" => Some(-8 * 60),
+        "CET" | "BST" | "WEST" => Some(60),
+        "CEST" | "EET" => Some(2 * 60),
+        "EEST" | "MSK" => Some(3 * 60),
+        "IST" => Some(5 * 60 + 30),
+        "JST" | "KST" => Some(9 * 60),
+        _ => None,
+    }
+}
+
+fn parse_month(tok: &str) -> Option<u32> {
+    match tok.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_weekday(tok: &str) -> Option<u32> {
+    match tok.to_ascii_lowercase().as_str() {
+        "sun" | "sunday" => Some(0),
+        "mon" | "monday" => Some(1),
+        "tue" | "tues" | "tuesday" => Some(2),
+        "wed" | "wednesday" => Some(3),
+        "thu" | "thur" | "thurs" | "thursday" => Some(4),
+        "fri" | "friday" => Some(5),
+        "sat" | "saturday" => Some(6),
+        _ => None,
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn validate_ymd(year: i64, month: u32, day: u32, original: &str) -> Result<(), CliError> {
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return Err(CliError::fatal(format!(
+            "invalid date format: '{}'",
+            original
+        )));
+    }
+    Ok(())
+}
+
+fn validate_hms(hour: u32, min: u32, sec: u32, original: &str) -> Result<(), CliError> {
+    if hour > 23 || min > 59 || sec > 60 {
+        return Err(CliError::fatal(format!(
+            "invalid date format: '{}'",
+            original
+        )));
+    }
+    Ok(())
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Howard Hinnant's days-to-civil inverse.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+fn civil_to_unix(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+    tz_minutes: i16,
+) -> i64 {
+    let days = days_from_civil(year, month, day);
+    let local_secs =
+        days * 86_400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64);
+    local_secs - (tz_minutes as i64) * 60
+}
+
+fn unix_to_civil_utc(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = civil_from_days(days);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    (y, m, d, hh, mm, ss)
+}
+
+// ---------------------------------------------------------------------------
+// C-style path quoting (`core.quotePath`)
+// ---------------------------------------------------------------------------
+
+/// Formats `path` using Git's C-style quoting rules (`quote_c_style`).
+///
+/// - When `quote_non_ascii` is `true` (default `core.quotePath = true`), bytes `>= 0x80` are
+///   escaped as `\ooo` octal sequences and the whole path is wrapped in `"..."`.
+/// - When `quote_non_ascii` is `false` (`core.quotePath = false`), bytes `>= 0x80` are passed
+///   through verbatim, while control characters (`< 0x20`, `0x7f`), `"` and `\` are still quoted.
+pub fn quote_path(path: &[u8], quote_non_ascii: bool) -> String {
+    let needs_quote = path.iter().any(|&b| {
+        b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f || (quote_non_ascii && b >= 0x80)
+    });
+    if !needs_quote {
+        return String::from_utf8_lossy(path).into_owned();
+    }
+
+    let mut out = Vec::with_capacity(path.len() + 8);
+    out.push(b'"');
+    for &b in path {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            c if c < 0x20 || c == 0x7f || (quote_non_ascii && c >= 0x80) => {
+                out.extend_from_slice(format!("\\{:03o}", c).as_bytes());
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(b'"');
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Formats `path` honouring `core.quotePath` from `config` (defaults to `true`).
+pub fn quote_path_for_config(path: &[u8], config: &Config) -> String {
+    let quote_non_ascii = config
+        .get_bool("core.quotepath")
+        .and_then(|r| r.ok())
+        .unwrap_or(true);
+    quote_path(path, quote_non_ascii)
+}
+
+/// Unquotes a Git C-style quoted string (if wrapped in `"..."`) or returns raw UTF-8 bytes.
+pub fn unquote_c_style(input: &str) -> Result<Vec<u8>, CliError> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Ok(bytes.to_vec());
+    }
+    if bytes.len() < 2 || bytes.last() != Some(&b'"') {
+        return Err(CliError::fatal(format!("unclosed quote in '{}'", input)));
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] != b'\\' {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&esc) = inner.get(i) else {
+            return Err(CliError::fatal(format!(
+                "trailing backslash in quoted path '{}'",
+                input
+            )));
+        };
+        match esc {
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'0'..=b'3' => {
+                let d1 = inner.get(i + 1).copied();
+                let d2 = inner.get(i + 2).copied();
+                match (d1, d2) {
+                    (Some(b1 @ b'0'..=b'7'), Some(b2 @ b'0'..=b'7')) => {
+                        let val = ((esc - b'0') << 6) | ((b1 - b'0') << 3) | (b2 - b'0');
+                        out.push(val);
+                        i += 3;
+                    }
+                    _ => {
+                        return Err(CliError::fatal(format!(
+                            "invalid octal escape in '{}'",
+                            input
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "invalid escape '\\{}' in '{}'",
+                    esc as char, input
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Pathspec construction & prefix relativization
+// ---------------------------------------------------------------------------
+
+/// Adjusts a single user-supplied path relative to `prefix` (`""` or `"sub/dir/"`) into a
+/// normalized repository-relative path without leading or trailing slashes.
+///
+/// Rejects paths that escape above the repository root via `..`.
+pub fn adjust_path_for_prefix(prefix: &str, path: &str) -> Result<String, CliError> {
+    let slash_path = path.replace('\\', "/");
+    let combined = if prefix.is_empty() {
+        slash_path
+    } else if slash_path.is_empty() || slash_path == "." {
+        prefix.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{}", prefix.trim_end_matches('/'), slash_path)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in combined.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(CliError::fatal(format!(
+                        "'{}' is outside repository",
+                        path
+                    )));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// Builds a compiled [`Pathspec`] from either positional CLI arguments OR
+/// `--pathspec-from-file=<file>` (with optional `--pathspec-file-nul`), applying `prefix`
+/// relativization and global pathspec magic flags from `opts`.
+pub fn build_pathspec(
+    opts: &GlobalOpts,
+    prefix: &str,
+    positional: &[String],
+    from_file: Option<&Path>,
+    file_nul: bool,
+) -> Result<Pathspec, CliError> {
+    if file_nul && from_file.is_none() {
+        return Err(CliError::usage(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        ));
+    }
+    if let Some(file_path) = from_file {
+        if !positional.is_empty() {
+            return Err(CliError::fatal(
+                "pathspec arguments cannot be used with --pathspec-from-file",
+            ));
+        }
+        let raw = if file_path == Path::new("-") {
+            let mut buf = Vec::new();
+            io::stdin().read_to_end(&mut buf)?;
+            buf
+        } else {
+            fs::read(file_path).map_err(|e| {
+                CliError::fatal(format!(
+                    "could not open '{}' for reading: {}",
+                    file_path.display(),
+                    e
+                ))
+            })?
+        };
+        return build_pathspec_from_bytes(opts, prefix, &raw, file_nul);
+    }
+
+    let ps_opts = opts.effective_pathspec_options(None);
+    Pathspec::parse(positional, &ps_opts, Path::new(prefix)).map_err(CliError::from)
+}
+
+/// Pure testable helper that parses `--pathspec-from-file` bytes into a [`Pathspec`].
+pub fn build_pathspec_from_bytes(
+    opts: &GlobalOpts,
+    prefix: &str,
+    raw: &[u8],
+    file_nul: bool,
+) -> Result<Pathspec, CliError> {
+    let mut patterns: Vec<String> = Vec::new();
+    if file_nul {
+        for chunk in raw.split(|&b| b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            patterns.push(String::from_utf8_lossy(chunk).into_owned());
+        }
+    } else {
+        for line in raw.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(line);
+            if text.starts_with('"') {
+                let unquoted = unquote_c_style(&text)?;
+                patterns.push(String::from_utf8_lossy(&unquoted).into_owned());
+            } else {
+                patterns.push(text.into_owned());
+            }
+        }
+    }
+
+    let ps_opts = opts.effective_pathspec_options(None);
+    Pathspec::parse(&patterns, &ps_opts, Path::new(prefix)).map_err(CliError::from)
+}
+
+// ---------------------------------------------------------------------------
+// Revision, treeish & object abbreviation helpers
+// ---------------------------------------------------------------------------
+
+/// Resolves a single revision expression (e.g. `HEAD~2`, `v1.0^{commit}`, `a1b2c3d`) against
+/// `repo`.
+pub fn resolve_rev(repo: &Repo, expr: &str) -> Result<ObjectId, CliError> {
+    resolve_rev_with_index(repo, None, expr)
+}
+
+/// Resolves a single revision expression with optional read-only index access (for `:<path>`
+/// and `:<stage>:<path>`).
+pub fn resolve_rev_with_index(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    expr: &str,
+) -> Result<ObjectId, CliError> {
+    let head_name = current_head_refname(repo);
+    resolve_single_object(
+        repo.odb(),
+        repo.refs(),
+        index,
+        expr,
+        head_name.as_deref(),
+    )
+    .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)))
+}
+
+fn current_head_refname(repo: &Repo) -> Option<String> {
+    match repo.refs().read_head().ok()? {
+        Head::Attached { refname, .. } | Head::Unborn { refname } => Some(refname),
+        Head::Detached { .. } => None,
+    }
+}
+
+/// Peels an object id (through annotated tags) to a `Commit`, or returns a fatal `CliError`.
+pub fn peel_to_commit(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliError> {
+    match peel(odb, id, ObjectKind::Commit)? {
+        Some(commit_id) => Ok(commit_id),
+        None => Err(CliError::fatal(format!("{} is not a commit", id))),
+    }
+}
+
+/// Peels an object id (through annotated tags and commits) to a `Tree`, or returns a fatal
+/// `CliError`.
+pub fn peel_to_tree(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliError> {
+    match peel(odb, id, ObjectKind::Tree)? {
+        Some(tree_id) => Ok(tree_id),
+        None => Err(CliError::fatal(format!("{} is not a tree-ish", id))),
+    }
+}
+
+/// Returns a uniquely abbreviated hex object id matching Git's `core.abbrev` and minimum-length
+/// collision-avoidance rules.
+///
+/// - If `requested_len` is `Some(n)`: uses `n.clamp(4, 40)` as the starting length and grows
+///   until unique in `odb` (or 40).
+/// - Otherwise consults `core.abbrev` (`no`/`false` -> 40, integer -> clamped `4..=40`,
+///   `auto`/unset -> default minimum 7) and grows until unique in `odb`.
+pub fn abbrev_oid(
+    odb: &Odb,
+    config: &Config,
+    id: &ObjectId,
+    requested_len: Option<usize>,
+) -> String {
+    let min_len = if let Some(n) = requested_len {
+        if n == 0 {
+            return id.to_hex();
+        }
+        n.clamp(4, 40)
+    } else if let Some(cfg_val) = config.get("core.abbrev") {
+        let lower = cfg_val.trim().to_ascii_lowercase();
+        if lower == "no" || lower == "false" {
+            return id.to_hex();
+        } else if lower == "auto" || lower.is_empty() {
+            7
+        } else if let Ok(n) = lower.parse::<usize>() {
+            n.clamp(4, 40)
+        } else {
+            7
+        }
+    } else {
+        7
+    };
+
+    if min_len >= 40 {
+        return id.to_hex();
+    }
+
+    let full = id.to_hex();
+    let mut len = min_len;
+    while len < 40 {
+        match odb.resolve_prefix(&full[..len]) {
+            Ok(matches) if matches.len() <= 1 => return full[..len].to_string(),
+            Ok(_) => len += 1,
+            Err(_) => return full[..len].to_string(),
+        }
+    }
+    full
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ident_resolver_precedence_and_overrides() {
+        let cfg = Config::parse(
+            "[user]\n\tname = Config User\n\temail = cfg@example.com\n\
+             [author]\n\tname = Author Cfg\n",
+        )
+        .expect("cfg");
+
+        // 1. Role-specific config (`author.name`) beats `user.name`; fallback email from `user.email`.
+        let r1 = IdentResolver::with_env(&cfg, BTreeMap::new(), 1_700_000_000, -420);
+        let a1 = r1.resolve_author(None, None).expect("author1");
+        assert_eq!(a1.name(), "Author Cfg");
+        assert_eq!(a1.email(), "cfg@example.com");
+        assert_eq!(a1.when(), &Timestamp::new(1_700_000_000, -420));
+
+        // 2. Committer uses `user.name` when `committer.name` is unset.
+        let c1 = r1.resolve_committer(None).expect("committer1");
+        assert_eq!(c1.name(), "Config User");
+        assert_eq!(c1.email(), "cfg@example.com");
+
+        // 3. Environment overrides config.
+        let mut env = BTreeMap::new();
+        env.insert("GIT_AUTHOR_NAME".into(), "Env Author".into());
+        env.insert("GIT_AUTHOR_EMAIL".into(), "env@example.com".into());
+        env.insert("GIT_AUTHOR_DATE".into(), "1112911993 -0700".into());
+        let r2 = IdentResolver::with_env(&cfg, env, 1_700_000_000, 0);
+        let a2 = r2.resolve_author(None, None).expect("author2");
+        assert_eq!(a2.format(), "Env Author <env@example.com> 1112911993 -0700");
+
+        // 4. Explicit --author and --date beat env.
+        let a3 = r2
+            .resolve_author(Some("CLI Person <cli@example.com>"), Some("@42 +0200"))
+            .expect("author3");
+        assert_eq!(a3.format(), "CLI Person <cli@example.com> 42 +0200");
+    }
+
+    #[test]
+    fn ident_resolver_email_env_and_use_config_only() {
+        let empty = Config::new();
+        let mut env = BTreeMap::new();
+        env.insert("USER".into(), "jdoe".into());
+        env.insert("EMAIL".into(), "jdoe@mail.test".into());
+        let r = IdentResolver::with_env(&empty, env, 100, 0);
+        let sig = r.resolve_author(None, None).expect("fallback");
+        assert_eq!(sig.name(), "jdoe");
+        assert_eq!(sig.email(), "jdoe@mail.test");
+
+        let strict = Config::parse("[user]\n\tuseConfigOnly = true\n").expect("strict");
+        let mut env2 = BTreeMap::new();
+        env2.insert("USER".into(), "jdoe".into());
+        let r_strict = IdentResolver::with_env(&strict, env2, 100, 0);
+        let err = r_strict.resolve_author(None, None).expect_err("must fail");
+        assert_eq!(err.code, 128);
+    }
+
+    #[test]
+    fn parse_git_date_raw_and_epoch() {
+        let ts1 = parse_git_date("1112911993 -0700", 0, 0).expect("raw");
+        assert_eq!(ts1, Timestamp::new(1_112_911_993, -420));
+
+        let ts2 = parse_git_date("@1112911993", 0, 120).expect("at");
+        assert_eq!(ts2, Timestamp::new(1_112_911_993, 120));
+
+        let ts3 = parse_git_date("@1112911993 +0530", 0, 0).expect("at tz");
+        assert_eq!(ts3, Timestamp::new(1_112_911_993, 330));
+
+        let ts4 = parse_git_date("now", 9999, -300).expect("now");
+        assert_eq!(ts4, Timestamp::new(9999, -300));
+    }
+
+    #[test]
+    fn parse_git_date_iso8601() {
+        // 2005-04-07T15:13:13-07:00 == 1112911993 -0700
+        let ts = parse_git_date("2005-04-07T15:13:13-07:00", 0, 0).expect("iso-t");
+        assert_eq!(ts, Timestamp::new(1_112_911_993, -420));
+
+        let ts2 = parse_git_date("2005-04-07 22:13:13Z", 0, -420).expect("iso-z");
+        assert_eq!(ts2, Timestamp::new(1_112_911_993, 0));
+
+        let ts3 = parse_git_date("2005-04-07 15:13:13 -0700", 0, 0).expect("iso-space");
+        assert_eq!(ts3, Timestamp::new(1_112_911_993, -420));
+
+        let ts4 = parse_git_date("1970-01-01", 0, 0).expect("epoch-date");
+        assert_eq!(ts4, Timestamp::new(0, 0));
+
+        assert!(parse_git_date("2023-02-29", 0, 0).is_err()); // not a leap year
+        assert!(parse_git_date("2024-02-29", 0, 0).is_ok()); // leap year
+    }
+
+    #[test]
+    fn parse_git_date_rfc2822_and_ctime() {
+        let ts1 =
+            parse_git_date("Thu, 7 Apr 2005 15:13:13 -0700", 0, 0).expect("rfc2822");
+        assert_eq!(ts1, Timestamp::new(1_112_911_993, -420));
+
+        let ts2 = parse_git_date("Thu Apr 7 15:13:13 2005 -0700", 0, 0).expect("ctime");
+        assert_eq!(ts2, Timestamp::new(1_112_911_993, -420));
+
+        let ts3 = parse_git_date("7 Apr 2005 22:13:13 GMT", 0, 0).expect("gmt");
+        assert_eq!(ts3, Timestamp::new(1_112_911_993, 0));
+    }
+
+    #[test]
+    fn parse_git_date_relative() {
+        // 2024-03-31 12:00:00 UTC
+        let base = civil_to_unix(2024, 3, 31, 12, 0, 0, 0);
+        assert_eq!(
+            parse_git_date("10 seconds ago", base, 0).unwrap().seconds(),
+            base - 10
+        );
+        assert_eq!(
+            parse_git_date("2.weeks.ago", base, 0).unwrap().seconds(),
+            base - 14 * 86_400
+        );
+        assert_eq!(
+            parse_git_date("1 day 2 hours ago", base, 0).unwrap().seconds(),
+            base - 86_400 - 7200
+        );
+        assert_eq!(
+            parse_git_date("yesterday", base, 0).unwrap().seconds(),
+            base - 86_400
+        );
+        // 1 month before 2024-03-31 clamps cleanly to 2024-02-29 (leap year).
+        let one_mon = parse_git_date("1 month ago", base, 0).unwrap().seconds();
+        assert_eq!(one_mon, civil_to_unix(2024, 2, 29, 12, 0, 0, 0));
+        // 1 year before 2024-02-29 clamps cleanly to 2023-02-28.
+        let leap = civil_to_unix(2024, 2, 29, 12, 0, 0, 0);
+        let one_yr = parse_git_date("1 year ago", leap, 0).unwrap().seconds();
+        assert_eq!(one_yr, civil_to_unix(2023, 2, 28, 12, 0, 0, 0));
+    }
+
+    #[test]
+    fn c_style_path_quoting_and_unquoting() {
+        assert_eq!(quote_path(b"simple/path.txt", true), "simple/path.txt");
+        assert_eq!(
+            quote_path(b"a\tb\n\"c\\d", true),
+            "\"a\\tb\\n\\\"c\\\\d\""
+        );
+        // Non-ASCII UTF-8 ("café" = c a f 0xc3 0xa9)
+        let cafe = "café".as_bytes();
+        assert_eq!(quote_path(cafe, true), "\"caf\\303\\251\"");
+        assert_eq!(quote_path(cafe, false), "café");
+
+        // Config wrapper
+        let cfg_false = Config::parse("[core]\n\tquotePath = false\n").unwrap();
+        assert_eq!(quote_path_for_config(cafe, &cfg_false), "café");
+        let cfg_default = Config::new();
+        assert_eq!(quote_path_for_config(cafe, &cfg_default), "\"caf\\303\\251\"");
+
+        // Round-trip unquote
+        let quoted = quote_path(b"caf\xc3\xa9\t\"line\"\n", true);
+        assert_eq!(unquote_c_style(&quoted).unwrap(), b"caf\xc3\xa9\t\"line\"\n");
+        assert_eq!(unquote_c_style("plain/path").unwrap(), b"plain/path");
+        assert!(unquote_c_style("\"unclosed").is_err());
+    }
+
+    #[test]
+    fn pathspec_prefix_and_from_file_bytes() {
+        assert_eq!(
+            adjust_path_for_prefix("src/sub/", "../lib.rs").unwrap(),
+            "src/lib.rs"
+        );
+        assert_eq!(adjust_path_for_prefix("src/", ".").unwrap(), "src");
+        assert!(adjust_path_for_prefix("src/", "../../outside").is_err());
+
+        let opts = GlobalOpts::default();
+        // Newline-separated with C-quoted entry
+        let ps = build_pathspec_from_bytes(
+            &opts,
+            "pkg/",
+            b"foo.rs\n\"bar\\t1.rs\"\n:/README.md\n",
+            false,
+        )
+        .expect("ps");
+        assert!(ps.matches(b"pkg/foo.rs", false));
+        assert!(ps.matches(b"pkg/bar\t1.rs", false));
+        assert!(ps.matches(b"README.md", false));
+        assert!(!ps.matches(b"other/foo.rs", false));
+
+        // NUL-separated (no unquoting)
+        let ps_nul = build_pathspec_from_bytes(&opts, "a/", b"\"lit\".txt\0b.txt\0", true)
+            .expect("ps_nul");
+        assert!(ps_nul.matches(b"a/\"lit\".txt", false));
+        assert!(ps_nul.matches(b"a/b.txt", false));
+
+        // --pathspec-file-nul without --pathspec-from-file fails with 129
+        let err = build_pathspec(&opts, "", &[], None, true).unwrap_err();
+        assert_eq!(err.code, 129);
+
+        // Combining positional + --pathspec-from-file fails with 128
+        let err2 = build_pathspec(
+            &opts,
+            "",
+            &["foo".into()],
+            Some(Path::new("ps.txt")),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err2.code, 128);
+    }
+
+    #[test]
+    fn posix_tz_std_offset_parsing() {
+        assert_eq!(parse_posix_tz_std_offset("EST5"), Some(-300));
+        assert_eq!(parse_posix_tz_std_offset("CET-1"), Some(60));
+        assert_eq!(parse_posix_tz_std_offset("IST-5:30"), Some(330));
+        assert_eq!(parse_posix_tz_std_offset("UTC0"), Some(0));
+    }
+
+    #[test]
+    fn resolve_rev_peel_and_abbrev_oid_against_real_repo() {
+        use rgit_object::{Commit, FileMode, Tag, Tree, TreeEntry};
+        use rgit_refs_config::RefName;
+
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-util-rev-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let gd = root.join(".git");
+        fs::create_dir_all(gd.join("objects")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+
+        let repo = Repo::open_at(&GlobalOpts::default(), &root).expect("open_at");
+        let blob_id = repo.odb().write(ObjectKind::Blob, b"hello\n").unwrap();
+        let mut tree = Tree::new();
+        tree.insert(TreeEntry::new(
+            FileMode::Regular,
+            b"hello.txt".to_vec(),
+            blob_id,
+        ));
+        let tree_id = repo.odb().write(ObjectKind::Tree, &tree.serialize()).unwrap();
+        let sig = Signature::new("Test", "t@example.com", Timestamp::new(1_700_000_000, 0));
+        let commit = Commit::new(tree_id, vec![], sig.clone(), sig.clone(), vec![], "init\n");
+        let commit_id = repo.odb().write(ObjectKind::Commit, &commit.serialize()).unwrap();
+        let tag = Tag::new(
+            commit_id,
+            ObjectKind::Commit,
+            "v1.0",
+            Some(sig),
+            "release\n",
+        );
+        let tag_id = repo.odb().write(ObjectKind::Tag, &tag.serialize()).unwrap();
+
+        repo.refs()
+            .update(&RefName::new("refs/heads/main").unwrap(), &commit_id, None, None)
+            .unwrap();
+        repo.refs()
+            .update(&RefName::new("refs/tags/v1.0").unwrap(), &tag_id, None, None)
+            .unwrap();
+
+        assert_eq!(resolve_rev(&repo, "HEAD").unwrap(), commit_id);
+        assert_eq!(resolve_rev(&repo, "v1.0").unwrap(), tag_id);
+        assert_eq!(peel_to_commit(repo.odb(), &tag_id).unwrap(), commit_id);
+        assert_eq!(peel_to_tree(repo.odb(), &tag_id).unwrap(), tree_id);
+        assert_eq!(peel_to_tree(repo.odb(), &commit_id).unwrap(), tree_id);
+        assert!(peel_to_commit(repo.odb(), &blob_id).is_err());
+        assert!(peel_to_tree(repo.odb(), &blob_id).is_err());
+
+        let short7 = abbrev_oid(repo.odb(), repo.config(), &commit_id, None);
+        assert_eq!(short7.len(), 7);
+        assert!(commit_id.to_hex().starts_with(&short7));
+
+        let short4 = abbrev_oid(repo.odb(), repo.config(), &commit_id, Some(4));
+        assert_eq!(short4.len(), 4);
+        assert!(commit_id.to_hex().starts_with(&short4));
+
+        let full_cfg = Config::parse("[core]\n\tabbrev = no\n").unwrap();
+        assert_eq!(
+            abbrev_oid(repo.odb(), &full_cfg, &commit_id, None),
+            commit_id.to_hex()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

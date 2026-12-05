@@ -1,0 +1,14 @@
+//! Subcommand modules grouped by subsystem family.
+
+pub mod apply_blame_grep;
+pub mod diff;
+pub mod index;
+pub mod merge;
+pub mod odb;
+pub mod pack;
+pub mod refs;
+pub mod rev;
+pub mod sequencer;
+pub mod setup;
+pub mod transport;
+pub mod worktree;
