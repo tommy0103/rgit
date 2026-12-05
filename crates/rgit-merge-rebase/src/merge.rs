@@ -4214,4 +4214,843 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&work_tree);
     }
+
+    #[test]
+    fn apply_merge_to_worktree_preserves_untouched_dirty_and_deleted_files() {
+        use rgit_index_worktree::{status, IndexWriteOptions, StatData, StatusOptions, StatusState};
+        use rgit_refs_config::{IgnoreStack, RefName, RefStore, RepoPaths};
+
+        let unique = format!(
+            "rgit-merge-dirty-preserve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let work_tree = std::env::temp_dir().join(unique);
+        let git_dir = work_tree.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let repo_paths = RepoPaths::from_git_dir(&git_dir, Some(work_tree.clone())).unwrap();
+        let odb = Odb::open(&repo_paths.object_dir()).unwrap();
+        let refs = RefStore::open(&repo_paths).unwrap();
+
+        let write_blob = |d: &[u8]| odb.write(ObjectKind::Blob, d).unwrap();
+        let write_tree = |entries: &[(&str, FileMode, ObjectId)]| {
+            let mut leaves = BTreeMap::new();
+            for &(p, m, oid) in entries {
+                leaves.insert(p.as_bytes().to_vec(), TreeLeaf { mode: m, oid });
+            }
+            write_tree_from_leaves(&odb, &leaves).unwrap()
+        };
+        let mut ts = 1_700_000_000i64;
+        let mut write_commit = |tree: ObjectId, parents: Vec<ObjectId>, msg: &str| {
+            ts += 60;
+            let sig = Signature::new("T", "t@e.com", Timestamp::new(ts, 0));
+            let c = Commit::new(tree, parents, sig.clone(), sig, Vec::new(), msg);
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let clean_blob = write_blob(b"clean\n");
+        let notes_blob = write_blob(b"base notes\n");
+        let racy_blob = write_blob(b"same size!\n");
+        let deleted_blob = write_blob(b"will delete locally\n");
+        let added_blob = write_blob(b"from side\n");
+
+        let t_base = write_tree(&[
+            ("clean.txt", FileMode::Regular, clean_blob),
+            ("notes.txt", FileMode::Regular, notes_blob),
+            ("racy.txt", FileMode::Regular, racy_blob),
+            ("deleted.txt", FileMode::Regular, deleted_blob),
+        ]);
+        let t_side = write_tree(&[
+            ("clean.txt", FileMode::Regular, clean_blob),
+            ("notes.txt", FileMode::Regular, notes_blob),
+            ("racy.txt", FileMode::Regular, racy_blob),
+            ("deleted.txt", FileMode::Regular, deleted_blob),
+            ("added.txt", FileMode::Regular, added_blob),
+        ]);
+
+        let c_base = write_commit(t_base, vec![], "base\n");
+        let c_side = write_commit(t_side, vec![c_base], "side\n");
+
+        refs.update(
+            &RefName::new("refs/heads/main").unwrap(),
+            &c_base,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Materialize initial HEAD worktree + index.
+        let mut init_res = MergeResult {
+            status: MergeStatus::Clean,
+            tree: Some(t_base),
+            index: index_from_leaves(&flatten_tree(&odb, &t_base).unwrap()),
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+        };
+        apply_merge_to_worktree(&repo_paths, &odb, &mut init_res).unwrap();
+
+        // Locally modify `notes.txt`, delete `deleted.txt`, and simulate a racily-clean matching
+        // stat on `racy.txt` (same-size content change whose cached stat matches on-disk metadata
+        // while `is_entry_racy` is true).
+        std::fs::write(work_tree.join("notes.txt"), b"precious local edit\n").unwrap();
+        std::fs::remove_file(work_tree.join("deleted.txt")).unwrap();
+        std::fs::write(work_tree.join("racy.txt"), b"SAME SIZE!\n").unwrap();
+        {
+            let mut disk_idx = Index::read(&repo_paths.index_path()).unwrap();
+            let racy_meta = std::fs::symlink_metadata(work_tree.join("racy.txt")).unwrap();
+            let racy_stat = StatData::from_metadata(&racy_meta);
+            disk_idx.get_mut(b"racy.txt", 0).unwrap().set_stat(racy_stat);
+            disk_idx
+                .write_and_update_mtime(&repo_paths.index_path(), &IndexWriteOptions::default())
+                .unwrap();
+        }
+
+        // Perform a clean (--no-ff / --no-commit style) 3-way merge that adds `added.txt` and
+        // leaves `clean.txt`, `notes.txt`, `racy.txt`, and `deleted.txt` untouched.
+        let mut res = merge_trees(&odb, Some(&t_base), &t_base, &t_side, &opts_head_side()).unwrap();
+        assert_eq!(res.status, MergeStatus::Clean);
+        apply_merge_to_worktree(&repo_paths, &odb, &mut res).unwrap();
+
+        // Untouched locally modified / deleted files must NOT be overwritten or recreated.
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("notes.txt")).unwrap(),
+            "precious local edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("racy.txt")).unwrap(),
+            "SAME SIZE!\n"
+        );
+        assert!(!work_tree.join("deleted.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("clean.txt")).unwrap(),
+            "clean\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("added.txt")).unwrap(),
+            "from side\n"
+        );
+
+        // `status` must still report `notes.txt`, `racy.txt`, and `deleted.txt` as dirty,
+        // `added.txt` as staged-added, and `clean.txt` as clean.
+        let mut idx = Index::read(&repo_paths.index_path()).unwrap();
+        let report = status(
+            &repo_paths,
+            &odb,
+            &refs,
+            &mut idx,
+            &IgnoreStack::new(),
+            &StatusOptions::default(),
+        )
+        .unwrap();
+        let by_path: BTreeMap<Vec<u8>, (StatusState, StatusState)> = report
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), (e.index_state, e.worktree_state)))
+            .collect();
+        assert_eq!(
+            by_path.get(b"notes.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Modified))
+        );
+        assert_eq!(
+            by_path.get(b"racy.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Modified))
+        );
+        assert_eq!(
+            by_path.get(b"deleted.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Deleted))
+        );
+        assert_eq!(
+            by_path.get(b"added.txt".as_slice()),
+            Some(&(StatusState::Added, StatusState::Unmodified))
+        );
+        assert!(!by_path.contains_key(b"clean.txt".as_slice()));
+
+        // Now write MERGE_* state (paused `--no-commit` merge) and abort: `added.txt` must be
+        // removed while `notes.txt`, `racy.txt`, and `deleted.txt` preserve local worktree state.
+        let state = MergeState::from_merge_result(
+            Some(c_base),
+            c_side,
+            "Merge branch 'side'",
+            true,
+            &res,
+        );
+        write_merge_state(&repo_paths, &state).unwrap();
+        let mut restored = abort_merge(&repo_paths, &odb).unwrap();
+        assert!(!is_merge_in_progress(&repo_paths));
+        assert!(git_dir.join("ORIG_HEAD").exists());
+        assert!(!work_tree.join("added.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("notes.txt")).unwrap(),
+            "precious local edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("racy.txt")).unwrap(),
+            "SAME SIZE!\n"
+        );
+        assert!(!work_tree.join("deleted.txt").exists());
+
+        let report_after = status(
+            &repo_paths,
+            &odb,
+            &refs,
+            &mut restored,
+            &IgnoreStack::new(),
+            &StatusOptions::default(),
+        )
+        .unwrap();
+        let after_by_path: BTreeMap<Vec<u8>, (StatusState, StatusState)> = report_after
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), (e.index_state, e.worktree_state)))
+            .collect();
+        assert_eq!(
+            after_by_path.get(b"notes.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Modified))
+        );
+        assert_eq!(
+            after_by_path.get(b"racy.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Modified))
+        );
+        assert_eq!(
+            after_by_path.get(b"deleted.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Deleted))
+        );
+        assert!(!after_by_path.contains_key(b"added.txt".as_slice()));
+        assert!(!after_by_path.contains_key(b"clean.txt".as_slice()));
+
+        let _ = std::fs::remove_dir_all(&work_tree);
+    }
+
+    #[test]
+    fn abort_merge_refuses_edited_merged_files_preserves_untouched_dirty_and_cleans_df_displaced() {
+        use rgit_index_worktree::{status, IndexWriteOptions, StatusOptions, StatusState};
+        use rgit_refs_config::{IgnoreStack, RefName, RefStore, RepoPaths};
+
+        let unique = format!(
+            "rgit-merge-abort-guards-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let work_tree = std::env::temp_dir().join(unique);
+        let git_dir = work_tree.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let repo_paths = RepoPaths::from_git_dir(&git_dir, Some(work_tree.clone())).unwrap();
+        let odb = Odb::open(&repo_paths.object_dir()).unwrap();
+        let refs = RefStore::open(&repo_paths).unwrap();
+
+        let write_blob = |d: &[u8]| odb.write(ObjectKind::Blob, d).unwrap();
+        let write_tree = |entries: &[(&str, FileMode, ObjectId)]| {
+            let mut leaves = BTreeMap::new();
+            for &(p, m, oid) in entries {
+                leaves.insert(p.as_bytes().to_vec(), TreeLeaf { mode: m, oid });
+            }
+            write_tree_from_leaves(&odb, &leaves).unwrap()
+        };
+        let mut ts = 1_700_000_000i64;
+        let mut write_commit = |tree: ObjectId, parents: Vec<ObjectId>, msg: &str| {
+            ts += 60;
+            let sig = Signature::new("T", "t@e.com", Timestamp::new(ts, 0));
+            let c = Commit::new(tree, parents, sig.clone(), sig, Vec::new(), msg);
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let shared_base = write_blob(b"line1\nbase\nline3\n");
+        let shared_ours = write_blob(b"line1\nours\nline3\n");
+        let shared_theirs = write_blob(b"line1\ntheirs\nline3\n");
+        let notes_base = write_blob(b"base notes\n");
+        let mod_base = write_blob(b"base mod\n");
+        let mod_theirs = write_blob(b"theirs mod\n");
+        let del_base = write_blob(b"to be deleted by merge\n");
+        let added_theirs = write_blob(b"added by side\n");
+        let df_file = write_blob(b"df file\n");
+        let df_sub = write_blob(b"df sub\n");
+
+        let t_base = write_tree(&[
+            ("shared.txt", FileMode::Regular, shared_base),
+            ("notes.txt", FileMode::Regular, notes_base),
+            ("mod.txt", FileMode::Regular, mod_base),
+            ("del.txt", FileMode::Regular, del_base),
+        ]);
+        let t_ours = write_tree(&[
+            ("shared.txt", FileMode::Regular, shared_ours),
+            ("notes.txt", FileMode::Regular, notes_base),
+            ("mod.txt", FileMode::Regular, mod_base),
+            ("del.txt", FileMode::Regular, del_base),
+            ("df", FileMode::Regular, df_file),
+        ]);
+        let t_theirs = write_tree(&[
+            ("shared.txt", FileMode::Regular, shared_theirs),
+            ("notes.txt", FileMode::Regular, notes_base),
+            ("mod.txt", FileMode::Regular, mod_theirs),
+            ("added.txt", FileMode::Regular, added_theirs),
+            ("df/sub.txt", FileMode::Regular, df_sub),
+        ]);
+
+        let c_base = write_commit(t_base, vec![], "base\n");
+        let c_ours = write_commit(t_ours, vec![c_base], "ours\n");
+        let c_theirs = write_commit(t_theirs, vec![c_base], "theirs\n");
+
+        refs.update(
+            &RefName::new("refs/heads/main").unwrap(),
+            &c_ours,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut init_res = MergeResult {
+            status: MergeStatus::Clean,
+            tree: Some(t_ours),
+            index: index_from_leaves(&flatten_tree(&odb, &t_ours).unwrap()),
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+        };
+        apply_merge_to_worktree(&repo_paths, &odb, &mut init_res).unwrap();
+
+        // Plant a local edit on untouched `notes.txt` and an untracked file before merging.
+        std::fs::write(work_tree.join("notes.txt"), b"precious local edit\n").unwrap();
+        std::fs::write(work_tree.join("untracked.txt"), b"keep me\n").unwrap();
+
+        // Run conflicting merge and materialize worktree + MERGE_* state.
+        let mut res = merge_commits(&odb, &c_ours, &c_theirs, &opts_head_side()).unwrap();
+        assert_eq!(res.status, MergeStatus::Conflicts);
+        apply_merge_to_worktree(&repo_paths, &odb, &mut res).unwrap();
+        let state = MergeState::from_merge_result(
+            Some(c_ours),
+            c_theirs,
+            "Merge branch 'side'",
+            false,
+            &res,
+        );
+        write_merge_state(&repo_paths, &state).unwrap();
+
+        // `apply_merge_to_worktree` must have preserved `notes.txt` while writing merge outputs.
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("notes.txt")).unwrap(),
+            "precious local edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("added.txt")).unwrap(),
+            "added by side\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("mod.txt")).unwrap(),
+            "theirs mod\n"
+        );
+        assert!(!work_tree.join("del.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("df~HEAD")).unwrap(),
+            "df file\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("df/sub.txt")).unwrap(),
+            "df sub\n"
+        );
+
+        // 1) User edits merge-added `added.txt` -> `abort_merge` MUST refuse without clobbering.
+        std::fs::write(work_tree.join("added.txt"), b"user edited added\n").unwrap();
+        assert!(abort_merge(&repo_paths, &odb).is_err());
+        assert!(is_merge_in_progress(&repo_paths));
+        assert!(git_dir.join("AUTO_MERGE").exists());
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("added.txt")).unwrap(),
+            "user edited added\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("notes.txt")).unwrap(),
+            "precious local edit\n"
+        );
+        // Restore `added.txt` to its merged content.
+        std::fs::write(work_tree.join("added.txt"), b"added by side\n").unwrap();
+
+        // 2) User edits merge-modified `mod.txt` -> `abort_merge` MUST refuse.
+        std::fs::write(work_tree.join("mod.txt"), b"user edited mod\n").unwrap();
+        assert!(abort_merge(&repo_paths, &odb).is_err());
+        assert!(is_merge_in_progress(&repo_paths));
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("mod.txt")).unwrap(),
+            "user edited mod\n"
+        );
+        std::fs::write(work_tree.join("mod.txt"), b"theirs mod\n").unwrap();
+
+        // 3) User recreates merge-deleted `del.txt` as an untracked file -> `abort_merge` MUST refuse.
+        std::fs::write(work_tree.join("del.txt"), b"untracked recreation\n").unwrap();
+        assert!(abort_merge(&repo_paths, &odb).is_err());
+        assert!(is_merge_in_progress(&repo_paths));
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("del.txt")).unwrap(),
+            "untracked recreation\n"
+        );
+        std::fs::remove_file(work_tree.join("del.txt")).unwrap();
+
+        // 4) Edit unmerged `shared.txt` (allowed by `git reset --merge`) AND drop displaced
+        //    `df~HEAD` from the index (so only `AUTO_MERGE` still records it), then abort.
+        std::fs::write(work_tree.join("shared.txt"), b"manual conflict edit\n").unwrap();
+        {
+            let mut idx = Index::read(&repo_paths.index_path()).unwrap();
+            idx.remove(b"df~HEAD", None);
+            idx.write_and_update_mtime(&repo_paths.index_path(), &IndexWriteOptions::default())
+                .unwrap();
+        }
+
+        let mut restored = abort_merge(&repo_paths, &odb).unwrap();
+        assert!(!is_merge_in_progress(&repo_paths));
+        assert!(!restored.has_conflicts());
+        assert!(!git_dir.join("AUTO_MERGE").exists());
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("ORIG_HEAD")).unwrap(),
+            format!("{}\n", c_ours.to_hex())
+        );
+
+        // Untouched dirty `notes.txt` and untracked file survive; all merge-touched paths and
+        // D/F displaced `df~HEAD` are cleanly restored/removed.
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("notes.txt")).unwrap(),
+            "precious local edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("untracked.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("shared.txt")).unwrap(),
+            "line1\nours\nline3\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("mod.txt")).unwrap(),
+            "base mod\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("del.txt")).unwrap(),
+            "to be deleted by merge\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("df")).unwrap(),
+            "df file\n"
+        );
+        assert!(!work_tree.join("added.txt").exists());
+        assert!(!work_tree.join("df~HEAD").exists());
+        assert!(!work_tree.join("df/sub.txt").exists());
+
+        assert_eq!(restored.write_tree(&odb).unwrap(), t_ours);
+
+        let report = status(
+            &repo_paths,
+            &odb,
+            &refs,
+            &mut restored,
+            &IgnoreStack::new(),
+            &StatusOptions {
+                untracked: Some(1),
+                ..StatusOptions::default()
+            },
+        )
+        .unwrap();
+        let by_path: BTreeMap<Vec<u8>, (StatusState, StatusState)> = report
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), (e.index_state, e.worktree_state)))
+            .collect();
+        assert_eq!(
+            by_path.get(b"notes.txt".as_slice()),
+            Some(&(StatusState::Unmodified, StatusState::Modified))
+        );
+        assert_eq!(
+            by_path.get(b"untracked.txt".as_slice()),
+            Some(&(StatusState::Untracked, StatusState::Untracked))
+        );
+        assert_eq!(by_path.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&work_tree);
+    }
+
+    #[test]
+    fn apply_merge_and_abort_preserve_untouched_dirty_after_mixed_reset_zeroed_stat() {
+        use crate::reset::{reset, ResetKind, ResetOptions};
+        use rgit_index_worktree::{
+            add_paths, status, AddOptions, StatusOptions, StatusState,
+        };
+        use rgit_refs_config::{IgnoreStack, RefName, RefStore, RepoPaths};
+
+        let unique = format!(
+            "rgit-merge-t7611-mixed-reset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let work_tree = std::env::temp_dir().join(unique);
+        let git_dir = work_tree.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let repo_paths = RepoPaths::from_git_dir(&git_dir, Some(work_tree.clone())).unwrap();
+        let odb = Odb::open(&repo_paths.object_dir()).unwrap();
+        let refs = RefStore::open(&repo_paths).unwrap();
+
+        let write_blob = |d: &[u8]| odb.write(ObjectKind::Blob, d).unwrap();
+        let write_tree = |entries: &[(&str, FileMode, ObjectId)]| {
+            let mut leaves = BTreeMap::new();
+            for &(p, m, oid) in entries {
+                leaves.insert(p.as_bytes().to_vec(), TreeLeaf { mode: m, oid });
+            }
+            write_tree_from_leaves(&odb, &leaves).unwrap()
+        };
+        let mut ts = 1_700_000_000i64;
+        let mut write_commit = |tree: ObjectId, parents: Vec<ObjectId>, msg: &str| {
+            ts += 60;
+            let sig = Signature::new("T", "t@e.com", Timestamp::new(ts, 0));
+            let c = Commit::new(tree, parents, sig.clone(), sig, Vec::new(), msg);
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let foo_base = write_blob(b"foo\n");
+        let bar_base = write_blob(b"bar\n");
+        let baz_base = write_blob(b"baz\n");
+        let baz_main = write_blob(b"bazz\n");
+        let bar_clean = write_blob(b"bart\n");
+        let bar_conf = write_blob(b"barf\n");
+        let baz_conf = write_blob(b"bazf\n");
+
+        let t_init = write_tree(&[
+            ("foo", FileMode::Regular, foo_base),
+            ("bar", FileMode::Regular, bar_base),
+            ("baz", FileMode::Regular, baz_base),
+        ]);
+        let t_main = write_tree(&[
+            ("foo", FileMode::Regular, foo_base),
+            ("bar", FileMode::Regular, bar_base),
+            ("baz", FileMode::Regular, baz_main),
+        ]);
+        let t_clean = write_tree(&[
+            ("foo", FileMode::Regular, foo_base),
+            ("bar", FileMode::Regular, bar_clean),
+            ("baz", FileMode::Regular, baz_base),
+        ]);
+        let t_conf = write_tree(&[
+            ("foo", FileMode::Regular, foo_base),
+            ("bar", FileMode::Regular, bar_conf),
+            ("baz", FileMode::Regular, baz_conf),
+        ]);
+
+        let c_init = write_commit(t_init, vec![], "initial\n");
+        let c_main = write_commit(t_main, vec![c_init], "second\n");
+        let c_clean = write_commit(t_clean, vec![c_init], "clean\n");
+        let c_conf = write_commit(t_conf, vec![c_init], "conflict\n");
+
+        refs.update(
+            &RefName::new("refs/heads/main").unwrap(),
+            &c_main,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Initial checkout of `main`.
+        let mut init_res = MergeResult {
+            status: MergeStatus::Clean,
+            tree: Some(t_main),
+            index: index_from_leaves(&flatten_tree(&odb, &t_main).unwrap()),
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+        };
+        apply_merge_to_worktree(&repo_paths, &odb, &mut init_res).unwrap();
+
+        for (label, target_commit, expected_status) in [
+            ("clean_branch", c_clean, MergeStatus::Clean),
+            ("conflict_branch", c_conf, MergeStatus::Conflicts),
+        ] {
+            // Exact t7611 sequence: edit `foo`, stage it, then `reset --mixed HEAD` so `foo`
+            // returns to HEAD's OID/mode with zeroed `StatData` while preserving the worktree edit.
+            std::fs::write(work_tree.join("foo"), b"foo\nxyzzy\n").unwrap();
+            let mut idx = Index::read(&repo_paths.index_path()).unwrap();
+            add_paths(
+                &repo_paths,
+                &odb,
+                &mut idx,
+                &IgnoreStack::new(),
+                &[std::path::PathBuf::from("foo")],
+                &AddOptions::default(),
+            )
+            .unwrap();
+            reset(
+                &repo_paths,
+                &odb,
+                &refs,
+                &mut idx,
+                &ResetOptions {
+                    kind: ResetKind::Mixed,
+                    target: None,
+                    pathspec: None,
+                    record_orig_head: true,
+                },
+            )
+            .unwrap();
+
+            let disk_before = Index::read(&repo_paths.index_path()).unwrap();
+            assert!(
+                disk_before.get(b"foo", 0).unwrap().stat().is_zero(),
+                "{label}: reset --mixed must leave zeroed stat on foo"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work_tree.join("foo")).unwrap(),
+                "foo\nxyzzy\n"
+            );
+
+            // Run merge and materialize worktree + MERGE_* state.
+            let mut res = merge_commits(
+                &odb,
+                &c_main,
+                &target_commit,
+                &MergeOptions {
+                    ours_label: "HEAD".to_string(),
+                    theirs_label: label.to_string(),
+                    ..MergeOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res.status, expected_status);
+            apply_merge_to_worktree(&repo_paths, &odb, &mut res).unwrap();
+            let state = MergeState::from_merge_result(
+                Some(c_main),
+                target_commit,
+                format!("Merge branch '{label}'"),
+                false,
+                &res,
+            );
+            write_merge_state(&repo_paths, &state).unwrap();
+
+            // Local edit on untouched `foo` must survive `apply_merge_to_worktree`.
+            assert_eq!(
+                std::fs::read_to_string(work_tree.join("foo")).unwrap(),
+                "foo\nxyzzy\n",
+                "{label}: apply_merge_to_worktree clobbered zeroed-stat dirty foo"
+            );
+            let mut during_idx = Index::read(&repo_paths.index_path()).unwrap();
+            assert!(during_idx.get(b"foo", 0).unwrap().stat().is_zero());
+            let during_report = status(
+                &repo_paths,
+                &odb,
+                &refs,
+                &mut during_idx,
+                &IgnoreStack::new(),
+                &StatusOptions::default(),
+            )
+            .unwrap();
+            let foo_during = during_report
+                .entries
+                .iter()
+                .find(|e| e.path == b"foo")
+                .map(|e| (e.index_state, e.worktree_state));
+            assert_eq!(
+                foo_during,
+                Some((StatusState::Unmodified, StatusState::Modified)),
+                "{label}: foo must remain worktree-modified during paused merge"
+            );
+
+            // Abort merge: `foo` keeps local edit, while `bar` and `baz` restore to `main`.
+            let mut restored = abort_merge(&repo_paths, &odb).unwrap();
+            assert!(!is_merge_in_progress(&repo_paths));
+            assert_eq!(
+                std::fs::read_to_string(work_tree.join("foo")).unwrap(),
+                "foo\nxyzzy\n",
+                "{label}: abort_merge clobbered foo"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work_tree.join("bar")).unwrap(),
+                "bar\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work_tree.join("baz")).unwrap(),
+                "bazz\n"
+            );
+
+            let after_report = status(
+                &repo_paths,
+                &odb,
+                &refs,
+                &mut restored,
+                &IgnoreStack::new(),
+                &StatusOptions::default(),
+            )
+            .unwrap();
+            let after_by_path: BTreeMap<Vec<u8>, (StatusState, StatusState)> = after_report
+                .entries
+                .iter()
+                .map(|e| (e.path.clone(), (e.index_state, e.worktree_state)))
+                .collect();
+            assert_eq!(
+                after_by_path.get(b"foo".as_slice()),
+                Some(&(StatusState::Unmodified, StatusState::Modified))
+            );
+            assert_eq!(after_by_path.len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&work_tree);
+    }
+
+    #[test]
+    fn apply_merge_to_worktree_consecutive_call_preserves_racy_zeroed_dirty_file() {
+        use rgit_index_worktree::{
+            status, IndexWriteOptions, StatData, StatusOptions, StatusState,
+        };
+        use rgit_refs_config::{IgnoreStack, RefName, RefStore, RepoPaths};
+
+        let unique = format!(
+            "rgit-merge-racy-second-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let work_tree = std::env::temp_dir().join(unique);
+        let git_dir = work_tree.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let repo_paths = RepoPaths::from_git_dir(&git_dir, Some(work_tree.clone())).unwrap();
+        let odb = Odb::open(&repo_paths.object_dir()).unwrap();
+        let refs = RefStore::open(&repo_paths).unwrap();
+
+        let write_blob = |d: &[u8]| odb.write(ObjectKind::Blob, d).unwrap();
+        let write_tree = |entries: &[(&str, FileMode, ObjectId)]| {
+            let mut leaves = BTreeMap::new();
+            for &(p, m, oid) in entries {
+                leaves.insert(p.as_bytes().to_vec(), TreeLeaf { mode: m, oid });
+            }
+            write_tree_from_leaves(&odb, &leaves).unwrap()
+        };
+        let sig = Signature::new("T", "t@e.com", Timestamp::new(1_700_000_000, 0));
+
+        let racy_blob = write_blob(b"same size!\n");
+        let side1_blob = write_blob(b"from side1\n");
+        let side2_blob = write_blob(b"from side2\n");
+
+        let t_base = write_tree(&[("racy.txt", FileMode::Regular, racy_blob)]);
+        let t_side1 = write_tree(&[
+            ("racy.txt", FileMode::Regular, racy_blob),
+            ("side1.txt", FileMode::Regular, side1_blob),
+        ]);
+        let t_side2 = write_tree(&[
+            ("racy.txt", FileMode::Regular, racy_blob),
+            ("side1.txt", FileMode::Regular, side1_blob),
+            ("side2.txt", FileMode::Regular, side2_blob),
+        ]);
+
+        let c_base = odb
+            .write(
+                ObjectKind::Commit,
+                &Commit::new(t_base, vec![], sig.clone(), sig, Vec::new(), "base\n").serialize(),
+            )
+            .unwrap();
+        refs.update(
+            &RefName::new("refs/heads/main").unwrap(),
+            &c_base,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut init_res = MergeResult {
+            status: MergeStatus::Clean,
+            tree: Some(t_base),
+            index: index_from_leaves(&flatten_tree(&odb, &t_base).unwrap()),
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+        };
+        apply_merge_to_worktree(&repo_paths, &odb, &mut init_res).unwrap();
+
+        // Write a same-size edit to `racy.txt` and write a non-smudged index whose mtime equals
+        // `racy.txt`'s mtime, so `old_stat.matches(&cur_stat)` AND `old_index.is_entry_racy(...)`
+        // are both true on the first `apply_merge_to_worktree`.
+        std::fs::write(work_tree.join("racy.txt"), b"SAME SIZE!\n").unwrap();
+        {
+            let racy_meta = std::fs::symlink_metadata(work_tree.join("racy.txt")).unwrap();
+            let mut fresh_idx = index_from_leaves(&flatten_tree(&odb, &t_base).unwrap());
+            fresh_idx
+                .get_mut(b"racy.txt", 0)
+                .unwrap()
+                .set_stat(StatData::from_metadata(&racy_meta));
+            fresh_idx
+                .write(&repo_paths.index_path(), &IndexWriteOptions::default())
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&repo_paths.index_path())
+                .unwrap()
+                .set_modified(racy_meta.modified().unwrap())
+                .unwrap();
+        }
+
+        // First merge: preserves `racy.txt` on disk and zeros its racily-clean StatData.
+        let mut res1 =
+            merge_trees(&odb, Some(&t_base), &t_base, &t_side1, &opts_head_side()).unwrap();
+        apply_merge_to_worktree(&repo_paths, &odb, &mut res1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("racy.txt")).unwrap(),
+            "SAME SIZE!\n"
+        );
+        let idx_after_first = Index::read(&repo_paths.index_path()).unwrap();
+        assert!(
+            idx_after_first.get(b"racy.txt", 0).unwrap().stat().is_zero(),
+            "first apply_merge_to_worktree must zero racily-clean stat"
+        );
+
+        // Second merge while `racy.txt` has zeroed StatData: must STILL preserve `racy.txt`.
+        let mut res2 =
+            merge_trees(&odb, Some(&t_side1), &t_side1, &t_side2, &opts_head_side()).unwrap();
+        apply_merge_to_worktree(&repo_paths, &odb, &mut res2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("racy.txt")).unwrap(),
+            "SAME SIZE!\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_tree.join("side2.txt")).unwrap(),
+            "from side2\n"
+        );
+
+        let mut idx_after_second = Index::read(&repo_paths.index_path()).unwrap();
+        assert!(idx_after_second
+            .get(b"racy.txt", 0)
+            .unwrap()
+            .stat()
+            .is_zero());
+
+        let report = status(
+            &repo_paths,
+            &odb,
+            &refs,
+            &mut idx_after_second,
+            &IgnoreStack::new(),
+            &StatusOptions::default(),
+        )
+        .unwrap();
+        let racy_state = report
+            .entries
+            .iter()
+            .find(|e| e.path == b"racy.txt")
+            .map(|e| (e.index_state, e.worktree_state));
+        assert_eq!(
+            racy_state,
+            Some((StatusState::Unmodified, StatusState::Modified))
+        );
+
+        let _ = std::fs::remove_dir_all(&work_tree);
+    }
 }
