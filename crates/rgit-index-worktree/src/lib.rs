@@ -29,8 +29,16 @@ pub use entry::{EntryFlags, IndexEntry, StatData};
 pub use error::{Error, Result};
 pub use index::{Index, IndexWriteOptions, ReadTreeOptions, RefreshOptions, RefreshReport};
 pub use ops::{
-    add_paths, clean_paths, ls_files, move_paths, read_tree_into, remove_paths, update_index_entries,
-    AddOptions, CleanOptions, LsFilesOptions, MoveOptions, RemoveOptions, UpdateIndexOptions,
+    add_paths, clean_paths, ls_files, move_paths, read_tree_into, read_tree_into_worktree,
+    remove_paths, update_index_entries, AddOptions, CleanOptions, LsFilesOptions, MoveOptions,
+    RemoveOptions, UpdateIndexOptions,
 };
-pub use status::{status, StatusEntry, StatusOptions, StatusReport, StatusState};
-pub use worktree::{WorktreeInfo, WorktreeList, WorktreeOps};
+pub use status::{
+    quote_porcelain_path, status, StatusEntry, StatusOptions, StatusReport, StatusState,
+};
+pub use worktree::{
+    checkout_index, checkout_tree, restore_paths, update_head, CheckoutIndexOptions,
+    CheckoutTreeOptions, CheckoutTreeReport, ConflictSide, HeadTarget, RestoreOptions,
+    RestoreReport, WorktreeAddOptions, WorktreeInfo, WorktreeList, WorktreeOps,
+    WorktreeRemoveOptions,
+};
