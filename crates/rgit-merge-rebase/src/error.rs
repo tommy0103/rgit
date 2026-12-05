@@ -39,6 +39,22 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// Returns `true` if this error represents unresolved merge/sequencer conflicts.
+    pub fn is_conflicts(&self) -> bool {
+        matches!(self, Error::Conflicts(_))
+    }
+
+    /// Constructs an [`Error::Conflicts`] from a slice of [`ConflictPath`] entries.
+    pub fn from_conflicts(conflicts: &[crate::conflict::ConflictPath]) -> Self {
+        let paths = conflicts
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c.path).into_owned())
+            .collect();
+        Error::Conflicts(paths)
+    }
+}
+
 impl std::error::Error for Error {}
 
 impl From<io::Error> for Error {
