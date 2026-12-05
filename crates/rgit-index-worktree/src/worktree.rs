@@ -241,6 +241,7 @@ pub fn checkout_index(
             if let Ok(meta) = fs::symlink_metadata(&dest_fs) {
                 if let Some(e) = index.get_mut(&rel, 0) {
                     e.set_stat(StatData::from_metadata(&meta));
+                    e.mark_up_to_date();
                 }
             }
         }
@@ -608,6 +609,7 @@ pub fn checkout_tree(
         if let Ok(meta) = fs::symlink_metadata(&fs_path) {
             if let Some(e) = next_index.get_mut(path, 0) {
                 e.set_stat(StatData::from_metadata(&meta));
+                e.mark_up_to_date();
             }
         }
     }
@@ -751,18 +753,21 @@ pub fn restore_paths(
             if restore_staged && is_conflict {
                 index.remove(&path, None);
                 remove_df_index_conflicts(index, &path);
-                index.insert(IndexEntry::new(
+                let mut resolved = IndexEntry::new(
                     disk_stat,
                     entry.mode(),
                     *entry.id(),
                     0,
                     path.clone(),
                     EntryFlags::new(),
-                ));
+                );
+                resolved.mark_up_to_date();
+                index.insert(resolved);
                 report.staged_paths.push(path);
             } else if !is_conflict {
                 if let Some(e) = index.get_mut(&path, 0) {
                     e.set_stat(disk_stat);
+                    e.mark_up_to_date();
                 }
             }
         }
@@ -878,14 +883,18 @@ pub fn restore_paths(
                 };
                 index.remove(path, None);
                 remove_df_index_conflicts(index, path);
-                index.insert(IndexEntry::new(
+                let mut restored_entry = IndexEntry::new(
                     stat,
                     fe.mode.to_octal(),
                     fe.id,
                     0,
                     path.clone(),
                     EntryFlags::new(),
-                ));
+                );
+                if restore_worktree {
+                    restored_entry.mark_up_to_date();
+                }
+                index.insert(restored_entry);
                 report.staged_paths.push(path.clone());
             }
         }
@@ -925,6 +934,7 @@ pub fn restore_paths(
             if let Ok(meta) = fs::symlink_metadata(&fs_path) {
                 if let Some(e) = index.get_mut(&path, 0) {
                     e.set_stat(StatData::from_metadata(&meta));
+                    e.mark_up_to_date();
                 }
             }
             report.worktree_paths.push(path);
@@ -1588,7 +1598,7 @@ impl<'a> WorktreeOps<'a> {
                 let mut idx = Index::read(&idx_path)?;
                 let odb = Odb::open(self.repo.object_dir())?;
                 let wt_refs = RefStore::open(&wt_repo)?;
-                let config = Config::load(wt_repo.common_dir()).unwrap_or_default();
+                let config = Config::load(wt_repo.git_dir()).unwrap_or_default();
                 let ignore = IgnoreStack::load_repo_defaults(&wt_repo, &config)
                     .unwrap_or_else(|_| IgnoreStack::new());
                 let mut status_opts = crate::status::StatusOptions::default();
@@ -2066,7 +2076,7 @@ fn get_or_load_base_ignore<'a>(
     slot: &'a mut Option<IgnoreStack>,
 ) -> &'a IgnoreStack {
     slot.get_or_insert_with(|| {
-        let cfg = Config::load(repo.common_dir()).unwrap_or_default();
+        let cfg = Config::load(repo.git_dir()).unwrap_or_default();
         IgnoreStack::load_repo_defaults(repo, &cfg).unwrap_or_else(|_| IgnoreStack::new())
     })
 }
@@ -4032,6 +4042,101 @@ mod tests {
         assert!(bare_ops.add(&wt2, Some("main"), false, false).is_err());
         assert!(wt1_ops.add(&wt2, Some("main"), false, false).is_err());
         assert!(!wt2.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_worktree_respects_worktree_config_excludesfile() {
+        let root = temp_dir("wt_config_worktree");
+        let main_dir = root.join("main");
+        let wt1_dir = root.join("wt1");
+        fs::create_dir_all(main_dir.join(".git/objects")).unwrap();
+        fs::create_dir_all(main_dir.join(".git/refs/heads")).unwrap();
+        fs::write(main_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        // Enable `extensions.worktreeConfig = true` in the shared repository config.
+        fs::write(
+            main_dir.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+
+        let main_repo = RepoPaths::discover(&main_dir, &RepoOverrides::default()).unwrap();
+        let odb = Odb::open(main_repo.object_dir()).unwrap();
+        let refs = RefStore::open(&main_repo).unwrap();
+
+        let b1 = odb.write(ObjectKind::Blob, b"base\n").unwrap();
+        let b2 = odb.write(ObjectKind::Blob, b"file replacing ignored dir\n").unwrap();
+        let mut idx = Index::new();
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b1,
+            0,
+            b"base.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        let t1 = idx.write_tree(&odb).unwrap();
+        let c1 = make_commit(&odb, &refs, "refs/heads/main", t1, vec![], "c1");
+
+        // Second branch `feature` adds a tracked file `slot` where the linked worktree will
+        // have a directory containing only a per-worktree-ignored file.
+        let mut idx2 = idx.clone();
+        idx2.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b2,
+            0,
+            b"slot".to_vec(),
+            EntryFlags::new(),
+        ));
+        let t2 = idx2.write_tree(&odb).unwrap();
+        let _c2 = make_commit(&odb, &refs, "refs/heads/feature", t2, vec![c1], "c2");
+        let _ = make_commit(&odb, &refs, "refs/heads/wtbranch", t1, vec![], "wt");
+
+        // Add linked worktree on `wtbranch`.
+        let wt_ops = WorktreeOps::new(&main_repo);
+        wt_ops.add(&wt1_dir, Some("wtbranch"), false, false).unwrap();
+
+        // Configure a per-worktree `core.excludesfile` inside `<admin_dir>/config.worktree`.
+        let wt_excludes = root.join("wt1_excludes");
+        fs::write(&wt_excludes, "*.wtignored\n").unwrap();
+        let wt1_repo = RepoPaths::discover(&wt1_dir, &RepoOverrides::default()).unwrap();
+        fs::write(
+            wt1_repo.git_dir().join("config.worktree"),
+            format!("[core]\n\texcludesfile = {}\n", wt_excludes.display()),
+        )
+        .unwrap();
+
+        // 1. `checkout_tree` inside the linked worktree MUST load `config.worktree` so a directory
+        //    `slot/` containing only `scratch.wtignored` is recognized as ignored and replaced cleanly.
+        fs::create_dir_all(wt1_dir.join("slot")).unwrap();
+        fs::write(wt1_dir.join("slot/scratch.wtignored"), b"ignored\n").unwrap();
+
+        let mut wt1_idx = Index::read(&wt1_repo.index_path()).unwrap();
+        let wt1_odb = Odb::open(wt1_repo.object_dir()).unwrap();
+        checkout_tree(
+            &wt1_repo,
+            &wt1_odb,
+            &mut wt1_idx,
+            Some(&t1),
+            &t2,
+            &CheckoutTreeOptions::default(),
+        )
+        .expect("checkout_tree must respect config.worktree core.excludesfile");
+        assert!(wt1_dir.join("slot").is_file());
+        wt1_idx
+            .write_and_update_mtime(&wt1_repo.index_path(), &IndexWriteOptions::default())
+            .unwrap();
+        update_head(&wt1_repo, &HeadTarget::Branch("feature".into()), None).unwrap();
+
+        // 2. `WorktreeOps::remove` without `--force` MUST also load `config.worktree` so an
+        //    untracked file matching the per-worktree `core.excludesfile` does NOT block removal.
+        fs::write(wt1_dir.join("only_wt_ignored.wtignored"), b"ignored\n").unwrap();
+        wt_ops
+            .remove(&wt1_dir, &WorktreeRemoveOptions::default())
+            .expect("WorktreeOps::remove must respect config.worktree core.excludesfile");
+        assert!(!wt1_dir.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

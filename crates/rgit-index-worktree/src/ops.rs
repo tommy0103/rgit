@@ -701,12 +701,13 @@ fn stage_worktree_entry(
         .unwrap_or_else(EntryFlags::new);
 
     if !has_conflicts_on_path {
-        if let Some(cur) = index.get(rel, 0) {
+        if let Some(cur) = index.get_mut(rel, 0) {
             if !cur.flags().intent_to_add()
                 && *cur.id() == oid
                 && cur.mode() == mode
                 && cur.stat().matches(&stat)
             {
+                cur.mark_up_to_date();
                 return Ok(false);
             }
         }
@@ -716,7 +717,8 @@ fn stage_worktree_entry(
     clear_df_conflicts_for_file(index, rel);
     index.remove(rel, None);
 
-    let entry = IndexEntry::new(stat, mode, oid, 0, rel.to_vec(), prev_flags);
+    let mut entry = IndexEntry::new(stat, mode, oid, 0, rel.to_vec(), prev_flags);
+    entry.mark_up_to_date();
     index.insert(entry);
     Ok(true)
 }
@@ -2176,7 +2178,9 @@ pub fn update_index_entries(
                     }
                     clear_df_conflicts_for_file(index, &rel);
                     index.remove(&rel, None);
-                    index.insert(IndexEntry::new(stat, mode, oid, 0, rel, flags));
+                    let mut entry = IndexEntry::new(stat, mode, oid, 0, rel, flags);
+                    entry.mark_up_to_date();
+                    index.insert(entry);
                 }
             }
             Err(e) if is_missing_io_error(&e) => {
@@ -2432,15 +2436,50 @@ fn read_tree_into_with_worktree(
         }
     }
 
+    let is_one_way_reset = options.trees.len() == 1 && options.reset && options.prefix.is_none();
+
     let mut to_checkout: Vec<Vec<u8>> = Vec::new();
     for (path, new_e) in &new_stage0 {
-        let unchanged = old_entries
-            .get(path)
-            .map_or(false, |old_e| old_e.id() == new_e.id() && old_e.mode() == new_e.mode());
+        let old_e = old_entries.get(path);
+        let unchanged =
+            old_e.map_or(false, |oe| oe.id() == new_e.id() && oe.mode() == new_e.mode());
         if !unchanged {
             to_checkout.push(path.clone());
+        } else if is_one_way_reset {
+            // 1-way `read-tree --reset -u <tree>`: overwrite any dirty/missing/type-changed
+            // worktree file, and carry over cached `StatData` for clean files so they are neither
+            // rewritten nor left smudged.
+            if let Some(oe) = old_e {
+                let mut probe = oe.clone();
+                let (wt_change, _) = Index::check_entry_worktree(
+                    &mut probe,
+                    wt,
+                    old_mtime,
+                    old_nsecs,
+                    true,
+                    false,
+                )?;
+                if wt_change != WorktreeEntryChange::Clean {
+                    to_checkout.push(path.clone());
+                } else if let Some(ne) = next_index.get_mut(path, 0) {
+                    ne.set_stat(*probe.stat());
+                    if probe.is_up_to_date() {
+                        ne.mark_up_to_date();
+                    }
+                }
+            } else {
+                to_checkout.push(path.clone());
+            }
         } else if !fs::symlink_metadata(join_repo_path(wt, path)).is_ok() && options.reset {
             to_checkout.push(path.clone());
+        } else if let Some(oe) = old_e {
+            // Preserve cached `StatData` when `next_index` created a zero-stat entry for an
+            // unchanged path (e.g. `--prefix` with `--reset`).
+            if let Some(ne) = next_index.get_mut(path, 0) {
+                if ne.stat().is_zero() && !oe.stat().is_zero() {
+                    ne.set_stat(*oe.stat());
+                }
+            }
         }
     }
 
@@ -2581,6 +2620,7 @@ fn read_tree_into_with_worktree(
             if let Ok(meta) = fs::symlink_metadata(&fs_path) {
                 if let Some(e) = next_index.get_mut(path, 0) {
                     e.set_stat(StatData::from_metadata(&meta));
+                    e.mark_up_to_date();
                 }
             }
             continue;
@@ -2614,6 +2654,7 @@ fn read_tree_into_with_worktree(
         if let Ok(meta) = fs::symlink_metadata(&fs_path) {
             if let Some(e) = next_index.get_mut(path, 0) {
                 e.set_stat(StatData::from_metadata(&meta));
+                e.mark_up_to_date();
             }
         }
     }
@@ -4484,5 +4525,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(tr.root.join("node/deep/leaf.txt")).unwrap(), b"beta\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_tree_one_way_reset_u_overwrites_dirty_and_preserves_clean_stat_unlike_two_way() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tr = TestRepo::new("rt_reset_u_semantics");
+        tr.write_file("a.txt", b"clean_a\n");
+        tr.write_file("b.txt", b"clean_b\n");
+        let mut idx = Index::new();
+        add_paths(
+            &tr.repo,
+            &tr.odb,
+            &mut idx,
+            &IgnoreStack::new(),
+            &[PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+            &AddOptions::default(),
+        )
+        .unwrap();
+        let head_tree = idx.write_tree(&tr.odb).unwrap();
+        let b_stat_orig = *idx.get(b"b.txt", 0).unwrap().stat();
+        assert!(!b_stat_orig.is_zero());
+        idx.set_mtime(b_stat_orig.mtime_secs() + 100, 0);
+        let b_ino_orig = fs::symlink_metadata(tr.root.join("b.txt")).unwrap().ino();
+
+        // Dirty `a.txt` in the working tree while index == `head_tree`.
+        tr.write_file("a.txt", b"dirty_a\n");
+
+        // 1. 1-way `read-tree -m -u HEAD` preserves local dirty edit on `a.txt` and `b.txt`'s stat.
+        let mut idx_1m = idx.clone();
+        read_tree_into_worktree(
+            &tr.repo,
+            &tr.odb,
+            &mut idx_1m,
+            &ReadTreeOptions {
+                merge: true,
+                reset: false,
+                update_worktree: true,
+                trees: vec![head_tree],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(tr.root.join("a.txt")).unwrap(), b"dirty_a\n");
+        assert_eq!(*idx_1m.get(b"b.txt", 0).unwrap().stat(), b_stat_orig);
+
+        // 2. 2-way `read-tree --reset -u HEAD HEAD` preserves local dirty edit on `a.txt` and `b.txt`'s stat.
+        let mut idx_2r = idx.clone();
+        read_tree_into_worktree(
+            &tr.repo,
+            &tr.odb,
+            &mut idx_2r,
+            &ReadTreeOptions {
+                merge: false,
+                reset: true,
+                update_worktree: true,
+                trees: vec![head_tree, head_tree],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(tr.root.join("a.txt")).unwrap(), b"dirty_a\n");
+        assert_eq!(*idx_2r.get(b"b.txt", 0).unwrap().stat(), b_stat_orig);
+
+        // 3. 1-way `read-tree --reset -u HEAD` MUST overwrite dirty `a.txt` back to `"clean_a\n"`,
+        //    MUST NOT rewrite clean `b.txt` (inode unchanged), and MUST preserve `b.txt`'s cached
+        //    `StatData` (not left zeroed/smudged).
+        let mut idx_1r = idx.clone();
+        read_tree_into_worktree(
+            &tr.repo,
+            &tr.odb,
+            &mut idx_1r,
+            &ReadTreeOptions {
+                merge: false,
+                reset: true,
+                update_worktree: true,
+                trees: vec![head_tree],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(tr.root.join("a.txt")).unwrap(), b"clean_a\n");
+        assert!(!idx_1r.get(b"a.txt", 0).unwrap().stat().is_zero());
+        assert_eq!(
+            fs::symlink_metadata(tr.root.join("b.txt")).unwrap().ino(),
+            b_ino_orig,
+            "clean unchanged file must not be rewritten on disk"
+        );
+        assert_eq!(
+            *idx_1r.get(b"b.txt", 0).unwrap().stat(),
+            b_stat_orig,
+            "clean unchanged file must retain its cached StatData"
+        );
     }
 }

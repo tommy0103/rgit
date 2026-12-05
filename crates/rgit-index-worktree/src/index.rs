@@ -24,6 +24,12 @@ const DIRC_MAGIC: &[u8; 4] = b"DIRC";
 /// Minimum valid index file size: 12-byte header + 20-byte SHA-1 trailer.
 const MIN_INDEX_SIZE: usize = 32;
 
+/// Canonical SHA-1 object ID of the empty blob (`blob 0\0`, `e69de29bb2d1d6434b8b29ae775ad8c2e48c5391`).
+pub(crate) const EMPTY_BLOB_OID: ObjectId = ObjectId::from_bytes([
+    0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8,
+    0xc2, 0xe4, 0x8c, 0x53, 0x91,
+]);
+
 /// Options controlling how an index is written back.
 #[derive(Clone, Debug, Default)]
 pub struct IndexWriteOptions {
@@ -387,7 +393,15 @@ impl Index {
     /// Writes the index atomically to `path` and updates `self`'s tracked index file mtime from
     /// the newly committed file.
     pub fn write_and_update_mtime(&mut self, path: &Path, options: &IndexWriteOptions) -> Result<()> {
+        let prev_secs = self.mtime_secs;
+        let prev_nsecs = self.mtime_nsecs;
         self.write(path, options)?;
+        for entry in &mut self.entries {
+            if should_smudge_on_write(entry, prev_secs, prev_nsecs) {
+                entry.smudge_size();
+            }
+            entry.clear_up_to_date();
+        }
         if let Ok(meta) = fs::metadata(path) {
             let (secs, nsecs) = extract_mtime(&meta);
             self.mtime_secs = Some(secs);
@@ -433,6 +447,11 @@ impl Index {
         for entry in &self.entries {
             entry_buf.clear();
             let st = entry.stat();
+            let write_size = if should_smudge_on_write(entry, self.mtime_secs, self.mtime_nsecs) {
+                0u32
+            } else {
+                st.size()
+            };
             entry_buf.extend_from_slice(&(st.ctime_secs() as u32).to_be_bytes());
             entry_buf.extend_from_slice(&st.ctime_nsecs().to_be_bytes());
             entry_buf.extend_from_slice(&(st.mtime_secs() as u32).to_be_bytes());
@@ -442,7 +461,7 @@ impl Index {
             entry_buf.extend_from_slice(&entry.mode().to_be_bytes());
             entry_buf.extend_from_slice(&st.uid().to_be_bytes());
             entry_buf.extend_from_slice(&st.gid().to_be_bytes());
-            entry_buf.extend_from_slice(&st.size().to_be_bytes());
+            entry_buf.extend_from_slice(&write_size.to_be_bytes());
             entry_buf.extend_from_slice(entry.id().as_bytes());
 
             let path = entry.path();
@@ -1284,13 +1303,21 @@ impl Index {
 
             let disk_stat = StatData::from_metadata(&meta);
             let cached_stat = *self.entries[i].stat();
-            let stat_matches = stat_matches_for_entry(&cached_stat, &disk_stat, entry_mode);
-            let is_racy = is_stat_racy(&cached_stat, index_mtime, index_mtime_nsecs);
+            let entry_id = *self.entries[i].id();
+            let stat_matches =
+                stat_matches_for_entry(&cached_stat, &disk_stat, entry_mode, &entry_id);
+            let is_racy = is_stat_racy(
+                &cached_stat,
+                entry_mode,
+                &entry_id,
+                index_mtime,
+                index_mtime_nsecs,
+            );
 
             // Fast zero-read path:
             // - Always skip reading when stat matches AND entry is not racy.
             // - When `options.fix_racy == false`, also skip reading stat-matching racy entries
-            //   (unless the entry is smudged / zeroed stat, which never matches `stat_matches`).
+            //   (unless the entry is smudged, which never matches `stat_matches`).
             if stat_matches && (!is_racy || !options.fix_racy) {
                 i += 1;
                 continue;
@@ -1314,10 +1341,13 @@ impl Index {
             };
 
             if content_matches {
-                // Content and mode match the index OID: refresh the cached stat data if it changed.
-                if cached_stat != disk_stat {
+                // Content and mode match the index OID: refresh the cached stat data if it changed,
+                // or if this entry was racy and `fix_racy` is enabled so callers know to rewrite
+                // `.git/index` and advance its mtime past the racy file.
+                if cached_stat != disk_stat || (is_racy && options.fix_racy) {
                     if !options.dry_run {
                         self.entries[i].set_stat(disk_stat);
+                        self.entries[i].mark_up_to_date();
                     }
                     report.updated.push(self.entries[i].path().to_vec());
                 }
@@ -1403,8 +1433,16 @@ impl Index {
 
         let disk_stat = StatData::from_metadata(&meta);
         let cached_stat = *entry.stat();
-        let stat_matches = stat_matches_for_entry(&cached_stat, &disk_stat, entry_mode);
-        let is_racy = is_stat_racy(&cached_stat, index_mtime_secs, index_mtime_nsecs);
+        let entry_id = *entry.id();
+        let stat_matches =
+            stat_matches_for_entry(&cached_stat, &disk_stat, entry_mode, &entry_id);
+        let is_racy = is_stat_racy(
+            &cached_stat,
+            entry_mode,
+            &entry_id,
+            index_mtime_secs,
+            index_mtime_nsecs,
+        );
 
         // Zero-read fast path!
         if stat_matches && !is_racy {
@@ -1424,8 +1462,9 @@ impl Index {
         };
 
         if content_matches {
-            if allow_stat_update && cached_stat != disk_stat {
+            if allow_stat_update && (cached_stat != disk_stat || is_racy) {
                 entry.set_stat(disk_stat);
+                entry.mark_up_to_date();
                 return Ok((WorktreeEntryChange::Clean, true));
             }
             return Ok((WorktreeEntryChange::Clean, false));
@@ -1435,13 +1474,13 @@ impl Index {
     }
 
     /// True when `entry`'s cached timestamps are racy relative to `index_mtime_secs` (or when
-    /// the entry is smudged / has zeroed stat metadata).
+    /// the entry is smudged — either all-zero stat metadata or `size == 0` for a non-gitlink,
+    /// non-empty-blob entry).
     ///
     /// Following Git's `ce_smudged` / `ie_match_stat` racy-Git rule:
-    /// - Any entry with zeroed stat data (smudged / created from a tree) is racy.
-    /// - Any entry with `mtime_secs >= index_mtime_secs` (or `ctime_secs >= index_mtime_secs`
-    ///   when `ctime_secs > 0` and equal to index mtime, wait: Git specifically compares
-    ///   `entry.mtime >= index.mtime` on second granularity) is racy because a subsequent edit
+    /// - Any smudged entry (all-zero stat, or `size == 0` with `id != EMPTY_BLOB_OID` and
+    ///   `mode != 160000`) is always racy and must be content-verified.
+    /// - Any entry with `mtime_secs >= index_mtime_secs` is racy because a subsequent edit
     ///   within the same timestamp tick could leave `mtime` identical.
     /// - If the index also tracks nanosecond precision (`self.mtime_nsecs`) and
     ///   `index_mtime_secs` matches `self.mtime_secs`, subsecond nanoseconds are compared when
@@ -1449,12 +1488,11 @@ impl Index {
     ///   conservatively so racy edits are never missed.
     pub fn is_racy(&self, entry: &IndexEntry, index_mtime_secs: i64) -> bool {
         let stat = entry.stat();
-        // Smudged / unpopulated stat entries must always be content-verified.
-        if stat.is_zero() {
+        // Smudged / unpopulated stat entries (including size==0 non-empty blobs) must always be
+        // content-verified.
+        if is_smudged_stat(stat, entry.mode(), entry.id()) {
             return true;
         }
-        // Git's smudged-entry marker: size == 0 with mtime matching index mtime is always racy;
-        // more generally, any entry with mtime >= index_mtime is racy.
         if stat.mtime_secs() > index_mtime_secs {
             return true;
         }
@@ -1477,7 +1515,7 @@ impl Index {
     /// Returns `true` if `entry` is smudged or if `self.mtime_secs` is present and
     /// `self.is_racy(entry, mtime_secs)` holds.
     pub fn is_entry_racy(&self, entry: &IndexEntry) -> bool {
-        if entry.stat().is_zero() {
+        if is_smudged_stat(entry.stat(), entry.mode(), entry.id()) {
             return true;
         }
         match self.mtime_secs {
@@ -1987,17 +2025,68 @@ pub(crate) fn is_missing_io_error(err: &std::io::Error) -> bool {
     ) || err.raw_os_error() == Some(20) // ENOTDIR fallback
 }
 
+/// Returns true when a cached stat record is smudged:
+/// - All stat fields are zeroed (e.g., created from a tree without worktree metadata), OR
+/// - `size == 0` for a non-gitlink entry whose OID is not the empty blob (`e69de29b...`),
+///   matching Git's racily-clean `sd_size == 0` smudging marker.
+pub(crate) fn is_smudged_stat(stat: &StatData, mode: u32, id: &ObjectId) -> bool {
+    stat.is_zero() || (mode != 0o160000 && stat.size() == 0 && *id != EMPTY_BLOB_OID)
+}
+
+/// Returns true when `entry` must be written with `size = 0` (racily-clean smudging, matching
+/// Git's `ce_smudge_racily_clean_entry` in `do_write_index`):
+/// - Only applies when rewriting an index with a tracked previous on-disk mtime
+///   (`index_mtime_secs.is_some()`), leaving pure in-memory `parse_bytes` -> `serialize`
+///   byte-exact round-trips untouched.
+/// - Skips entries already verified/synced in this session (`entry.is_up_to_date()`), gitlinks,
+///   empty blobs, and entries whose cached `size` is already `0`.
+/// - Smudges unverified entries whose cached `mtime` is racy relative to the previous index mtime
+///   so advancing `.git/index`'s mtime never hides a same-tick same-size modification.
+fn should_smudge_on_write(
+    entry: &IndexEntry,
+    index_mtime_secs: Option<i64>,
+    index_mtime_nsecs: Option<u32>,
+) -> bool {
+    if entry.is_up_to_date() || entry.mode() == 0o160000 || *entry.id() == EMPTY_BLOB_OID {
+        return false;
+    }
+    let st = entry.stat();
+    if st.is_zero() || st.size() == 0 {
+        return false;
+    }
+    let Some(idx_secs) = index_mtime_secs else {
+        return false;
+    };
+    if st.mtime_secs() > idx_secs {
+        return true;
+    }
+    if st.mtime_secs() == idx_secs {
+        if let Some(idx_nsecs) = index_mtime_nsecs {
+            if idx_nsecs != 0 && st.mtime_nsecs() != 0 {
+                return st.mtime_nsecs() >= idx_nsecs;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Compares cached index `StatData` against freshly `lstat`'d `StatData` following Git's
 /// `match_stat_data` rules (with `trust_ctime = true` and `check_stat = true`).
 ///
 /// Key details:
-/// - Smudged (`is_zero()`) entries never match.
+/// - Smudged entries (all-zero stat or `size == 0` non-gitlink non-empty-blob) never match.
 /// - Subsecond nanoseconds are compared when both cached and disk timestamps carry non-zero
 ///   nanoseconds (matching Git's `USE_NSEC` behavior where coarse/zero nsecs fall back to
 ///   second granularity).
 /// - `size`, `mtime`, `ctime`, `ino`, `dev`, `uid`, `gid` are checked.
-pub(crate) fn stat_matches_for_entry(cached: &StatData, disk: &StatData, _mode: u32) -> bool {
-    if cached.is_zero() {
+pub(crate) fn stat_matches_for_entry(
+    cached: &StatData,
+    disk: &StatData,
+    mode: u32,
+    id: &ObjectId,
+) -> bool {
+    if is_smudged_stat(cached, mode, id) {
         return false;
     }
     if cached.size() != disk.size() {
@@ -2034,10 +2123,12 @@ pub(crate) fn stat_matches_for_entry(cached: &StatData, disk: &StatData, _mode: 
 /// Returns true when `cached` is smudged or racy relative to the index file's mtime.
 pub(crate) fn is_stat_racy(
     cached: &StatData,
+    mode: u32,
+    id: &ObjectId,
     index_mtime_secs: Option<i64>,
     index_mtime_nsecs: Option<u32>,
 ) -> bool {
-    if cached.is_zero() {
+    if is_smudged_stat(cached, mode, id) {
         return true;
     }
     let Some(idx_secs) = index_mtime_secs else {
@@ -3249,6 +3340,173 @@ mod tests {
             )
             .expect("index already matching theirs on fast-forward is accepted");
         assert_eq!(idx_already_theirs.get(b"a.txt", 0).unwrap().id(), &b_v3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn racy_git_refresh_fix_racy_smudged_size_zero_and_rewrite_smudging() {
+        let tmp = temp_dir("racy_full");
+        let work_tree = tmp.join("wt");
+        let idx_path = tmp.join("index");
+        fs::create_dir_all(&work_tree).unwrap();
+
+        // 1. Smudged `size == 0` detection:
+        //    - non-empty blob with size==0 & old mtime -> racy/smudged
+        //    - genuine empty blob with size==0 & old mtime -> NOT racy
+        //    - passive 160000 gitlink with size==0 & old mtime -> NOT racy
+        let mut idx = Index::new();
+        idx.set_mtime(1_700_000_200, 0);
+        let old_zero_size_stat =
+            StatData::new(1_700_000_100, 123, 1_700_000_100, 123, 1, 2, 501, 20, 0);
+        let smudged_non_empty = IndexEntry::new(
+            old_zero_size_stat,
+            0o100644,
+            hash_object(ObjectKind::Blob, b"hello"),
+            0,
+            b"smudged.txt".to_vec(),
+            EntryFlags::new(),
+        );
+        let real_empty = IndexEntry::new(
+            old_zero_size_stat,
+            0o100644,
+            EMPTY_BLOB_OID,
+            0,
+            b"empty.txt".to_vec(),
+            EntryFlags::new(),
+        );
+        let gitlink = IndexEntry::new(
+            old_zero_size_stat,
+            0o160000,
+            ObjectId::from_bytes([0xab; 20]),
+            0,
+            b"sub".to_vec(),
+            EntryFlags::new(),
+        );
+        assert!(idx.is_racy(&smudged_non_empty, 1_700_000_200));
+        assert!(idx.is_entry_racy(&smudged_non_empty));
+        assert!(!idx.is_racy(&real_empty, 1_700_000_200));
+        assert!(!idx.is_entry_racy(&real_empty));
+        assert!(!idx.is_racy(&gitlink, 1_700_000_200));
+        assert!(!idx.is_entry_racy(&gitlink));
+
+        // 2. `Index::refresh` with `fix_racy: true` on a clean racy entry where
+        //    `cached_stat == disk_stat` MUST report the entry in `report.updated` and mark it
+        //    up-to-date so rewriting the index preserves its real size instead of smudging it.
+        fs::write(work_tree.join("racy.txt"), b"hello").unwrap();
+        let meta = fs::symlink_metadata(work_tree.join("racy.txt")).unwrap();
+        let disk_stat = StatData::from_metadata(&meta);
+        assert_eq!(disk_stat.size(), 5);
+
+        let mut ridx = Index::new();
+        ridx.insert(IndexEntry::new(
+            disk_stat,
+            0o100644,
+            hash_object(ObjectKind::Blob, b"hello"),
+            0,
+            b"racy.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        // Force index mtime equal to entry mtime (racy!).
+        ridx.set_mtime(disk_stat.mtime_secs(), disk_stat.mtime_nsecs());
+        assert!(ridx.is_entry_racy(ridx.get(b"racy.txt", 0).unwrap()));
+
+        // `fix_racy: false` skips stat-matching racy entries.
+        let rep_no_fix = ridx
+            .refresh(
+                &work_tree,
+                &RefreshOptions {
+                    dry_run: false,
+                    fix_racy: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(rep_no_fix.updated.is_empty());
+
+        // `dry_run: true, fix_racy: true` reports updated without marking up-to-date.
+        let rep_dry = ridx
+            .refresh(
+                &work_tree,
+                &RefreshOptions {
+                    dry_run: true,
+                    fix_racy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_dry.updated, vec![b"racy.txt".to_vec()]);
+        assert!(!ridx.get(b"racy.txt", 0).unwrap().is_up_to_date());
+
+        // `dry_run: false, fix_racy: true` reports updated and marks up-to-date.
+        let rep_fix = ridx
+            .refresh(
+                &work_tree,
+                &RefreshOptions {
+                    dry_run: false,
+                    fix_racy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_fix.updated, vec![b"racy.txt".to_vec()]);
+        assert!(rep_fix.needs_content_check.is_empty());
+        assert!(ridx.get(b"racy.txt", 0).unwrap().is_up_to_date());
+
+        // Writing this refreshed index preserves `size == 5` (NOT smudged!).
+        ridx.write_and_update_mtime(&idx_path, &IndexWriteOptions::default())
+            .unwrap();
+        let reloaded_refreshed = Index::read(&idx_path).unwrap();
+        assert_eq!(
+            reloaded_refreshed.get(b"racy.txt", 0).unwrap().stat().size(),
+            5
+        );
+
+        // 3. Rewriting an index loaded from disk smudges UNVERIFIED racy entries (`size = 0`)
+        //    while preserving freshly verified/staged entries (`up_to_date == true`), and
+        //    pure in-memory `parse_bytes` -> `serialize` (`mtime_secs == None`) writes verbatim.
+        let mut racy_disk = Index::read(&idx_path).unwrap();
+        // Force `racy_disk`'s tracked previous mtime equal to `racy.txt`'s mtime so `racy.txt`
+        // is unverified & racy.
+        racy_disk.set_mtime(disk_stat.mtime_secs(), disk_stat.mtime_nsecs());
+        // Add a freshly staged entry `other.txt` (marked up_to_date).
+        let mut other = IndexEntry::new(
+            StatData::new(
+                disk_stat.mtime_secs() + 2,
+                0,
+                disk_stat.mtime_secs() + 2,
+                0,
+                disk_stat.dev(),
+                disk_stat.ino().wrapping_add(1),
+                disk_stat.uid(),
+                disk_stat.gid(),
+                7,
+            ),
+            0o100644,
+            hash_object(ObjectKind::Blob, b"1234567"),
+            0,
+            b"other.txt".to_vec(),
+            EntryFlags::new(),
+        );
+        other.mark_up_to_date();
+        racy_disk.insert(other);
+
+        racy_disk
+            .write_and_update_mtime(&idx_path, &IndexWriteOptions::default())
+            .unwrap();
+        // Both in-memory and on-disk `racy.txt` MUST be smudged to `size == 0`, while `other.txt`
+        // keeps `size == 7`.
+        assert_eq!(racy_disk.get(b"racy.txt", 0).unwrap().stat().size(), 0);
+        assert_eq!(racy_disk.get(b"other.txt", 0).unwrap().stat().size(), 7);
+        let raw = fs::read(&idx_path).unwrap();
+        let parsed_mem = Index::parse_bytes(&raw).unwrap();
+        assert_eq!(parsed_mem.get(b"racy.txt", 0).unwrap().stat().size(), 0);
+        assert_eq!(parsed_mem.get(b"other.txt", 0).unwrap().stat().size(), 7);
+        // Pure in-memory `parse_bytes` -> `serialize` round-trip stays byte-exact.
+        assert_eq!(
+            parsed_mem.serialize(&IndexWriteOptions::default()).unwrap(),
+            raw
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

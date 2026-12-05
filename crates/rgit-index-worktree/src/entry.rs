@@ -94,6 +94,11 @@ impl StatData {
         self.size
     }
 
+    /// Replaces the cached 32-bit file size (used for racily-clean smudging to `0`).
+    pub(crate) fn set_size(&mut self, size: u32) {
+        self.size = size;
+    }
+
     /// True when every cached field equals `other`.
     pub fn matches(&self, other: &StatData) -> bool {
         self == other
@@ -313,7 +318,7 @@ impl EntryFlags {
 }
 
 /// One index entry (a path at a specific conflict stage).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct IndexEntry {
     ctime: StatData,
     mode: u32,
@@ -321,7 +326,24 @@ pub struct IndexEntry {
     stage: u8,
     path: Vec<u8>,
     flags: EntryFlags,
+    /// In-memory-only flag mirroring Git's `CE_UPTODATE`: set when this entry's content was
+    /// verified against or freshly written to the worktree in this session so rewriting the
+    /// index preserves its real cached size instead of smudging it to `0`.
+    up_to_date: bool,
 }
+
+impl PartialEq for IndexEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.ctime == other.ctime
+            && self.mode == other.mode
+            && self.id == other.id
+            && self.stage == other.stage
+            && self.path == other.path
+            && self.flags == other.flags
+    }
+}
+
+impl Eq for IndexEntry {}
 
 impl IndexEntry {
     /// Builds an entry.
@@ -340,7 +362,29 @@ impl IndexEntry {
             stage: stage.min(3),
             path: path.into(),
             flags,
+            up_to_date: false,
         }
+    }
+
+    /// True when this entry has been verified or freshly staged against the worktree in this
+    /// session (`CE_UPTODATE`).
+    pub(crate) fn is_up_to_date(&self) -> bool {
+        self.up_to_date
+    }
+
+    /// Marks this entry as verified/freshly synced with the worktree (`CE_UPTODATE`).
+    pub(crate) fn mark_up_to_date(&mut self) {
+        self.up_to_date = true;
+    }
+
+    /// Clears the in-memory `CE_UPTODATE` bit (e.g. after persisting the index to disk).
+    pub(crate) fn clear_up_to_date(&mut self) {
+        self.up_to_date = false;
+    }
+
+    /// Smudges the cached `size` field to `0` while preserving all other stat fields.
+    pub(crate) fn smudge_size(&mut self) {
+        self.ctime.set_size(0);
     }
 
     /// Cached stat data.

@@ -2955,4 +2955,161 @@ mod tests {
             elapsed
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn racy_clean_status_rewrites_index_and_detects_smudged_zero_truncation() {
+        use std::os::unix::fs::MetadataExt;
+
+        let repo = TestRepo::new("racy-status-rewrite");
+        let mut index = Index::new();
+        repo.stage_file(&mut index, "f.txt", b"hello");
+        repo.stage_file(&mut index, "empty.txt", b"");
+        repo.commit_index(&mut index, "init", vec![]);
+        let idx_path = repo.paths.index_path();
+        index
+            .write_and_update_mtime(&idx_path, &IndexWriteOptions::default())
+            .unwrap();
+
+        // 1. Clean racy entry (`cached_stat == disk_stat`, `mtime == index_mtime`):
+        //    - `may_write_index: false` -> clean, MUST NOT rewrite `.git/index`.
+        //    - `may_write_index: true`  -> clean, MUST rewrite `.git/index` (advancing inode/mtime)
+        //      and keep real `size == 5` (NOT smudged).
+        let f_stat = *index.get(b"f.txt", 0).unwrap().stat();
+        index.set_mtime(f_stat.mtime_secs(), f_stat.mtime_nsecs());
+        let ino_before = fs::metadata(&idx_path).unwrap().ino();
+
+        let rep_ro = status(
+            &repo.paths,
+            &repo.odb,
+            &repo.refs,
+            &mut index,
+            &IgnoreStack::new(),
+            &StatusOptions {
+                untracked: Some(0),
+                may_write_index: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_ro.is_clean());
+        assert_eq!(fs::metadata(&idx_path).unwrap().ino(), ino_before);
+
+        let rep_rw = status(
+            &repo.paths,
+            &repo.odb,
+            &repo.refs,
+            &mut index,
+            &IgnoreStack::new(),
+            &StatusOptions {
+                untracked: Some(0),
+                may_write_index: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_rw.is_clean());
+        let ino_after = fs::metadata(&idx_path).unwrap().ino();
+        assert_ne!(
+            ino_after, ino_before,
+            "status with may_write_index=true must rewrite index for clean racy entries"
+        );
+        let reloaded = Index::read(&idx_path).unwrap();
+        assert_eq!(reloaded.get(b"f.txt", 0).unwrap().stat().size(), 5);
+
+        // 2. Genuine empty file (`empty.txt`, `size == 0`, `id == EMPTY_BLOB_OID`) with
+        //    `mtime < index_mtime` stays on the 0-read fast path even when chmod 000!
+        let empty_path = repo.root.join("empty.txt");
+        chmod_mode(&empty_path, 0o000);
+        let empty_stat = StatData::from_metadata(&fs::symlink_metadata(&empty_path).unwrap());
+        assert_eq!(empty_stat.size(), 0);
+        index.get_mut(b"empty.txt", 0).unwrap().set_stat(empty_stat);
+        index.set_mtime(empty_stat.mtime_secs() + 100, 0);
+
+        // 3. Smudged `size == 0` non-empty blob truncated to 0 bytes on disk with identical
+        //    `StatData` (`size == 0`, `mtime < index_mtime`) MUST be detected as Modified!
+        fs::write(repo.root.join("f.txt"), b"").unwrap();
+        let trunc_stat = StatData::from_metadata(&fs::symlink_metadata(repo.root.join("f.txt")).unwrap());
+        assert_eq!(trunc_stat.size(), 0);
+        index.get_mut(b"f.txt", 0).unwrap().set_stat(trunc_stat);
+        index.set_mtime(trunc_stat.mtime_secs() + 100, 0);
+
+        let rep_smudged = status(
+            &repo.paths,
+            &repo.odb,
+            &repo.refs,
+            &mut index,
+            &IgnoreStack::new(),
+            &StatusOptions {
+                untracked: Some(0),
+                may_write_index: false,
+                ..Default::default()
+            },
+        )
+        .expect("status must not read chmod 000 genuine empty file");
+        assert_eq!(rep_smudged.entries.len(), 1);
+        assert_eq!(rep_smudged.entries[0].path, b"f.txt");
+        assert_eq!(rep_smudged.entries[0].worktree_state, StatusState::Modified);
+
+        // 4. `t0010` Part B end-to-end: same-tick same-size edit survives adding another file
+        //    and advancing `.git/index` mtime because the unverified racy entry is smudged to 0.
+        chmod_mode(&empty_path, 0o644);
+        fs::write(repo.root.join("f.txt"), b"hello").unwrap();
+        let f_orig_stat = StatData::from_metadata(&fs::symlink_metadata(repo.root.join("f.txt")).unwrap());
+        index.get_mut(b"f.txt", 0).unwrap().set_stat(f_orig_stat);
+        index
+            .write_and_update_mtime(&idx_path, &IndexWriteOptions::default())
+            .unwrap();
+
+        // Reload from disk and simulate same-tick same-size edit ("world" == 5 bytes) with
+        // index mtime equal to `f.txt`'s mtime.
+        let mut idx2 = Index::read(&idx_path).unwrap();
+        fs::write(repo.root.join("f.txt"), b"world").unwrap();
+        let f_edited_stat =
+            StatData::from_metadata(&fs::symlink_metadata(repo.root.join("f.txt")).unwrap());
+        assert_eq!(f_edited_stat.size(), 5);
+        idx2.get_mut(b"f.txt", 0).unwrap().set_stat(f_edited_stat);
+        idx2.set_mtime(f_edited_stat.mtime_secs(), f_edited_stat.mtime_nsecs());
+
+        // Stage a separate file `g.txt` and rewrite `.git/index` without verifying `f.txt`.
+        fs::write(repo.root.join("g.txt"), b"new\n").unwrap();
+        crate::ops::add_paths(
+            &repo.paths,
+            &repo.odb,
+            &mut idx2,
+            &IgnoreStack::new(),
+            &[std::path::PathBuf::from("g.txt")],
+            &crate::ops::AddOptions::default(),
+        )
+        .unwrap();
+        idx2.write_and_update_mtime(&idx_path, &IndexWriteOptions::default())
+            .unwrap();
+
+        // Advance index mtime strictly past `f.txt` and reload: `f.txt` MUST have size == 0
+        // and MUST still be reported Modified by `status`.
+        let mut idx3 = Index::read(&idx_path).unwrap();
+        assert_eq!(idx3.get(b"f.txt", 0).unwrap().stat().size(), 0);
+        assert_eq!(idx3.get(b"g.txt", 0).unwrap().stat().size(), 4);
+        idx3.set_mtime(f_edited_stat.mtime_secs() + 100, 0);
+
+        let rep_t0010 = status(
+            &repo.paths,
+            &repo.odb,
+            &repo.refs,
+            &mut idx3,
+            &IgnoreStack::new(),
+            &StatusOptions {
+                untracked: Some(0),
+                may_write_index: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let f_row = rep_t0010
+            .entries
+            .iter()
+            .find(|e| e.path == b"f.txt")
+            .expect("f.txt must be reported modified after t0010 Part B rewrite");
+        assert_eq!(f_row.worktree_state, StatusState::Modified);
+    }
 }
