@@ -1,14 +1,23 @@
 //! The sequencer state machine (`cherry-pick`, `revert`, `rebase`).
 //!
-//! Organized into two focused internal submodules:
+//! Organized into three focused internal submodules:
 //! - [`todo`]: Git 2.39.5 todo-list codec (`parse_todo`, `format_todo`, `TodoCommand`,
 //!   `TodoItem`, `TodoFlag`).
 //! - [`state`]: Atomic persistent state store for `.git/sequencer/`, `.git/rebase-merge/`,
 //!   `.git/rebase-apply/`, and root `.git/` pseudorefs (`ORIG_HEAD`, `CHERRY_PICK_HEAD`,
 //!   `REVERT_HEAD`, `MERGE_MSG`, `AUTO_MERGE`).
+//! - [`cherry_pick`]: Single- and multi-commit `cherry-pick` and `revert` execution drivers.
 
+pub mod cherry_pick;
 pub mod state;
 pub mod todo;
+
+pub use cherry_pick::{
+    cherry_pick, cherry_pick_abort, cherry_pick_continue, cherry_pick_quit, cherry_pick_skip,
+    format_revert_message, revert, revert_abort, revert_continue, revert_quit, revert_skip,
+    CherryPickOptions, CherryPickResult, RevertOptions, RevertResult, SequencerResult,
+    SequencerStatus, ABORT_SAFETY_WARNING,
+};
 
 pub use state::{
     clear_operation_pseudorefs, detect_state_dir, detect_state_kind, format_conflict_merge_msg,
