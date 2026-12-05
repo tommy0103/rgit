@@ -35,6 +35,7 @@ dependencies = [
 name = "rgit-merge-rebase"
 version = "0.1.0"
 dependencies = [
+ "rgit-hash-zlib",
  "rgit-index-worktree",
  "rgit-object",
  "rgit-odb-pack",
