@@ -1,10 +1,13 @@
 //! Diff engines (Myers, Minimal, Patience, Histogram) and tree/blob diffing.
 
 use crate::error::{Error, Result};
-use rgit_object::ObjectId;
+use crate::indexview::IndexView;
+use crate::rename::{detect_renames_with_odb, RenameOptions, UnmodifiedSource};
+use rgit_object::{compare_tree_names, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::Pathspec;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
 /// Which diff algorithm to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2427,16 +2430,1574 @@ pub fn diff_blobs(old: &[u8], new: &[u8], options: &DiffOptions) -> Result<Vec<H
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Tree & Index diffing (zero worktree I/O, O(1) identical subtree skipping)
+// ---------------------------------------------------------------------------
+
+/// Mode file-type bitmask matching POSIX/Git `S_IFMT` (`100xxx` regular, `120000` symlink,
+/// `160000` gitlink).
+#[inline]
+fn file_type_bits(mode: u32) -> u32 {
+    mode & 0o170000
+}
+
+#[inline]
+fn is_gitlink_mode(mode: Option<u32>) -> bool {
+    mode == Some(FileMode::Gitlink.to_octal())
+}
+
+/// Reads and parses a tree object from `odb` (returns an empty `Tree` when `id` is `None`).
+fn load_tree(odb: &Odb, id: Option<&ObjectId>) -> Result<Tree> {
+    let Some(oid) = id else {
+        return Ok(Tree::new());
+    };
+    let obj = odb
+        .read(oid)?
+        .ok_or_else(|| Error::Other(format!("missing tree object {}", oid)))?;
+    if obj.kind() != ObjectKind::Tree {
+        return Err(Error::Other(format!(
+            "expected tree object {}, got {:?}",
+            oid,
+            obj.kind()
+        )));
+    }
+    Ok(Tree::parse(obj.data())?)
+}
+
+/// Reads the content bytes represented by a tree/index entry for diffing:
+/// - For `160000` gitlinks, synthesizes `"Subproject commit <40-hex>\n"` without touching the ODB.
+/// - For blobs/symlinks, reads the blob payload from `odb`.
+fn load_entry_payload(odb: &Odb, mode: u32, id: &ObjectId) -> Result<Vec<u8>> {
+    if mode == FileMode::Gitlink.to_octal() {
+        return Ok(format!("Subproject commit {}\n", id.to_hex()).into_bytes());
+    }
+    let obj = odb
+        .read(id)?
+        .ok_or_else(|| Error::Other(format!("missing blob object {}", id)))?;
+    if obj.kind() != ObjectKind::Blob {
+        return Err(Error::Other(format!(
+            "expected blob object {}, got {:?}",
+            id,
+            obj.kind()
+        )));
+    }
+    Ok(obj.into_data())
+}
+
+fn join_tree_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() {
+        name.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(prefix.len() + 1 + name.len());
+        out.extend_from_slice(prefix);
+        out.push(b'/');
+        out.extend_from_slice(name);
+        out
+    }
+}
+
+#[inline]
+fn pathspec_matches_file(options: &DiffOptions, path: &[u8]) -> bool {
+    match &options.pathspec {
+        Some(ps) => ps.matches(path, false),
+        None => true,
+    }
+}
+
+#[inline]
+fn pathspec_matches_dir_prefix(options: &DiffOptions, dir_path: &[u8]) -> bool {
+    match &options.pathspec {
+        Some(ps) => ps.matches_prefix(dir_path),
+        None => true,
+    }
+}
+
+/// Builds a `DiffFile` for an added entry (`None -> Some((mode, id))`).
+fn build_added_file(
+    odb: &Odb,
+    path: Vec<u8>,
+    new_mode: u32,
+    new_id: ObjectId,
+    options: &DiffOptions,
+) -> Result<DiffFile> {
+    let new_bytes = load_entry_payload(odb, new_mode, &new_id)?;
+    let binary = !options.text && !is_gitlink_mode(Some(new_mode)) && is_binary_blob(&new_bytes);
+    let hunks = if binary {
+        Vec::new()
+    } else {
+        diff_blobs(b"", &new_bytes, options)?
+    };
+    Ok(DiffFile {
+        old_path: None,
+        new_path: Some(path),
+        old_mode: None,
+        new_mode: Some(new_mode),
+        old_id: None,
+        new_id: Some(new_id),
+        status: DiffStatus::Added,
+        similarity: None,
+        hunks,
+        binary,
+    })
+}
+
+/// Builds a `DiffFile` for a deleted entry (`Some((mode, id)) -> None`).
+fn build_deleted_file(
+    odb: &Odb,
+    path: Vec<u8>,
+    old_mode: u32,
+    old_id: ObjectId,
+    options: &DiffOptions,
+) -> Result<DiffFile> {
+    let old_bytes = load_entry_payload(odb, old_mode, &old_id)?;
+    let binary = !options.text && !is_gitlink_mode(Some(old_mode)) && is_binary_blob(&old_bytes);
+    let hunks = if binary {
+        Vec::new()
+    } else {
+        diff_blobs(&old_bytes, b"", options)?
+    };
+    Ok(DiffFile {
+        old_path: Some(path),
+        new_path: None,
+        old_mode: Some(old_mode),
+        new_mode: None,
+        old_id: Some(old_id),
+        new_id: None,
+        status: DiffStatus::Deleted,
+        similarity: None,
+        hunks,
+        binary,
+    })
+}
+
+/// Builds a `DiffFile` for a modified or type-changed entry (`Some((old_mode, old_id)) -> Some((new_mode, new_id))`).
+fn build_modified_file(
+    odb: &Odb,
+    path: Vec<u8>,
+    old_mode: u32,
+    old_id: ObjectId,
+    new_mode: u32,
+    new_id: ObjectId,
+    options: &DiffOptions,
+) -> Result<DiffFile> {
+    let is_typechange = file_type_bits(old_mode) != file_type_bits(new_mode);
+    let status = if is_typechange {
+        DiffStatus::TypeChanged
+    } else {
+        DiffStatus::Modified
+    };
+
+    if old_id == new_id && !is_typechange {
+        // Pure mode change (e.g. `100644` -> `100755`): check binary flag without computing hunks.
+        let binary = if options.text || is_gitlink_mode(Some(old_mode)) {
+            false
+        } else {
+            let bytes = load_entry_payload(odb, old_mode, &old_id)?;
+            is_binary_blob(&bytes)
+        };
+        return Ok(DiffFile {
+            old_path: Some(path.clone()),
+            new_path: Some(path),
+            old_mode: Some(old_mode),
+            new_mode: Some(new_mode),
+            old_id: Some(old_id),
+            new_id: Some(new_id),
+            status,
+            similarity: None,
+            hunks: Vec::new(),
+            binary,
+        });
+    }
+
+    let old_bytes = load_entry_payload(odb, old_mode, &old_id)?;
+    let new_bytes = load_entry_payload(odb, new_mode, &new_id)?;
+    let old_bin = !options.text && !is_gitlink_mode(Some(old_mode)) && is_binary_blob(&old_bytes);
+    let new_bin = !options.text && !is_gitlink_mode(Some(new_mode)) && is_binary_blob(&new_bytes);
+    let binary = old_bin || new_bin;
+    let hunks = if binary {
+        Vec::new()
+    } else {
+        diff_blobs(&old_bytes, &new_bytes, options)?
+    };
+
+    Ok(DiffFile {
+        old_path: Some(path.clone()),
+        new_path: Some(path),
+        old_mode: Some(old_mode),
+        new_mode: Some(new_mode),
+        old_id: Some(old_id),
+        new_id: Some(new_id),
+        status,
+        similarity: None,
+        hunks,
+        binary,
+    })
+}
+
+/// Recursively emits every leaf inside a tree as Added (`is_add = true`) or Deleted (`is_add = false`),
+/// pruning subtrees with `Pathspec::matches_prefix`.
+fn walk_single_tree(
+    odb: &Odb,
+    tree_id: &ObjectId,
+    prefix: &[u8],
+    is_add: bool,
+    options: &DiffOptions,
+    out: &mut Vec<DiffFile>,
+) -> Result<()> {
+    let tree = load_tree(odb, Some(tree_id))?;
+    for entry in tree.entries() {
+        let path = join_tree_path(prefix, entry.name());
+        if entry.mode().is_tree() {
+            if pathspec_matches_dir_prefix(options, &path) {
+                walk_single_tree(odb, entry.id(), &path, is_add, options, out)?;
+            }
+        } else if pathspec_matches_file(options, &path) {
+            if is_add {
+                out.push(build_added_file(
+                    odb,
+                    path,
+                    entry.mode().to_octal(),
+                    *entry.id(),
+                    options,
+                )?);
+            } else {
+                out.push(build_deleted_file(
+                    odb,
+                    path,
+                    entry.mode().to_octal(),
+                    *entry.id(),
+                    options,
+                )?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively collects unmodified leaf entries from a tree (used only when `--find-copies-harder`
+/// is explicitly requested).
+fn collect_unmodified_subtree(
+    odb: &Odb,
+    tree_id: &ObjectId,
+    prefix: &[u8],
+    options: &DiffOptions,
+    out: &mut Vec<UnmodifiedSource>,
+) -> Result<()> {
+    let tree = load_tree(odb, Some(tree_id))?;
+    for entry in tree.entries() {
+        let path = join_tree_path(prefix, entry.name());
+        if entry.mode().is_tree() {
+            if pathspec_matches_dir_prefix(options, &path) {
+                collect_unmodified_subtree(odb, entry.id(), &path, options, out)?;
+            }
+        } else if pathspec_matches_file(options, &path) {
+            out.push(UnmodifiedSource {
+                path,
+                mode: entry.mode().to_octal(),
+                id: *entry.id(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Parallel sorted merge-walk over two Git trees:
+/// - Skips identical subtree OIDs in O(1) without reading the subtree object (unless
+///   `unmodified_out` is `Some` for `--find-copies-harder`).
+/// - Prunes subtrees that cannot match `options.pathspec` via `Pathspec::matches_prefix`.
+/// - Handles file <-> directory replacements cleanly (emitting Deleted for the file and Added
+///   for the subtree's leaves, or vice versa).
+/// - Never touches the worktree and passively handles `160000` gitlinks.
+fn walk_tree_pair(
+    odb: &Odb,
+    old_id: Option<&ObjectId>,
+    new_id: Option<&ObjectId>,
+    prefix: &[u8],
+    options: &DiffOptions,
+    out: &mut Vec<DiffFile>,
+    mut unmodified_out: Option<&mut Vec<UnmodifiedSource>>,
+) -> Result<()> {
+    // O(1) identical subtree skip!
+    if old_id == new_id {
+        if let (Some(id), Some(unmod)) = (old_id, unmodified_out.as_deref_mut()) {
+            collect_unmodified_subtree(odb, id, prefix, options, unmod)?;
+        }
+        return Ok(());
+    }
+
+    let old_tree = load_tree(odb, old_id)?;
+    let new_tree = load_tree(odb, new_id)?;
+    let old_entries = old_tree.entries();
+    let new_entries = new_tree.entries();
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+
+    while i < old_entries.len() || j < new_entries.len() {
+        let ord = match (old_entries.get(i), new_entries.get(j)) {
+            (Some(oe), Some(ne)) => compare_tree_names(
+                oe.name(),
+                oe.mode().is_tree(),
+                ne.name(),
+                ne.mode().is_tree(),
+            ),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+
+        match ord {
+            Ordering::Less => {
+                let oe = &old_entries[i];
+                i += 1;
+                let path = join_tree_path(prefix, oe.name());
+                if oe.mode().is_tree() {
+                    if pathspec_matches_dir_prefix(options, &path) {
+                        walk_single_tree(odb, oe.id(), &path, false, options, out)?;
+                    }
+                } else if pathspec_matches_file(options, &path) {
+                    out.push(build_deleted_file(
+                        odb,
+                        path,
+                        oe.mode().to_octal(),
+                        *oe.id(),
+                        options,
+                    )?);
+                }
+            }
+            Ordering::Greater => {
+                let ne = &new_entries[j];
+                j += 1;
+                let path = join_tree_path(prefix, ne.name());
+                if ne.mode().is_tree() {
+                    if pathspec_matches_dir_prefix(options, &path) {
+                        walk_single_tree(odb, ne.id(), &path, true, options, out)?;
+                    }
+                } else if pathspec_matches_file(options, &path) {
+                    out.push(build_added_file(
+                        odb,
+                        path,
+                        ne.mode().to_octal(),
+                        *ne.id(),
+                        options,
+                    )?);
+                }
+            }
+            Ordering::Equal => {
+                let oe = &old_entries[i];
+                let ne = &new_entries[j];
+                i += 1;
+                j += 1;
+                let path = join_tree_path(prefix, oe.name());
+                if oe.mode().is_tree() && ne.mode().is_tree() {
+                    if oe.id() == ne.id() {
+                        // O(1) identical subtree skip — do NOT read subtree object from ODB!
+                        if let Some(unmod) = unmodified_out.as_deref_mut() {
+                            if pathspec_matches_dir_prefix(options, &path) {
+                                collect_unmodified_subtree(odb, oe.id(), &path, options, unmod)?;
+                            }
+                        }
+                    } else if pathspec_matches_dir_prefix(options, &path) {
+                        walk_tree_pair(
+                            odb,
+                            Some(oe.id()),
+                            Some(ne.id()),
+                            &path,
+                            options,
+                            out,
+                            unmodified_out.as_deref_mut(),
+                        )?;
+                    }
+                } else {
+                    // Same name, both non-trees (file, symlink, or gitlink).
+                    if oe.mode() == ne.mode() && oe.id() == ne.id() {
+                        if let Some(unmod) = unmodified_out.as_deref_mut() {
+                            if pathspec_matches_file(options, &path) {
+                                unmod.push(UnmodifiedSource {
+                                    path,
+                                    mode: oe.mode().to_octal(),
+                                    id: *oe.id(),
+                                });
+                            }
+                        }
+                    } else if pathspec_matches_file(options, &path) {
+                        out.push(build_modified_file(
+                            odb,
+                            path,
+                            oe.mode().to_octal(),
+                            *oe.id(),
+                            ne.mode().to_octal(),
+                            *ne.id(),
+                            options,
+                        )?);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Diffs two trees (either side may be `None` for "empty tree").
 ///
 /// Must read only object-database data: a tree-to-tree diff must never touch the worktree.
+/// Skips identical subtree OIDs in O(1), prunes subtrees via `Pathspec::matches_prefix`,
+/// passively handles `160000` gitlinks, and runs rename/copy detection when
+/// `options.detect_renames || options.detect_copies`.
 pub fn diff_trees(
-    _odb: &Odb,
-    _old: Option<&ObjectId>,
-    _new: Option<&ObjectId>,
-    _options: &DiffOptions,
+    odb: &Odb,
+    old: Option<&ObjectId>,
+    new: Option<&ObjectId>,
+    options: &DiffOptions,
 ) -> Result<Vec<DiffFile>> {
-    Err(Error::Unimplemented("diff_trees"))
+    diff_trees_with_rename_options(odb, old, new, options, None)
+}
+
+/// Extended variant of [`diff_trees`] allowing callers to supply explicit [`RenameOptions`]
+/// (including `find_copies_harder` and `max_candidates`).
+pub fn diff_trees_with_rename_options(
+    odb: &Odb,
+    old: Option<&ObjectId>,
+    new: Option<&ObjectId>,
+    options: &DiffOptions,
+    rename_options: Option<&RenameOptions>,
+) -> Result<Vec<DiffFile>> {
+    let mut files = Vec::new();
+    let collect_unmod = options.detect_copies
+        && rename_options.map_or(false, |ro| ro.find_copies_harder);
+    let mut unmodified = Vec::new();
+
+    walk_tree_pair(
+        odb,
+        old,
+        new,
+        b"",
+        options,
+        &mut files,
+        if collect_unmod {
+            Some(&mut unmodified)
+        } else {
+            None
+        },
+    )?;
+
+    if options.detect_renames || options.detect_copies {
+        let ro = match rename_options {
+            Some(r) => r.clone(),
+            None => RenameOptions {
+                rename_threshold: options.rename_threshold,
+                copy_threshold: options.copy_threshold,
+                find_copies_harder: false,
+                max_candidates: 1000,
+            },
+        };
+        detect_renames_with_odb(
+            odb,
+            &mut files,
+            &unmodified,
+            &ro,
+            options.detect_copies,
+            options,
+        )?;
+    }
+
+    Ok(files)
+}
+
+/// Flattens a Git tree into `(path -> (mode, id))`, pruning subtrees with `Pathspec::matches_prefix`.
+fn flatten_tree_for_index(
+    odb: &Odb,
+    tree_id: &ObjectId,
+    prefix: &[u8],
+    options: &DiffOptions,
+    out: &mut BTreeMap<Vec<u8>, (u32, ObjectId)>,
+) -> Result<()> {
+    let tree = load_tree(odb, Some(tree_id))?;
+    for entry in tree.entries() {
+        let path = join_tree_path(prefix, entry.name());
+        if entry.mode().is_tree() {
+            if pathspec_matches_dir_prefix(options, &path) {
+                flatten_tree_for_index(odb, entry.id(), &path, options, out)?;
+            }
+        } else if pathspec_matches_file(options, &path) {
+            out.insert(path, (entry.mode().to_octal(), *entry.id()));
+        }
+    }
+    Ok(())
+}
+
+/// Diffs a tree (or empty tree when `tree` is `None`) against a read-only [`IndexView`]
+/// (analogous to `git diff --cached` / `git diff-index --cached`).
+///
+/// - When an index path has non-zero conflict stage entries (stages 1/2/3):
+///   - If `options.include_unmerged` is `true`, emits a [`DiffStatus::Unmerged`] entry
+///     (preserving the tree-side mode/OID when present, matching `git diff-index --cached`).
+///   - If `options.include_unmerged` is `false`, returns [`Error::BadInput`] describing the
+///     unmerged path.
+/// - Never touches the worktree or mutates the index.
+pub fn diff_tree_to_index(
+    odb: &Odb,
+    tree: Option<&ObjectId>,
+    index: &dyn IndexView,
+    options: &DiffOptions,
+) -> Result<Vec<DiffFile>> {
+    // 1. Collect tree entries matching pathspec.
+    let mut tree_entries: BTreeMap<Vec<u8>, (u32, ObjectId)> = BTreeMap::new();
+    if let Some(tid) = tree {
+        flatten_tree_for_index(odb, tid, b"", options, &mut tree_entries)?;
+    }
+
+    // 2. Group index entries by path (stage 0 vs unmerged conflict stages > 0).
+    enum IndexPathState {
+        Merged(u32, ObjectId),
+        Unmerged,
+    }
+    let mut index_entries: BTreeMap<Vec<u8>, IndexPathState> = BTreeMap::new();
+    for entry in index.iter() {
+        if !pathspec_matches_file(options, entry.path) {
+            continue;
+        }
+        let path_vec = entry.path.to_vec();
+        if entry.stage > 0 {
+            index_entries.insert(path_vec, IndexPathState::Unmerged);
+        } else {
+            // Only store stage 0 if no conflict stage already marked this path unmerged.
+            index_entries
+                .entry(path_vec)
+                .or_insert(IndexPathState::Merged(entry.mode, *entry.id));
+        }
+    }
+
+    // 3. Sorted merge over `tree_entries` and `index_entries`.
+    let mut files = Vec::new();
+    let mut tree_iter = tree_entries.into_iter().peekable();
+    let mut idx_iter = index_entries.into_iter().peekable();
+
+    loop {
+        let ord = match (tree_iter.peek(), idx_iter.peek()) {
+            (Some((tp, _)), Some((ip, _))) => tp.cmp(ip),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+
+        match ord {
+            Ordering::Less => {
+                let (path, (old_mode, old_id)) = tree_iter.next().unwrap();
+                files.push(build_deleted_file(odb, path, old_mode, old_id, options)?);
+            }
+            Ordering::Greater => {
+                let (path, state) = idx_iter.next().unwrap();
+                match state {
+                    IndexPathState::Merged(new_mode, new_id) => {
+                        files.push(build_added_file(odb, path, new_mode, new_id, options)?);
+                    }
+                    IndexPathState::Unmerged => {
+                        if !options.include_unmerged {
+                            return Err(Error::BadInput(format!(
+                                "unmerged path: {}",
+                                String::from_utf8_lossy(&path)
+                            )));
+                        }
+                        files.push(DiffFile {
+                            old_path: Some(path.clone()),
+                            new_path: Some(path),
+                            old_mode: None,
+                            new_mode: None,
+                            old_id: None,
+                            new_id: None,
+                            status: DiffStatus::Unmerged,
+                            similarity: None,
+                            hunks: Vec::new(),
+                            binary: false,
+                        });
+                    }
+                }
+            }
+            Ordering::Equal => {
+                let (path, (old_mode, old_id)) = tree_iter.next().unwrap();
+                let (_, state) = idx_iter.next().unwrap();
+                match state {
+                    IndexPathState::Merged(new_mode, new_id) => {
+                        if old_mode != new_mode || old_id != new_id {
+                            files.push(build_modified_file(
+                                odb, path, old_mode, old_id, new_mode, new_id, options,
+                            )?);
+                        }
+                    }
+                    IndexPathState::Unmerged => {
+                        if !options.include_unmerged {
+                            return Err(Error::BadInput(format!(
+                                "unmerged path: {}",
+                                String::from_utf8_lossy(&path)
+                            )));
+                        }
+                        files.push(DiffFile {
+                            old_path: Some(path.clone()),
+                            new_path: Some(path),
+                            old_mode: Some(old_mode),
+                            new_mode: None,
+                            old_id: Some(old_id),
+                            new_id: None,
+                            status: DiffStatus::Unmerged,
+                            similarity: None,
+                            hunks: Vec::new(),
+                            binary: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if options.detect_renames || options.detect_copies {
+        let ro = RenameOptions {
+            rename_threshold: options.rename_threshold,
+            copy_threshold: options.copy_threshold,
+            find_copies_harder: false,
+            max_candidates: 1000,
+        };
+        detect_renames_with_odb(odb, &mut files, &[], &ro, options.detect_copies, options)?;
+    }
+
+    Ok(files)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream-compatible Diff Formatters (unified, stat, shortstat, numstat, raw)
+// ---------------------------------------------------------------------------
+
+/// Default abbreviated OID length in Git diff headers (`--raw` / `index a..b`).
+const DEFAULT_ABBREV: usize = 7;
+
+/// Formats a path with Git C-style quoting (`quote_c_style`) when it contains control
+/// characters, double quotes, backslashes, or non-ASCII bytes (>= 0x80).
+fn quote_path_git(path: &[u8]) -> String {
+    let needs_quote = path
+        .iter()
+        .any(|&b| b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7f);
+    if !needs_quote {
+        return String::from_utf8_lossy(path).into_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for &b in path {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x0b => out.push_str("\\v"),
+            c if c < 0x20 || c >= 0x7f => {
+                out.push_str(&format!("\\{:03o}", c));
+            }
+            c => out.push(c as char),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a prefixed path (`a/<path>` or `b/<path>`) using Git C-style quoting when needed.
+fn format_ab_path(prefix: char, path: &[u8]) -> String {
+    let mut full = Vec::with_capacity(path.len() + 2);
+    full.push(prefix as u8);
+    full.push(b'/');
+    full.extend_from_slice(path);
+    quote_path_git(&full)
+}
+
+/// Formats a `---` or `+++` header path; appends a trailing `\t` if the unquoted path contains
+/// a space (matching Git 2.39.5 `emit_diff_symbol` / `DIFF_SYMBOL_HEADER`).
+fn format_header_path(prefix: char, path: &[u8]) -> String {
+    let mut full = Vec::with_capacity(path.len() + 2);
+    full.push(prefix as u8);
+    full.push(b'/');
+    full.extend_from_slice(path);
+    let quoted = quote_path_git(&full);
+    if !quoted.starts_with('"') && full.contains(&b' ') {
+        format!("{}\t", quoted)
+    } else {
+        quoted
+    }
+}
+
+/// Formats an abbreviated hex OID (all zeros when `None`).
+fn format_abbrev_oid(id: Option<&ObjectId>, abbrev: usize) -> String {
+    match id {
+        Some(oid) => {
+            let hex = oid.to_hex();
+            let n = abbrev.min(hex.len());
+            hex[..n].to_string()
+        }
+        None => "0".repeat(abbrev.min(40)),
+    }
+}
+
+/// Formats a rename/copy path pair using Git's `{old => new}` shared directory prefix/suffix
+/// compression (`pprint_rename` in `diff.c`).
+pub fn format_rename_path(old_path: &[u8], new_path: &[u8]) -> String {
+    let a = quote_path_git(old_path);
+    let b = quote_path_git(new_path);
+    // When either path requires C-style quoting, Git emits `"old" => "new"` without `{...}`
+    // brace compression.
+    if a.starts_with('"') || b.starts_with('"') {
+        return format!("{} => {}", a, b);
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+
+    // Find longest common prefix ending at a `/` boundary.
+    let mut pfx_end = 0usize;
+    let mut i = 0usize;
+    while i < ab.len() && i < bb.len() && ab[i] == bb[i] {
+        if ab[i] == b'/' {
+            pfx_end = i + 1;
+        }
+        i += 1;
+    }
+
+    // Find longest common suffix starting at a `/` boundary (without overlapping prefix).
+    // Include the slash immediately preceding the suffix so `a/b/c` -> `a/c` yields `a/{b => }/c`.
+    let a_rem = &ab[pfx_end..];
+    let b_rem = &bb[pfx_end..];
+    let mut sfx_len = 0usize;
+    let mut k = 0usize;
+    while k < a_rem.len() && k < b_rem.len() && a_rem[a_rem.len() - 1 - k] == b_rem[b_rem.len() - 1 - k]
+    {
+        if a_rem[a_rem.len() - 1 - k] == b'/' {
+            sfx_len = k + 1; // includes the leading '/' of the suffix
+        }
+        k += 1;
+    }
+
+    // Also handle the case where one remainder has no leading `/` because the common suffix
+    // equals the entire remainder of the shorter side, e.g. `p2/b/file.txt` -> `p2/file.txt`
+    // (`a_rem = "b/file.txt"`, `b_rem = "file.txt"`): `b_rem` matches after `/` in `a_rem`!
+    // Wait: check `a.c` -> `sub/a.c` (pfx_end=0): Git prints `a.c => sub/a.c`, NOT `{ => sub}/a.c`!
+    // Whereas `p2/b/file.txt` -> `p2/file.txt` (pfx_end=3, `"p2/"`): Git prints `p2/{b => }/file.txt`!
+    // And `p3/file.txt` -> `p3/b/file.txt` (pfx_end=3, `"p3/"`): Git prints `p3/{ => b}/file.txt`!
+    if sfx_len == 0 && pfx_end > 0 {
+        if a_rem.len() > b_rem.len()
+            && a_rem.ends_with(b_rem)
+            && a_rem[a_rem.len() - b_rem.len() - 1] == b'/'
+        {
+            // e.g. a_rem = "b/file.txt", b_rem = "file.txt"
+            let mid_a = &a_rem[..a_rem.len() - b_rem.len() - 1];
+            return format!(
+                "{}{{{} => }}/{}",
+                &a[..pfx_end],
+                String::from_utf8_lossy(mid_a),
+                String::from_utf8_lossy(b_rem)
+            );
+        }
+        if b_rem.len() > a_rem.len()
+            && b_rem.ends_with(a_rem)
+            && b_rem[b_rem.len() - a_rem.len() - 1] == b'/'
+        {
+            // e.g. a_rem = "file.txt", b_rem = "b/file.txt"
+            let mid_b = &b_rem[..b_rem.len() - a_rem.len() - 1];
+            return format!(
+                "{}{{ => {}}}/{}",
+                &a[..pfx_end],
+                String::from_utf8_lossy(mid_b),
+                String::from_utf8_lossy(a_rem)
+            );
+        }
+    }
+
+    if pfx_end == 0 && sfx_len == 0 {
+        return format!("{} => {}", a, b);
+    }
+
+    let mid_a = &a_rem[..a_rem.len() - sfx_len];
+    let mid_b = &b_rem[..b_rem.len() - sfx_len];
+    let suffix = &a_rem[a_rem.len() - sfx_len..];
+
+    format!(
+        "{}{{{} => {}}}{}",
+        &a[..pfx_end],
+        String::from_utf8_lossy(mid_a),
+        String::from_utf8_lossy(mid_b),
+        String::from_utf8_lossy(suffix)
+    )
+}
+
+/// Display path for `--stat` / `--numstat` (handles renames/copies via `{old => new}`).
+fn format_display_path(f: &DiffFile) -> String {
+    match f.status {
+        DiffStatus::Renamed | DiffStatus::Copied => {
+            let old = f.old_path.as_deref().unwrap_or(b"");
+            let new = f.new_path.as_deref().unwrap_or(b"");
+            format_rename_path(old, new)
+        }
+        _ => {
+            let p = f
+                .new_path
+                .as_deref()
+                .or(f.old_path.as_deref())
+                .unwrap_or(b"");
+            quote_path_git(p)
+        }
+    }
+}
+
+/// Counts `(insertions, deletions)` across a `DiffFile`'s hunks.
+fn count_hunk_lines(f: &DiffFile) -> (usize, usize) {
+    let mut ins = 0usize;
+    let mut del = 0usize;
+    for h in &f.hunks {
+        for l in &h.lines {
+            match l.kind {
+                LineKind::Added => ins += 1,
+                LineKind::Removed => del += 1,
+                LineKind::Context => {}
+            }
+        }
+    }
+    (ins, del)
+}
+
+/// Reads the trailing-newline status for the last line of each side from `odb`, if available,
+/// so `format_unified` can emit `\ No newline at end of file` accurately.
+fn side_line_meta(odb: Option<&Odb>, mode: Option<u32>, id: Option<&ObjectId>) -> Option<(usize, bool)> {
+    let (Some(odb), Some(mode), Some(id)) = (odb, mode, id) else {
+        return None;
+    };
+    let bytes = load_entry_payload(odb, mode, id).ok()?;
+    let lines = split_lines(&bytes);
+    let last_has_nl = lines.last().map_or(true, |l| l.has_nl);
+    Some((lines.len(), last_has_nl))
+}
+
+/// Emits formatted hunk text (including `@@ ... @@` headers and `\ No newline at end of file`)
+/// into `out`.
+fn write_hunks_bytes(
+    out: &mut Vec<u8>,
+    hunks: &[Hunk],
+    old_meta: Option<(usize, bool)>,
+    new_meta: Option<(usize, bool)>,
+) {
+    for h in hunks {
+        out.extend_from_slice(b"@@ -");
+        if h.old_count == 1 {
+            out.extend_from_slice(h.old_start.to_string().as_bytes());
+        } else {
+            out.extend_from_slice(format!("{},{}", h.old_start, h.old_count).as_bytes());
+        }
+        out.extend_from_slice(b" +");
+        if h.new_count == 1 {
+            out.extend_from_slice(h.new_start.to_string().as_bytes());
+        } else {
+            out.extend_from_slice(format!("{},{}", h.new_start, h.new_count).as_bytes());
+        }
+        out.extend_from_slice(b" @@");
+        if let Some(ref f) = h.funcname {
+            out.push(b' ');
+            out.extend_from_slice(f.as_bytes());
+        }
+        out.push(b'\n');
+
+        let mut old_idx = if h.old_count == 0 {
+            h.old_start
+        } else {
+            h.old_start - 1
+        };
+        let mut new_idx = if h.new_count == 0 {
+            h.new_start
+        } else {
+            h.new_start - 1
+        };
+
+        for l in &h.lines {
+            match l.kind {
+                LineKind::Context => {
+                    out.push(b' ');
+                    out.extend_from_slice(&l.content);
+                    out.push(b'\n');
+                    old_idx += 1;
+                    new_idx += 1;
+                    if let Some((n_new, last_has_nl)) = new_meta {
+                        if new_idx == n_new && !last_has_nl {
+                            out.extend_from_slice(b"\\ No newline at end of file\n");
+                        }
+                    }
+                }
+                LineKind::Removed => {
+                    out.push(b'-');
+                    out.extend_from_slice(&l.content);
+                    out.push(b'\n');
+                    old_idx += 1;
+                    if let Some((n_old, last_has_nl)) = old_meta {
+                        if old_idx == n_old && !last_has_nl {
+                            out.extend_from_slice(b"\\ No newline at end of file\n");
+                        }
+                    }
+                }
+                LineKind::Added => {
+                    out.push(b'+');
+                    out.extend_from_slice(&l.content);
+                    out.push(b'\n');
+                    new_idx += 1;
+                    if let Some((n_new, last_has_nl)) = new_meta {
+                        if new_idx == n_new && !last_has_nl {
+                            out.extend_from_slice(b"\\ No newline at end of file\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Formats `files` as a Git unified patch (`git diff -p`), matching Git 2.39.5 byte-for-byte
+/// across regular modifications, additions, deletions, renames, copies, mode-only changes,
+/// type changes (emitted as delete + create pair), binary files, unmerged paths, and
+/// `\ No newline at end of file`.
+///
+/// Pass `odb = Some(odb)` to resolve trailing-newline markers and typechange split hunks
+/// directly from blob payloads; pass `None` when formatting purely in-memory `DiffFile` values.
+pub fn format_unified(files: &[DiffFile], odb: Option<&Odb>) -> Vec<u8> {
+    format_unified_with_abbrev(files, odb, DEFAULT_ABBREV)
+}
+
+/// Like [`format_unified`] with a configurable OID abbreviation length (`--abbrev`).
+pub fn format_unified_with_abbrev(
+    files: &[DiffFile],
+    odb: Option<&Odb>,
+    abbrev: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let default_opts = DiffOptions::default();
+
+    for f in files {
+        match f.status {
+            DiffStatus::Unmerged => {
+                let p = f
+                    .old_path
+                    .as_deref()
+                    .or(f.new_path.as_deref())
+                    .unwrap_or(b"");
+                out.extend_from_slice(b"* Unmerged path ");
+                out.extend_from_slice(quote_path_git(p).as_bytes());
+                out.push(b'\n');
+            }
+            DiffStatus::TypeChanged => {
+                // Git 2.39.5 splits a typechange into two patch sections: a delete of the old
+                // type followed by a create of the new type.
+                let path = f
+                    .new_path
+                    .as_deref()
+                    .or(f.old_path.as_deref())
+                    .unwrap_or(b"");
+                let a_path = format_ab_path('a', path);
+                let b_path = format_ab_path('b', path);
+
+                // Part 1: Deleted old side
+                out.extend_from_slice(format!("diff --git {} {}\n", a_path, b_path).as_bytes());
+                if let Some(om) = f.old_mode {
+                    out.extend_from_slice(format!("deleted file mode {:06o}\n", om).as_bytes());
+                }
+                let old_hex = format_abbrev_oid(f.old_id.as_ref(), abbrev);
+                let zero_hex = format_abbrev_oid(None, abbrev);
+                out.extend_from_slice(format!("index {}..{}\n", old_hex, zero_hex).as_bytes());
+
+                if let (Some(odb), Some(om), Some(oid)) = (odb, f.old_mode, f.old_id.as_ref()) {
+                    if let Ok(old_bytes) = load_entry_payload(odb, om, oid) {
+                        let old_bin = !is_gitlink_mode(Some(om)) && is_binary_blob(&old_bytes);
+                        if old_bin {
+                            out.extend_from_slice(
+                                format!("Binary files {} and /dev/null differ\n", a_path)
+                                    .as_bytes(),
+                            );
+                        } else if !old_bytes.is_empty() {
+                            out.extend_from_slice(
+                                format!("--- {}\n+++ /dev/null\n", format_header_path('a', path))
+                                    .as_bytes(),
+                            );
+                            if let Ok(del_hunks) = diff_blobs(&old_bytes, b"", &default_opts) {
+                                let lines = split_lines(&old_bytes);
+                                let meta = Some((lines.len(), lines.last().map_or(true, |l| l.has_nl)));
+                                write_hunks_bytes(&mut out, &del_hunks, meta, Some((0, true)));
+                            }
+                        }
+                    }
+                } else if f.binary {
+                    out.extend_from_slice(
+                        format!("Binary files {} and /dev/null differ\n", a_path).as_bytes(),
+                    );
+                }
+
+                // Part 2: New side
+                out.extend_from_slice(format!("diff --git {} {}\n", a_path, b_path).as_bytes());
+                if let Some(nm) = f.new_mode {
+                    out.extend_from_slice(format!("new file mode {:06o}\n", nm).as_bytes());
+                }
+                let new_hex = format_abbrev_oid(f.new_id.as_ref(), abbrev);
+                out.extend_from_slice(format!("index {}..{}\n", zero_hex, new_hex).as_bytes());
+
+                if let (Some(odb), Some(nm), Some(nid)) = (odb, f.new_mode, f.new_id.as_ref()) {
+                    if let Ok(new_bytes) = load_entry_payload(odb, nm, nid) {
+                        let new_bin = !is_gitlink_mode(Some(nm)) && is_binary_blob(&new_bytes);
+                        if new_bin {
+                            out.extend_from_slice(
+                                format!("Binary files /dev/null and {} differ\n", b_path)
+                                    .as_bytes(),
+                            );
+                        } else if !new_bytes.is_empty() {
+                            out.extend_from_slice(
+                                format!("--- /dev/null\n+++ {}\n", format_header_path('b', path))
+                                    .as_bytes(),
+                            );
+                            if let Ok(add_hunks) = diff_blobs(b"", &new_bytes, &default_opts) {
+                                let lines = split_lines(&new_bytes);
+                                let meta = Some((lines.len(), lines.last().map_or(true, |l| l.has_nl)));
+                                write_hunks_bytes(&mut out, &add_hunks, Some((0, true)), meta);
+                            }
+                        }
+                    }
+                } else if f.binary {
+                    out.extend_from_slice(
+                        format!("Binary files /dev/null and {} differ\n", b_path).as_bytes(),
+                    );
+                }
+            }
+            _ => {
+                let old_p = f
+                    .old_path
+                    .as_deref()
+                    .or(f.new_path.as_deref())
+                    .unwrap_or(b"");
+                let new_p = f
+                    .new_path
+                    .as_deref()
+                    .or(f.old_path.as_deref())
+                    .unwrap_or(b"");
+                let a_path = format_ab_path('a', old_p);
+                let b_path = format_ab_path('b', new_p);
+
+                out.extend_from_slice(format!("diff --git {} {}\n", a_path, b_path).as_bytes());
+
+                match f.status {
+                    DiffStatus::Added => {
+                        if let Some(nm) = f.new_mode {
+                            out.extend_from_slice(format!("new file mode {:06o}\n", nm).as_bytes());
+                        }
+                    }
+                    DiffStatus::Deleted => {
+                        if let Some(om) = f.old_mode {
+                            out.extend_from_slice(
+                                format!("deleted file mode {:06o}\n", om).as_bytes(),
+                            );
+                        }
+                    }
+                    DiffStatus::Modified => {
+                        if let (Some(om), Some(nm)) = (f.old_mode, f.new_mode) {
+                            if om != nm {
+                                out.extend_from_slice(format!("old mode {:06o}\n", om).as_bytes());
+                                out.extend_from_slice(format!("new mode {:06o}\n", nm).as_bytes());
+                            }
+                        }
+                    }
+                    DiffStatus::Renamed => {
+                        if let (Some(om), Some(nm)) = (f.old_mode, f.new_mode) {
+                            if om != nm {
+                                out.extend_from_slice(format!("old mode {:06o}\n", om).as_bytes());
+                                out.extend_from_slice(format!("new mode {:06o}\n", nm).as_bytes());
+                            }
+                        }
+                        if let Some(sim) = f.similarity {
+                            out.extend_from_slice(format!("similarity index {}%\n", sim).as_bytes());
+                        }
+                        out.extend_from_slice(
+                            format!("rename from {}\n", quote_path_git(old_p)).as_bytes(),
+                        );
+                        out.extend_from_slice(
+                            format!("rename to {}\n", quote_path_git(new_p)).as_bytes(),
+                        );
+                    }
+                    DiffStatus::Copied => {
+                        if let (Some(om), Some(nm)) = (f.old_mode, f.new_mode) {
+                            if om != nm {
+                                out.extend_from_slice(format!("old mode {:06o}\n", om).as_bytes());
+                                out.extend_from_slice(format!("new mode {:06o}\n", nm).as_bytes());
+                            }
+                        }
+                        if let Some(sim) = f.similarity {
+                            out.extend_from_slice(format!("similarity index {}%\n", sim).as_bytes());
+                        }
+                        out.extend_from_slice(
+                            format!("copy from {}\n", quote_path_git(old_p)).as_bytes(),
+                        );
+                        out.extend_from_slice(
+                            format!("copy to {}\n", quote_path_git(new_p)).as_bytes(),
+                        );
+                    }
+                    DiffStatus::TypeChanged | DiffStatus::Unmerged => unreachable!(),
+                }
+
+                // Emit `index <old>..<new>[ <mode>]` unless OIDs are identical (pure mode change
+                // or exact 100% rename/copy).
+                let ids_differ = f.old_id != f.new_id;
+                if ids_differ {
+                    let old_hex = format_abbrev_oid(f.old_id.as_ref(), abbrev);
+                    let new_hex = format_abbrev_oid(f.new_id.as_ref(), abbrev);
+                    let same_mode = match (f.status, f.old_mode, f.new_mode) {
+                        (DiffStatus::Added, _, _) | (DiffStatus::Deleted, _, _) => None,
+                        (_, Some(om), Some(nm)) if om == nm => Some(om),
+                        _ => None,
+                    };
+                    if let Some(m) = same_mode {
+                        out.extend_from_slice(
+                            format!("index {}..{} {:06o}\n", old_hex, new_hex, m).as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(
+                            format!("index {}..{}\n", old_hex, new_hex).as_bytes(),
+                        );
+                    }
+                }
+
+                if f.binary {
+                    if ids_differ {
+                        let left = if f.status == DiffStatus::Added {
+                            "/dev/null".to_string()
+                        } else {
+                            a_path.clone()
+                        };
+                        let right = if f.status == DiffStatus::Deleted {
+                            "/dev/null".to_string()
+                        } else {
+                            b_path.clone()
+                        };
+                        out.extend_from_slice(
+                            format!("Binary files {} and {} differ\n", left, right).as_bytes(),
+                        );
+                    }
+                } else if !f.hunks.is_empty() {
+                    let left_hdr = if f.status == DiffStatus::Added {
+                        "/dev/null".to_string()
+                    } else {
+                        format_header_path('a', old_p)
+                    };
+                    let right_hdr = if f.status == DiffStatus::Deleted {
+                        "/dev/null".to_string()
+                    } else {
+                        format_header_path('b', new_p)
+                    };
+                    out.extend_from_slice(
+                        format!("--- {}\n+++ {}\n", left_hdr, right_hdr).as_bytes(),
+                    );
+
+                    let old_meta = side_line_meta(odb, f.old_mode, f.old_id.as_ref());
+                    let new_meta = side_line_meta(odb, f.new_mode, f.new_id.as_ref());
+                    write_hunks_bytes(&mut out, &f.hunks, old_meta, new_meta);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Formats the `--shortstat` summary line (e.g. ` 2 files changed, 5 insertions(+), 1 deletion(-)\n`),
+/// matching Git 2.39.5 singular/plural grammar and empty-diff suppression.
+pub fn format_shortstat(files: &[DiffFile]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+
+    let mut changed = 0usize;
+    let mut insertions = 0usize;
+    let mut deletions = 0usize;
+
+    for f in files {
+        if f.status == DiffStatus::Unmerged {
+            continue;
+        }
+        changed += 1;
+        if !f.binary {
+            let (ins, del) = count_hunk_lines(f);
+            insertions += ins;
+            deletions += del;
+        }
+    }
+
+    format_shortstat_counts(changed, insertions, deletions)
+}
+
+fn format_shortstat_counts(changed: usize, insertions: usize, deletions: usize) -> String {
+    let mut out = String::new();
+    if changed == 1 {
+        out.push_str(" 1 file changed");
+    } else {
+        out.push_str(&format!(" {} files changed", changed));
+    }
+
+    if changed > 0 && insertions == 0 && deletions == 0 {
+        out.push_str(", 0 insertions(+), 0 deletions(-)");
+    } else {
+        if insertions > 0 {
+            if insertions == 1 {
+                out.push_str(", 1 insertion(+)");
+            } else {
+                out.push_str(&format!(", {} insertions(+)", insertions));
+            }
+        }
+        if deletions > 0 {
+            if deletions == 1 {
+                out.push_str(", 1 deletion(-)");
+            } else {
+                out.push_str(&format!(", {} deletions(-)", deletions));
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// Formats `--numstat` (`<ins>\t<del>\t<path>\n`, or `-\t-\t<path>\n` for binary files),
+/// matching Git 2.39.5.
+pub fn format_numstat(files: &[DiffFile]) -> String {
+    let mut out = String::new();
+    for f in files {
+        let disp = format_display_path(f);
+        if f.binary {
+            out.push_str(&format!("-\t-\t{}\n", disp));
+        } else if f.status == DiffStatus::Unmerged {
+            out.push_str(&format!("0\t0\t{}\n", disp));
+        } else {
+            let (ins, del) = count_hunk_lines(f);
+            out.push_str(&format!("{}\t{}\t{}\n", ins, del, disp));
+        }
+    }
+    out
+}
+
+/// Formats `--raw` (`:<oldmode> <newmode> <oldid> <newid> <STATUS>\t<path>[\t<newpath>]\n`),
+/// matching Git 2.39.5 default 7-char abbreviation.
+pub fn format_raw(files: &[DiffFile]) -> String {
+    format_raw_with_abbrev(files, DEFAULT_ABBREV)
+}
+
+/// Like [`format_raw`] with a configurable OID abbreviation length (pass `40` for `--abbrev=40`
+/// / `--no-abbrev`).
+pub fn format_raw_with_abbrev(files: &[DiffFile], abbrev: usize) -> String {
+    let mut out = String::new();
+    for f in files {
+        let old_mode = f.old_mode.unwrap_or(0);
+        let new_mode = f.new_mode.unwrap_or(0);
+        let old_hex = format_abbrev_oid(f.old_id.as_ref(), abbrev);
+        let new_hex = format_abbrev_oid(f.new_id.as_ref(), abbrev);
+
+        match f.status {
+            DiffStatus::Renamed => {
+                let sim = f.similarity.unwrap_or(100);
+                let old_p = quote_path_git(f.old_path.as_deref().unwrap_or(b""));
+                let new_p = quote_path_git(f.new_path.as_deref().unwrap_or(b""));
+                out.push_str(&format!(
+                    ":{:06o} {:06o} {} {} R{:03}\t{}\t{}\n",
+                    old_mode, new_mode, old_hex, new_hex, sim, old_p, new_p
+                ));
+            }
+            DiffStatus::Copied => {
+                let sim = f.similarity.unwrap_or(100);
+                let old_p = quote_path_git(f.old_path.as_deref().unwrap_or(b""));
+                let new_p = quote_path_git(f.new_path.as_deref().unwrap_or(b""));
+                out.push_str(&format!(
+                    ":{:06o} {:06o} {} {} C{:03}\t{}\t{}\n",
+                    old_mode, new_mode, old_hex, new_hex, sim, old_p, new_p
+                ));
+            }
+            other => {
+                let code = match other {
+                    DiffStatus::Added => 'A',
+                    DiffStatus::Deleted => 'D',
+                    DiffStatus::Modified => 'M',
+                    DiffStatus::TypeChanged => 'T',
+                    DiffStatus::Unmerged => 'U',
+                    DiffStatus::Renamed | DiffStatus::Copied => unreachable!(),
+                };
+                let p = f
+                    .new_path
+                    .as_deref()
+                    .or(f.old_path.as_deref())
+                    .unwrap_or(b"");
+                out.push_str(&format!(
+                    ":{:06o} {:06o} {} {} {}\t{}\n",
+                    old_mode,
+                    new_mode,
+                    old_hex,
+                    new_hex,
+                    code,
+                    quote_path_git(p)
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Scales `it` linearly into `[1..=width]` (or `0` when `it == 0`), matching Git's `scale_linear`.
+#[inline]
+fn scale_linear(it: usize, width: usize, max_change: usize) -> usize {
+    if it == 0 {
+        return 0;
+    }
+    if max_change == 0 || width == 0 {
+        return 0;
+    }
+    1 + (it * (width - 1)) / max_change
+}
+
+/// Truncates a display path from the left to fit within `max_width` columns with a `...` prefix,
+/// preferring a `/` component boundary when possible (matching Git's `show_stats` in `diff.c`).
+fn truncate_stat_name(name: &str, max_width: usize) -> String {
+    if name.len() <= max_width {
+        return name.to_string();
+    }
+    if max_width <= 3 {
+        return ".".repeat(max_width);
+    }
+    let tail_budget = max_width - 3;
+    let start = name.len() - tail_budget;
+    let tail = &name[start..];
+    // Prefer starting at the first `/` inside `tail` so we don't chop mid-directory name.
+    if let Some(slash) = tail.find('/') {
+        let after_slash = &tail[slash..];
+        if after_slash.len() > 1 {
+            return format!("...{}", after_slash);
+        }
+    }
+    format!("...{}", tail)
+}
+
+/// Reads the byte length of one side of a binary diff entry via `odb.read_header` (avoiding
+/// full blob inflation when possible).
+fn binary_side_size(odb: Option<&Odb>, mode: Option<u32>, id: Option<&ObjectId>) -> Option<u64> {
+    let Some(id) = id else {
+        return Some(0);
+    };
+    if is_gitlink_mode(mode) {
+        return Some(format!("Subproject commit {}\n", id.to_hex()).len() as u64);
+    }
+    let odb = odb?;
+    odb.read_header(id).ok().flatten().map(|(_, sz)| sz)
+}
+
+/// Formats `--stat` (default 80-column layout) including `{old => new}` rename compression,
+/// proportional `+++---` bar scaling, `Bin X -> Y bytes` (or `Bin` for identical-OID binary
+/// renames/mode changes), and the trailing `--shortstat` summary line, matching Git 2.39.5.
+pub fn format_stat(files: &[DiffFile], odb: Option<&Odb>) -> String {
+    format_stat_width(files, odb, 80)
+}
+
+/// Like [`format_stat`] with a custom total column width (e.g. `80`, `100`).
+pub fn format_stat_width(files: &[DiffFile], odb: Option<&Odb>, width: usize) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+
+    struct StatRow {
+        name: String,
+        status: DiffStatus,
+        binary: bool,
+        same_id: bool,
+        ins: usize,
+        del: usize,
+        old_size: Option<u64>,
+        new_size: Option<u64>,
+    }
+
+    let mut rows = Vec::with_capacity(files.len());
+    let mut max_name_len = 0usize;
+    let mut max_change = 0usize;
+    let mut has_binary = false;
+    let mut total_changed = 0usize;
+    let mut total_ins = 0usize;
+    let mut total_del = 0usize;
+
+    for f in files {
+        let name = format_display_path(f);
+        max_name_len = max_name_len.max(name.len());
+
+        if f.status == DiffStatus::Unmerged {
+            rows.push(StatRow {
+                name,
+                status: f.status,
+                binary: false,
+                same_id: false,
+                ins: 0,
+                del: 0,
+                old_size: None,
+                new_size: None,
+            });
+            continue;
+        }
+
+        total_changed += 1;
+        if f.binary {
+            has_binary = true;
+            let same_id = f.old_id == f.new_id;
+            let old_size = if same_id {
+                None
+            } else {
+                binary_side_size(odb, f.old_mode, f.old_id.as_ref())
+            };
+            let new_size = if same_id {
+                None
+            } else {
+                binary_side_size(odb, f.new_mode, f.new_id.as_ref())
+            };
+            rows.push(StatRow {
+                name,
+                status: f.status,
+                binary: true,
+                same_id,
+                ins: 0,
+                del: 0,
+                old_size,
+                new_size,
+            });
+        } else {
+            let (ins, del) = count_hunk_lines(f);
+            total_ins += ins;
+            total_del += del;
+            max_change = max_change.max(ins + del);
+            rows.push(StatRow {
+                name,
+                status: f.status,
+                binary: false,
+                same_id: f.old_id == f.new_id,
+                ins,
+                del,
+                old_size: None,
+                new_size: None,
+            });
+        }
+    }
+
+    let mut number_width = max_change.to_string().len();
+    if has_binary && number_width < 3 {
+        number_width = 3;
+    }
+
+    // Effective max_change used by Git's `show_stats` layout when binary files are present:
+    // Git reserves `max(max_change, max_binary_stat_len)` (here `"Bin X -> Y bytes"` width minus
+    // `number_width + 1`) so long filenames truncate to leave room for the binary size string.
+    let mut graph_max_change = max_change;
+    for r in &rows {
+        if r.binary && !r.same_id {
+            if let (Some(os), Some(ns)) = (r.old_size, r.new_size) {
+                let bin_str_len = format!("Bin {} -> {} bytes", os, ns).len();
+                let needed_graph = bin_str_len.saturating_sub(number_width + 1);
+                graph_max_change = graph_max_change.max(needed_graph);
+            }
+        }
+    }
+
+    // Compute `name_width` and `graph_width` matching Git 2.39.5 `show_stats` (`diff.c`):
+    // Overhead is `" "` (1) + `" | "` (3) + `number_width` + `" "` (1) = `number_width + 5`,
+    // and Git keeps lines within `width - 1` visible columns (so `avail = width - number_width - 6`).
+    let (name_width, graph_width) = if graph_max_change == 0 {
+        let max_name = width.saturating_sub(number_width + 5).max(1);
+        (max_name_len.min(max_name), 0usize)
+    } else {
+        let avail = width.saturating_sub(number_width + 6).max(2);
+        let name_cap = width - (width * 3) / 8;
+        if max_name_len + graph_max_change <= avail {
+            (max_name_len, max_change)
+        } else {
+            let nw = if max_name_len <= name_cap {
+                max_name_len
+            } else {
+                let min_graph = graph_max_change.min(avail.saturating_sub(name_cap));
+                max_name_len.min(avail.saturating_sub(min_graph).max(1))
+            };
+            let gw = max_change.min(avail.saturating_sub(nw));
+            (nw, gw)
+        }
+    };
+
+    let mut out = String::new();
+    for r in &rows {
+        let disp = truncate_stat_name(&r.name, name_width);
+        let pad = name_width.saturating_sub(disp.len());
+        out.push(' ');
+        out.push_str(&disp);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(" | ");
+
+        if r.status == DiffStatus::Unmerged {
+            out.push_str("Unmerged\n");
+            continue;
+        }
+
+        if r.binary {
+            if r.same_id {
+                out.push_str("Bin\n");
+            } else if let (Some(os), Some(ns)) = (r.old_size, r.new_size) {
+                out.push_str(&format!("Bin {} -> {} bytes\n", os, ns));
+            } else {
+                out.push_str("Bin\n");
+            }
+            continue;
+        }
+
+        let total = r.ins + r.del;
+        out.push_str(&format!("{:>width$}", total, width = number_width));
+        if total > 0 && graph_width > 0 {
+            out.push(' ');
+            let (plus, minus) = if max_change <= graph_width {
+                (r.ins, r.del)
+            } else {
+                // Match Git 2.39.5 `show_stats` (`diff.c`):
+                // Compute scaled total `t`, then scale `add` and `del` independently:
+                //   if (add && !add_c) add_c = 1;
+                //   if (del && !del_c) del_c = 1;
+                // Wait — in Git's `scale_linear`, `add_c = 1 + (add * (width - 1)) / max`,
+                // and when `add_c + del_c > total_c` Git shrinks the larger of `(add, del)`
+                // (specifically `if (add < del) del_c = total_c - add_c; else add_c = total_c - del_c;`
+                // after `scale_linear` computes `total_c` on `total`!). When `add == del`,
+                // `scale_linear(add)` rounds DOWN for `add`, so `add_c` gets the smaller half
+                // and `del_c = total_c - add_c` gets the larger half!
+                let mut t = scale_linear(total, graph_width, max_change);
+                if t < 2 && r.ins > 0 && r.del > 0 {
+                    t = 2;
+                }
+                if r.ins < r.del {
+                    let a = scale_linear(r.ins, graph_width, max_change);
+                    (a, t.saturating_sub(a))
+                } else if r.ins > r.del {
+                    let d = scale_linear(r.del, graph_width, max_change);
+                    (t.saturating_sub(d), d)
+                } else {
+                    // `r.ins == r.del`: Git's `scale_linear(ins)` gives `1 + (ins*(w-1))/max`;
+                    // when `t` is odd, `ins` gets `t / 2` and `del` gets `t - t / 2` (matching
+                    // Git 2.39.5: `27/27` over 35 -> `17+ 18-`, `55/55` over 21 -> `10+ 11-`).
+                    let a = t / 2;
+                    (a, t - a)
+                }
+            };
+            for _ in 0..plus {
+                out.push('+');
+            }
+            for _ in 0..minus {
+                out.push('-');
+            }
+        }
+        out.push('\n');
+    }
+
+    out.push_str(&format_shortstat_counts(total_changed, total_ins, total_del));
+    out
 }
 
 #[cfg(test)]
@@ -3262,5 +4823,527 @@ int bar(int y) {
             format_hunks_for_test(&h, old, new),
             "@@ -1,2 +1,3 @@\n }\n \n+    \n"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Tree & Index diffing + Upstream-compatible Diff Formatters
+    // -----------------------------------------------------------------------
+
+    use crate::indexview::IndexEntryView;
+    use rgit_object::{FileMode, TreeEntry};
+    use rgit_refs_config::pathspec::{Pathspec, PathspecOptions};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_odb(label: &str) -> (PathBuf, Odb) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_diff_tree_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let odb = Odb::open(&dir).unwrap();
+        (dir, odb)
+    }
+
+    fn write_blob(odb: &Odb, data: &[u8]) -> ObjectId {
+        odb.write(ObjectKind::Blob, data).unwrap()
+    }
+
+    fn write_tree(odb: &Odb, entries: Vec<(FileMode, &[u8], ObjectId)>) -> ObjectId {
+        let mut tree = Tree::new();
+        for (mode, name, id) in entries {
+            tree.insert(TreeEntry::new(mode, name.to_vec(), id));
+        }
+        let raw = tree.serialize();
+        odb.write(ObjectKind::Tree, &raw).unwrap()
+    }
+
+    struct MockIndexEntry {
+        path: Vec<u8>,
+        id: ObjectId,
+        mode: u32,
+        stage: u8,
+    }
+
+    struct MockIndex {
+        entries: Vec<MockIndexEntry>,
+    }
+
+    impl MockIndex {
+        fn view(e: &MockIndexEntry) -> IndexEntryView<'_> {
+            IndexEntryView {
+                path: &e.path,
+                stage: e.stage,
+                mode: e.mode,
+                id: &e.id,
+                size: 0,
+                assume_unchanged: false,
+                skip_worktree: false,
+            }
+        }
+    }
+
+    impl IndexView for MockIndex {
+        fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        fn entry(&self, n: usize) -> Option<IndexEntryView<'_>> {
+            self.entries.get(n).map(Self::view)
+        }
+
+        fn find(&self, path: &[u8], stage: u8) -> Option<IndexEntryView<'_>> {
+            self.entries
+                .iter()
+                .find(|e| e.path == path && e.stage == stage)
+                .map(Self::view)
+        }
+
+        fn has_conflicts(&self) -> bool {
+            self.entries.iter().any(|e| e.stage > 0)
+        }
+    }
+
+    #[test]
+    fn diff_trees_nested_dirs_mode_typechange_gitlink_and_o1_subtree_skip() {
+        let (dir, odb) = temp_odb("o1_skip");
+
+        let keep_blob = write_blob(&odb, b"untouched\n");
+        let unchanged_sub = write_tree(&odb, vec![(FileMode::Regular, b"keep.txt", keep_blob)]);
+
+        // Intentionally point both old and new trees at a NON-EXISTENT subtree OID to prove
+        // O(1) identical-subtree skipping NEVER reads unchanged subtree objects from the ODB!
+        let phantom_subtree_oid = ObjectId::from_bytes([0x42; 20]);
+
+        let mod_old = write_blob(&odb, b"alpha\nbeta\n");
+        let mod_new = write_blob(&odb, b"alpha\nBETA\ngamma\n");
+        let mode_blob = write_blob(&odb, b"#!/bin/sh\necho ok\n");
+        let file_to_link_old = write_blob(&odb, b"line1\nline2\n");
+        let file_to_link_new = write_blob(&odb, b"dest_target");
+        let del_blob = write_blob(&odb, b"bye\n");
+        let add_blob = write_blob(&odb, b"hello\n");
+
+        let gl_keep = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let gl_chg_new = ObjectId::from_hex("2222222222222222222222222222222222222222").unwrap();
+
+        let sub_old = write_tree(
+            &odb,
+            vec![
+                (FileMode::Regular, b"edit.txt", mod_old),
+                (FileMode::Regular, b"script.sh", mode_blob),
+                (FileMode::Regular, b"gone.txt", del_blob),
+            ],
+        );
+        let sub_new = write_tree(
+            &odb,
+            vec![
+                (FileMode::Regular, b"edit.txt", mod_new),
+                (FileMode::Executable, b"script.sh", mode_blob),
+                (FileMode::Regular, b"fresh.txt", add_blob),
+            ],
+        );
+
+        let root_old = write_tree(
+            &odb,
+            vec![
+                (FileMode::Tree, b"nested", sub_old),
+                (FileMode::Tree, b"phantom_unchanged", phantom_subtree_oid),
+                (FileMode::Tree, b"unchanged", unchanged_sub),
+                (FileMode::Regular, b"kind_flip", file_to_link_old),
+                (FileMode::Gitlink, b"submod_keep", gl_keep),
+                (FileMode::Gitlink, b"submod_chg", gl_keep),
+            ],
+        );
+        let root_new = write_tree(
+            &odb,
+            vec![
+                (FileMode::Tree, b"nested", sub_new),
+                (FileMode::Tree, b"phantom_unchanged", phantom_subtree_oid),
+                (FileMode::Tree, b"unchanged", unchanged_sub),
+                (FileMode::Symlink, b"kind_flip", file_to_link_new),
+                (FileMode::Gitlink, b"submod_keep", gl_keep),
+                (FileMode::Gitlink, b"submod_chg", gl_chg_new),
+            ],
+        );
+
+        // Full tree diff succeeds despite `phantom_unchanged` not existing in ODB!
+        let files = diff_trees(&odb, Some(&root_old), Some(&root_new), &DiffOptions::default())
+            .expect("identical phantom subtree must be skipped in O(1) without ODB read");
+
+        let by_path: BTreeMap<&[u8], &DiffFile> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.new_path.as_deref().or(f.old_path.as_deref()).unwrap(),
+                    f,
+                )
+            })
+            .collect();
+        assert_eq!(by_path.len(), 6);
+
+        // Typechange: regular file -> symlink
+        let tc = by_path[b"kind_flip".as_slice()];
+        assert_eq!(tc.status, DiffStatus::TypeChanged);
+        assert_eq!(tc.old_mode, Some(0o100644));
+        assert_eq!(tc.new_mode, Some(0o120000));
+
+        // Nested modify, add, delete, and mode-only change (100644 -> 100755)
+        assert_eq!(by_path[b"nested/edit.txt".as_slice()].status, DiffStatus::Modified);
+        assert_eq!(by_path[b"nested/fresh.txt".as_slice()].status, DiffStatus::Added);
+        assert_eq!(by_path[b"nested/gone.txt".as_slice()].status, DiffStatus::Deleted);
+        let mode_f = by_path[b"nested/script.sh".as_slice()];
+        assert_eq!(mode_f.status, DiffStatus::Modified);
+        assert_eq!(mode_f.old_mode, Some(0o100644));
+        assert_eq!(mode_f.new_mode, Some(0o100755));
+        assert!(mode_f.hunks.is_empty());
+
+        // Passive gitlink (unchanged submod_keep skipped; changed submod_chg emitted without ODB read)
+        assert!(!by_path.contains_key(b"submod_keep".as_slice()));
+        let gl = by_path[b"submod_chg".as_slice()];
+        assert_eq!(gl.status, DiffStatus::Modified);
+        assert_eq!(gl.old_mode, Some(0o160000));
+        assert_eq!(gl.new_mode, Some(0o160000));
+        assert_eq!(gl.hunks.len(), 1);
+
+        // Pathspec pruning: also prove a DIFFERENT phantom subtree in a pruned branch is NOT read!
+        let phantom_other_old = ObjectId::from_bytes([0x99; 20]);
+        let phantom_other_new = ObjectId::from_bytes([0x88; 20]);
+        let pruned_old = write_tree(
+            &odb,
+            vec![
+                (FileMode::Tree, b"nested", sub_old),
+                (FileMode::Tree, b"pruned_dir", phantom_other_old),
+            ],
+        );
+        let pruned_new = write_tree(
+            &odb,
+            vec![
+                (FileMode::Tree, b"nested", sub_new),
+                (FileMode::Tree, b"pruned_dir", phantom_other_new),
+            ],
+        );
+        let mut ps_opts = DiffOptions::default();
+        ps_opts.pathspec = Some(
+            Pathspec::parse(
+                &["nested/script.sh".to_string()],
+                &PathspecOptions::default(),
+                Path::new(""),
+            )
+            .unwrap(),
+        );
+        let pruned = diff_trees(&odb, Some(&pruned_old), Some(&pruned_new), &ps_opts)
+            .expect("pruned_dir must be skipped by Pathspec::matches_prefix without reading ODB");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(
+            pruned[0].new_path.as_deref(),
+            Some(b"nested/script.sh".as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_tree_to_index_handles_stages_and_include_unmerged() {
+        let (dir, odb) = temp_odb("tree_to_index");
+
+        let keep_id = write_blob(&odb, b"same\n");
+        let mod_old = write_blob(&odb, b"1\n2\n");
+        let mod_new = write_blob(&odb, b"1\n2\n3\n");
+        let del_id = write_blob(&odb, b"removed\n");
+        let add_id = write_blob(&odb, b"staged_new\n");
+        let conf_head = write_blob(&odb, b"ours\n");
+        let conf_base = write_blob(&odb, b"base\n");
+        let conf_theirs = write_blob(&odb, b"theirs\n");
+
+        let tree_id = write_tree(
+            &odb,
+            vec![
+                (FileMode::Regular, b"a_conflict.txt", conf_head),
+                (FileMode::Regular, b"b_mod.txt", mod_old),
+                (FileMode::Regular, b"c_del.txt", del_id),
+                (FileMode::Regular, b"d_keep.txt", keep_id),
+            ],
+        );
+
+        let idx = MockIndex {
+            entries: vec![
+                MockIndexEntry {
+                    path: b"a_conflict.txt".to_vec(),
+                    id: conf_base,
+                    mode: 0o100644,
+                    stage: 1,
+                },
+                MockIndexEntry {
+                    path: b"a_conflict.txt".to_vec(),
+                    id: conf_head,
+                    mode: 0o100644,
+                    stage: 2,
+                },
+                MockIndexEntry {
+                    path: b"a_conflict.txt".to_vec(),
+                    id: conf_theirs,
+                    mode: 0o100644,
+                    stage: 3,
+                },
+                MockIndexEntry {
+                    path: b"b_mod.txt".to_vec(),
+                    id: mod_new,
+                    mode: 0o100644,
+                    stage: 0,
+                },
+                MockIndexEntry {
+                    path: b"d_keep.txt".to_vec(),
+                    id: keep_id,
+                    mode: 0o100644,
+                    stage: 0,
+                },
+                MockIndexEntry {
+                    path: b"e_add.txt".to_vec(),
+                    id: add_id,
+                    mode: 0o100644,
+                    stage: 0,
+                },
+            ],
+        };
+
+        // include_unmerged = false -> returns Error::BadInput
+        let mut opts_err = DiffOptions::default();
+        opts_err.include_unmerged = false;
+        let err = diff_tree_to_index(&odb, Some(&tree_id), &idx, &opts_err).unwrap_err();
+        assert!(matches!(err, Error::BadInput(_)));
+
+        // include_unmerged = true -> emits Unmerged, Modified, Deleted, Added (and omits unchanged d_keep)
+        let mut opts_ok = DiffOptions::default();
+        opts_ok.include_unmerged = true;
+        let files = diff_tree_to_index(&odb, Some(&tree_id), &idx, &opts_ok).unwrap();
+        assert_eq!(files.len(), 4);
+
+        assert_eq!(files[0].status, DiffStatus::Unmerged);
+        assert_eq!(
+            files[0].old_path.as_deref(),
+            Some(b"a_conflict.txt".as_slice())
+        );
+        assert_eq!(files[0].old_mode, Some(0o100644));
+        assert_eq!(files[0].old_id, Some(conf_head));
+        assert_eq!(files[0].new_mode, None);
+        assert_eq!(files[0].new_id, None);
+
+        assert_eq!(files[1].status, DiffStatus::Modified);
+        assert_eq!(files[1].new_path.as_deref(), Some(b"b_mod.txt".as_slice()));
+        assert_eq!(files[2].status, DiffStatus::Deleted);
+        assert_eq!(files[2].old_path.as_deref(), Some(b"c_del.txt".as_slice()));
+        assert_eq!(files[3].status, DiffStatus::Added);
+        assert_eq!(files[3].new_path.as_deref(), Some(b"e_add.txt".as_slice()));
+
+        // Verify unmerged formatting against Git 2.39.5:
+        let raw_line = format_raw(&files[..1]);
+        assert_eq!(
+            raw_line,
+            format!(
+                ":100644 000000 {} 0000000 U\ta_conflict.txt\n",
+                &conf_head.to_hex()[..7]
+            )
+        );
+        assert_eq!(
+            String::from_utf8(format_unified(&files[..1], Some(&odb))).unwrap(),
+            "* Unmerged path a_conflict.txt\n"
+        );
+        assert_eq!(format_numstat(&files[..1]), "0\t0\ta_conflict.txt\n");
+        assert_eq!(format_shortstat(&files[..1]), " 0 files changed\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_rename_path_matches_git_2_39_5() {
+        let cases = [
+            ("a.c", "sub/a.c", "a.c => sub/a.c"),
+            ("sub/b.c", "b.c", "sub/b.c => b.c"),
+            ("p/b/f.txt", "p/f.txt", "p/{b => }/f.txt"),
+            ("q/f.txt", "q/b/f.txt", "q/{ => b}/f.txt"),
+            ("a/b/c/d.txt", "a/x/c/d.txt", "a/{b => x}/c/d.txt"),
+            ("a/b/c/e.txt", "a/b/c/f.txt", "a/b/c/{e.txt => f.txt}"),
+            ("foo/bar.txt", "baz/bar.txt", "{foo => baz}/bar.txt"),
+            ("dir1/sub/x.txt", "dir2/sub/x.txt", "{dir1 => dir2}/sub/x.txt"),
+            ("a/b/x.txt", "a/c/d/x.txt", "a/{b => c/d}/x.txt"),
+            (
+                "same_prefix_a/f.txt",
+                "same_prefix_b/f.txt",
+                "{same_prefix_a => same_prefix_b}/f.txt",
+            ),
+            (
+                "has space/old.txt",
+                "has space/new.txt",
+                "has space/{old.txt => new.txt}",
+            ),
+            (
+                "has\"q/old.txt",
+                "has\"q/new.txt",
+                "\"has\\\"q/old.txt\" => \"has\\\"q/new.txt\"",
+            ),
+        ];
+        for (old, new, expected) in cases {
+            assert_eq!(
+                format_rename_path(old.as_bytes(), new.as_bytes()),
+                expected,
+                "mismatch for {} -> {}",
+                old,
+                new
+            );
+        }
+    }
+
+    #[test]
+    fn formatters_match_git_2_39_5_byte_for_byte() {
+        let (dir, odb) = temp_odb("formatters");
+
+        // 1. Regular modification with missing trailing newline
+        let no_nl_old = write_blob(&odb, b"a\nb\nc");
+        let no_nl_new = write_blob(&odb, b"a\nb\nC");
+        // 2. Mode-only change (`100644` -> `100755`)
+        let mode_blob = write_blob(&odb, b"hello\n");
+        // 3. Binary modification
+        let bin_old = write_blob(&odb, b"\x00\x01\x02");
+        let bin_new = write_blob(&odb, b"\x00\x01\x02\x03\x04");
+        // 4. Exact rename across dirs
+        let ren_blob = write_blob(&odb, b"rename body 1\nrename body 2\n");
+        // 5. Type change: regular file -> symlink
+        let tc_old = write_blob(&odb, b"line1\nline2\n");
+        let tc_new = write_blob(&odb, b"newdest");
+
+        let t1_sub = write_tree(&odb, vec![(FileMode::Regular, b"old.txt", ren_blob)]);
+        let t2_sub = write_tree(&odb, vec![(FileMode::Regular, b"new.txt", ren_blob)]);
+
+        let t1 = write_tree(
+            &odb,
+            vec![
+                (FileMode::Regular, b"b.bin", bin_old),
+                (FileMode::Regular, b"mode.sh", mode_blob),
+                (FileMode::Regular, b"no_nl.txt", no_nl_old),
+                (FileMode::Tree, b"sub", t1_sub),
+                (FileMode::Regular, b"tc", tc_old),
+            ],
+        );
+        let t2 = write_tree(
+            &odb,
+            vec![
+                (FileMode::Regular, b"b.bin", bin_new),
+                (FileMode::Executable, b"mode.sh", mode_blob),
+                (FileMode::Regular, b"no_nl.txt", no_nl_new),
+                (FileMode::Tree, b"sub", t2_sub),
+                (FileMode::Symlink, b"tc", tc_new),
+            ],
+        );
+
+        let mut opts = DiffOptions::default();
+        opts.detect_renames = true;
+        let files = diff_trees(&odb, Some(&t1), Some(&t2), &opts).unwrap();
+
+        // --raw
+        let expected_raw = format!(
+            concat!(
+                ":100644 100644 {bo} {bn} M\tb.bin\n",
+                ":100644 100755 {mb} {mb} M\tmode.sh\n",
+                ":100644 100644 {no} {nn} M\tno_nl.txt\n",
+                ":100644 100644 {rb} {rb} R100\tsub/old.txt\tsub/new.txt\n",
+                ":100644 120000 {to} {tn} T\ttc\n",
+            ),
+            bo = &bin_old.to_hex()[..7],
+            bn = &bin_new.to_hex()[..7],
+            mb = &mode_blob.to_hex()[..7],
+            no = &no_nl_old.to_hex()[..7],
+            nn = &no_nl_new.to_hex()[..7],
+            rb = &ren_blob.to_hex()[..7],
+            to = &tc_old.to_hex()[..7],
+            tn = &tc_new.to_hex()[..7],
+        );
+        assert_eq!(format_raw(&files), expected_raw);
+
+        // --numstat
+        let expected_numstat = concat!(
+            "-\t-\tb.bin\n",
+            "0\t0\tmode.sh\n",
+            "1\t1\tno_nl.txt\n",
+            "0\t0\tsub/{old.txt => new.txt}\n",
+            "1\t2\ttc\n",
+        );
+        assert_eq!(format_numstat(&files), expected_numstat);
+
+        // --shortstat
+        assert_eq!(
+            format_shortstat(&files),
+            " 5 files changed, 2 insertions(+), 3 deletions(-)\n"
+        );
+
+        // --stat (80 cols)
+        let expected_stat = concat!(
+            " b.bin                    | Bin 3 -> 5 bytes\n",
+            " mode.sh                  |   0\n",
+            " no_nl.txt                |   2 +-\n",
+            " sub/{old.txt => new.txt} |   0\n",
+            " tc                       |   3 +--\n",
+            " 5 files changed, 2 insertions(+), 3 deletions(-)\n",
+        );
+        assert_eq!(format_stat(&files, Some(&odb)), expected_stat);
+
+        // -p (unified)
+        let expected_unified = format!(
+            concat!(
+                "diff --git a/b.bin b/b.bin\n",
+                "index {bo}..{bn} 100644\n",
+                "Binary files a/b.bin and b/b.bin differ\n",
+                "diff --git a/mode.sh b/mode.sh\n",
+                "old mode 100644\n",
+                "new mode 100755\n",
+                "diff --git a/no_nl.txt b/no_nl.txt\n",
+                "index {no}..{nn} 100644\n",
+                "--- a/no_nl.txt\n",
+                "+++ b/no_nl.txt\n",
+                "@@ -1,3 +1,3 @@\n",
+                " a\n",
+                " b\n",
+                "-c\n",
+                "\\ No newline at end of file\n",
+                "+C\n",
+                "\\ No newline at end of file\n",
+                "diff --git a/sub/old.txt b/sub/new.txt\n",
+                "similarity index 100%\n",
+                "rename from sub/old.txt\n",
+                "rename to sub/new.txt\n",
+                "diff --git a/tc b/tc\n",
+                "deleted file mode 100644\n",
+                "index {to}..0000000\n",
+                "--- a/tc\n",
+                "+++ /dev/null\n",
+                "@@ -1,2 +0,0 @@\n",
+                "-line1\n",
+                "-line2\n",
+                "diff --git a/tc b/tc\n",
+                "new file mode 120000\n",
+                "index 0000000..{tn}\n",
+                "--- /dev/null\n",
+                "+++ b/tc\n",
+                "@@ -0,0 +1 @@\n",
+                "+newdest\n",
+                "\\ No newline at end of file\n",
+            ),
+            bo = &bin_old.to_hex()[..7],
+            bn = &bin_new.to_hex()[..7],
+            no = &no_nl_old.to_hex()[..7],
+            nn = &no_nl_new.to_hex()[..7],
+            to = &tc_old.to_hex()[..7],
+            tn = &tc_new.to_hex()[..7],
+        );
+        let got_unified = String::from_utf8(format_unified(&files, Some(&odb))).unwrap();
+        assert_eq!(got_unified, expected_unified);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
