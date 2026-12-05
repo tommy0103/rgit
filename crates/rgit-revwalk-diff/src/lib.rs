@@ -28,18 +28,38 @@ pub mod rename;
 pub mod revparse;
 pub mod walk;
 
-pub use apply::{apply_patch, parse_patch, ApplyOptions, ApplyResult, IndexUpdate, Patch};
-pub use bisect::{Bisect, BisectState};
-pub use blame::{blame, BlameLine, BlameOptions, BlameResult};
+pub use apply::{
+    apply_patch, apply_patch_with_index, parse_patch, ApplyOptions, ApplyResult, IndexUpdate,
+    Patch, ThreeWayHook,
+};
+pub use bisect::{Bisect, BisectState, BisectStep};
+pub use blame::{
+    blame, blame_detailed, blame_range_detailed, format_blame_porcelain, format_line_porcelain,
+    format_porcelain, BlameCommitMeta, BlameLine, BlameOptions, BlameResult, DetailedBlameResult,
+};
 pub use diff::{
-    diff_blobs, diff_trees, DiffAlgorithm, DiffFile, DiffOptions, DiffStatus, Hunk, Line,
-    LineKind,
+    diff_blobs, diff_tree_to_index, diff_trees, diff_trees_with_rename_options, format_numstat,
+    format_raw, format_raw_with_abbrev, format_rename_path, format_shortstat, format_stat,
+    format_stat_width, format_unified, format_unified_with_abbrev, is_binary_blob, DiffAlgorithm,
+    DiffFile, DiffOptions, DiffStatus, Hunk, Line, LineKind,
 };
 pub use error::{Error, Result};
-pub use grep::{grep_blobs, GrepMatch, GrepOptions};
+pub use grep::{grep_blobs, grep_bytes, GrepMatch, GrepOptions};
 pub use indexview::{IndexEntryView, IndexView};
-pub use mergebase::{merge_base, merge_base_all, merge_base_octopus};
-pub use pretty::{format_commit, PrettyOptions};
-pub use rename::{detect_renames, RenameOptions};
-pub use revparse::{parse_revision, RevSpec};
+pub use mergebase::{
+    fork_point, independent, is_ancestor, merge_base, merge_base_all, merge_base_octopus,
+    merge_bases_many, synthesize_virtual_base_tree, virtual_merge_base_tree, VirtualMergeBase,
+};
+pub use pretty::{
+    format_commit, format_commit_with_context, format_relative_date, format_tag,
+    format_tag_with_context, format_timestamp, timestamp_to_civil, CivilDateTime, PrettyContext,
+    PrettyOptions,
+};
+pub use rename::{
+    detect_renames, detect_renames_with_odb, similarity_score, RenameOptions, UnmodifiedSource,
+};
+pub use revparse::{
+    parse_revision, parse_revision_with_index, parse_revisions_batch, parse_revisions_stdin, peel,
+    peel_to_non_tag, resolve_single_object, RevSpec,
+};
 pub use walk::{Order, RevWalk};
