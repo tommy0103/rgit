@@ -1,6 +1,9 @@
 //! Index entries and the stat cache.
 
 use rgit_object::ObjectId;
+use std::fs::Metadata;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 /// Cached `lstat` metadata for one index entry.
 ///
@@ -95,21 +98,167 @@ impl StatData {
     pub fn matches(&self, other: &StatData) -> bool {
         self == other
     }
+
+    /// True when this stat record is zeroed / smudged (all time and size fields zero,
+    /// or `size == 0 && mtime == 0 && ctime == 0 && ino == 0`).
+    ///
+    /// Git zeroes the stat fields (or `size` + timestamps) on smudged/racy entries or entries
+    /// created from trees without worktree stats so they are always re-validated by content.
+    pub fn is_zero(&self) -> bool {
+        self.mtime_secs == 0
+            && self.mtime_nsecs == 0
+            && self.ctime_secs == 0
+            && self.ctime_nsecs == 0
+            && self.dev == 0
+            && self.ino == 0
+            && self.uid == 0
+            && self.gid == 0
+            && self.size == 0
+    }
+
+    /// Extracts cached stat metadata from a `std::fs::Metadata` obtained via `symlink_metadata`
+    /// (`lstat`).
+    ///
+    /// On Unix, populates `ctime`, `mtime` (with nanosecond subseconds), `dev`, `ino`, `uid`,
+    /// `gid`, and 32-bit truncated `size`. For symlinks and regular files, `size` is `meta.len() as u32`.
+    pub fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            StatData {
+                mtime_secs: meta.mtime(),
+                mtime_nsecs: meta.mtime_nsec() as u32,
+                ctime_secs: meta.ctime(),
+                ctime_nsecs: meta.ctime_nsec() as u32,
+                dev: meta.dev() as u32,
+                ino: meta.ino() as u32,
+                uid: meta.uid(),
+                gid: meta.gid(),
+                size: meta.size() as u32,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_secs, mtime_nsecs) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            StatData {
+                mtime_secs,
+                mtime_nsecs,
+                ctime_secs: mtime_secs,
+                ctime_nsecs: mtime_nsecs,
+                dev: 0,
+                ino: 0,
+                uid: 0,
+                gid: 0,
+                size: meta.len() as u32,
+            }
+        }
+    }
 }
 
-/// Per-entry flag bits (`assume-unchanged`, `skip-worktree`, `intent-to-add`).
+/// Maps a raw POSIX `st_mode` (or Git mode) to the canonical Git index mode:
+/// - `S_IFLNK` (`0o120000`) -> `0o120000` (symlink)
+/// - `S_IFDIR` (`0o040000`) or `0o160000` -> `0o160000` (gitlink)
+/// - `S_IFREG` (`0o100000`) -> `0o100755` if user execute bit (`0o100`) is set, else `0o100644`.
+///
+/// Returns `None` for unsupported file types (FIFOs, sockets, device nodes, etc.).
+pub fn canonical_mode_from_posix(raw_mode: u32) -> Option<u32> {
+    match raw_mode & 0o170000 {
+        0o120000 => Some(0o120000),
+        0o160000 | 0o040000 => Some(0o160000),
+        0o100000 => {
+            if raw_mode & 0o100 != 0 {
+                Some(0o100755)
+            } else {
+                Some(0o100644)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Maps a `std::fs::Metadata` (from `lstat`) to the canonical Git index mode
+/// (`0o100644`, `0o100755`, `0o120000`, or `0o160000` for directories/gitlinks).
+pub fn canonical_mode_from_metadata(meta: &Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        canonical_mode_from_posix(meta.mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            Some(0o120000)
+        } else if ft.is_dir() {
+            Some(0o160000)
+        } else if ft.is_file() {
+            Some(0o100644)
+        } else {
+            None
+        }
+    }
+}
+
+/// Bitmask for `skip-worktree` in the 16-bit on-disk extended flags field (bit 14).
+pub(crate) const EXT_FLAG_SKIP_WORKTREE: u16 = 0x4000;
+/// Bitmask for `intent-to-add` in the 16-bit on-disk extended flags field (bit 13).
+pub(crate) const EXT_FLAG_INTENT_TO_ADD: u16 = 0x2000;
+/// Known bits in the 16-bit on-disk extended flags field.
+const EXT_FLAG_KNOWN_MASK: u16 = EXT_FLAG_SKIP_WORKTREE | EXT_FLAG_INTENT_TO_ADD;
+
+/// Per-entry flag bits (`assume-unchanged`, `skip-worktree`, `intent-to-add`, plus any unknown
+/// extended flag bits preserved verbatim from disk).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EntryFlags {
     assume_unchanged: bool,
     skip_worktree: bool,
     intent_to_add: bool,
     extended: bool,
+    extra_extended_bits: u16,
 }
 
 impl EntryFlags {
     /// No flags set.
     pub fn new() -> Self {
         EntryFlags::default()
+    }
+
+    /// Reconstructs flags from on-disk `flags` (bit 15 = assume-unchanged, bit 14 = extended)
+    /// and optional 16-bit `extended_flags` (present in v3/v4 when bit 14 is set).
+    pub(crate) fn from_raw(flags: u16, extended_flags: Option<u16>) -> Self {
+        let assume_unchanged = (flags & 0x8000) != 0;
+        let has_ext = (flags & 0x4000) != 0;
+        let ext = extended_flags.unwrap_or(0);
+        let skip_worktree = (ext & EXT_FLAG_SKIP_WORKTREE) != 0;
+        let intent_to_add = (ext & EXT_FLAG_INTENT_TO_ADD) != 0;
+        let extra_extended_bits = ext & !EXT_FLAG_KNOWN_MASK;
+        EntryFlags {
+            assume_unchanged,
+            skip_worktree,
+            intent_to_add,
+            extended: has_ext || skip_worktree || intent_to_add || extra_extended_bits != 0,
+            extra_extended_bits,
+        }
+    }
+
+    /// Encodes the 16-bit on-disk extended flags field (preserving any unknown bits).
+    pub(crate) fn raw_extended_bits(&self) -> u16 {
+        let mut bits = self.extra_extended_bits & !EXT_FLAG_KNOWN_MASK;
+        if self.skip_worktree {
+            bits |= EXT_FLAG_SKIP_WORKTREE;
+        }
+        if self.intent_to_add {
+            bits |= EXT_FLAG_INTENT_TO_ADD;
+        }
+        bits
+    }
+
+    /// True when this entry requires the v3/v4 extended flags word on disk.
+    pub(crate) fn needs_extended_format(&self) -> bool {
+        self.skip_worktree || self.intent_to_add || self.extra_extended_bits != 0
     }
 
     /// `assume-unchanged` bit.
@@ -127,9 +276,14 @@ impl EntryFlags {
         self.skip_worktree
     }
 
-    /// Sets `skip-worktree`.
+    /// Sets `skip-worktree` (and marks the entry as requiring extended flags when enabled).
     pub fn set_skip_worktree(&mut self, on: bool) {
         self.skip_worktree = on;
+        if on {
+            self.extended = true;
+        } else {
+            self.extended = self.needs_extended_format();
+        }
     }
 
     /// `intent-to-add` bit (only meaningful with the extended flag).
@@ -137,15 +291,24 @@ impl EntryFlags {
         self.intent_to_add
     }
 
-    /// Sets `intent-to-add`.
+    /// Sets `intent-to-add` (and marks the entry as requiring extended flags when enabled).
     pub fn set_intent_to_add(&mut self, on: bool) {
         self.intent_to_add = on;
-        self.extended = on || self.extended;
+        if on {
+            self.extended = true;
+        } else {
+            self.extended = self.needs_extended_format();
+        }
     }
 
-    /// True when the on-disk entry used the extended flag layout.
+    /// True when the on-disk entry uses the extended flag layout.
     pub fn is_extended(&self) -> bool {
-        self.extended
+        self.extended || self.needs_extended_format()
+    }
+
+    /// Unknown extended flag bits preserved verbatim across read/write cycles.
+    pub fn extra_extended_bits(&self) -> u16 {
+        self.extra_extended_bits
     }
 }
 
@@ -302,5 +465,42 @@ mod tests {
         let c = StatData::new(1, 2, 3, 4, 5, 6, 7, 8, 10);
         assert!(a.matches(&b));
         assert!(!a.matches(&c));
+        assert!(StatData::default().is_zero());
+        assert!(!a.is_zero());
+    }
+
+    #[test]
+    fn canonical_mode_mapping_and_metadata() {
+        assert_eq!(canonical_mode_from_posix(0o100644), Some(0o100644));
+        assert_eq!(canonical_mode_from_posix(0o100600), Some(0o100644));
+        assert_eq!(canonical_mode_from_posix(0o100664), Some(0o100644));
+        assert_eq!(canonical_mode_from_posix(0o100755), Some(0o100755));
+        assert_eq!(canonical_mode_from_posix(0o100700), Some(0o100755));
+        assert_eq!(canonical_mode_from_posix(0o100775), Some(0o100755));
+        assert_eq!(canonical_mode_from_posix(0o120777), Some(0o120000));
+        assert_eq!(canonical_mode_from_posix(0o040755), Some(0o160000));
+        assert_eq!(canonical_mode_from_posix(0o160000), Some(0o160000));
+        assert_eq!(canonical_mode_from_posix(0o010644), None); // FIFO
+
+        // Test StatData::from_metadata against a real temp file.
+        let p = std::env::temp_dir().join(format!("rgit-entry-stat-test-{}", std::process::id()));
+        std::fs::write(&p, b"hello stat").unwrap();
+        let meta = std::fs::symlink_metadata(&p).unwrap();
+        let stat = StatData::from_metadata(&meta);
+        assert_eq!(stat.size(), 10);
+        assert!(!stat.is_zero());
+        assert_eq!(canonical_mode_from_metadata(&meta), Some(0o100644));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn extended_flags_preserve_unknown_bits() {
+        let f = EntryFlags::from_raw(0xC000, Some(0x6005));
+        assert!(f.assume_unchanged());
+        assert!(f.skip_worktree());
+        assert!(f.intent_to_add());
+        assert!(f.is_extended());
+        assert_eq!(f.extra_extended_bits(), 0x0005);
+        assert_eq!(f.raw_extended_bits(), 0x6005);
     }
 }
