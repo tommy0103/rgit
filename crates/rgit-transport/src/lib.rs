@@ -29,9 +29,23 @@ pub mod url;
 pub use error::{Error, Result};
 pub use ops::{clone, fetch, ls_remote, push, CloneOptions, FetchOptions, PushOptions};
 pub use pktline::{Packet, PktLineReader, PktLineWriter, SidebandReader, SidebandWriter};
-pub use protocol::{Capability, ProtocolVersion};
-pub use remote::{parse_refspec, RefSpec, Remote};
-pub use server::{receive_pack, upload_pack, ReceivePackOptions, UploadPackOptions};
-pub use ssh::{build_invocation, SshCommand, SshInvocation};
-pub use transports::{connect, HttpTransport, LocalTransport, RemoteRef, Transport};
-pub use url::{parse_url, Url};
+pub use protocol::{
+    AdvertisedRef, Capabilities, Capability, LsRefsRequest, ProtocolVersion, V1Advertisement,
+    V2Advertisement,
+};
+pub use remote::{
+    is_excluded_by_negative, map_ref_with_specs, parse_refspec, resolve_refspecs, RefSpec, Remote,
+};
+pub use server::{
+    receive_pack, upload_archive, upload_pack, ReceivePackOptions, UploadArchiveOptions,
+    UploadPackOptions,
+};
+pub use ssh::{
+    build_invocation, build_invocation_from_env, posix_single_quote, SshChild, SshCommand,
+    SshInvocation, DEFAULT_SSH,
+};
+pub use transports::{
+    connect, connect_for_service, HttpTransport, LocalTransport, RemoteRef, Service, SshTransport,
+    Transport,
+};
+pub use url::{default_clone_dir, parse_url, rewrite_url_with_config, HttpUrlParts, Url};
