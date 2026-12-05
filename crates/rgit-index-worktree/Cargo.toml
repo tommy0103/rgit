@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rgit-hash-zlib = { path = "../rgit-hash-zlib" }
 rgit-object = { path = "../rgit-object" }
 rgit-refs-config = { path = "../rgit-refs-config" }
 rgit-odb-pack = { path = "../rgit-odb-pack" }

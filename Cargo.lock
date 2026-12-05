@@ -24,6 +24,7 @@ version = "0.1.0"
 name = "rgit-index-worktree"
 version = "0.1.0"
 dependencies = [
+ "rgit-hash-zlib",
  "rgit-object",
  "rgit-odb-pack",
  "rgit-refs-config",
