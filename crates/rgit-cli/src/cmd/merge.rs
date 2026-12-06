@@ -4453,6 +4453,16 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         record_orig_head: !is_pathspec_mode,
     };
 
+    let head_target_ref = match repo.refs().read_head() {
+        Ok(Head::Attached { refname, .. } | Head::Unborn { refname }) => Some(refname),
+        _ => None,
+    };
+    let should_log_head = crate::cli_util::should_log_ref(&repo, "HEAD", false);
+    let should_log_branch = head_target_ref
+        .as_deref()
+        .map(|r| crate::cli_util::should_log_ref(&repo, r, false))
+        .unwrap_or(false);
+
     let label = rev_spec.as_deref().unwrap_or("HEAD");
     reset_with_reflog_label(
         repo.paths(),
@@ -4462,6 +4472,18 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         &reset_opts,
         Some(label),
     )?;
+
+    if !should_log_head {
+        let _ = fs::remove_file(repo.paths().git_dir().join("logs/HEAD"));
+    }
+    if let Some(ref br) = head_target_ref {
+        if !should_log_branch {
+            let logs_root = repo.paths().common_dir().join("logs");
+            let p = logs_root.join(br);
+            let _ = fs::remove_file(&p);
+            crate::cmd::refs_packed::prune_empty_parents_until(&p, &logs_root);
+        }
+    }
 
     // Handle `-N` (`--intent-to-add`): re-add paths removed from index that still exist on disk
     // as intent-to-add empty-blob placeholders.
@@ -5390,6 +5412,17 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             None
         };
 
+        let full_ref_str = format!("refs/heads/{}", branch_name);
+        if let Some(conflict) =
+            crate::cmd::refs_packed::find_df_conflict_ref(&repo, &full_ref_str)?
+        {
+            return Err(CliError::fatal(format!(
+                "cannot lock ref '{}': '{}' exists; cannot create '{}'",
+                full_ref_str, conflict, full_ref_str
+            )));
+        }
+
+        let should_log = crate::cli_util::should_log_ref(&repo, &full_ref_str, create_reflog);
         let bopts = BranchOptions {
             force,
             track: auto_track,
@@ -5399,13 +5432,17 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         };
         create_branch(repo.paths(), repo.refs(), branch_name, target_oid, &bopts)?;
 
-        if create_reflog {
-            let full = format!("refs/heads/{}", branch_name);
-            if !repo.refs().reflog_exists(&full) {
-                if let Some(oid) = repo.refs().resolve(&full)? {
+        if !should_log {
+            let logs_root = repo.paths().common_dir().join("logs");
+            let p = logs_root.join(&full_ref_str);
+            let _ = fs::remove_file(&p);
+            crate::cmd::refs_packed::prune_empty_parents_until(&p, &logs_root);
+        } else if create_reflog {
+            if !repo.refs().reflog_exists(&full_ref_str) {
+                if let Some(oid) = repo.refs().resolve(&full_ref_str)? {
                     let who = IdentResolver::new(repo.config()).resolve_committer(None)?;
                     let _ = repo.refs().append_reflog(
-                        &full,
+                        &full_ref_str,
                         &ObjectId::null(),
                         &oid,
                         &who,

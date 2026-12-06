@@ -2711,7 +2711,7 @@ fn fsck_with_io<W: Write>(
     let mut show_root = false;
     let mut show_tags = false;
     let mut include_cache = false;
-    let mut include_reflogs = true;
+    let mut explicit_reflogs: Option<bool> = None;
     let mut verbose = false;
     let mut quiet = false;
     let mut extra_head_specs: Vec<String> = Vec::new();
@@ -2770,11 +2770,11 @@ fn fsck_with_io<W: Write>(
                 i += 1;
             }
             "--no-reflogs" => {
-                include_reflogs = false;
+                explicit_reflogs = Some(false);
                 i += 1;
             }
             "--reflogs" => {
-                include_reflogs = true;
+                explicit_reflogs = Some(true);
                 i += 1;
             }
             "-v" | "--verbose" => {
@@ -2844,6 +2844,7 @@ fn fsck_with_io<W: Write>(
             }
         }
     }
+    let include_reflogs = explicit_reflogs.unwrap_or(!lost_found);
     if include_reflogs {
         collect_reflog_oids_dir(&repo.paths().git_dir().join("logs"), &mut roots);
     }
@@ -2989,11 +2990,15 @@ fn fsck_with_io<W: Write>(
                     let dir = lf_root.join("commit");
                     fs::create_dir_all(&dir)?;
                     fs::write(dir.join(id.to_hex()), format!("{}\n", id))?;
-                } else if kind == ObjectKind::Blob {
+                } else {
                     let dir = lf_root.join("other");
                     fs::create_dir_all(&dir)?;
-                    if let Ok(Some(obj)) = repo.odb().read(id) {
-                        fs::write(dir.join(id.to_hex()), obj.data())?;
+                    if kind == ObjectKind::Blob {
+                        if let Ok(Some(obj)) = repo.odb().read(id) {
+                            fs::write(dir.join(id.to_hex()), obj.data())?;
+                        }
+                    } else {
+                        fs::write(dir.join(id.to_hex()), format!("{}\n", id))?;
                     }
                 }
             }

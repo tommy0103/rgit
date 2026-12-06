@@ -7,6 +7,7 @@ pub mod merge;
 pub mod odb;
 pub mod pack;
 pub mod refs;
+pub mod refs_packed;
 pub mod rev;
 pub mod sequencer;
 pub mod setup;

@@ -3,9 +3,9 @@
 //! `describe`, `show-branch`, `cherry`, `patch-id`, `format-patch`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, expand_fetch_head_expr, normalize_repo_pathspec_args,
-    parse_git_date_now, peel_to_commit, peel_to_tree, resolve_rev_with_index, CliError,
-    IdentResolver,
+    abbrev_oid, build_pathspec, expand_fetch_head_expr, expand_worktree_ref_expr,
+    normalize_repo_pathspec_args, parse_git_date_now, peel_to_commit, peel_to_tree,
+    read_reflog_for_spec, resolve_rev_with_index, CliError, IdentResolver,
 };
 use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
@@ -16,7 +16,9 @@ use rgit_hash_zlib::Sha1;
 use rgit_index_worktree::{status as worktree_status, Index, StatusOptions};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefEntry, RefStore, RefValue};
+use rgit_refs_config::{
+    Config, Head, IgnoreStack, Pathspec, RefEntry, RefStore, RefValue, ReflogEntry,
+};
 use rgit_revwalk_diff::{
     diff_blobs, diff_trees_with_rename_options, fork_point, format_commit_with_context,
     format_tag_with_context, format_timestamp, grep_bytes, independent, is_ancestor, merge_base,
@@ -826,7 +828,9 @@ fn parse_rev_spec_extended(
             )
             .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
         }
-        if let Some(fh) = expand_fetch_head_expr(repo, rest) {
+        if let Some(fh) = expand_fetch_head_expr(repo, rest)
+            .or_else(|| expand_worktree_ref_expr(repo, rest))
+        {
             let rewritten = format!("^{}", fh);
             return parse_revision_with_index(
                 repo.odb(),
@@ -844,7 +848,9 @@ fn parse_rev_spec_extended(
             "HEAD".to_string()
         } else if let Some((r, t)) = try_expand_at_shorthand(repo, lhs)? {
             format!("{}{}", r, t)
-        } else if let Some(fh) = expand_fetch_head_expr(repo, lhs) {
+        } else if let Some(fh) = expand_fetch_head_expr(repo, lhs)
+            .or_else(|| expand_worktree_ref_expr(repo, lhs))
+        {
             fh
         } else {
             lhs.to_string()
@@ -853,7 +859,9 @@ fn parse_rev_spec_extended(
             "HEAD".to_string()
         } else if let Some((r, t)) = try_expand_at_shorthand(repo, rhs)? {
             format!("{}{}", r, t)
-        } else if let Some(fh) = expand_fetch_head_expr(repo, rhs) {
+        } else if let Some(fh) = expand_fetch_head_expr(repo, rhs)
+            .or_else(|| expand_worktree_ref_expr(repo, rhs))
+        {
             fh
         } else {
             rhs.to_string()
@@ -880,7 +888,9 @@ fn parse_rev_spec_extended(
         )
         .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
     }
-    if let Some(fh) = expand_fetch_head_expr(repo, expr) {
+    if let Some(fh) = expand_fetch_head_expr(repo, expr)
+        .or_else(|| expand_worktree_ref_expr(repo, expr))
+    {
         return parse_revision_with_index(
             repo.odb(),
             repo.refs(),
@@ -3750,6 +3760,8 @@ struct WalkOpts {
 
     // log / diff specific
     follow: bool,
+    walk_reflogs: bool,
+    raw_rev_args: Vec<String>,
     line_logs: Vec<String>,
     diff_opts: DiffCliOpts,
     pathspec_args: Vec<String>,
@@ -3832,6 +3844,8 @@ impl Default for WalkOpts {
             stdin: false,
             saw_rev_arg: false,
             follow: false,
+            walk_reflogs: false,
+            raw_rev_args: Vec::new(),
             line_logs: Vec::new(),
             diff_opts: DiffCliOpts::default(),
             pathspec_args: Vec::new(),
@@ -3967,6 +3981,7 @@ fn parse_walk_args(
             "--date-order" => w.order = Order::CommitDate,
             "--author-date-order" => w.order = Order::AuthorDate,
             "--first-parent" => w.first_parent = true,
+            "-g" | "--walk-reflogs" => w.walk_reflogs = true,
             "--merges" => w.min_parents = Some(2),
             "--no-merges" => w.max_parents = Some(1),
             "--no-min-parents" => w.min_parents = None,
@@ -4543,6 +4558,7 @@ fn parse_walk_args(
         match parse_rev_spec_extended(repo, None, arg) {
             Ok(spec) => {
                 w.saw_rev_arg = true;
+                w.raw_rev_args.push(arg.to_string());
                 push_rev_spec_into_walk_opts(&mut w, &spec, negated, Some(arg));
             }
             Err(err) => {
@@ -6125,6 +6141,11 @@ fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32,
         return run_line_log(&repo, &w);
     }
 
+    // Handle `-g` / `--walk-reflogs` mode if requested.
+    if w.walk_reflogs {
+        return run_log_walk_reflogs(&repo, &w);
+    }
+
     // Determine effective pretty format, decorations, abbrev-commit, and tab expansion.
     let fmt_spec = w
         .pretty
@@ -6712,6 +6733,229 @@ fn run_log_follow(
         current_path = next_path;
     }
 
+    out.flush()?;
+    Ok(0)
+}
+
+/// Pre-expands reflog placeholders (`%gs`, `%gd`, `%gD`, `%gn`, `%ge`) inside a format string.
+fn expand_reflog_placeholders(
+    spec: &str,
+    short_ref: &str,
+    full_ref: &str,
+    idx: usize,
+    entry: &ReflogEntry,
+) -> String {
+    let bytes = spec.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 32);
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'%' {
+            let ch = spec[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 1 >= len {
+            out.push('%');
+            break;
+        }
+        if bytes[i + 1] == b'%' {
+            out.push_str("%%");
+            i += 2;
+            continue;
+        }
+        let (magic, g_pos) = if matches!(bytes[i + 1], b'+' | b'-' | b' ') && i + 3 < len {
+            (Some(bytes[i + 1]), i + 2)
+        } else {
+            (None, i + 1)
+        };
+        if bytes.get(g_pos) == Some(&b'g') {
+            if let Some(&code) = bytes.get(g_pos + 1) {
+                let replacement: Option<String> = match code {
+                    b's' => Some(entry.message().to_string()),
+                    b'd' => Some(format!("{}@{{{}}}", short_ref, idx)),
+                    b'D' => Some(format!("{}@{{{}}}", full_ref, idx)),
+                    b'n' => Some(entry.who().name().to_string()),
+                    b'e' => Some(entry.who().email().to_string()),
+                    _ => None,
+                };
+                if let Some(val) = replacement {
+                    let esc = escape_percent(&val);
+                    match magic {
+                        Some(b'+') => {
+                            if !esc.is_empty() {
+                                out.push('\n');
+                                out.push_str(&esc);
+                            }
+                        }
+                        Some(b' ') => {
+                            if !esc.is_empty() {
+                                out.push(' ');
+                                out.push_str(&esc);
+                            }
+                        }
+                        Some(b'-') => {
+                            if esc.is_empty() && out.ends_with('\n') {
+                                out.pop();
+                            } else {
+                                out.push_str(&esc);
+                            }
+                        }
+                        _ => out.push_str(&esc),
+                    }
+                    i = g_pos + 2;
+                    continue;
+                }
+            }
+        }
+        out.push('%');
+        i += 1;
+    }
+    out
+}
+
+/// Implements `git log -g` / `git log --walk-reflogs`.
+fn run_log_walk_reflogs(repo: &Repo, w: &WalkOpts) -> Result<i32, CliError> {
+    let display_ref = w
+        .raw_rev_args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "HEAD".to_string());
+    let (full_ref, entries) = read_reflog_for_spec(repo, &display_ref)?;
+
+    let short_ref = full_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| full_ref.strip_prefix("refs/remotes/"))
+        .or_else(|| full_ref.strip_prefix("refs/tags/"))
+        .unwrap_or(&full_ref)
+        .to_string();
+
+    let fmt_spec = w
+        .pretty
+        .clone()
+        .or_else(|| repo.config().get("format.pretty"))
+        .unwrap_or_else(|| "medium".to_string());
+
+    let abbrev_commit = match w.abbrev_commit {
+        Some(v) => v,
+        None => repo
+            .config()
+            .get_bool("log.abbrevcommit")
+            .and_then(|r| r.ok())
+            .unwrap_or(false),
+    };
+    let date_format = w
+        .date_format
+        .clone()
+        .or_else(|| repo.config().get("log.date"))
+        .unwrap_or_else(|| "default".to_string());
+    let popts = PrettyOptions {
+        abbrev: w.abbrev.unwrap_or(7),
+        date_format,
+        use_commit_tz: false,
+        mailmap: false,
+    };
+
+    let mut ordered: Vec<(usize, &ReflogEntry)> = entries.iter().rev().enumerate().collect();
+    if w.reverse {
+        ordered.reverse();
+    }
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut skipped = 0usize;
+    let mut emitted = 0usize;
+    let mut first = true;
+
+    for (rev_idx, entry) in ordered {
+        if let Some(max) = w.max_count {
+            if emitted >= max {
+                break;
+            }
+        }
+        let oid = entry.new_id();
+        let Some(obj) = repo.odb().read(oid)? else {
+            continue;
+        };
+        if obj.kind() != ObjectKind::Commit {
+            continue;
+        }
+        let commit = Commit::parse(obj.data())?;
+        if !commit_passes_filters(&commit, w)? {
+            continue;
+        }
+        if skipped < w.skip {
+            skipped += 1;
+            continue;
+        }
+
+        let effective_spec = if fmt_spec.starts_with("format:")
+            || fmt_spec.starts_with("tformat:")
+            || !matches!(
+                fmt_spec.as_str(),
+                "oneline" | "short" | "medium" | "full" | "fuller" | "raw" | "email" | "reference"
+            ) {
+            expand_reflog_placeholders(&fmt_spec, &short_ref, &full_ref, rev_idx, entry)
+        } else {
+            fmt_spec.clone()
+        };
+
+        let (mut formatted, is_tformat) = format_commit_cli(
+            repo,
+            &commit,
+            oid,
+            &effective_spec,
+            &popts,
+            abbrev_commit,
+            w.abbrev,
+            None,
+            DecorateMode::No,
+            None,
+            None,
+            w.expand_tabs,
+            w.parents,
+            None,
+            w.notes.as_ref().map(|o| o.as_deref()),
+        )?;
+
+        if matches!(fmt_spec.as_str(), "medium" | "short" | "full" | "fuller") {
+            let reflog_hdr = format!(
+                "Reflog: {}@{{{}}} ({} <{}>)\nReflog message: {}\n",
+                short_ref,
+                rev_idx,
+                entry.who().name(),
+                entry.who().email(),
+                entry.message()
+            );
+            if let Some(nl) = formatted.find('\n') {
+                formatted.insert_str(nl + 1, &reflog_hdr);
+            }
+        }
+
+        if !first {
+            if w.nul_sep {
+                out.write_all(&[0u8])?;
+            } else if !is_tformat {
+                writeln!(out)?;
+            }
+        }
+        out.write_all(formatted.as_bytes())?;
+        if is_tformat {
+            if w.nul_sep {
+                out.write_all(&[0u8])?;
+            } else {
+                writeln!(out)?;
+            }
+        }
+        first = false;
+        emitted += 1;
+    }
+
+    if !first && !w.nul_sep && fmt_spec.starts_with("format:") {
+        writeln!(out)?;
+    }
     out.flush()?;
     Ok(0)
 }

@@ -11,7 +11,7 @@ use rgit_object::{
     hash_object, sanitize_ident_field, FileMode, ObjectId, ObjectKind, Signature, Timestamp, Tree,
 };
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec};
+use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName, RefStore, ReflogEntry};
 use rgit_revwalk_diff::{peel, resolve_single_object, IndexView};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -1807,6 +1807,155 @@ pub fn expand_fetch_head_expr(repo: &Repo, expr: &str) -> Option<String> {
     Some(format!("{}{}", oid.to_hex(), rest))
 }
 
+/// Returns `true` if reflog updates should be written for `refname` according to
+/// `core.logAllRefUpdates`, bare-repo defaults, existing reflog files, and `force_create`.
+pub fn should_log_ref(repo: &Repo, refname: &str, force_create: bool) -> bool {
+    if force_create || repo.refs().reflog_exists(refname) {
+        return true;
+    }
+    let cfg_val = repo.config().get("core.logallrefupdates");
+    match cfg_val
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("always") => true,
+        Some("false") | Some("no") | Some("off") | Some("0") => false,
+        Some("true") | Some("yes") | Some("on") | Some("1") | None => {
+            if repo.paths().is_bare() && cfg_val.is_none() {
+                return false;
+            }
+            refname == "HEAD"
+                || refname.starts_with("refs/heads/")
+                || refname.starts_with("refs/remotes/")
+                || refname.starts_with("refs/notes/")
+        }
+        _ => false,
+    }
+}
+
+/// If `name` is a worktree-scoped ref (`main-worktree/<ref>` or `worktrees/<wt>/<ref>`),
+/// returns the [`RefStore`] rooted at that worktree's git dir together with the inner
+/// per-worktree ref name.
+pub fn resolve_worktree_ref_store(repo: &Repo, name: &str) -> Option<(RefStore, String)> {
+    if let Some(inner) = name.strip_prefix("main-worktree/") {
+        if !inner.is_empty() && RefName::is_per_worktree(inner) {
+            let common = repo.paths().common_dir().to_path_buf();
+            let paths =
+                rgit_refs_config::RepoPaths::from_parts(common.clone(), common, None, false);
+            let store = RefStore::open(&paths).ok()?;
+            return Some((store, inner.to_string()));
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("worktrees/") {
+        if let Some((wt_name, inner)) = rest.split_once('/') {
+            if !wt_name.is_empty() && !inner.is_empty() && RefName::is_per_worktree(inner) {
+                let wt_dir = repo.paths().common_dir().join("worktrees").join(wt_name);
+                if wt_dir.is_dir() {
+                    let paths = rgit_refs_config::RepoPaths::from_parts(
+                        wt_dir,
+                        repo.paths().common_dir().to_path_buf(),
+                        None,
+                        false,
+                    );
+                    let store = RefStore::open(&paths).ok()?;
+                    return Some((store, inner.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a worktree-scoped ref (`main-worktree/<ref>` or `worktrees/<wt>/<ref>`),
+/// returning `(oid, is_ambiguous)` where `is_ambiguous` is `true` if a normal DWIM ref
+/// (such as `refs/heads/main-worktree/HEAD`) also exists.
+pub fn resolve_worktree_ref(repo: &Repo, name: &str) -> Option<(ObjectId, bool)> {
+    let (store, inner) = resolve_worktree_ref_store(repo, name)?;
+    let oid = store.resolve(&inner).ok().flatten()?;
+    let mut ambiguous = false;
+    for candidate in [
+        format!("refs/{}", name),
+        format!("refs/tags/{}", name),
+        format!("refs/heads/{}", name),
+        format!("refs/remotes/{}", name),
+        format!("refs/remotes/{}/HEAD", name),
+    ] {
+        if repo.refs().resolve(&candidate).ok().flatten().is_some() {
+            ambiguous = true;
+            break;
+        }
+    }
+    Some((oid, ambiguous))
+}
+
+/// If `expr` starts with a worktree-scoped ref (`main-worktree/<ref>` or `worktrees/<wt>/<ref>`),
+/// resolves it (emitting upstream's ambiguity warning to stderr when a matching `refs/...` exists)
+/// and rewrites the leading token to its 40-char hex OID + remaining suffix.
+pub fn expand_worktree_ref_expr(repo: &Repo, expr: &str) -> Option<String> {
+    let split = expr.find(['~', '^', ':', '@']).unwrap_or(expr.len());
+    let (base, tail) = expr.split_at(split);
+    let (oid, ambiguous) = resolve_worktree_ref(repo, base)?;
+    let warn_ambiguous = repo
+        .config()
+        .get_bool("core.warnambiguousrefs")
+        .and_then(|r| r.ok())
+        .unwrap_or(true);
+    if ambiguous && warn_ambiguous {
+        eprintln!("warning: refname '{}' is ambiguous.", base);
+    }
+    if let Some(after_at) = tail.strip_prefix("@{") {
+        let close = after_at.find('}')?;
+        let inside = &after_at[..close];
+        let rest = &after_at[close + 1..];
+        if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
+            let idx = inside.parse::<usize>().ok()?;
+            let (store, inner) = resolve_worktree_ref_store(repo, base)?;
+            let entries = store.reflog(&inner).ok()?;
+            let chosen = if entries.is_empty() && idx == 0 {
+                oid
+            } else {
+                *entries.iter().rev().nth(idx)?.new_id()
+            };
+            return Some(format!("{}{}", chosen.to_hex(), rest));
+        }
+        return None;
+    }
+    Some(format!("{}{}", oid.to_hex(), tail))
+}
+
+/// Reads the reflog entries for `spec`, transparently resolving `main-worktree/<ref>` and
+/// `worktrees/<wt>/<ref>` against the target worktree's git directory as well as standard
+/// short/full ref names.
+pub fn read_reflog_for_spec(
+    repo: &Repo,
+    spec: &str,
+) -> Result<(String, Vec<ReflogEntry>), CliError> {
+    if let Some((store, inner)) = resolve_worktree_ref_store(repo, spec) {
+        let entries = store.reflog(&inner)?;
+        return Ok((spec.to_string(), entries));
+    }
+    let full_ref = if repo.refs().reflog_exists(spec) || spec == "HEAD" || spec.starts_with("refs/")
+    {
+        spec.to_string()
+    } else {
+        let mut found = None;
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+            let candidate = format!("{}{}", prefix, spec);
+            if repo.refs().reflog_exists(&candidate)
+                || repo.refs().read(&candidate).ok().flatten().is_some()
+            {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found.unwrap_or_else(|| spec.to_string())
+    };
+    let entries = repo.refs().reflog(&full_ref)?;
+    Ok((full_ref, entries))
+}
+
 /// Resolves a single revision expression with optional read-only index access (for `:<path>`
 /// and `:<stage>:<path>`).
 pub fn resolve_rev_with_index(
@@ -1818,6 +1967,9 @@ pub fn resolve_rev_with_index(
     let expanded;
     let effective = if let Some(fh) = expand_fetch_head_expr(repo, expr) {
         expanded = fh;
+        expanded.as_str()
+    } else if let Some(wt) = expand_worktree_ref_expr(repo, expr) {
+        expanded = wt;
         expanded.as_str()
     } else {
         expr
@@ -3185,5 +3337,94 @@ mod tests {
         assert!(!is_odb_permission_denied_idx(
             &rgit_index_worktree::Error::PathNotFound("file".into())
         ));
+    }
+
+    #[test]
+    fn worktree_ref_resolution_ambiguity_and_reflog() {
+        let root = std::env::temp_dir().join(format!(
+            "rgit_cli_util_wtref_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let gd = root.join(".git");
+        let wt1_gd = gd.join("worktrees/wt1");
+        fs::create_dir_all(gd.join("objects")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(&wt1_gd).unwrap();
+
+        let oid_main = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let oid_wt1 = ObjectId::from_hex("2222222222222222222222222222222222222222").unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(gd.join("refs/heads/main"), format!("{}\n", oid_main.to_hex())).unwrap();
+        fs::write(gd.join("refs/heads/wt1"), format!("{}\n", oid_wt1.to_hex())).unwrap();
+        fs::write(wt1_gd.join("HEAD"), "ref: refs/heads/wt1\n").unwrap();
+        fs::write(wt1_gd.join("commondir"), "../..\n").unwrap();
+        let wt1_work = root.join("wt1");
+        fs::create_dir_all(&wt1_work).unwrap();
+        fs::write(wt1_gd.join("gitdir"), format!("{}\n", wt1_work.join(".git").display())).unwrap();
+        fs::write(wt1_work.join(".git"), format!("gitdir: {}\n", wt1_gd.display())).unwrap();
+
+        // Append reflog entry to main HEAD.
+        let main_paths =
+            rgit_refs_config::RepoPaths::from_parts(gd.clone(), gd.clone(), None, false);
+        let main_store = RefStore::open(&main_paths).unwrap();
+        let sig = Signature::new("Test", "t@example.com", Timestamp::new(1000, 0));
+        main_store
+            .append_reflog("HEAD", &ObjectId::null(), &oid_main, &sig, "commit (initial): a")
+            .unwrap();
+
+        // Open from main worktree and from linked worktree wt1 without mutating process CWD.
+        let repo_main = Repo::open_at(&GlobalOpts::default(), &root).unwrap();
+        let repo_wt1 = Repo::open_at(&GlobalOpts::default(), &wt1_work).unwrap();
+
+        assert_eq!(
+            resolve_worktree_ref(&repo_main, "main-worktree/HEAD"),
+            Some((oid_main, false))
+        );
+        assert_eq!(
+            resolve_worktree_ref(&repo_wt1, "main-worktree/HEAD"),
+            Some((oid_main, false))
+        );
+        assert_eq!(
+            resolve_worktree_ref(&repo_main, "worktrees/wt1/HEAD"),
+            Some((oid_wt1, false))
+        );
+        assert_eq!(
+            resolve_worktree_ref(&repo_wt1, "worktrees/wt1/HEAD"),
+            Some((oid_wt1, false))
+        );
+
+        // Create ambiguous refs/heads/main-worktree/HEAD and refs/heads/worktrees/wt1/HEAD.
+        fs::create_dir_all(gd.join("refs/heads/main-worktree")).unwrap();
+        fs::write(
+            gd.join("refs/heads/main-worktree/HEAD"),
+            format!("{}\n", oid_main.to_hex()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_worktree_ref(&repo_main, "main-worktree/HEAD"),
+            Some((oid_main, true))
+        );
+
+        fs::create_dir_all(gd.join("refs/heads/worktrees/wt1")).unwrap();
+        fs::write(
+            gd.join("refs/heads/worktrees/wt1/HEAD"),
+            format!("{}\n", oid_main.to_hex()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_worktree_ref(&repo_main, "worktrees/wt1/HEAD"),
+            Some((oid_wt1, true))
+        );
+
+        // Reflog of main-worktree/HEAD readable from both main and linked worktree.
+        let (_, entries_main) = read_reflog_for_spec(&repo_main, "main-worktree/HEAD").unwrap();
+        let (_, entries_wt1) = read_reflog_for_spec(&repo_wt1, "main-worktree/HEAD").unwrap();
+        assert_eq!(entries_main.len(), 1);
+        assert_eq!(entries_main[0].message(), "commit (initial): a");
+        assert_eq!(entries_wt1.len(), 1);
+        assert_eq!(entries_wt1[0].message(), "commit (initial): a");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

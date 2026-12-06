@@ -4,16 +4,16 @@
 
 use crate::cli_util::{
     abbrev_oid, adjust_shared_perm, current_unix_seconds, parse_git_date_now, peel_to_commit,
-    resolve_rev, unquote_c_style, CliError, IdentResolver,
+    read_reflog_for_spec, resolve_rev, resolve_worktree_ref_store, should_log_ref,
+    unquote_c_style, CliError, IdentResolver,
 };
+use crate::cmd::refs_packed;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tag, Timestamp};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::refname::CheckRefFormatOptions;
-use rgit_refs_config::{
-    Head, LockFile, PackRefsOptions, RefName, RefStore, RefValue, ReflogEntry,
-};
+use rgit_refs_config::{Head, LockFile, RefName, RefStore, RefValue, ReflogEntry};
 use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{is_ancestor, peel_to_non_tag, RevWalk};
 use std::cmp::Ordering;
@@ -375,6 +375,9 @@ fn cmd_symbolic_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
             return Err(CliError::usage("usage: git symbolic-ref --delete [-q] <name>"));
         }
         let name = &positional[0];
+        if name == "HEAD" {
+            return Err(CliError::fatal("deleting 'HEAD' is not allowed"));
+        }
         if !matches!(repo.refs().read(name)?, Some(RefValue::Symbolic(_))) {
             if quiet {
                 return Ok(1);
@@ -436,14 +439,17 @@ fn cmd_symbolic_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
         2 => {
             let name = &positional[0];
             let target = &positional[1];
-            if !target.starts_with("refs/") {
+            if name == "HEAD" && !target.starts_with("refs/") {
                 return Err(CliError::fatal(format!(
                     "Refusing to point {} outside of refs/",
                     name
                 )));
             }
             if !RefName::is_valid(target) {
-                return Err(CliError::fatal(format!("not a valid ref: '{}'", target)));
+                return Err(CliError::fatal(format!(
+                    "Refusing to set '{}' to invalid ref '{}'",
+                    name, target
+                )));
             }
             let log_msg = reason.as_deref();
             let ref_name = RefName::from_raw(name);
@@ -476,27 +482,6 @@ fn shorten_refname(refname: &str) -> &str {
         .or_else(|| refname.strip_prefix("refs/remotes/"))
         .or_else(|| refname.strip_prefix("refs/"))
         .unwrap_or(refname)
-}
-
-fn should_log_ref(repo: &Repo, refname: &str, force_create: bool) -> bool {
-    if force_create || repo.refs().reflog_exists(refname) {
-        return true;
-    }
-    let cfg_val = repo.config().get("core.logallrefupdates");
-    match cfg_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("always") => true,
-        Some("false") | Some("no") | Some("off") | Some("0") => false,
-        Some("true") | Some("yes") | Some("on") | Some("1") | None => {
-            if repo.paths().is_bare() && cfg_val.is_none() {
-                return false;
-            }
-            refname == "HEAD"
-                || refname.starts_with("refs/heads/")
-                || refname.starts_with("refs/remotes/")
-                || refname.starts_with("refs/notes/")
-        }
-        _ => false,
-    }
 }
 
 // ============================================================================
@@ -895,7 +880,24 @@ impl<'a> PreparedTx<'a> {
                         }
                     }
                 }
-                if let Some(mut lock) = lock_map.remove(target) {
+                let loose_base = if RefName::is_per_worktree(target) {
+                    self.repo.paths().git_dir()
+                } else {
+                    self.repo.paths().common_dir()
+                };
+                let loose_path = loose_base.join(target);
+                let preserve_packed =
+                    loose_path.symlink_metadata().is_err() && !old_oid.is_null() && old_oid == *new_oid;
+
+                if preserve_packed {
+                    if let Some(lock) = lock_map.remove(target) {
+                        lock.rollback();
+                        refs_packed::prune_empty_parents_until(
+                            &loose_path,
+                            &loose_base.join("refs"),
+                        );
+                    }
+                } else if let Some(mut lock) = lock_map.remove(target) {
                     let payload = format!("{}\n", new_oid.to_hex());
                     lock.write_all(payload.as_bytes())?;
                     lock.commit()?;
@@ -1393,6 +1395,12 @@ fn cmd_show_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 }
                 return Err(CliError::fatal(format!("'{}' - not a valid ref", p)));
             };
+            if !repo.odb().exists(&oid)? {
+                return Err(CliError::fatal(format!(
+                    "git show-ref: bad ref {} ({})",
+                    p, oid
+                )));
+            }
             if !quiet {
                 if hash_only {
                     writeln!(stdout, "{}", format_oid(&oid))?;
@@ -1413,13 +1421,33 @@ fn cmd_show_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    let mut items: Vec<(String, ObjectId, Option<ObjectId>)> = Vec::new();
+    let mut matched_any = false;
+    let mut stdout = io::stdout();
+
+    // `--head` always displays HEAD regardless of `--heads`, `--tags`, or `<pattern>` filters.
     if include_head {
         if let Some(head_oid) = repo.refs().resolve("HEAD")? {
-            items.push(("HEAD".to_string(), head_oid, None));
+            matched_any = true;
+            if !quiet {
+                if hash_only {
+                    writeln!(stdout, "{}", format_oid(&head_oid))?;
+                } else {
+                    writeln!(stdout, "{} HEAD", format_oid(&head_oid))?;
+                }
+                if dereference {
+                    if let Some(p_oid) = peel_tag_only(repo.odb(), &head_oid) {
+                        if hash_only {
+                            writeln!(stdout, "{}", format_oid(&p_oid))?;
+                        } else {
+                            writeln!(stdout, "{} HEAD^{{}}", format_oid(&p_oid))?;
+                        }
+                    }
+                }
+            }
         }
     }
 
+    let mut items: Vec<(String, ObjectId, Option<ObjectId>)> = Vec::new();
     let all_refs = repo.refs().list("refs/")?;
     for entry in all_refs {
         let name = entry.name().as_str();
@@ -1438,9 +1466,6 @@ fn cmd_show_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         };
         items.push((name.to_string(), oid, entry.peeled().copied()));
     }
-
-    let mut matched_any = false;
-    let mut stdout = io::stdout();
 
     for (name, oid, cached_peeled) in items {
         if !patterns.is_empty() && !show_ref_matches_any(&name, &patterns) {
@@ -1555,14 +1580,8 @@ fn cmd_pack_refs(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     let repo = Repo::open(opts)?;
-    let pack_opts = PackRefsOptions {
-        all,
-        prune,
-        keep_unreachable: false,
-    };
     let odb = repo.odb();
-    repo.refs()
-        .pack_refs_with_peeler(&pack_opts, |oid| peel_tag_only(odb, oid))?;
+    refs_packed::pack_refs_atomic(&repo, all, prune, |oid| peel_tag_only(odb, oid))?;
     Ok(0)
 }
 
@@ -1611,11 +1630,12 @@ fn cmd_reflog_exists(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
         return Err(CliError::usage("usage: git reflog exists <ref>"));
     }
     let repo = Repo::open(opts)?;
-    Ok(if repo.refs().reflog_exists(&positional[0]) {
-        0
+    let exists = if let Some((store, inner)) = resolve_worktree_ref_store(&repo, &positional[0]) {
+        store.reflog_exists(&inner)
     } else {
-        1
-    })
+        repo.refs().reflog_exists(&positional[0])
+    };
+    Ok(if exists { 0 } else { 1 })
 }
 
 fn cmd_reflog_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
@@ -1750,8 +1770,7 @@ fn cmd_reflog_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
 
     let repo = Repo::open(opts)?;
     let display_ref = target_ref.unwrap_or_else(|| "HEAD".to_string());
-    let full_ref = resolve_reflog_refname(&repo, &display_ref);
-    let entries = repo.refs().reflog(&full_ref)?;
+    let (_full_ref, entries) = read_reflog_for_spec(&repo, &display_ref)?;
     let mut stdout = io::stdout();
 
     let limit = max_count.unwrap_or(entries.len());
@@ -2561,38 +2580,10 @@ fn list_refs_tolerant(
 ) -> Result<Vec<(String, RefValue, Option<ObjectId>)>, CliError> {
     let mut map: BTreeMap<String, (RefValue, Option<ObjectId>)> = BTreeMap::new();
 
-    // 1. Packed refs first (loose refs override).
-    let packed_path = repo.paths().common_dir().join("packed-refs");
-    if packed_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&packed_path) {
-            let mut last_ref: Option<String> = None;
-            for line in raw.lines() {
-                let line = line.trim_end_matches('\r');
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some(peeled_hex) = line.strip_prefix('^') {
-                    if let (Some(ref prev), Ok(p_oid)) = (&last_ref, ObjectId::from_hex(peeled_hex))
-                    {
-                        if let Some(entry) = map.get_mut(prev) {
-                            entry.1 = Some(p_oid);
-                        }
-                    }
-                    continue;
-                }
-                if let Some((hex, name)) = line.split_once(' ') {
-                    if !name.starts_with(prefix) {
-                        last_ref = None;
-                        continue;
-                    }
-                    if let Ok(oid) = ObjectId::from_hex(hex) {
-                        map.insert(name.to_string(), (RefValue::Direct(oid), None));
-                        last_ref = Some(name.to_string());
-                    } else {
-                        last_ref = None;
-                    }
-                }
-            }
+    // 1. Packed refs first (strictly validated; loose refs override).
+    for entry in refs_packed::read_packed_refs_strict(repo)? {
+        if entry.name.starts_with(prefix) {
+            map.insert(entry.name, (RefValue::Direct(entry.oid), entry.peeled));
         }
     }
 
@@ -4180,5 +4171,83 @@ mod tests {
             "unexpected D/F error message: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn symbolic_ref_and_show_ref_edge_cases() {
+        let (root_dir, c1, _c2, _t1) = make_repo_with_commits("sym-show-edge");
+        let root = &root_dir.0;
+        let opts = GlobalOpts {
+            git_dir: Some(root.join(".git")),
+            work_tree: Some(root.clone()),
+            ..GlobalOpts::default()
+        };
+
+        // 1. `symbolic-ref -d HEAD` must fail.
+        let err = run(&opts, "symbolic-ref", &s(&["-d", "HEAD"])).unwrap_err();
+        assert!(err.message.contains("HEAD"));
+
+        // 2. Non-HEAD symref permits valid top-level target (`FETCH_HEAD`) while rejecting invalid names.
+        assert_eq!(
+            run(
+                &opts,
+                "symbolic-ref",
+                &s(&["refs/heads/top-level", "FETCH_HEAD"])
+            )
+            .unwrap(),
+            0
+        );
+        assert!(run(
+            &opts,
+            "symbolic-ref",
+            &s(&["refs/heads/bad-sym", "foo..bar"])
+        )
+        .is_err());
+
+        // 3. `show-ref --head` on unborn HEAD with non-matching pattern returns 1,
+        //    and once HEAD resolves to a commit, `--head` emits HEAD and returns 0.
+        assert_eq!(
+            run(&opts, "show-ref", &s(&["--head", "nonexistent"])).unwrap(),
+            1
+        );
+        assert_eq!(
+            run(&opts, "update-ref", &s(&["refs/heads/main", &c1.to_hex()])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&opts, "show-ref", &s(&["--head", "nonexistent"])).unwrap(),
+            0
+        );
+
+        // 4. `show-ref --verify` fails on dangling ref whose object is missing from ODB.
+        let missing_oid = ObjectId::from_hex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap();
+        fs::write(
+            root.join(".git/refs/tags/dangling"),
+            format!("{}\n", missing_oid.to_hex()),
+        )
+        .unwrap();
+        let err = run(&opts, "show-ref", &s(&["--verify", "refs/tags/dangling"])).unwrap_err();
+        assert!(err.message.contains("bad ref"));
+
+        // 5. Up-to-date packed ref is preserved without creating a loose ref file on no-op update-ref.
+        assert_eq!(
+            run(&opts, "update-ref", &s(&["refs/heads/packed-q", &c1.to_hex()])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&opts, "pack-refs", &s(&["--all", "--prune"])).unwrap(),
+            0
+        );
+        assert!(!root.join(".git/refs/heads/packed-q").exists());
+        assert_eq!(
+            run(
+                &opts,
+                "update-ref",
+                &s(&["refs/heads/packed-q", &c1.to_hex()])
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!root.join(".git/refs/heads/packed-q").exists());
     }
 }
