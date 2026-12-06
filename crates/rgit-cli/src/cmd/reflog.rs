@@ -1281,21 +1281,17 @@ fn expand_reflog_placeholders(
     out
 }
 
-/// Implements `git log -g` / `git log --walk-reflogs` (and `git reflog [show]`).
-pub(crate) fn run_log_walk_reflogs(
+/// Builds the optional pathspec from `w.pathspec_args` and filters collected reflog entries
+/// by entry timestamp (`--since`/`--until`), commit filters (`--no-merges`, author/grep, etc.),
+/// TREESAME pathspec matching, `--skip`, and `--max-count`.
+fn filter_reflog_walk_items(
     repo: &Repo,
     opts: &GlobalOpts,
+    raw_specs: &[String],
     w: &WalkOpts,
-    whatchanged: bool,
-) -> Result<i32, CliError> {
-    let raw_specs: Vec<String> = if w.raw_rev_args.is_empty() {
-        vec!["HEAD".to_string()]
-    } else {
-        w.raw_rev_args.clone()
-    };
-
+) -> Result<(Vec<(ReflogWalkItem, Commit)>, Option<Pathspec>), CliError> {
     let explicit_cli_date = w.date_format.is_some();
-    let mut items = collect_reflog_walk_items(repo, &raw_specs, explicit_cli_date)?;
+    let mut items = collect_reflog_walk_items(repo, raw_specs, explicit_cli_date)?;
     if w.reverse {
         items.reverse();
     }
@@ -1312,6 +1308,74 @@ pub(crate) fn run_log_walk_reflogs(
     } else {
         None
     };
+
+    let mut filtered = Vec::new();
+    let mut skipped = 0usize;
+
+    for item in items {
+        if let Some(max) = w.max_count {
+            if filtered.len() >= max {
+                break;
+            }
+        }
+
+        // `--since`/`--after` (`max_age`) and `--until`/`--before` (`min_age`) filter by
+        // reflog entry timestamp (`t1414.10`).
+        let entry_ts = item.entry.who().when().seconds();
+        if let Some(max_age) = w.max_age {
+            if entry_ts < max_age {
+                continue;
+            }
+        }
+        if let Some(min_age) = w.min_age {
+            if entry_ts > min_age {
+                continue;
+            }
+        }
+
+        let oid = item.entry.new_id();
+        let Some(obj) = repo.odb().read(oid)? else {
+            continue;
+        };
+        if obj.kind() != ObjectKind::Commit {
+            continue;
+        }
+        let commit = Commit::parse(obj.data())?;
+        if !commit_passes_filters_ignoring_age(&commit, w)? {
+            continue;
+        }
+
+        if let Some(ref ps) = pathspec {
+            if !commit_matches_pathspec(repo.odb(), &commit, ps)? {
+                continue;
+            }
+        }
+
+        if skipped < w.skip {
+            skipped += 1;
+            continue;
+        }
+
+        filtered.push((item, commit));
+    }
+
+    Ok((filtered, pathspec))
+}
+
+/// Implements `git log -g` / `git log --walk-reflogs` (and `git reflog [show]`).
+pub(crate) fn run_log_walk_reflogs(
+    repo: &Repo,
+    opts: &GlobalOpts,
+    w: &WalkOpts,
+    whatchanged: bool,
+) -> Result<i32, CliError> {
+    let raw_specs: Vec<String> = if w.raw_rev_args.is_empty() {
+        vec!["HEAD".to_string()]
+    } else {
+        w.raw_rev_args.clone()
+    };
+
+    let (filtered, pathspec) = filter_reflog_walk_items(repo, opts, &raw_specs, w)?;
 
     let fmt_spec = w
         .pretty
@@ -1369,54 +1433,10 @@ pub(crate) fn run_log_walk_reflogs(
     let now_secs = current_unix_seconds();
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let mut skipped = 0usize;
-    let mut emitted = 0usize;
     let mut first = true;
 
-    for item in &items {
-        if let Some(max) = w.max_count {
-            if emitted >= max {
-                break;
-            }
-        }
-
-        // `--since`/`--after` (`max_age`) and `--until`/`--before` (`min_age`) filter by
-        // reflog entry timestamp (`t1414.10`).
-        let entry_ts = item.entry.who().when().seconds();
-        if let Some(max_age) = w.max_age {
-            if entry_ts < max_age {
-                continue;
-            }
-        }
-        if let Some(min_age) = w.min_age {
-            if entry_ts > min_age {
-                continue;
-            }
-        }
-
+    for (item, commit) in &filtered {
         let oid = item.entry.new_id();
-        let Some(obj) = repo.odb().read(oid)? else {
-            continue;
-        };
-        if obj.kind() != ObjectKind::Commit {
-            continue;
-        }
-        let commit = Commit::parse(obj.data())?;
-        if !commit_passes_filters_ignoring_age(&commit, w)? {
-            continue;
-        }
-
-        if let Some(ref ps) = pathspec {
-            if !commit_matches_pathspec(repo.odb(), &commit, ps)? {
-                continue;
-            }
-        }
-
-        if skipped < w.skip {
-            skipped += 1;
-            continue;
-        }
-
         let selector = format_reflog_selector(item, selector_date_format, now_secs);
 
         let (formatted, is_tformat) = if is_oneline {
@@ -1462,7 +1482,7 @@ pub(crate) fn run_log_walk_reflogs(
 
             let (mut text, is_tf) = format_commit_cli(
                 repo,
-                &commit,
+                commit,
                 oid,
                 &effective_spec,
                 &popts,
@@ -1527,7 +1547,6 @@ pub(crate) fn run_log_walk_reflogs(
         }
 
         first = false;
-        emitted += 1;
     }
 
     out.flush()?;
@@ -1546,82 +1565,28 @@ pub(crate) fn run_rev_list_walk_reflogs(
         ));
     }
 
-    let explicit_cli_date = w.date_format.is_some();
-    let mut items = collect_reflog_walk_items(repo, &w.raw_rev_args, explicit_cli_date)?;
-    if w.reverse {
-        items.reverse();
-    }
-
-    let pathspec = if !w.pathspec_args.is_empty() {
-        let normalized = normalize_repo_pathspec_args(repo, &w.pathspec_args)?;
-        Some(build_pathspec(
-            opts,
-            repo.prefix(),
-            &normalized,
-            None,
-            false,
-        )?)
-    } else {
-        None
-    };
+    let (filtered, _) = filter_reflog_walk_items(repo, opts, &w.raw_rev_args, w)?;
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let mut skipped = 0usize;
-    let mut emitted = 0usize;
     let mut first = true;
 
-    for item in &items {
-        if let Some(max) = w.max_count {
-            if emitted >= max {
-                break;
-            }
-        }
-
-        let entry_ts = item.entry.who().when().seconds();
-        if let Some(max_age) = w.max_age {
-            if entry_ts < max_age {
-                continue;
-            }
-        }
-        if let Some(min_age) = w.min_age {
-            if entry_ts > min_age {
-                continue;
-            }
-        }
-
-        let oid = item.entry.new_id();
-        let Some(obj) = repo.odb().read(oid)? else {
-            continue;
-        };
-        if obj.kind() != ObjectKind::Commit {
-            continue;
-        }
-        let commit = Commit::parse(obj.data())?;
-        if !commit_passes_filters_ignoring_age(&commit, w)? {
-            continue;
-        }
-
-        if let Some(ref ps) = pathspec {
-            if !commit_matches_pathspec(repo.odb(), &commit, ps)? {
-                continue;
-            }
-        }
-
-        if skipped < w.skip {
-            skipped += 1;
-            continue;
-        }
-
-        if !w.count {
-            emit_rev_list_commit(repo, w, oid, None, None, &mut first, &mut out)?;
-        }
-        emitted += 1;
-    }
-
     if w.count {
-        writeln!(out, "{}", emitted)?;
+        writeln!(out, "{}", filtered.len())?;
+    } else {
+        for (item, _) in &filtered {
+            emit_rev_list_commit(
+                repo,
+                w,
+                item.entry.new_id(),
+                None,
+                None,
+                &mut first,
+                &mut out,
+            )?;
+        }
     }
+
     out.flush()?;
     Ok(0)
 }
@@ -1926,5 +1891,377 @@ mod tests {
         assert_eq!(cmd_reflog(&opts, &s(&["delete", "-h"])).unwrap_err().code, 129);
         assert_eq!(cmd_reflog(&opts, &s(&["exists", "-h"])).unwrap_err().code, 129);
         let _ = fs::remove_dir_all(&_dir);
+    }
+
+    fn write_commit_with_files(
+        repo: &Repo,
+        parents: Vec<ObjectId>,
+        files: &[(&str, &[u8])],
+        ts_secs: i64,
+        msg: &str,
+    ) -> ObjectId {
+        let mut tree = Tree::new();
+        for &(name, content) in files {
+            let blob_oid = repo.odb().write(ObjectKind::Blob, content).unwrap();
+            tree.insert(TreeEntry::new(
+                FileMode::Regular,
+                name.as_bytes().to_vec(),
+                blob_oid,
+            ));
+        }
+        let tree_oid = repo
+            .odb()
+            .write(ObjectKind::Tree, &tree.serialize())
+            .unwrap();
+        let who = Signature::new(
+            "Test User".to_string(),
+            "test@example.com".to_string(),
+            Timestamp::new(ts_secs, 0),
+        );
+        let commit = Commit::new(
+            tree_oid,
+            parents,
+            who.clone(),
+            who,
+            Vec::new(),
+            format!("{}\n", msg),
+        );
+        repo.odb()
+            .write(ObjectKind::Commit, &commit.serialize())
+            .unwrap()
+    }
+
+    #[test]
+    fn reflog_walk_since_until_uses_entry_timestamp_not_commit_timestamp() {
+        let (dir, opts) = temp_repo("walk_since_until");
+        let repo = Repo::open(&opts).unwrap();
+        // Commits have timestamps much earlier than the reflog entry timestamps.
+        let c1 = write_commit(&repo, None, "a.txt", b"1\n", 1_600_000_000, "one");
+        let c2 = write_commit(&repo, Some(c1), "a.txt", b"2\n", 1_600_000_010, "two");
+        let rn = RefName::from_raw("refs/heads/minmax");
+        repo.refs().update_no_deref(&rn, &c2, None, None).unwrap();
+
+        let mk = |ts: i64| Signature::new("T", "t@e", Timestamp::new(ts, 0));
+        write_reflog_file_atomic(
+            repo.config(),
+            &logs_root_for_repo(&repo, "refs/heads/minmax"),
+            &reflog_path_for_repo(&repo, "refs/heads/minmax"),
+            &[
+                ReflogEntry::new(ObjectId::null(), c1, mk(1_700_001_000), "before"),
+                ReflogEntry::new(c1, c2, mk(1_700_002_000), "min"),
+                ReflogEntry::new(c2, c1, mk(1_700_003_000), "max"),
+                ReflogEntry::new(c1, c2, mk(1_700_004_000), "after"),
+            ],
+        )
+        .unwrap();
+
+        let mut w = WalkOpts::default();
+        w.max_age = Some(1_700_002_000); // --since
+        w.min_age = Some(1_700_003_000); // --until
+        let (filtered, _) =
+            filter_reflog_walk_items(&repo, &opts, &s(&["minmax"]), &w).unwrap();
+        let msgs: Vec<&str> = filtered
+            .iter()
+            .map(|(item, _)| item.entry.message())
+            .collect();
+        assert_eq!(msgs, vec!["max", "min"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reflog_walk_treesame_pathspec_and_merge_limiting() {
+        let (dir, opts) = temp_repo("walk_treesame");
+        let repo = Repo::open(&opts).unwrap();
+        // Mirrors t1414 DAG: one -> two (main), one -> three (side), clean merge, evil merge.
+        let c_one = write_commit_with_files(&repo, vec![], &[("one.t", b"one\n")], 100, "one");
+        let c_two = write_commit_with_files(
+            &repo,
+            vec![c_one],
+            &[("one.t", b"one\n"), ("two.t", b"two\n")],
+            200,
+            "two",
+        );
+        let c_three = write_commit_with_files(
+            &repo,
+            vec![c_one],
+            &[("one.t", b"one\n"), ("three.t", b"three\n")],
+            300,
+            "three",
+        );
+        let c_clean_merge = write_commit_with_files(
+            &repo,
+            vec![c_three, c_two],
+            &[
+                ("one.t", b"one\n"),
+                ("two.t", b"two\n"),
+                ("three.t", b"three\n"),
+            ],
+            400,
+            "clean merge",
+        );
+        let c_evil_merge = write_commit_with_files(
+            &repo,
+            vec![c_three, c_two],
+            &[
+                ("one.t", b"one\nevil\n"),
+                ("two.t", b"two\n"),
+                ("three.t", b"three\n"),
+            ],
+            500,
+            "evil merge",
+        );
+
+        let mk = |ts: i64| Signature::new("T", "t@e", Timestamp::new(ts, 0));
+        write_reflog_file_atomic(
+            repo.config(),
+            &logs_root_for_repo(&repo, "HEAD"),
+            &reflog_path_for_repo(&repo, "HEAD"),
+            &[
+                ReflogEntry::new(ObjectId::null(), c_one, mk(100), "commit (initial): one"),
+                ReflogEntry::new(c_one, c_two, mk(200), "commit: two"),
+                ReflogEntry::new(c_two, c_one, mk(250), "checkout: moving from main to side"),
+                ReflogEntry::new(c_one, c_three, mk(300), "commit: three"),
+                ReflogEntry::new(c_three, c_clean_merge, mk(400), "commit (merge): clean"),
+                ReflogEntry::new(c_clean_merge, c_evil_merge, mk(500), "commit (merge): evil"),
+            ],
+        )
+        .unwrap();
+
+        // Pathspec `one.t` keeps initial `one`, checkout to `one`, and evil merge, while
+        // dropping `two`, `three`, and the TREESAME clean merge.
+        let mut w = WalkOpts::default();
+        w.pathspec_args = s(&["one.t"]);
+        let (filtered, _) = filter_reflog_walk_items(&repo, &opts, &s(&["HEAD"]), &w).unwrap();
+        let msgs: Vec<&str> = filtered
+            .iter()
+            .map(|(item, _)| item.entry.message())
+            .collect();
+        assert_eq!(
+            msgs,
+            vec![
+                "commit (merge): evil",
+                "checkout: moving from main to side",
+                "commit (initial): one",
+            ]
+        );
+
+        // `--no-merges` (`max_parents = Some(1)`) drops both merge commits.
+        let mut w_nomerge = WalkOpts::default();
+        w_nomerge.max_parents = Some(1);
+        let (filtered_nm, _) =
+            filter_reflog_walk_items(&repo, &opts, &s(&["HEAD"]), &w_nomerge).unwrap();
+        let nm_msgs: Vec<&str> = filtered_nm
+            .iter()
+            .map(|(item, _)| item.entry.message())
+            .collect();
+        assert_eq!(
+            nm_msgs,
+            vec![
+                "commit: three",
+                "checkout: moving from main to side",
+                "commit: two",
+                "commit (initial): one",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reflog_walk_three_way_merge_and_selector_precedence() {
+        let (dir, opts) = temp_repo("walk_three_way");
+        let repo = Repo::open(&opts).unwrap();
+        let c1 = write_commit(&repo, None, "a.txt", b"1\n", 1_112_911_993, "one");
+        let c2 = write_commit(&repo, Some(c1), "a.txt", b"2\n", 1_112_912_053, "two");
+        let c3 = write_commit(&repo, Some(c1), "a.txt", b"3\n", 1_112_912_113, "three");
+
+        let mk = |ts: i64| Signature::new("C O Mitter", "committer@example.com", Timestamp::new(ts, -420));
+        write_reflog_file_atomic(
+            repo.config(),
+            &logs_root_for_repo(&repo, "HEAD"),
+            &reflog_path_for_repo(&repo, "HEAD"),
+            &[
+                ReflogEntry::new(ObjectId::null(), c1, mk(1_112_911_993), "commit (initial): one"),
+                ReflogEntry::new(c1, c2, mk(1_112_912_053), "commit: two"),
+                ReflogEntry::new(c2, c1, mk(1_112_912_053), "checkout: moving from main to side"),
+                ReflogEntry::new(c1, c3, mk(1_112_912_113), "commit: three"),
+            ],
+        )
+        .unwrap();
+        write_reflog_file_atomic(
+            repo.config(),
+            &logs_root_for_repo(&repo, "refs/heads/main"),
+            &reflog_path_for_repo(&repo, "refs/heads/main"),
+            &[
+                ReflogEntry::new(ObjectId::null(), c1, mk(1_112_911_993), "commit (initial): one"),
+                ReflogEntry::new(c1, c2, mk(1_112_912_053), "commit: two"),
+            ],
+        )
+        .unwrap();
+        write_reflog_file_atomic(
+            repo.config(),
+            &logs_root_for_repo(&repo, "refs/heads/side"),
+            &reflog_path_for_repo(&repo, "refs/heads/side"),
+            &[
+                ReflogEntry::new(ObjectId::null(), c1, mk(1_112_912_053), "branch: Created from HEAD^"),
+                ReflogEntry::new(c1, c3, mk(1_112_912_113), "commit: three"),
+            ],
+        )
+        .unwrap();
+
+        // Mirrors t1414.8: HEAD main side interleaved by descending entry timestamp with CLI tie-break.
+        let merged =
+            collect_reflog_walk_items(&repo, &s(&["HEAD", "main", "side"]), true).unwrap();
+        let formatted: Vec<String> = merged
+            .iter()
+            .map(|item| {
+                let sel = format_reflog_selector(item, "unix", 1_700_000_000);
+                expand_reflog_placeholders(
+                    "%gd %gs",
+                    &item.short_ref,
+                    &item.raw_display_ref,
+                    &sel,
+                    &item.entry,
+                )
+            })
+            .collect();
+        assert_eq!(
+            formatted,
+            vec![
+                "HEAD@{1112912113} commit: three",
+                "side@{1112912113} commit: three",
+                "HEAD@{1112912053} checkout: moving from main to side",
+                "HEAD@{1112912053} commit: two",
+                "main@{1112912053} commit: two",
+                "side@{1112912053} branch: Created from HEAD^",
+                "HEAD@{1112911993} commit (initial): one",
+                "main@{1112911993} commit (initial): one",
+            ]
+        );
+
+        // Date selector precedence: explicit `@{<date>}` enables date display for that stream
+        // only, without leaking into a second plain `<ref>` spec.
+        let mixed = collect_reflog_walk_items(
+            &repo,
+            &s(&["main@{@1112912053}", "side"]),
+            false,
+        )
+        .unwrap();
+        assert!(mixed.iter().any(|i| i.short_ref == "main" && i.use_date));
+        assert!(mixed.iter().all(|i| i.short_ref != "side" || !i.use_date));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev_list_g_and_log_g_cli_contracts() {
+        let (dir, opts) = temp_repo("rev_list_g");
+        let repo = Repo::open(&opts).unwrap();
+        let c1 = write_commit(&repo, None, "a.txt", b"1\n", 1_700_000_000, "one");
+        let c2 = write_commit(&repo, Some(c1), "a.txt", b"2\n", 1_700_000_100, "two");
+        let rn = RefName::from_raw("refs/heads/main");
+        repo.refs().update_no_deref(&rn, &c2, None, None).unwrap();
+
+        let mk = |ts: i64| Signature::new("T", "t@e", Timestamp::new(ts, 0));
+        write_reflog_file_atomic(
+            repo.config(),
+            &logs_root_for_repo(&repo, "HEAD"),
+            &reflog_path_for_repo(&repo, "HEAD"),
+            &[
+                ReflogEntry::new(ObjectId::null(), c1, mk(1_700_000_000), "commit (initial): one"),
+                ReflogEntry::new(c1, c2, mk(1_700_000_100), "commit: two"),
+            ],
+        )
+        .unwrap();
+
+        // `rev-list -g` with no reflogs fails with usage code 129 (`t1414.12`).
+        let err = crate::cmd::rev::run(&opts, "rev-list", &s(&["-g"])).unwrap_err();
+        assert_eq!(err.code, 129);
+
+        // `rev-list -g --parents -1 HEAD` and `--count HEAD` succeed cleanly.
+        assert_eq!(
+            crate::cmd::rev::run(&opts, "rev-list", &s(&["-g", "--parents", "-1", "HEAD"]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::rev::run(&opts, "rev-list", &s(&["-g", "--count", "HEAD"])).unwrap(),
+            0
+        );
+
+        // `log -g` with custom reflog placeholders succeeds cleanly.
+        assert_eq!(
+            crate::cmd::rev::run(
+                &opts,
+                "log",
+                &s(&["-g", "--format=%gd %gD %gs %gn %ge", "HEAD"])
+            )
+            .unwrap(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_create_and_reset_branch_records_expected_reflog_messages() {
+        let (dir, opts) = temp_repo("checkout_b_reflog");
+        // Configure user identity in the temp repo so commits/checkouts have deterministic identity.
+        assert_eq!(
+            crate::cmd::setup::run(&opts, "config", &s(&["user.name", "Test User"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::setup::run(&opts, "config", &s(&["user.email", "test@example.com"]))
+                .unwrap(),
+            0
+        );
+
+        fs::write(dir.join("one.t"), b"one\n").unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &s(&["one.t"])).unwrap(), 0);
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &s(&["-m", "one"])).unwrap(),
+            0
+        );
+
+        fs::write(dir.join("two.t"), b"two\n").unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &s(&["two.t"])).unwrap(), 0);
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &s(&["-m", "two"])).unwrap(),
+            0
+        );
+
+        // `checkout -b side HEAD^` records `branch: Created from HEAD^` on `refs/heads/side`
+        // and `checkout: moving from main to side` on `HEAD`.
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &s(&["-b", "side", "HEAD^"])).unwrap(),
+            0
+        );
+        let repo = Repo::open(&opts).unwrap();
+        let side_log = repo.refs().reflog("refs/heads/side").unwrap();
+        assert_eq!(side_log.len(), 1);
+        assert_eq!(side_log[0].message(), "branch: Created from HEAD^");
+        let head_log = repo.refs().reflog("HEAD").unwrap();
+        assert_eq!(
+            head_log.last().unwrap().message(),
+            "checkout: moving from main to side"
+        );
+        // Branch and HEAD reflog entries written by `checkout -b` share identical timestamps.
+        assert_eq!(
+            side_log[0].who().when().seconds(),
+            head_log.last().unwrap().who().when().seconds()
+        );
+
+        // `checkout -B side main` records `branch: Reset to main` on `refs/heads/side`.
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &s(&["-B", "side", "main"])).unwrap(),
+            0
+        );
+        let side_log2 = repo.refs().reflog("refs/heads/side").unwrap();
+        assert_eq!(side_log2.len(), 2);
+        assert_eq!(side_log2[1].message(), "branch: Reset to main");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

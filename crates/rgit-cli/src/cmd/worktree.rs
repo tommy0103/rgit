@@ -5,8 +5,9 @@ use crate::cli_util::{
     abbrev_oid, adjust_shared_perm_repo, build_pathspec, canonicalize_dir_case_for_index,
     checkout_tree_case_aware, core_ignorecase, emit_odb_permission_denied,
     has_symlink_leading_path, is_odb_permission_denied_idx, is_odb_permission_denied_odb,
-    parse_git_date_now, peel_to_commit, peel_to_tree, quote_path_for_config, resolve_rev,
-    resolve_rev_with_index, CliError, IdentResolver,
+    parse_git_date_now, peel_to_commit, peel_to_tree, quote_path_for_config,
+    resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref, CliError,
+    IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -3186,6 +3187,7 @@ fn perform_branch_switch(
     let wt = repo.work_tree()?.to_path_buf();
     let mut index = read_or_empty_index(repo)?;
     let old_head_label = current_head_label(repo);
+    let old_head_oid = read_head_commit_oid(repo)?.unwrap_or_else(ObjectId::null);
     let old_tree_id = read_head_tree_oid(repo)?;
 
     // 1. Handle `--orphan <new-branch> [<start-point>]`
@@ -3329,19 +3331,34 @@ fn perform_branch_switch(
             format!("branch: Created from {}", start_label)
         };
         let branch_ref = RefName::new(&full_ref)?;
+        let old_branch_oid = repo.refs().resolve(&full_ref)?.unwrap_or_else(ObjectId::null);
         let expected = if force_create_branch {
             None
         } else {
             Some(ObjectId::null())
         };
+        let who = resolve_reflog_signature(repo);
         repo.refs()
-            .update(&branch_ref, &start_oid, expected.as_ref(), Some(&branch_log_msg))?;
+            .update(&branch_ref, &start_oid, expected.as_ref(), None)?;
+        if should_log_ref(repo, &full_ref, false) {
+            repo.refs().append_reflog(
+                &full_ref,
+                &old_branch_oid,
+                &start_oid,
+                &who,
+                &branch_log_msg,
+            )?;
+        }
         let head_log_msg = format!("checkout: moving from {} to {}", old_head_label, new_branch);
         update_head(
             repo.paths(),
             &HeadTarget::Branch(new_branch.to_string()),
-            Some(&head_log_msg),
+            None,
         )?;
+        if should_log_ref(repo, "HEAD", false) {
+            repo.refs()
+                .append_reflog("HEAD", &old_head_oid, &start_oid, &who, &head_log_msg)?;
+        }
         setup_branch_tracking(repo, new_branch, sp_resolved.as_deref(), track, quiet)?;
         if !quiet {
             if already_exists && force_create_branch {
@@ -3435,8 +3452,13 @@ fn perform_branch_switch(
             update_head(
                 repo.paths(),
                 &HeadTarget::Branch(resolved_target.clone()),
-                Some(&log_msg),
+                None,
             )?;
+            if should_log_ref(repo, "HEAD", false) {
+                let who = resolve_reflog_signature(repo);
+                repo.refs()
+                    .append_reflog("HEAD", &old_head_oid, &target_oid, &who, &log_msg)?;
+            }
         }
         if !quiet {
             if already_on {
@@ -3480,20 +3502,35 @@ fn perform_branch_switch(
             )?;
         }
         write_index(repo, &mut index)?;
-        let log_msg = format!(
+        let remote_spec = format!("refs/remotes/{}/{}", remote, rem_branch);
+        let branch_full = format!("refs/heads/{}", resolved_target);
+        let branch_ref = RefName::new(&branch_full)?;
+        let branch_log_msg = format!("branch: Created from {}", remote_spec);
+        let head_log_msg = format!(
             "checkout: moving from {} to {}",
             old_head_label, resolved_target
         );
+        let who = resolve_reflog_signature(repo);
+        repo.refs()
+            .update(&branch_ref, &target_commit, Some(&ObjectId::null()), None)?;
+        if should_log_ref(repo, &branch_full, false) {
+            repo.refs().append_reflog(
+                &branch_full,
+                &ObjectId::null(),
+                &target_commit,
+                &who,
+                &branch_log_msg,
+            )?;
+        }
         update_head(
             repo.paths(),
-            &HeadTarget::CreateBranch {
-                name: resolved_target.clone(),
-                commit: target_commit,
-                force: false,
-            },
-            Some(&log_msg),
+            &HeadTarget::Branch(resolved_target.clone()),
+            None,
         )?;
-        let remote_spec = format!("refs/remotes/{}/{}", remote, rem_branch);
+        if should_log_ref(repo, "HEAD", false) {
+            repo.refs()
+                .append_reflog("HEAD", &old_head_oid, &target_commit, &who, &head_log_msg)?;
+        }
         setup_branch_tracking(repo, &resolved_target, Some(&remote_spec), track, quiet)?;
         if !quiet {
             eprintln!("Switched to a new branch '{}'", resolved_target);
@@ -3543,11 +3580,12 @@ fn perform_branch_switch(
         "checkout: moving from {} to {}",
         old_head_label, resolved_target
     );
-    update_head(
-        repo.paths(),
-        &HeadTarget::Detach(target_commit),
-        Some(&log_msg),
-    )?;
+    update_head(repo.paths(), &HeadTarget::Detach(target_commit), None)?;
+    if should_log_ref(repo, "HEAD", false) {
+        let who = resolve_reflog_signature(repo);
+        repo.refs()
+            .append_reflog("HEAD", &old_head_oid, &target_commit, &who, &log_msg)?;
+    }
     if !quiet {
         let short = abbrev_oid(repo.odb(), repo.config(), &target_commit, None);
         let subj = commit_subject(repo.odb(), &target_commit);

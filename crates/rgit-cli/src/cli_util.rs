@@ -1835,6 +1835,39 @@ pub fn should_log_ref(repo: &Repo, refname: &str, force_create: bool) -> bool {
     }
 }
 
+/// Resolves a committer signature suitable for reflog entries, honoring `GIT_COMMITTER_*`
+/// (including `GIT_COMMITTER_DATE`), git config (`committer.*`/`user.*`), and non-failing
+/// system fallbacks so non-commit ref updates (such as `checkout`) never abort on missing config.
+pub fn resolve_reflog_signature(repo: &Repo) -> Signature {
+    let resolver = IdentResolver::new(repo.config());
+    if let Ok(sig) = resolver.resolve_committer(None) {
+        return sig;
+    }
+    let name = std::env::var("GIT_COMMITTER_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| repo.config().get("committer.name"))
+        .or_else(|| repo.config().get("user.name"))
+        .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let email = std::env::var("GIT_COMMITTER_EMAIL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| repo.config().get("committer.email"))
+        .or_else(|| repo.config().get("user.email"))
+        .or_else(|| std::env::var("EMAIL").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown@localhost".to_string());
+    let now_secs = current_unix_seconds();
+    let tz = local_tz_offset_minutes(now_secs);
+    let when = std::env::var("GIT_COMMITTER_DATE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| parse_git_date(&s, now_secs, tz).ok())
+        .unwrap_or_else(|| Timestamp::new(now_secs, tz));
+    Signature::new(name, email, when)
+}
+
 /// If `name` is a worktree-scoped ref (`main-worktree/<ref>` or `worktrees/<wt>/<ref>`),
 /// returns the [`RefStore`] rooted at that worktree's git dir together with the inner
 /// per-worktree ref name.
