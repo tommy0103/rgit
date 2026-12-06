@@ -11,16 +11,17 @@ use crate::repo::Repo;
 use rgit_hash_zlib::{crc32, deflate_zlib, CompressionLevel, InflateStream, Sha1};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{
-    apply_delta, fsck, gc, index_pack, prune, repack, unpack_objects, FsckOptions, GcOptions,
-    IndexPackOptions, Odb, PackFile, PackIndex, PackWriter, PackWriterOptions, PruneOptions,
-    RepackOptions, UnpackObjectsOptions,
+    apply_delta, fsck, gc, index_pack, repack, unpack_objects, FsckOptions, GcOptions,
+    IndexPackOptions, Odb, PackFile, PackIndex, PackWriter, PackWriterOptions, RepackOptions,
+    UnpackObjectsOptions,
 };
 use rgit_refs_config::RefValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2437,33 +2438,171 @@ fn prune_with_io<W: Write>(
         return Ok(());
     }
 
-    let mut extra_roots: Vec<ObjectId> = Vec::new();
-    for spec in &extra_head_specs {
-        extra_roots.push(resolve_rev(&repo, spec)?);
+    let mut roots: HashSet<ObjectId> = HashSet::new();
+    // 1. All refs and HEAD (explicitly excluding ORIG_HEAD, matching upstream `git prune`).
+    for id in collect_all_ref_oids(&repo)? {
+        roots.insert(id);
     }
-    // Preserve objects referenced by `.git/index`.
+    // 2. Active merge/sequencer/fetch pseudorefs (NOT ORIG_HEAD).
+    for pseudo in [
+        "MERGE_HEAD",
+        "FETCH_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_HEAD",
+        "AUTO_MERGE",
+    ] {
+        if let Ok(Some(oid)) = repo.refs().resolve(pseudo) {
+            if !oid.is_null() {
+                roots.insert(oid);
+            }
+        }
+        if pseudo == "MERGE_HEAD" || pseudo == "FETCH_HEAD" {
+            let p = repo.paths().git_dir().join(pseudo);
+            if let Ok(content) = fs::read_to_string(&p) {
+                for line in content.lines() {
+                    let token = line.split_whitespace().next().unwrap_or("");
+                    if token.len() == 40 {
+                        if let Ok(oid) = ObjectId::from_hex(token) {
+                            if !oid.is_null() {
+                                roots.insert(oid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Reflogs across current worktree, common dir, and any linked worktrees.
+    collect_reflog_oids_dir(&repo.paths().git_dir().join("logs"), &mut roots);
+    if repo.paths().common_dir() != repo.paths().git_dir() {
+        collect_reflog_oids_dir(&repo.paths().common_dir().join("logs"), &mut roots);
+    }
+    let worktrees_dir = repo.paths().common_dir().join("worktrees");
+    if worktrees_dir.is_dir() {
+        if let Ok(rd) = fs::read_dir(&worktrees_dir) {
+            for ent in rd.flatten() {
+                let wt = ent.path();
+                if wt.is_dir() {
+                    collect_reflog_oids_dir(&wt.join("logs"), &mut roots);
+                    let wt_paths = rgit_refs_config::RepoPaths::from_parts(
+                        wt.clone(),
+                        repo.paths().common_dir().to_path_buf(),
+                        None,
+                        repo.paths().is_bare(),
+                    );
+                    if let Ok(wt_refs) = rgit_refs_config::RefStore::open(&wt_paths) {
+                        if let Ok(Some(oid)) = wt_refs.resolve("HEAD") {
+                            if !oid.is_null() {
+                                roots.insert(oid);
+                            }
+                        }
+                    }
+                    let wt_index = wt.join("index");
+                    if wt_index.is_file() {
+                        if let Ok(idx) = rgit_index_worktree::Index::read(&wt_index) {
+                            for entry in idx.entries() {
+                                if entry.mode() != FileMode::Gitlink.to_octal()
+                                    && !entry.id().is_null()
+                                {
+                                    roots.insert(*entry.id());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 4. Extra CLI heads and current worktree `.git/index`.
+    for spec in &extra_head_specs {
+        let oid = resolve_rev(&repo, spec)?;
+        if !oid.is_null() {
+            roots.insert(oid);
+        }
+    }
     if let Ok(index) = repo.index() {
         for entry in index.entries() {
             if entry.mode() != FileMode::Gitlink.to_octal() && !entry.id().is_null() {
-                extra_roots.push(*entry.id());
+                roots.insert(*entry.id());
             }
         }
     }
 
-    // Pre-read kinds for verbose/dry-run reporting before pruning deletes the files.
-    let dry_candidates = prune(
-        repo.paths(),
-        repo.odb(),
-        repo.refs(),
-        &PruneOptions {
-            dry_run: true,
-            expire,
-            extra_roots: extra_roots.clone(),
-        },
-    )?;
+    // Walk reachable object graph tolerating missing/stale objects.
+    let mut reachable: HashSet<ObjectId> = HashSet::new();
+    let mut stack: Vec<ObjectId> = Vec::with_capacity(roots.len());
+    for r in roots {
+        if reachable.insert(r) {
+            stack.push(r);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        let obj = match repo.odb().read(&id) {
+            Ok(Some(o)) => o,
+            _ => continue,
+        };
+        match obj.kind() {
+            ObjectKind::Blob => {}
+            ObjectKind::Commit => {
+                if let Ok(commit) = Commit::parse(obj.data()) {
+                    if reachable.insert(*commit.tree()) {
+                        stack.push(*commit.tree());
+                    }
+                    for &p in commit.parents() {
+                        if reachable.insert(p) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            ObjectKind::Tree => {
+                if let Ok(tree) = Tree::parse(obj.data()) {
+                    for e in tree.entries() {
+                        if e.mode() != FileMode::Gitlink && reachable.insert(*e.id()) {
+                            stack.push(*e.id());
+                        }
+                    }
+                }
+            }
+            ObjectKind::Tag => {
+                if let Ok(tag) = Tag::parse(obj.data()) {
+                    if reachable.insert(*tag.object()) {
+                        stack.push(*tag.object());
+                    }
+                }
+            }
+        }
+    }
+
+    let cutoff: Option<SystemTime> = expire.map(|secs| {
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(secs))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    });
+
+    let mut candidates: Vec<ObjectId> = Vec::new();
+    repo.odb().loose().for_each_id(&mut |id| {
+        if reachable.contains(&id) {
+            return Ok(());
+        }
+        if let Some(cutoff_time) = cutoff {
+            let path = repo.odb().loose().path_for(&id);
+            if let Ok(meta) = fs::metadata(&path) {
+                if let Ok(mtime) = meta.modified() {
+                    if mtime > cutoff_time {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        candidates.push(id);
+        Ok(())
+    })?;
+    candidates.sort();
 
     if dry_run || verbose {
-        for oid in &dry_candidates {
+        for oid in &candidates {
             let kind_str = repo
                 .odb()
                 .read_header(oid)?
@@ -2474,16 +2613,18 @@ fn prune_with_io<W: Write>(
     }
 
     if !dry_run {
-        let _ = prune(
-            repo.paths(),
-            repo.odb(),
-            repo.refs(),
-            &PruneOptions {
-                dry_run: false,
-                expire,
-                extra_roots,
-            },
-        )?;
+        let mut touched_dirs = HashSet::new();
+        for id in &candidates {
+            let path = repo.odb().loose().path_for(id);
+            if repo.odb().loose().remove(id)? {
+                if let Some(parent) = path.parent() {
+                    touched_dirs.insert(parent.to_path_buf());
+                }
+            }
+        }
+        for dir in touched_dirs {
+            let _ = fs::remove_dir(&dir);
+        }
     }
 
     Ok(())
@@ -2822,8 +2963,30 @@ fn fsck_with_io<W: Write>(
                 quiet,
             },
         )?;
+        let mut missing_reported: BTreeSet<(String, String)> = BTreeSet::new();
         for prob in &report.problems {
             writeln!(out, "error: {}", prob)?;
+            // Also emit upstream-compatible `missing <type> <oid>` lines for broken links.
+            if let Some(rest) = prob.strip_prefix("broken link from ") {
+                if let Some((before_to, oid_str)) = rest.rsplit_once(" to missing object ") {
+                    if let (Some(lp), Some(rp)) = (before_to.rfind('('), before_to.rfind(')')) {
+                        if lp < rp {
+                            let rel = &before_to[lp + 1..rp];
+                            let kind = match rel {
+                                "parent" => "commit",
+                                "tree" => "tree",
+                                "blob" => "blob",
+                                "tag" => "tag",
+                                _ => "object",
+                            };
+                            missing_reported.insert((kind.to_string(), oid_str.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        for (kind, oid_str) in &missing_reported {
+            writeln!(out, "missing {} {}", kind, oid_str)?;
         }
         if !report.is_clean() {
             exit_code |= 1;
@@ -2847,6 +3010,9 @@ fn fsck_with_io<W: Write>(
     let include_reflogs = explicit_reflogs.unwrap_or(!lost_found);
     if include_reflogs {
         collect_reflog_oids_dir(&repo.paths().git_dir().join("logs"), &mut roots);
+        if repo.paths().common_dir() != repo.paths().git_dir() {
+            collect_reflog_oids_dir(&repo.paths().common_dir().join("logs"), &mut roots);
+        }
     }
     for spec in &extra_head_specs {
         let oid = resolve_rev(&repo, spec)?;

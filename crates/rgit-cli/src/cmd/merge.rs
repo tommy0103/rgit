@@ -5415,6 +5415,19 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             )));
         }
 
+        let existed_before = repo.refs().read(&full_ref_str)?.is_some();
+        let had_reflog_before = repo.refs().reflog_exists(&full_ref_str);
+        let prev_reflog_len = if had_reflog_before {
+            repo.refs().reflog(&full_ref_str).map(|v| v.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let logs_root = repo.paths().common_dir().join("logs");
+        let log_path = logs_root.join(&full_ref_str);
+        if log_path.is_dir() {
+            remove_empty_dir_tree(&log_path);
+        }
+
         let should_log = crate::cli_util::should_log_ref(&repo, &full_ref_str, create_reflog);
         let bopts = BranchOptions {
             force,
@@ -5426,22 +5439,44 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         create_branch(repo.paths(), repo.refs(), branch_name, target_oid, &bopts)?;
 
         if !should_log {
-            let logs_root = repo.paths().common_dir().join("logs");
-            let p = logs_root.join(&full_ref_str);
-            let _ = fs::remove_file(&p);
-            crate::cmd::refs_packed::prune_empty_parents_until(&p, &logs_root);
-        } else if create_reflog {
-            if !repo.refs().reflog_exists(&full_ref_str) {
-                if let Some(oid) = repo.refs().resolve(&full_ref_str)? {
-                    let who = IdentResolver::new(repo.config()).resolve_committer(None)?;
-                    let _ = repo.refs().append_reflog(
-                        &full_ref_str,
-                        &ObjectId::null(),
-                        &oid,
-                        &who,
-                        &format!("branch: Created from {}", start_spec.unwrap_or("HEAD")),
-                    );
+            if !had_reflog_before {
+                let _ = fs::remove_file(&log_path);
+                crate::cmd::refs_packed::prune_empty_parents_until(&log_path, &logs_root);
+            }
+        } else {
+            let expected_msg = if existed_before {
+                format!("branch: Reset to {}", start_spec.unwrap_or("HEAD"))
+            } else {
+                format!("branch: Created from {}", start_spec.unwrap_or("HEAD"))
+            };
+            let mut entries = repo.refs().reflog(&full_ref_str).unwrap_or_default();
+            if entries.len() > prev_reflog_len {
+                if let Some(last) = entries.last_mut() {
+                    if last.message() != expected_msg {
+                        let updated = rgit_refs_config::ReflogEntry::new(
+                            *last.old(),
+                            *last.new_id(),
+                            last.who().clone(),
+                            expected_msg,
+                        );
+                        *last = updated;
+                        crate::cmd::reflog::write_reflog_file_atomic(
+                            repo.config(),
+                            &logs_root,
+                            &log_path,
+                            &entries,
+                        )?;
+                    }
                 }
+            } else if let Some(oid) = repo.refs().resolve(&full_ref_str)? {
+                let who = IdentResolver::new(repo.config()).resolve_committer(None)?;
+                let _ = repo.refs().append_reflog(
+                    &full_ref_str,
+                    &ObjectId::null(),
+                    &oid,
+                    &who,
+                    &expected_msg,
+                );
             }
         }
         if let Some(ref up) = upstream {
@@ -5754,6 +5789,19 @@ fn check_special_branch_merged(repo: &Repo, short: &str, branch_oid: &ObjectId) 
         ));
     }
     Ok(())
+}
+
+/// Recursively removes empty subdirectories under `dir` and then removes `dir` itself if empty.
+fn remove_empty_dir_tree(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                remove_empty_dir_tree(&p);
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 /// Deletes a local branch for `git branch -d/-D`, reusing `refs_tx` and `refs_packed` for

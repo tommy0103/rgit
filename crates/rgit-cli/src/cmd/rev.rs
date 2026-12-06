@@ -5,7 +5,7 @@
 use crate::cli_util::{
     abbrev_oid, build_pathspec, expand_fetch_head_expr, expand_worktree_ref_expr,
     normalize_repo_pathspec_args, parse_git_date_now, peel_to_commit, peel_to_tree,
-    read_reflog_for_spec, resolve_rev_with_index, CliError, IdentResolver,
+    resolve_reflog_date_expr, resolve_rev_with_index, CliError, IdentResolver,
 };
 use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
@@ -16,9 +16,7 @@ use rgit_hash_zlib::Sha1;
 use rgit_index_worktree::{status as worktree_status, Index, StatusOptions};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{
-    Config, Head, IgnoreStack, Pathspec, RefEntry, RefStore, RefValue, ReflogEntry,
-};
+use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefEntry, RefStore, RefValue};
 use rgit_revwalk_diff::{
     diff_blobs, diff_trees_with_rename_options, fork_point, format_commit_with_context,
     format_tag_with_context, format_timestamp, grep_bytes, independent, is_ancestor, merge_base,
@@ -746,8 +744,17 @@ fn resolve_rev_extended(
     resolve_rev_with_index(repo, index, expr)
 }
 
-/// Parses a single revision or range expression with extended `@{-N}` / `@{push}` / `@{u}` support.
-fn parse_rev_spec_extended(
+fn expand_reflog_date_for_rev_spec(repo: &Repo, expr: &str) -> Option<String> {
+    let (lookup, tail) = resolve_reflog_date_expr(repo, expr)?;
+    if let Some(ref w) = lookup.warning {
+        eprintln!("{}", w);
+    }
+    Some(format!("{}{}", lookup.oid.to_hex(), tail))
+}
+
+/// Parses a single revision or range expression with extended `@{-N}` / `@{push}` / `@{u}` /
+/// `<ref>@{<date>}` support.
+pub(crate) fn parse_rev_spec_extended(
     repo: &Repo,
     index: Option<&dyn IndexView>,
     expr: &str,
@@ -768,6 +775,7 @@ fn parse_rev_spec_extended(
         }
         if let Some(fh) = expand_fetch_head_expr(repo, rest)
             .or_else(|| expand_worktree_ref_expr(repo, rest))
+            .or_else(|| expand_reflog_date_for_rev_spec(repo, rest))
         {
             let rewritten = format!("^{}", fh);
             return parse_revision_with_index(
@@ -788,6 +796,7 @@ fn parse_rev_spec_extended(
             format!("{}{}", r, t)
         } else if let Some(fh) = expand_fetch_head_expr(repo, lhs)
             .or_else(|| expand_worktree_ref_expr(repo, lhs))
+            .or_else(|| expand_reflog_date_for_rev_spec(repo, lhs))
         {
             fh
         } else {
@@ -799,6 +808,7 @@ fn parse_rev_spec_extended(
             format!("{}{}", r, t)
         } else if let Some(fh) = expand_fetch_head_expr(repo, rhs)
             .or_else(|| expand_worktree_ref_expr(repo, rhs))
+            .or_else(|| expand_reflog_date_for_rev_spec(repo, rhs))
         {
             fh
         } else {
@@ -828,6 +838,7 @@ fn parse_rev_spec_extended(
     }
     if let Some(fh) = expand_fetch_head_expr(repo, expr)
         .or_else(|| expand_worktree_ref_expr(repo, expr))
+        .or_else(|| expand_reflog_date_for_rev_spec(repo, expr))
     {
         return parse_revision_with_index(
             repo.odb(),
@@ -2690,7 +2701,7 @@ fn cmd_merge_base(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 // ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecorateMode {
+pub(crate) enum DecorateMode {
     No,
     Short,
     Full,
@@ -2706,7 +2717,7 @@ struct DecorationEntry {
     head_target: Option<String>,
 }
 
-struct DecorationMap {
+pub(crate) struct DecorationMap {
     by_oid: HashMap<ObjectId, Vec<DecorationEntry>>,
 }
 
@@ -2877,7 +2888,7 @@ fn expand_tabs_in_text(text: &str, tabwidth: usize) -> String {
     out
 }
 
-fn escape_percent(s: &str) -> String {
+pub(crate) fn escape_percent(s: &str) -> String {
     if s.contains('%') {
         s.replace('%', "%%")
     } else {
@@ -2908,7 +2919,7 @@ fn parse_trailers_from_message(msg: &str) -> Vec<(String, String)> {
 }
 
 /// Resolves `pretty.<name>` aliases from config (with cycle guard).
-fn resolve_pretty_alias(config: &Config, name: &str) -> String {
+pub(crate) fn resolve_pretty_alias(config: &Config, name: &str) -> String {
     let mut cur = name.to_string();
     for _ in 0..16 {
         if matches!(
@@ -2986,7 +2997,7 @@ fn lookup_tree_path_oid(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_commit_cli(
+pub(crate) fn format_commit_cli(
     repo: &Repo,
     commit: &Commit,
     oid: &ObjectId,
@@ -3523,7 +3534,7 @@ fn pattern_matches_text(
 // ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MissingMode {
+pub(crate) enum MissingMode {
     Error,
     AllowAny,
     Print,
@@ -3531,7 +3542,7 @@ enum MissingMode {
 }
 
 #[derive(Clone, Debug)]
-enum ObjectFilter {
+pub(crate) enum ObjectFilter {
     BlobNone,
     BlobLimit(u64),
     TreeDepth(usize),
@@ -3614,95 +3625,95 @@ fn parse_size_unit(raw: &str) -> Result<u64, CliError> {
     Ok(n.saturating_mul(mult))
 }
 
-struct WalkOpts {
-    include: Vec<ObjectId>,
-    exclude: Vec<ObjectId>,
-    symmetric: bool,
-    left_tips: Vec<ObjectId>,
-    right_tips: Vec<ObjectId>,
-    source_map: HashMap<ObjectId, String>,
+pub(crate) struct WalkOpts {
+    pub(crate) include: Vec<ObjectId>,
+    pub(crate) exclude: Vec<ObjectId>,
+    pub(crate) symmetric: bool,
+    pub(crate) left_tips: Vec<ObjectId>,
+    pub(crate) right_tips: Vec<ObjectId>,
+    pub(crate) source_map: HashMap<ObjectId, String>,
 
-    order: Order,
-    reverse: bool,
-    max_count: Option<usize>,
-    skip: usize,
-    first_parent: bool,
-    min_parents: Option<usize>,
-    max_parents: Option<usize>,
-    parents: bool,
-    children: bool,
-    no_walk: Option<bool>, // Some(sorted)
-    boundary: bool,
-    ancestry_path: Option<Option<ObjectId>>,
-    full_history: bool,
-    simplify_merges: bool,
-    simplify_by_decoration: bool,
-    dense: bool,
-    sparse: bool,
-    remove_empty: bool,
+    pub(crate) order: Order,
+    pub(crate) reverse: bool,
+    pub(crate) max_count: Option<usize>,
+    pub(crate) skip: usize,
+    pub(crate) first_parent: bool,
+    pub(crate) min_parents: Option<usize>,
+    pub(crate) max_parents: Option<usize>,
+    pub(crate) parents: bool,
+    pub(crate) children: bool,
+    pub(crate) no_walk: Option<bool>, // Some(sorted)
+    pub(crate) boundary: bool,
+    pub(crate) ancestry_path: Option<Option<ObjectId>>,
+    pub(crate) full_history: bool,
+    pub(crate) simplify_merges: bool,
+    pub(crate) simplify_by_decoration: bool,
+    pub(crate) dense: bool,
+    pub(crate) sparse: bool,
+    pub(crate) remove_empty: bool,
 
-    left_right: bool,
-    left_only: bool,
-    right_only: bool,
-    cherry_mark: bool,
-    cherry_pick: bool,
+    pub(crate) left_right: bool,
+    pub(crate) left_only: bool,
+    pub(crate) right_only: bool,
+    pub(crate) cherry_mark: bool,
+    pub(crate) cherry_pick: bool,
 
-    max_age: Option<i64>, // --since / --after (commit_time >= max_age)
-    min_age: Option<i64>, // --until / --before (commit_time <= min_age)
-    author_pats: Vec<String>,
-    committer_pats: Vec<String>,
-    grep_pats: Vec<String>,
-    all_match: bool,
-    invert_grep: bool,
-    regexp_ignore_case: bool,
-    fixed_strings: bool,
-    extended_regexp: bool,
+    pub(crate) max_age: Option<i64>, // --since / --after (commit_time >= max_age)
+    pub(crate) min_age: Option<i64>, // --until / --before (commit_time <= min_age)
+    pub(crate) author_pats: Vec<String>,
+    pub(crate) committer_pats: Vec<String>,
+    pub(crate) grep_pats: Vec<String>,
+    pub(crate) all_match: bool,
+    pub(crate) invert_grep: bool,
+    pub(crate) regexp_ignore_case: bool,
+    pub(crate) fixed_strings: bool,
+    pub(crate) extended_regexp: bool,
 
-    pretty: Option<String>,
-    oneline: bool,
-    abbrev_commit: Option<bool>,
-    abbrev: Option<usize>,
-    date_format: Option<String>,
-    header: bool,
-    timestamp: bool,
-    nul_sep: bool,
-    commit_header: Option<bool>,
-    expand_tabs: Option<usize>,
-    notes: Option<Option<String>>,
+    pub(crate) pretty: Option<String>,
+    pub(crate) oneline: bool,
+    pub(crate) abbrev_commit: Option<bool>,
+    pub(crate) abbrev: Option<usize>,
+    pub(crate) date_format: Option<String>,
+    pub(crate) header: bool,
+    pub(crate) timestamp: bool,
+    pub(crate) nul_sep: bool,
+    pub(crate) commit_header: Option<bool>,
+    pub(crate) expand_tabs: Option<usize>,
+    pub(crate) notes: Option<Option<String>>,
 
-    decorate: Option<DecorateMode>,
-    decorate_refs: Vec<String>,
-    decorate_refs_exclude: Vec<String>,
-    source: bool,
-    graph: bool,
+    pub(crate) decorate: Option<DecorateMode>,
+    pub(crate) decorate_refs: Vec<String>,
+    pub(crate) decorate_refs_exclude: Vec<String>,
+    pub(crate) source: bool,
+    pub(crate) graph: bool,
 
     // rev-list specific
-    count: bool,
-    objects: bool,
-    objects_edge: bool,
-    objects_edge_aggressive: bool,
-    no_object_names: bool,
-    unpacked: bool,
-    in_commit_order: bool,
-    missing_mode: MissingMode,
-    filter_spec: Option<ObjectFilter>,
-    filter_print_omitted: bool,
-    disk_usage: Option<bool>, // Some(human)
-    verify_objects: bool,
-    bisect: bool,
-    bisect_vars: bool,
-    bisect_all: bool,
-    ignore_missing: bool,
-    stdin: bool,
-    saw_rev_arg: bool,
+    pub(crate) count: bool,
+    pub(crate) objects: bool,
+    pub(crate) objects_edge: bool,
+    pub(crate) objects_edge_aggressive: bool,
+    pub(crate) no_object_names: bool,
+    pub(crate) unpacked: bool,
+    pub(crate) in_commit_order: bool,
+    pub(crate) missing_mode: MissingMode,
+    pub(crate) filter_spec: Option<ObjectFilter>,
+    pub(crate) filter_print_omitted: bool,
+    pub(crate) disk_usage: Option<bool>, // Some(human)
+    pub(crate) verify_objects: bool,
+    pub(crate) bisect: bool,
+    pub(crate) bisect_vars: bool,
+    pub(crate) bisect_all: bool,
+    pub(crate) ignore_missing: bool,
+    pub(crate) stdin: bool,
+    pub(crate) saw_rev_arg: bool,
 
     // log / diff specific
-    follow: bool,
-    walk_reflogs: bool,
-    raw_rev_args: Vec<String>,
-    line_logs: Vec<String>,
-    diff_opts: DiffCliOpts,
-    pathspec_args: Vec<String>,
+    pub(crate) follow: bool,
+    pub(crate) walk_reflogs: bool,
+    pub(crate) raw_rev_args: Vec<String>,
+    pub(crate) line_logs: Vec<String>,
+    pub(crate) diff_opts: DiffCliOpts,
+    pub(crate) pathspec_args: Vec<String>,
 }
 
 impl Default for WalkOpts {
@@ -3874,6 +3885,7 @@ fn parse_walk_args(
             match parse_rev_spec_extended(repo, None, arg) {
                 Ok(spec) => {
                     w.saw_rev_arg = true;
+                    w.raw_rev_args.push(arg.to_string());
                     push_rev_spec_into_walk_opts(&mut w, &spec, negated, Some(arg));
                 }
                 Err(err) => {
@@ -4618,17 +4630,6 @@ fn commit_passes_filters(
     commit: &Commit,
     w: &WalkOpts,
 ) -> Result<bool, CliError> {
-    let num_parents = commit.parents().len();
-    if let Some(min_p) = w.min_parents {
-        if num_parents < min_p {
-            return Ok(false);
-        }
-    }
-    if let Some(max_p) = w.max_parents {
-        if num_parents > max_p {
-            return Ok(false);
-        }
-    }
     let ct = commit.committer().when().seconds();
     if let Some(max_age) = w.max_age {
         if ct < max_age {
@@ -4637,6 +4638,24 @@ fn commit_passes_filters(
     }
     if let Some(min_age) = w.min_age {
         if ct > min_age {
+            return Ok(false);
+        }
+    }
+    commit_passes_filters_ignoring_age(commit, w)
+}
+
+pub(crate) fn commit_passes_filters_ignoring_age(
+    commit: &Commit,
+    w: &WalkOpts,
+) -> Result<bool, CliError> {
+    let num_parents = commit.parents().len();
+    if let Some(min_p) = w.min_parents {
+        if num_parents < min_p {
+            return Ok(false);
+        }
+    }
+    if let Some(max_p) = w.max_parents {
+        if num_parents > max_p {
             return Ok(false);
         }
     }
@@ -4899,6 +4918,10 @@ fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
     if w.graph && w.no_walk.is_some() {
         return Err(CliError::fatal("cannot combine --no-walk with --graph"));
+    }
+
+    if w.walk_reflogs {
+        return crate::cmd::reflog::run_rev_list_walk_reflogs(&repo, opts, &w);
     }
 
     if w.include.is_empty() && w.exclude.is_empty() && !w.stdin && !w.bisect && !w.saw_rev_arg {
@@ -5182,7 +5205,7 @@ fn read_commit_time(odb: &Odb, oid: &ObjectId) -> i64 {
         .unwrap_or(0)
 }
 
-fn emit_rev_list_commit(
+pub(crate) fn emit_rev_list_commit(
     repo: &Repo,
     w: &WalkOpts,
     cid: &ObjectId,
@@ -6042,7 +6065,7 @@ impl CommitGraph {
     }
 }
 
-fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32, CliError> {
+pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
     let mut w = parse_walk_args(&repo, args, true)?;
 
@@ -6057,6 +6080,12 @@ fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32,
         if w.diff_opts.first_parent_or_combined.is_none() && w.max_parents.is_none() {
             w.max_parents = Some(1);
         }
+    }
+
+    // Handle `-g` / `--walk-reflogs` mode before default-HEAD commit checks so reflog walk
+    // prefers reflog entries over the ref tip (`t1414.11`).
+    if w.walk_reflogs {
+        return crate::cmd::reflog::run_log_walk_reflogs(&repo, opts, &w, whatchanged);
     }
 
     // Default tip is HEAD if no positive revisions were provided.
@@ -6077,11 +6106,6 @@ fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32,
     // Handle `-L` line-log mode if requested.
     if !w.line_logs.is_empty() {
         return run_line_log(&repo, &w);
-    }
-
-    // Handle `-g` / `--walk-reflogs` mode if requested.
-    if w.walk_reflogs {
-        return run_log_walk_reflogs(&repo, &w);
     }
 
     // Determine effective pretty format, decorations, abbrev-commit, and tab expansion.
@@ -6671,229 +6695,6 @@ fn run_log_follow(
         current_path = next_path;
     }
 
-    out.flush()?;
-    Ok(0)
-}
-
-/// Pre-expands reflog placeholders (`%gs`, `%gd`, `%gD`, `%gn`, `%ge`) inside a format string.
-fn expand_reflog_placeholders(
-    spec: &str,
-    short_ref: &str,
-    full_ref: &str,
-    idx: usize,
-    entry: &ReflogEntry,
-) -> String {
-    let bytes = spec.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 32);
-    let mut i = 0usize;
-
-    while i < len {
-        if bytes[i] != b'%' {
-            let ch = spec[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if i + 1 >= len {
-            out.push('%');
-            break;
-        }
-        if bytes[i + 1] == b'%' {
-            out.push_str("%%");
-            i += 2;
-            continue;
-        }
-        let (magic, g_pos) = if matches!(bytes[i + 1], b'+' | b'-' | b' ') && i + 3 < len {
-            (Some(bytes[i + 1]), i + 2)
-        } else {
-            (None, i + 1)
-        };
-        if bytes.get(g_pos) == Some(&b'g') {
-            if let Some(&code) = bytes.get(g_pos + 1) {
-                let replacement: Option<String> = match code {
-                    b's' => Some(entry.message().to_string()),
-                    b'd' => Some(format!("{}@{{{}}}", short_ref, idx)),
-                    b'D' => Some(format!("{}@{{{}}}", full_ref, idx)),
-                    b'n' => Some(entry.who().name().to_string()),
-                    b'e' => Some(entry.who().email().to_string()),
-                    _ => None,
-                };
-                if let Some(val) = replacement {
-                    let esc = escape_percent(&val);
-                    match magic {
-                        Some(b'+') => {
-                            if !esc.is_empty() {
-                                out.push('\n');
-                                out.push_str(&esc);
-                            }
-                        }
-                        Some(b' ') => {
-                            if !esc.is_empty() {
-                                out.push(' ');
-                                out.push_str(&esc);
-                            }
-                        }
-                        Some(b'-') => {
-                            if esc.is_empty() && out.ends_with('\n') {
-                                out.pop();
-                            } else {
-                                out.push_str(&esc);
-                            }
-                        }
-                        _ => out.push_str(&esc),
-                    }
-                    i = g_pos + 2;
-                    continue;
-                }
-            }
-        }
-        out.push('%');
-        i += 1;
-    }
-    out
-}
-
-/// Implements `git log -g` / `git log --walk-reflogs`.
-fn run_log_walk_reflogs(repo: &Repo, w: &WalkOpts) -> Result<i32, CliError> {
-    let display_ref = w
-        .raw_rev_args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "HEAD".to_string());
-    let (full_ref, entries) = read_reflog_for_spec(repo, &display_ref)?;
-
-    let short_ref = full_ref
-        .strip_prefix("refs/heads/")
-        .or_else(|| full_ref.strip_prefix("refs/remotes/"))
-        .or_else(|| full_ref.strip_prefix("refs/tags/"))
-        .unwrap_or(&full_ref)
-        .to_string();
-
-    let fmt_spec = w
-        .pretty
-        .clone()
-        .or_else(|| repo.config().get("format.pretty"))
-        .unwrap_or_else(|| "medium".to_string());
-
-    let abbrev_commit = match w.abbrev_commit {
-        Some(v) => v,
-        None => repo
-            .config()
-            .get_bool("log.abbrevcommit")
-            .and_then(|r| r.ok())
-            .unwrap_or(false),
-    };
-    let date_format = w
-        .date_format
-        .clone()
-        .or_else(|| repo.config().get("log.date"))
-        .unwrap_or_else(|| "default".to_string());
-    let popts = PrettyOptions {
-        abbrev: w.abbrev.unwrap_or(7),
-        date_format,
-        use_commit_tz: false,
-        mailmap: false,
-    };
-
-    let mut ordered: Vec<(usize, &ReflogEntry)> = entries.iter().rev().enumerate().collect();
-    if w.reverse {
-        ordered.reverse();
-    }
-
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let mut skipped = 0usize;
-    let mut emitted = 0usize;
-    let mut first = true;
-
-    for (rev_idx, entry) in ordered {
-        if let Some(max) = w.max_count {
-            if emitted >= max {
-                break;
-            }
-        }
-        let oid = entry.new_id();
-        let Some(obj) = repo.odb().read(oid)? else {
-            continue;
-        };
-        if obj.kind() != ObjectKind::Commit {
-            continue;
-        }
-        let commit = Commit::parse(obj.data())?;
-        if !commit_passes_filters(&commit, w)? {
-            continue;
-        }
-        if skipped < w.skip {
-            skipped += 1;
-            continue;
-        }
-
-        let effective_spec = if fmt_spec.starts_with("format:")
-            || fmt_spec.starts_with("tformat:")
-            || !matches!(
-                fmt_spec.as_str(),
-                "oneline" | "short" | "medium" | "full" | "fuller" | "raw" | "email" | "reference"
-            ) {
-            expand_reflog_placeholders(&fmt_spec, &short_ref, &full_ref, rev_idx, entry)
-        } else {
-            fmt_spec.clone()
-        };
-
-        let (mut formatted, is_tformat) = format_commit_cli(
-            repo,
-            &commit,
-            oid,
-            &effective_spec,
-            &popts,
-            abbrev_commit,
-            w.abbrev,
-            None,
-            DecorateMode::No,
-            None,
-            None,
-            w.expand_tabs,
-            w.parents,
-            None,
-            w.notes.as_ref().map(|o| o.as_deref()),
-        )?;
-
-        if matches!(fmt_spec.as_str(), "medium" | "short" | "full" | "fuller") {
-            let reflog_hdr = format!(
-                "Reflog: {}@{{{}}} ({} <{}>)\nReflog message: {}\n",
-                short_ref,
-                rev_idx,
-                entry.who().name(),
-                entry.who().email(),
-                entry.message()
-            );
-            if let Some(nl) = formatted.find('\n') {
-                formatted.insert_str(nl + 1, &reflog_hdr);
-            }
-        }
-
-        if !first {
-            if w.nul_sep {
-                out.write_all(&[0u8])?;
-            } else if !is_tformat {
-                writeln!(out)?;
-            }
-        }
-        out.write_all(formatted.as_bytes())?;
-        if is_tformat {
-            if w.nul_sep {
-                out.write_all(&[0u8])?;
-            } else {
-                writeln!(out)?;
-            }
-        }
-        first = false;
-        emitted += 1;
-    }
-
-    if !first && !w.nul_sep && fmt_spec.starts_with("format:") {
-        writeln!(out)?;
-    }
     out.flush()?;
     Ok(0)
 }

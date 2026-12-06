@@ -3322,15 +3322,25 @@ fn perform_branch_switch(
         }
         write_index(repo, &mut index)?;
 
-        let log_msg = format!("checkout: moving from {} to {}", old_head_label, new_branch);
+        let start_label = target_arg.unwrap_or("HEAD");
+        let branch_log_msg = if already_exists && force_create_branch {
+            format!("branch: Reset to {}", start_label)
+        } else {
+            format!("branch: Created from {}", start_label)
+        };
+        let branch_ref = RefName::new(&full_ref)?;
+        let expected = if force_create_branch {
+            None
+        } else {
+            Some(ObjectId::null())
+        };
+        repo.refs()
+            .update(&branch_ref, &start_oid, expected.as_ref(), Some(&branch_log_msg))?;
+        let head_log_msg = format!("checkout: moving from {} to {}", old_head_label, new_branch);
         update_head(
             repo.paths(),
-            &HeadTarget::CreateBranch {
-                name: new_branch.to_string(),
-                commit: start_oid,
-                force: force_create_branch,
-            },
-            Some(&log_msg),
+            &HeadTarget::Branch(new_branch.to_string()),
+            Some(&head_log_msg),
         )?;
         setup_branch_tracking(repo, new_branch, sp_resolved.as_deref(), track, quiet)?;
         if !quiet {

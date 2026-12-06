@@ -4527,8 +4527,13 @@ fn flush_fi_refs(
                         }
                     }
                 }
+                let log_msg = if crate::cli_util::should_log_ref(repo, &ref_name, false) {
+                    Some("fast-import")
+                } else {
+                    None
+                };
                 repo.refs()
-                    .update(&rname, &new_oid, old.as_ref(), Some("fast-import"))?;
+                    .update(&rname, &new_oid, old.as_ref(), log_msg)?;
             }
             None => {
                 if old.is_some() {
