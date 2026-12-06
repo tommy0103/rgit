@@ -689,46 +689,6 @@ fn try_expand_at_shorthand(repo: &Repo, expr: &str) -> Result<Option<(String, St
     Ok(None)
 }
 
-fn resolve_reflog_date(
-    repo: &Repo,
-    ref_part: &str,
-    date_spec: &str,
-) -> Result<Option<ObjectId>, CliError> {
-    let full_ref = if ref_part.is_empty() || ref_part == "@" || ref_part == "HEAD" {
-        "HEAD".to_string()
-    } else if let Some(r) = resolve_full_refname(repo, ref_part)? {
-        r
-    } else {
-        ref_part.to_string()
-    };
-    let ts = match parse_git_date_now(date_spec) {
-        Ok(t) => t.seconds(),
-        Err(_) => return Ok(None),
-    };
-    let entries = repo.refs().reflog(&full_ref).unwrap_or_default();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    // Reflog entries are stored oldest -> newest.
-    // Find the newest entry with timestamp <= ts; if ts is older than all entries,
-    // upstream Git falls back to the oldest entry's new_id (or old_id if non-zero).
-    for e in entries.iter().rev() {
-        if e.who().when().seconds() <= ts && !is_zero_oid(e.new_id()) {
-            return Ok(Some(*e.new_id()));
-        }
-    }
-    // Older than all reflog entries: return oldest entry's target.
-    if let Some(oldest) = entries.first() {
-        if !is_zero_oid(oldest.new_id()) {
-            return Ok(Some(*oldest.new_id()));
-        }
-        if !is_zero_oid(oldest.old()) {
-            return Ok(Some(*oldest.old()));
-        }
-    }
-    Ok(None)
-}
-
 fn rewrite_relative_tree_path(expr: &str, active_prefix: &str) -> Option<String> {
     // Handles `<rev>:./<path>`, `<rev>:../<path>`, `:./<path>`, `:../<path>`,
     // `:<stage>:./<path>`, `:<stage>:../<path>`.
@@ -782,28 +742,6 @@ fn resolve_rev_extended(
     if let Some((refname, tail)) = try_expand_at_shorthand(repo, expr)? {
         let rewritten = format!("{}{}", refname, tail);
         return resolve_rev_with_index(repo, index, &rewritten);
-    }
-    // Check `<ref>@{<date>}<tail>` when not a numeric reflog index
-    if let Some(at_pos) = expr.find("@{") {
-        let before = &expr[..at_pos];
-        let after = &expr[at_pos + 2..];
-        if let Some(close) = after.find('}') {
-            let inside = &after[..close];
-            let tail = &after[close + 1..];
-            let is_numeric = !inside.is_empty()
-                && (inside.bytes().all(|b| b.is_ascii_digit())
-                    || (inside.starts_with('-')
-                        && inside[1..].bytes().all(|b| b.is_ascii_digit())));
-            if !is_numeric {
-                if let Ok(Some(oid)) = resolve_reflog_date(repo, before, inside) {
-                    if tail.is_empty() {
-                        return Ok(oid);
-                    }
-                    let rewritten = format!("{}{}", oid.to_hex(), tail);
-                    return resolve_rev_with_index(repo, index, &rewritten);
-                }
-            }
-        }
     }
     resolve_rev_with_index(repo, index, expr)
 }

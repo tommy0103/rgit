@@ -5652,21 +5652,26 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     } else {
         crate::cli_util::should_log_ref(&repo, &target_ref_name, false)
     };
-    let msg_opt = if log_head || log_target {
-        Some(reflog_msg.as_str())
-    } else {
-        None
-    };
+    let old_oid = head_commit_oid.unwrap_or_else(ObjectId::null);
     repo.refs()
-        .update(&head_ref, &new_commit_oid, head_commit_oid.as_ref(), msg_opt)?;
-    if !log_head {
-        let _ = fs::remove_file(repo.paths().git_dir().join("logs/HEAD"));
+        .update(&head_ref, &new_commit_oid, head_commit_oid.as_ref(), None)?;
+    if log_head {
+        repo.refs().append_reflog(
+            "HEAD",
+            &old_oid,
+            &new_commit_oid,
+            commit.committer(),
+            &reflog_msg,
+        )?;
     }
-    if target_ref_name != "HEAD" && !log_target {
-        let logs_root = repo.paths().common_dir().join("logs");
-        let p = logs_root.join(&target_ref_name);
-        let _ = fs::remove_file(&p);
-        crate::cmd::refs_packed::prune_empty_parents_until(&p, &logs_root);
+    if target_ref_name != "HEAD" && log_target {
+        repo.refs().append_reflog(
+            &target_ref_name,
+            &old_oid,
+            &new_commit_oid,
+            commit.committer(),
+            &reflog_msg,
+        )?;
     }
 
     // Clear in-progress merge / cherry-pick / revert / squash state files.

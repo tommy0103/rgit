@@ -12,6 +12,7 @@ use rgit_object::{
 };
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName, RefStore, ReflogEntry};
+use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{peel, resolve_single_object, IndexView};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -1956,6 +1957,158 @@ pub fn read_reflog_for_spec(
     Ok((full_ref, entries))
 }
 
+/// Result of querying a reflog at a specific timestamp (`<ref>@{<date>}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflogDateLookup {
+    /// Resolved object ID (may be the all-zero OID if the matching reflog entry recorded a deletion).
+    pub oid: ObjectId,
+    /// Optional upstream-compatible warning emitted to stderr on history boundary / gap anomalies.
+    pub warning: Option<String>,
+}
+
+/// Evaluates Git's exact `read_ref_at` boundary semantics over oldest-first `entries` for
+/// `target_ts` (Unix epoch seconds).
+///
+/// - Before history (`target_ts < entries[0].ts`): returns oldest entry's `old` (if non-null) or
+///   `new` OID and warns `warning: log for '<display_ref>' only goes back to <rfc2822>`.
+/// - Middle of history (`entries[i].ts <= target_ts < entries[i+1].ts`): returns `entries[i].new`
+///   (even if null), warning `warning: log for ref <full_ref> has gap after <rfc2822>` when
+///   `entries[i].new != entries[i+1].old`.
+/// - Exact end of history (`target_ts == entries.last().ts`): returns `entries.last().new` with
+///   no warning.
+/// - Past end of history (`target_ts > entries.last().ts`): returns `tip_oid` (if `Some`), warning
+///   `warning: log for ref <full_ref> unexpectedly ended on <rfc2822>` when `tip_oid != entries.last().new`.
+pub fn lookup_reflog_at_timestamp(
+    display_ref: &str,
+    full_ref: &str,
+    tip_oid: Option<ObjectId>,
+    entries: &[ReflogEntry],
+    target_ts: i64,
+) -> Option<ReflogDateLookup> {
+    if entries.is_empty() {
+        return None;
+    }
+    let fmt_rfc = |ts: &Timestamp| -> String {
+        format_timestamp(ts, "rfc2822", None).unwrap_or_else(|_| ts.seconds().to_string())
+    };
+    let n = entries.len();
+    for i in (0..n).rev() {
+        let e = &entries[i];
+        let ts = e.who().when().seconds();
+        if ts <= target_ts {
+            if i == n - 1 {
+                if ts == target_ts {
+                    return Some(ReflogDateLookup {
+                        oid: *e.new_id(),
+                        warning: None,
+                    });
+                }
+                if let Some(tip) = tip_oid {
+                    if tip != *e.new_id() {
+                        return Some(ReflogDateLookup {
+                            oid: tip,
+                            warning: Some(format!(
+                                "warning: log for ref {} unexpectedly ended on {}",
+                                full_ref,
+                                fmt_rfc(e.who().when())
+                            )),
+                        });
+                    }
+                    return Some(ReflogDateLookup {
+                        oid: tip,
+                        warning: None,
+                    });
+                }
+                return Some(ReflogDateLookup {
+                    oid: *e.new_id(),
+                    warning: None,
+                });
+            } else {
+                let next = &entries[i + 1];
+                let warning = if *e.new_id() != *next.old() {
+                    Some(format!(
+                        "warning: log for ref {} has gap after {}",
+                        full_ref,
+                        fmt_rfc(e.who().when())
+                    ))
+                } else {
+                    None
+                };
+                return Some(ReflogDateLookup {
+                    oid: *e.new_id(),
+                    warning,
+                });
+            }
+        }
+    }
+
+    let oldest = &entries[0];
+    let oid = if !oldest.old().is_null() {
+        *oldest.old()
+    } else {
+        *oldest.new_id()
+    };
+    Some(ReflogDateLookup {
+        oid,
+        warning: Some(format!(
+            "warning: log for '{}' only goes back to {}",
+            display_ref,
+            fmt_rfc(oldest.who().when())
+        )),
+    })
+}
+
+/// If `expr` has the form `<ref>@{<date>}<tail>` (where `<date>` is not a numeric reflog index,
+/// `@{-N}`, or `@{u}`/`@{upstream}`/`@{push}`), resolves it against the ref's reflog and returns
+/// `(lookup, tail)`.
+pub fn resolve_reflog_date_expr<'a>(
+    repo: &Repo,
+    expr: &'a str,
+) -> Option<(ReflogDateLookup, &'a str)> {
+    let at_pos = expr.find("@{")?;
+    let before = &expr[..at_pos];
+    if before.contains([':', '^', '~']) {
+        return None;
+    }
+    let after = &expr[at_pos + 2..];
+    let close = after.find('}')?;
+    let inside = &after[..close];
+    let tail = &after[close + 1..];
+
+    if inside.is_empty() {
+        return None;
+    }
+    let is_numeric = inside.bytes().all(|b| b.is_ascii_digit())
+        || (inside.starts_with('-')
+            && inside.len() > 1
+            && inside[1..].bytes().all(|b| b.is_ascii_digit()));
+    if is_numeric
+        || inside.eq_ignore_ascii_case("u")
+        || inside.eq_ignore_ascii_case("upstream")
+        || inside.eq_ignore_ascii_case("push")
+    {
+        return None;
+    }
+
+    let target_ts = parse_git_date_now(inside).ok()?.seconds();
+    let display_ref = if before.is_empty() || before == "@" {
+        "HEAD"
+    } else {
+        before
+    };
+    let (full_ref, entries) = read_reflog_for_spec(repo, display_ref).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let tip_oid = if let Some((store, inner)) = resolve_worktree_ref_store(repo, display_ref) {
+        store.resolve(&inner).ok().flatten()
+    } else {
+        repo.refs().resolve(&full_ref).ok().flatten()
+    };
+    let lookup = lookup_reflog_at_timestamp(display_ref, &full_ref, tip_oid, &entries, target_ts)?;
+    Some((lookup, tail))
+}
+
 /// Resolves a single revision expression with optional read-only index access (for `:<path>`
 /// and `:<stage>:<path>`).
 pub fn resolve_rev_with_index(
@@ -1970,6 +2123,15 @@ pub fn resolve_rev_with_index(
         expanded.as_str()
     } else if let Some(wt) = expand_worktree_ref_expr(repo, expr) {
         expanded = wt;
+        expanded.as_str()
+    } else if let Some((lookup, tail)) = resolve_reflog_date_expr(repo, expr) {
+        if let Some(ref w) = lookup.warning {
+            eprintln!("{}", w);
+        }
+        if tail.is_empty() {
+            return Ok(lookup.oid);
+        }
+        expanded = format!("{}{}", lookup.oid.to_hex(), tail);
         expanded.as_str()
     } else {
         expr
@@ -3426,5 +3588,100 @@ mod tests {
         assert_eq!(entries_wt1[0].message(), "commit (initial): a");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reflog_date_lookup_boundary_semantics() {
+        let mk_oid = |byte: u8| ObjectId::from_bytes([byte; 20]);
+        let a = mk_oid(0x11);
+        let b = mk_oid(0x22);
+        let c = mk_oid(0x33);
+        let d = mk_oid(0x44);
+        let z = ObjectId::null();
+        let entry = |old: ObjectId, new_id: ObjectId, ts: i64| {
+            ReflogEntry::new(
+                old,
+                new_id,
+                Signature::new("Tester", "t@example.com", Timestamp::new(ts, 0)),
+                "msg",
+            )
+        };
+
+        // Empty reflog -> None
+        assert!(lookup_reflog_at_timestamp("main", "refs/heads/main", Some(c), &[], 1000).is_none());
+
+        // Entries:
+        // [0] z -> a @ 1000
+        // [1] a -> b @ 2000 (gap next: b != c)
+        // [2] c -> z @ 3000 (zero OID in middle)
+        // [3] z -> c @ 4000
+        let entries = vec![
+            entry(z, a, 1000),
+            entry(a, b, 2000),
+            entry(c, z, 3000),
+            entry(z, c, 4000),
+        ];
+
+        // 1. Before history with null oldest.old -> returns oldest.new + warning.
+        let before = lookup_reflog_at_timestamp("main", "refs/heads/main", Some(c), &entries, 500)
+            .unwrap();
+        assert_eq!(before.oid, a);
+        assert!(before
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("warning: log for 'main' only goes back to"));
+
+        // 1b. Before history with non-null oldest.old -> returns oldest.old + warning.
+        let non_null_entries = vec![entry(a, b, 1000)];
+        let before_nn =
+            lookup_reflog_at_timestamp("main", "refs/heads/main", Some(b), &non_null_entries, 500)
+                .unwrap();
+        assert_eq!(before_nn.oid, a);
+        assert!(before_nn.warning.is_some());
+
+        // 2. Exact match in middle with continuous next -> no warning.
+        let mid_ok = lookup_reflog_at_timestamp("main", "refs/heads/main", Some(c), &entries, 1500)
+            .unwrap();
+        assert_eq!(mid_ok.oid, a);
+        assert!(mid_ok.warning.is_none());
+
+        // 3. Middle with gap (entries[1].new == b != entries[2].old == c) -> returns b + gap warning.
+        let gap = lookup_reflog_at_timestamp("main", "refs/heads/main", Some(c), &entries, 2500)
+            .unwrap();
+        assert_eq!(gap.oid, b);
+        assert!(gap
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("warning: log for ref refs/heads/main has gap after"));
+
+        // 4. Zero OID in middle (continuous with next) -> returns null OID, no warning.
+        let zero_mid =
+            lookup_reflog_at_timestamp("main", "refs/heads/main", Some(c), &entries, 3500).unwrap();
+        assert_eq!(zero_mid.oid, z);
+        assert!(zero_mid.warning.is_none());
+
+        // 5. Exact end of history -> returns last.new, no warning even if tip differs.
+        let exact_end =
+            lookup_reflog_at_timestamp("main", "refs/heads/main", Some(d), &entries, 4000).unwrap();
+        assert_eq!(exact_end.oid, c);
+        assert!(exact_end.warning.is_none());
+
+        // 6. Past end matching tip -> returns tip, no warning.
+        let past_ok =
+            lookup_reflog_at_timestamp("main", "refs/heads/main", Some(c), &entries, 5000).unwrap();
+        assert_eq!(past_ok.oid, c);
+        assert!(past_ok.warning.is_none());
+
+        // 7. Past end mismatching tip -> returns tip + unexpectedly ended warning.
+        let past_warn =
+            lookup_reflog_at_timestamp("main", "refs/heads/main", Some(d), &entries, 5000).unwrap();
+        assert_eq!(past_warn.oid, d);
+        assert!(past_warn
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("warning: log for ref refs/heads/main unexpectedly ended on"));
     }
 }
