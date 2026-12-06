@@ -2,7 +2,10 @@
 //! `pack-objects`, `index-pack`, `unpack-objects`, `verify-pack`, `show-index`, `repack`,
 //! `prune`, `prune-packed`, `gc`, `fsck`, `update-server-info`.
 
-use crate::cli_util::{current_unix_seconds, parse_git_date_now, resolve_rev, CliError};
+use crate::cli_util::{
+    adjust_shared_perm, adjust_shared_perm_repo, current_unix_seconds, parse_git_date_now,
+    resolve_rev, CliError,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::{crc32, deflate_zlib, CompressionLevel, InflateStream, Sha1};
@@ -2300,6 +2303,8 @@ fn repack_with_opts(opts: &GlobalOpts, args: &[String]) -> Result<Vec<PathBuf>, 
         }
     }
 
+    adjust_shared_perm_repo(&repo)?;
+
     Ok(written)
 }
 
@@ -3075,6 +3080,8 @@ fn write_server_info(repo: &Repo, force: bool) -> Result<(), CliError> {
     if force || fs::read(&refs_path).ok().as_deref() != Some(refs_buf.as_bytes()) {
         atomic_write(&refs_path, refs_buf.as_bytes())?;
     }
+    adjust_shared_perm(repo.config(), &info_dir)?;
+    adjust_shared_perm(repo.config(), &refs_path)?;
 
     // 2. Write `<objects_dir>/info/packs`.
     let obj_info_dir = repo.object_dir().join("info");
@@ -3104,6 +3111,8 @@ fn write_server_info(repo: &Repo, force: bool) -> Result<(), CliError> {
     if force || fs::read(&packs_path).ok().as_deref() != Some(packs_buf.as_bytes()) {
         atomic_write(&packs_path, packs_buf.as_bytes())?;
     }
+    adjust_shared_perm(repo.config(), &obj_info_dir)?;
+    adjust_shared_perm(repo.config(), &packs_path)?;
 
     Ok(())
 }

@@ -2,11 +2,11 @@
 //! `add`, `rm`, `mv`, `clean`, `status`, `checkout`, `switch`, `restore`, `worktree`, `commit`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, canonicalize_dir_case_for_index, checkout_tree_case_aware,
-    core_ignorecase, emit_odb_permission_denied, has_symlink_leading_path,
-    is_odb_permission_denied_idx, is_odb_permission_denied_odb, parse_git_date_now, peel_to_commit,
-    peel_to_tree, quote_path_for_config, resolve_rev, resolve_rev_with_index, CliError,
-    IdentResolver,
+    abbrev_oid, adjust_shared_perm_repo, build_pathspec, canonicalize_dir_case_for_index,
+    checkout_tree_case_aware, core_ignorecase, emit_odb_permission_denied,
+    has_symlink_leading_path, is_odb_permission_denied_idx, is_odb_permission_denied_odb,
+    parse_git_date_now, peel_to_commit, peel_to_tree, quote_path_for_config, resolve_rev,
+    resolve_rev_with_index, CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -548,6 +548,7 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         let report = index.refresh(&work_tree, &r_opts)?;
         if !dry_run && !repo.no_optional_locks() && !report.updated.is_empty() {
             write_index(&repo, &mut index)?;
+            adjust_shared_perm_repo(&repo)?;
         }
         if !report.needs_content_check.is_empty() || !report.missing.is_empty() {
             for p in &report.needs_content_check {
@@ -707,6 +708,7 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
         if !dry_run && !changed_paths.is_empty() {
             write_index(&repo, &mut index)?;
+            adjust_shared_perm_repo(&repo)?;
         }
         if verbose || dry_run {
             for p in &changed_paths {
@@ -942,6 +944,7 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
     if !dry_run {
         write_index(&repo, &mut work_index)?;
+        adjust_shared_perm_repo(&repo)?;
     }
 
     Ok(missing_or_ignored_exit)
@@ -5658,6 +5661,8 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             let _ = fs::remove_file(&p);
         }
     }
+
+    adjust_shared_perm_repo(&repo)?;
 
     // Print commit summary unless `-q`.
     if !quiet {

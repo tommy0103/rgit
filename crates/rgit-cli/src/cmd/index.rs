@@ -2,9 +2,9 @@
 //! `update-index`, `read-tree`, `ls-files`, `checkout-index`.
 
 use crate::cli_util::{
-    abbrev_oid, adjust_path_for_prefix, emit_odb_permission_denied, has_symlink_leading_path,
-    is_odb_permission_denied_odb, peel_to_tree, quote_path_for_config, resolve_rev_with_index,
-    unquote_c_style, CliError,
+    abbrev_oid, adjust_path_for_prefix, adjust_shared_perm_repo, emit_odb_permission_denied,
+    has_symlink_leading_path, is_odb_permission_denied_odb, peel_to_tree, quote_path_for_config,
+    resolve_rev_with_index, unquote_c_style, CliError,
 };
 use crate::global::GlobalOpts;
 use crate::repo::{relative_to_prefix, Repo};
@@ -1217,6 +1217,7 @@ fn cmd_update_index(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
             preserve_unknown_extensions: true,
         };
         save_index(&mut index, repo.index_path(), &write_opts, explicit_version)?;
+        adjust_shared_perm_repo(&repo)?;
     }
 
     Ok(exit_code)

@@ -3,8 +3,8 @@
 //! `reflog`.
 
 use crate::cli_util::{
-    abbrev_oid, current_unix_seconds, parse_git_date_now, peel_to_commit, resolve_rev,
-    unquote_c_style, CliError, IdentResolver,
+    abbrev_oid, adjust_shared_perm, current_unix_seconds, parse_git_date_now, peel_to_commit,
+    resolve_rev, unquote_c_style, CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -2044,9 +2044,9 @@ fn cmd_reflog_expire(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             rewrite_reflog_continuity(&mut kept);
         }
 
-        if !dry_run && kept.len() != entries.len() {
+        if !dry_run {
             write_reflog_atomic(&repo, &refname, &kept)?;
-            if updateref && refname != "HEAD" {
+            if updateref && kept.len() != entries.len() && refname != "HEAD" {
                 if let Some(last) = kept.last() {
                     let rn = RefName::from_raw(&refname);
                     repo.refs().update_no_deref(&rn, last.new_id(), None, None)?;
@@ -2143,6 +2143,16 @@ fn write_reflog_atomic(
     let mut lock = LockFile::acquire(&path)?;
     lock.write_all(buf.as_bytes())?;
     lock.commit()?;
+    let logs_root = base.join("logs");
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        adjust_shared_perm(repo.config(), dir)?;
+        if dir == logs_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    adjust_shared_perm(repo.config(), &path)?;
     Ok(())
 }
 

@@ -3,9 +3,9 @@
 //! `unpack-file`, `count-objects`, `fast-import`, `notes`.
 
 use crate::cli_util::{
-    abbrev_oid, emit_odb_permission_denied, is_odb_permission_denied_idx, peel_to_commit,
-    peel_to_tree, quote_path, quote_path_for_config, resolve_rev_with_index, unquote_c_style,
-    CliError, IdentResolver,
+    abbrev_oid, adjust_shared_perm_repo, emit_odb_permission_denied, is_odb_permission_denied_idx,
+    peel_to_commit, peel_to_tree, quote_path, quote_path_for_config, resolve_rev_with_index,
+    unquote_c_style, CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -2034,6 +2034,7 @@ fn write_tree_with_io<W: Write>(
     if !repo.no_optional_locks() && repo.index_path().exists() {
         let _ = index.write(repo.index_path(), &IndexWriteOptions::default());
     }
+    adjust_shared_perm_repo(&repo)?;
 
     let result_oid = if let Some(ref pfx) = prefix {
         let trimmed = pfx.trim_matches('/');

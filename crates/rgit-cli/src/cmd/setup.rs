@@ -3,8 +3,9 @@
 //! `stripspace`.
 
 use crate::cli_util::{
-    parse_git_date_now, quote_path, quote_path_for_config, resolve_rev, unquote_c_style, CliError,
-    IdentKind, IdentResolver,
+    adjust_shared_perm_tree_with, parse_git_date_now, parse_shared_repository, quote_path,
+    quote_path_for_config, resolve_rev, unquote_c_style, CliError, IdentKind, IdentResolver,
+    SharedRepository,
 };
 use crate::dispatch;
 use crate::global::GlobalOpts;
@@ -215,46 +216,6 @@ fn cmd_help(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 // `git init`
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SharedPerm {
-    None,
-    False,
-    Umask,
-    Group,
-    All,
-    Octal(u32),
-}
-
-fn parse_shared_perm(val: &str) -> Result<SharedPerm, CliError> {
-    match val.to_ascii_lowercase().as_str() {
-        "false" => Ok(SharedPerm::False),
-        "umask" | "0" => Ok(SharedPerm::Umask),
-        "true" | "group" | "1" => Ok(SharedPerm::Group),
-        "all" | "world" | "everybody" | "2" => Ok(SharedPerm::All),
-        other => {
-            if let Some(oct) = other.strip_prefix('0') {
-                if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-                    let mode = u32::from_str_radix(oct, 8).map_err(|_| {
-                        CliError::fatal(format!("bad numeric value for --shared: '{}'", val))
-                    })?;
-                    if mode & 0o600 != 0o600 {
-                        return Err(CliError::fatal(format!(
-                            "problem with core.sharedRepository filemode value (0{:o}).\n\
-                             The owner of files must always have read and write permissions.",
-                            mode
-                        )));
-                    }
-                    return Ok(SharedPerm::Octal(mode));
-                }
-            }
-            Err(CliError::fatal(format!(
-                "invalid value for --shared: '{}'",
-                val
-            )))
-        }
-    }
-}
-
 fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     Repo::apply_chdirs(opts)?;
 
@@ -262,7 +223,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut bare = opts.bare;
     let mut template_dir: Option<String> = None;
     let mut separate_git_dir: Option<PathBuf> = None;
-    let mut shared = SharedPerm::None;
+    let mut shared: Option<SharedRepository> = None;
     let mut initial_branch: Option<String> = None;
     let mut object_format: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -298,7 +259,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 i += 1;
             }
             "--shared" => {
-                shared = SharedPerm::Group;
+                shared = Some(SharedRepository::Group);
                 i += 1;
             }
             "--template" => {
@@ -339,7 +300,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 return Ok(0);
             }
             other if other.starts_with("--shared=") => {
-                shared = parse_shared_perm(&other["--shared=".len()..])?;
+                shared = Some(parse_shared_repository(&other["--shared=".len()..])?);
                 i += 1;
             }
             other if other.starts_with("--template=") => {
@@ -434,7 +395,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         Some(d) => Some(resolve_opt_abs(Path::new(d))?),
         None => None,
     };
-    let (mut git_dir, work_tree, is_bare, explicit_work_tree) = if let Some(ref dir) = target_dir {
+    let (mut git_dir, work_tree, mut is_bare, explicit_work_tree) = if let Some(ref dir) = target_dir {
         fs::create_dir_all(dir)
             .map_err(|e| CliError::fatal(format!("cannot mkdir '{}': {}", dir.display(), e)))?;
         if bare {
@@ -487,6 +448,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     // Handle existing `.git` file/directory/symlink when non-bare.
     let mut moved_from_existing = false;
     let mut gitfile_write_path: Option<PathBuf> = None;
+    let mut skip_wt_gitfile = false;
     if let Some(ref wt) = work_tree {
         let dot_git = wt.join(".git");
         if let Some(ref sep) = separate_git_dir {
@@ -518,8 +480,27 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 moved_from_existing = true;
             } else if dot_git.is_file() {
                 if let Ok(old_gd) = rgit_refs_config::repo::parse_gitfile(&dot_git) {
-                    let old_canon = fs::canonicalize(&old_gd).unwrap_or(old_gd);
-                    let new_canon = fs::canonicalize(&new_gd).unwrap_or_else(|_| new_gd.clone());
+                    let is_linked = old_gd.join("commondir").is_file();
+                    let old_common = if is_linked {
+                        rgit_refs_config::repo::resolve_common_dir(&old_gd)
+                            .map_err(|e| CliError::fatal(e.to_string()))?
+                    } else {
+                        old_gd.clone()
+                    };
+                    let old_cfg_path = old_common.join("config");
+                    if old_cfg_path.is_file() {
+                        if let Ok(old_cfg) = Config::from_file(&old_cfg_path) {
+                            if old_cfg.get_bool("core.bare").and_then(Result::ok) == Some(true) {
+                                return Err(CliError::fatal(
+                                    "--separate-git-dir incompatible with bare repository",
+                                ));
+                            }
+                        }
+                    }
+                    let old_canon =
+                        fs::canonicalize(&old_common).unwrap_or_else(|_| old_common.clone());
+                    let new_canon =
+                        fs::canonicalize(&new_gd).unwrap_or_else(|_| new_gd.clone());
                     if old_canon != new_canon && old_canon.exists() {
                         if let Some(parent) = new_gd.parent() {
                             fs::create_dir_all(parent)?;
@@ -533,6 +514,15 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                             ))
                         })?;
                         moved_from_existing = true;
+                        if is_linked {
+                            if old_canon.file_name() == Some(OsStr::new(".git")) {
+                                gitfile_write_path = Some(old_canon);
+                            } else {
+                                skip_wt_gitfile = true;
+                            }
+                        }
+                    } else if is_linked {
+                        skip_wt_gitfile = true;
                     }
                 }
             } else if dot_git.is_dir() {
@@ -551,9 +541,24 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
             git_dir = new_gd;
         } else if env_git_dir.is_none() && dot_git.is_file() {
-            // Re-init following existing `.git` gitfile.
-            git_dir = rgit_refs_config::repo::parse_gitfile(&dot_git)
+            // Re-init following existing `.git` gitfile (targeting common dir for linked worktrees).
+            let parsed_gd = rgit_refs_config::repo::parse_gitfile(&dot_git)
                 .map_err(|e| CliError::fatal(e.to_string()))?;
+            if parsed_gd.join("commondir").is_file() {
+                let common = rgit_refs_config::repo::resolve_common_dir(&parsed_gd)
+                    .map_err(|e| CliError::fatal(e.to_string()))?;
+                let common_cfg = common.join("config");
+                if !bare && common_cfg.is_file() {
+                    if let Ok(cfg) = Config::from_file(&common_cfg) {
+                        if cfg.get_bool("core.bare").and_then(Result::ok) == Some(true) {
+                            is_bare = true;
+                        }
+                    }
+                }
+                git_dir = common;
+            } else {
+                git_dir = parsed_gd;
+            }
         }
     }
 
@@ -568,7 +573,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     // Remember whether `--shared` was explicitly specified on the command line.
-    let explicit_shared = shared != SharedPerm::None;
+    let explicit_shared = shared.is_some();
 
     // Resolve initial branch name.
     let explicit_branch = initial_branch.is_some();
@@ -732,8 +737,8 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
         };
         if let Some(cfg_shared) = raw_shared {
-            if let Ok(parsed) = parse_shared_perm(&cfg_shared) {
-                shared = parsed;
+            if let Ok(parsed) = parse_shared_repository(&cfg_shared) {
+                shared = Some(parsed);
             }
         }
     }
@@ -765,12 +770,12 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
         if write_shared_config {
             match shared {
-                SharedPerm::Group => buf.push_str("\tsharedrepository = 1\n"),
-                SharedPerm::All => buf.push_str("\tsharedrepository = 2\n"),
-                SharedPerm::Octal(mode) => {
+                Some(SharedRepository::Group) => buf.push_str("\tsharedrepository = 1\n"),
+                Some(SharedRepository::All) => buf.push_str("\tsharedrepository = 2\n"),
+                Some(SharedRepository::Forced(mode)) => {
                     buf.push_str(&format!("\tsharedrepository = 0{:o}\n", mode));
                 }
-                SharedPerm::None | SharedPerm::False | SharedPerm::Umask => {}
+                None | Some(SharedRepository::Umask) => {}
             }
         }
         fs::write(&config_path, buf)?;
@@ -810,23 +815,23 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
         }
         match shared {
-            SharedPerm::None => {}
-            SharedPerm::False | SharedPerm::Umask => {
+            None => {}
+            Some(SharedRepository::Umask) => {
                 if explicit_shared {
                     let _ = Config::unset_in_file(&config_path, "core.sharedrepository", true);
                 }
             }
-            SharedPerm::Group => {
+            Some(SharedRepository::Group) => {
                 if write_shared_config {
                     Config::set_in_file(&config_path, "core.sharedrepository", "1", false)?;
                 }
             }
-            SharedPerm::All => {
+            Some(SharedRepository::All) => {
                 if write_shared_config {
                     Config::set_in_file(&config_path, "core.sharedrepository", "2", false)?;
                 }
             }
-            SharedPerm::Octal(mode) => {
+            Some(SharedRepository::Forced(mode)) => {
                 if write_shared_config {
                     Config::set_in_file(
                         &config_path,
@@ -840,28 +845,20 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     // Apply `--shared` permissions.
-    match shared {
-        SharedPerm::None | SharedPerm::False | SharedPerm::Umask => {}
-        SharedPerm::Group => {
-            apply_shared_permissions(&git_dir, 0o2770, 0o660, true)?;
-        }
-        SharedPerm::All => {
-            apply_shared_permissions(&git_dir, 0o2775, 0o664, true)?;
-        }
-        SharedPerm::Octal(mode) => {
-            let dir_mode = compute_shared_dir_mode(mode);
-            let file_mode = mode & 0o666;
-            apply_shared_permissions(&git_dir, dir_mode, file_mode, false)?;
-        }
+    if let Some(shared_mode) = shared {
+        adjust_shared_perm_tree_with(shared_mode, &git_dir)?;
     }
 
-    // Write `.git` gitfile for `--separate-git-dir`.
+    // Write `.git` gitfile for `--separate-git-dir` and repair linked worktree gitfiles.
     if separate_git_dir.is_some() {
-        if let Some(ref wt) = work_tree {
-            let canon_gd = fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
-            let target_file = gitfile_write_path.unwrap_or_else(|| wt.join(".git"));
-            fs::write(target_file, format!("gitdir: {}\n", canon_gd.display()))?;
+        if !skip_wt_gitfile {
+            if let Some(ref wt) = work_tree {
+                let canon_gd = fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
+                let target_file = gitfile_write_path.unwrap_or_else(|| wt.join(".git"));
+                fs::write(target_file, format!("gitdir: {}\n", canon_gd.display()))?;
+            }
         }
+        repair_linked_worktrees_after_move(&git_dir)?;
     }
 
     if !quiet {
@@ -974,65 +971,39 @@ fn probe_ignorecase(git_dir: &Path) -> bool {
     git_dir.join("CoNfIg").exists()
 }
 
-fn compute_shared_dir_mode(mode: u32) -> u32 {
-    let mut dm = mode;
-    if dm & 0o440 != 0 {
-        dm |= 0o100;
+fn repair_linked_worktrees_after_move(new_common_dir: &Path) -> Result<(), CliError> {
+    let wt_root = new_common_dir.join("worktrees");
+    if !wt_root.is_dir() {
+        return Ok(());
     }
-    if dm & 0o040 != 0 {
-        dm |= 0o010;
-    }
-    if dm & 0o004 != 0 {
-        dm |= 0o001;
-    }
-    dm | 0o2000
-}
-
-fn apply_shared_permissions(
-    dir: &Path,
-    dir_mode: u32,
-    file_mode: u32,
-    or_existing: bool,
-) -> Result<(), CliError> {
-    if or_existing {
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            let cur = meta.permissions().mode() & 0o7777;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(cur | dir_mode));
+    for ent in fs::read_dir(&wt_root)? {
+        let ent = ent?;
+        let admin_dir = ent.path();
+        if !admin_dir.is_dir() {
+            continue;
         }
-    } else {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(dir_mode));
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
+        let gitdir_file = admin_dir.join("gitdir");
+        let Ok(raw_target) = fs::read_to_string(&gitdir_file) else {
+            continue;
+        };
+        let target_str = raw_target.trim();
+        if target_str.is_empty() {
+            continue;
+        }
+        let wt_dot_git = {
+            let p = PathBuf::from(target_str);
+            if p.is_absolute() {
+                p
+            } else {
+                normalize_path(&admin_dir.join(p))
             }
-            if meta.is_dir() {
-                apply_shared_permissions(&p, dir_mode, file_mode, or_existing)?;
-            } else if meta.is_file() {
-                let cur = meta.permissions().mode() & 0o7777;
-                let mut target = if or_existing {
-                    cur | file_mode
-                } else {
-                    file_mode
-                };
-                if cur & 0o100 != 0 {
-                    if target & 0o400 != 0 {
-                        target |= 0o100;
-                    }
-                    if target & 0o040 != 0 {
-                        target |= 0o010;
-                    }
-                    if target & 0o004 != 0 {
-                        target |= 0o001;
-                    }
-                }
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(target));
-            }
+        };
+        if wt_dot_git.is_file() {
+            let canon_admin = fs::canonicalize(&admin_dir).unwrap_or(admin_dir);
+            fs::write(
+                &wt_dot_git,
+                format!("gitdir: {}\n", canon_admin.display()),
+            )?;
         }
     }
     Ok(())
@@ -5111,9 +5082,9 @@ mod tests {
         let opts = GlobalOpts::default();
 
         // Legacy numeric --shared=0/1/2
-        assert_eq!(parse_shared_perm("0").unwrap(), SharedPerm::Umask);
-        assert_eq!(parse_shared_perm("1").unwrap(), SharedPerm::Group);
-        assert_eq!(parse_shared_perm("2").unwrap(), SharedPerm::All);
+        assert_eq!(parse_shared_repository("0").unwrap(), SharedRepository::Umask);
+        assert_eq!(parse_shared_repository("1").unwrap(), SharedRepository::Group);
+        assert_eq!(parse_shared_repository("2").unwrap(), SharedRepository::All);
 
         let r1 = root.join("shared1");
         assert_eq!(
@@ -5324,6 +5295,146 @@ mod tests {
         assert_eq!(
             base_with_info.check(b"anything", false),
             MatchResult::Ignored
+        );
+    }
+
+    #[test]
+    fn init_linked_worktree_reinit_and_separate_git_dir_cases() {
+        let root_dir = TempDir::new("init-linked-wt");
+        let root = root_dir.path();
+        let opts = GlobalOpts::default();
+
+        // 1. Bare repo + linked worktree rejects `--separate-git-dir` (`t0001.37`).
+        let bare = root.join("bare.git");
+        assert_eq!(
+            run(&opts, "init", &s(&["-q", "--bare", bare.to_str().unwrap()])).unwrap(),
+            0
+        );
+        let bare_link = root.join("bare-link");
+        let bare_admin = bare.join("worktrees/bare-link");
+        fs::create_dir_all(&bare_admin).unwrap();
+        fs::create_dir_all(&bare_link).unwrap();
+        fs::write(bare_admin.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            bare_admin.join("gitdir"),
+            format!("{}\n", bare_link.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            bare_link.join(".git"),
+            format!("gitdir: {}\n", bare_admin.display()),
+        )
+        .unwrap();
+        let err = run(
+            &opts,
+            "init",
+            &s(&[
+                "--separate-git-dir",
+                root.join("sepbare").to_str().unwrap(),
+                bare_link.to_str().unwrap(),
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("incompatible"),
+            "expected bare incompatibility error, got: {}",
+            err.message
+        );
+        assert!(!root.join("sepbare").exists());
+
+        // 2. Re-init from linked worktree targets common dir & leaves `worktrees/` untouched (`t0001.49`).
+        let main1 = root.join("main1");
+        assert_eq!(
+            run(&opts, "init", &s(&["-q", main1.to_str().unwrap()])).unwrap(),
+            0
+        );
+        let link1 = root.join("link1");
+        let admin1 = main1.join(".git/worktrees/link1");
+        fs::create_dir_all(&admin1).unwrap();
+        fs::create_dir_all(&link1).unwrap();
+        fs::write(admin1.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            admin1.join("gitdir"),
+            format!("{}\n", link1.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(link1.join(".git"), format!("gitdir: {}\n", admin1.display())).unwrap();
+        fs::remove_file(main1.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            run(&opts, "init", &s(&["-q", link1.to_str().unwrap()])).unwrap(),
+            0
+        );
+        assert!(main1.join(".git/info/exclude").is_file());
+        assert!(!admin1.join("info").exists());
+        assert!(!admin1.join("objects").exists());
+
+        // 3. Moving gitdir from linked worktree updates both mainwt/.git and linkwt/.git (`t0001.45`).
+        let sep1 = root.join("sep1");
+        assert_eq!(
+            run(
+                &opts,
+                "init",
+                &s(&[
+                    "-q",
+                    "--separate-git-dir",
+                    sep1.to_str().unwrap(),
+                    link1.to_str().unwrap(),
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        let canon_sep1 = fs::canonicalize(&sep1).unwrap();
+        assert!(main1.join(".git").is_file());
+        assert_eq!(
+            fs::read_to_string(main1.join(".git")).unwrap(),
+            format!("gitdir: {}\n", canon_sep1.display())
+        );
+        assert_eq!(
+            fs::read_to_string(link1.join(".git")).unwrap(),
+            format!("gitdir: {}\n", canon_sep1.join("worktrees/link1").display())
+        );
+
+        // 4. Moving gitdir from main worktree repairs linked worktree gitfiles (`t0001.44`).
+        let main2 = root.join("main2");
+        assert_eq!(
+            run(&opts, "init", &s(&["-q", main2.to_str().unwrap()])).unwrap(),
+            0
+        );
+        let link2 = root.join("link2");
+        let admin2 = main2.join(".git/worktrees/link2");
+        fs::create_dir_all(&admin2).unwrap();
+        fs::create_dir_all(&link2).unwrap();
+        fs::write(admin2.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            admin2.join("gitdir"),
+            format!("{}\n", link2.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(link2.join(".git"), format!("gitdir: {}\n", admin2.display())).unwrap();
+        let sep2 = root.join("sep2");
+        assert_eq!(
+            run(
+                &opts,
+                "init",
+                &s(&[
+                    "-q",
+                    "--separate-git-dir",
+                    sep2.to_str().unwrap(),
+                    main2.to_str().unwrap(),
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        let canon_sep2 = fs::canonicalize(&sep2).unwrap();
+        assert_eq!(
+            fs::read_to_string(main2.join(".git")).unwrap(),
+            format!("gitdir: {}\n", canon_sep2.display())
+        );
+        assert_eq!(
+            fs::read_to_string(link2.join(".git")).unwrap(),
+            format!("gitdir: {}\n", canon_sep2.join("worktrees/link2").display())
         );
     }
 }

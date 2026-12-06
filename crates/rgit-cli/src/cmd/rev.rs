@@ -1440,10 +1440,35 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                                     .unwrap_or(norm_cd)
                                     .to_string_lossy()
                                     .into_owned()
+                            } else if let Some(ref explicit) = opts.git_dir {
+                                explicit.to_string_lossy().into_owned()
+                            } else if let Some(env_gd) =
+                                env::var("GIT_DIR").ok().filter(|s| !s.is_empty())
+                            {
+                                env_gd
                             } else {
-                                relative_path_between(&cwd, cd)
-                                    .to_string_lossy()
-                                    .into_owned()
+                                let norm_cwd = normalize_path_lexical(&cwd);
+                                let canon_cwd =
+                                    fs::canonicalize(&cwd).unwrap_or_else(|_| norm_cwd.clone());
+                                let canon_gd =
+                                    fs::canonicalize(cd).unwrap_or_else(|_| norm_cd.clone());
+                                if canon_cwd == canon_gd {
+                                    ".".to_string()
+                                } else if let Some(wt) = repo.paths().work_tree() {
+                                    let canon_wt = fs::canonicalize(wt)
+                                        .unwrap_or_else(|_| normalize_path_lexical(wt));
+                                    if canon_gd == canon_wt.join(".git")
+                                        && !canon_cwd.starts_with(&canon_gd)
+                                    {
+                                        relative_path_between(&cwd, cd)
+                                            .to_string_lossy()
+                                            .into_owned()
+                                    } else {
+                                        canon_gd.to_string_lossy().into_owned()
+                                    }
+                                } else {
+                                    canon_gd.to_string_lossy().into_owned()
+                                }
                             }
                         }
                     };
