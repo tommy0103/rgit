@@ -3,8 +3,9 @@
 //! `describe`, `show-branch`, `cherry`, `patch-id`, `format-patch`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, parse_git_date_now, peel_to_commit, peel_to_tree,
-    resolve_rev_with_index, CliError, IdentResolver,
+    abbrev_oid, build_pathspec, expand_fetch_head_expr, normalize_repo_pathspec_args,
+    parse_git_date_now, peel_to_commit, peel_to_tree, resolve_rev_with_index, CliError,
+    IdentResolver,
 };
 use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
@@ -825,6 +826,17 @@ fn parse_rev_spec_extended(
             )
             .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
         }
+        if let Some(fh) = expand_fetch_head_expr(repo, rest) {
+            let rewritten = format!("^{}", fh);
+            return parse_revision_with_index(
+                repo.odb(),
+                repo.refs(),
+                index,
+                &rewritten,
+                head_name.as_deref(),
+            )
+            .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
+        }
     }
     // Check range `lhs..rhs` or `lhs...rhs` with shorthands on either side
     if let Some((lhs, rhs, sym)) = split_range_expr(expr) {
@@ -832,6 +844,8 @@ fn parse_rev_spec_extended(
             "HEAD".to_string()
         } else if let Some((r, t)) = try_expand_at_shorthand(repo, lhs)? {
             format!("{}{}", r, t)
+        } else if let Some(fh) = expand_fetch_head_expr(repo, lhs) {
+            fh
         } else {
             lhs.to_string()
         };
@@ -839,6 +853,8 @@ fn parse_rev_spec_extended(
             "HEAD".to_string()
         } else if let Some((r, t)) = try_expand_at_shorthand(repo, rhs)? {
             format!("{}{}", r, t)
+        } else if let Some(fh) = expand_fetch_head_expr(repo, rhs) {
+            fh
         } else {
             rhs.to_string()
         };
@@ -860,6 +876,16 @@ fn parse_rev_spec_extended(
             repo.refs(),
             index,
             &rewritten,
+            head_name.as_deref(),
+        )
+        .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
+    }
+    if let Some(fh) = expand_fetch_head_expr(repo, expr) {
+        return parse_revision_with_index(
+            repo.odb(),
+            repo.refs(),
+            index,
+            &fh,
             head_name.as_deref(),
         )
         .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
@@ -1129,6 +1155,7 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut seen_dashdash = false;
     let mut saw_any_rev = false;
     let mut saw_any_output = false;
+    let mut saw_standalone_only = false;
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut verify_args: Vec<String> = Vec::new();
@@ -1340,6 +1367,7 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     for v in LOCAL_ENV_VARS {
                         out_lines.push((*v).to_string());
                     }
+                    saw_standalone_only = true;
                     saw_any_output = true;
                     i += 1;
                     continue;
@@ -1350,6 +1378,7 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     })?;
                     let resolved = resolve_git_dir_arg(&cwd, Path::new(target))?;
                     out_lines.push(resolved.to_string_lossy().into_owned());
+                    saw_standalone_only = true;
                     saw_any_output = true;
                     i += 2;
                     continue;
@@ -1395,11 +1424,28 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 "--git-common-dir" => {
                     let repo = get_repo(&mut repo_cache)?;
                     let cd = repo.paths().common_dir();
+                    let norm_cd = normalize_path_lexical(cd);
+                    let norm_gd = normalize_path_lexical(repo.paths().git_dir());
                     let formatted = match path_format_absolute {
-                        Some(true) => normalize_path_lexical(cd).to_string_lossy().into_owned(),
-                        _ => relative_path_between(&cwd, cd)
+                        Some(true) => fs::canonicalize(cd)
+                            .unwrap_or(norm_cd)
                             .to_string_lossy()
                             .into_owned(),
+                        Some(false) => relative_path_between(&cwd, cd)
+                            .to_string_lossy()
+                            .into_owned(),
+                        None => {
+                            if norm_cd != norm_gd {
+                                fs::canonicalize(cd)
+                                    .unwrap_or(norm_cd)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            } else {
+                                relative_path_between(&cwd, cd)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            }
+                        }
                     };
                     out_lines.push(formatted);
                     saw_any_output = true;
@@ -1439,9 +1485,7 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 "--is-inside-work-tree" => {
                     let repo = get_repo(&mut repo_cache)?;
                     let inside = match repo.paths().work_tree() {
-                        Some(wt) => {
-                            is_path_inside(&cwd, wt) && !is_path_inside(&cwd, repo.paths().git_dir())
-                        }
+                        Some(wt) => is_path_inside(&cwd, wt),
                         None => false,
                     };
                     out_lines.push(if inside { "true" } else { "false" }.to_string());
@@ -1941,6 +1985,12 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 saw_any_output = true;
             }
         }
+    }
+
+    // Ensure zero-arg `git rev-parse` (or non-standalone invocations) still runs repo discovery
+    // so invalid gitfiles and invalid `GIT_WORK_TREE` exit 128 (`t0002.2`, `t0002.3`, `t1501.38`).
+    if repo_cache.repo.is_none() && !saw_standalone_only {
+        let _ = get_repo(&mut repo_cache)?;
     }
 
     out_lines.extend(non_revs);
@@ -4877,10 +4927,11 @@ fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     let pathspec = if !w.pathspec_args.is_empty() {
+        let normalized = normalize_repo_pathspec_args(&repo, &w.pathspec_args)?;
         Some(build_pathspec(
             opts,
             repo.prefix(),
-            &w.pathspec_args,
+            &normalized,
             None,
             false,
         )?)
@@ -6120,10 +6171,11 @@ fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32,
     }
 
     let pathspec = if !w.pathspec_args.is_empty() {
+        let normalized = normalize_repo_pathspec_args(&repo, &w.pathspec_args)?;
         Some(build_pathspec(
             opts,
             repo.prefix(),
-            &w.pathspec_args,
+            &normalized,
             None,
             false,
         )?)
@@ -10135,5 +10187,36 @@ mod tests {
         assert!(bin_out.starts_with("4334a104d1f60f9d4c2b042e891f1e9ace57d4ba "));
 
         assert_eq!(sanitize_patch_subject("Fix bug #42: foo/bar!", 64), "Fix-bug-42-foo-bar");
+    }
+
+    #[test]
+    fn test_fetch_head_rev_spec_and_zero_arg_rev_parse_discovery() {
+        let fx = make_fixture("fetch_head_rev");
+        let repo = Repo::open(&fx.opts).unwrap();
+
+        fs::write(
+            repo.paths().git_dir().join("FETCH_HEAD"),
+            format!("{}\t\tbranch 'side' of /tmp/origin\n", fx.side1.to_hex()),
+        )
+        .unwrap();
+
+        let single = parse_rev_spec_extended(&repo, None, "FETCH_HEAD").unwrap();
+        assert_eq!(single.include, vec![fx.side1]);
+        assert!(single.exclude.is_empty());
+
+        let negated = parse_rev_spec_extended(&repo, None, "^FETCH_HEAD").unwrap();
+        assert_eq!(negated.exclude, vec![fx.side1]);
+
+        let range = parse_rev_spec_extended(&repo, None, "base..FETCH_HEAD").unwrap();
+        assert_eq!(range.include, vec![fx.side1]);
+        assert_eq!(range.exclude, vec![fx.c3]);
+
+        // Zero-arg `rev-parse` must still run repo discovery and reject invalid work-tree (exit 128).
+        let mut bad_opts = fx.opts.clone();
+        bad_opts.chdirs.clear();
+        bad_opts.git_dir = Some(repo.paths().git_dir().to_path_buf());
+        bad_opts.work_tree = Some(PathBuf::from("/.invalid/work/tree"));
+        let err = run(&bad_opts, "rev-parse", &[]).expect_err("invalid work tree must fail");
+        assert_eq!(err.code, 128);
     }
 }

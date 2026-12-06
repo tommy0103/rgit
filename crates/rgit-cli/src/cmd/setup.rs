@@ -710,42 +710,17 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let filemode = probe_filemode(&config_path);
     let ignorecase = probe_ignorecase(&git_dir);
 
-    Config::set_in_file(&config_path, "core.repositoryformatversion", "0", false)?;
-    Config::set_in_file(
-        &config_path,
-        "core.filemode",
-        if filemode { "true" } else { "false" },
-        false,
-    )?;
-    Config::set_in_file(
-        &config_path,
-        "core.bare",
-        if is_bare { "true" } else { "false" },
-        false,
-    )?;
-    if !is_bare {
-        Config::set_in_file(&config_path, "core.logallrefupdates", "true", false)?;
-    }
-    if ignorecase {
-        Config::set_in_file(&config_path, "core.ignorecase", "true", false)?;
-    }
-    if cfg!(target_os = "macos") {
-        Config::set_in_file(&config_path, "core.precomposeunicode", "true", false)?;
-    }
-    if explicit_work_tree {
-        if let Some(ref wt) = work_tree {
-            let wt_str = wt.to_string_lossy();
-            Config::set_in_file(&config_path, "core.worktree", &wt_str, false)?;
-        }
-    }
-
     // Resolve effective `core.sharedRepository` (template/local config or global fallback
     // when `--shared` was not passed explicitly).
     let mut write_shared_config = explicit_shared;
     if !explicit_shared {
-        let from_local = Config::from_file(&config_path)
-            .ok()
-            .and_then(|c| c.get("core.sharedrepository"));
+        let from_local = if config_existed {
+            Config::from_file(&config_path)
+                .ok()
+                .and_then(|c| c.get("core.sharedrepository"))
+        } else {
+            None
+        };
         let raw_shared = match from_local {
             Some(v) => Some(v),
             None => {
@@ -763,35 +738,117 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     }
 
-    // Apply `--shared` config & permissions.
-    match shared {
-        SharedPerm::None => {}
-        SharedPerm::False | SharedPerm::Umask => {
-            if explicit_shared {
-                let _ = Config::unset_in_file(&config_path, "core.sharedrepository", true);
+    if !config_existed {
+        // Fresh repository: write the initial `[core]` section in a single file write
+        // rather than 6-7 sequential lock+fsync round trips.
+        let mut buf = String::with_capacity(200);
+        buf.push_str("[core]\n");
+        buf.push_str("\trepositoryformatversion = 0\n");
+        buf.push_str(if filemode {
+            "\tfilemode = true\n"
+        } else {
+            "\tfilemode = false\n"
+        });
+        buf.push_str(if is_bare {
+            "\tbare = true\n"
+        } else {
+            "\tbare = false\n"
+        });
+        if !is_bare {
+            buf.push_str("\tlogallrefupdates = true\n");
+        }
+        if ignorecase {
+            buf.push_str("\tignorecase = true\n");
+        }
+        if cfg!(target_os = "macos") {
+            buf.push_str("\tprecomposeunicode = true\n");
+        }
+        if write_shared_config {
+            match shared {
+                SharedPerm::Group => buf.push_str("\tsharedrepository = 1\n"),
+                SharedPerm::All => buf.push_str("\tsharedrepository = 2\n"),
+                SharedPerm::Octal(mode) => {
+                    buf.push_str(&format!("\tsharedrepository = 0{:o}\n", mode));
+                }
+                SharedPerm::None | SharedPerm::False | SharedPerm::Umask => {}
             }
         }
-        SharedPerm::Group => {
-            if write_shared_config {
-                Config::set_in_file(&config_path, "core.sharedrepository", "1", false)?;
+        fs::write(&config_path, buf)?;
+        if explicit_work_tree {
+            if let Some(ref wt) = work_tree {
+                let wt_str = wt.to_string_lossy();
+                Config::set_in_file(&config_path, "core.worktree", &wt_str, false)?;
             }
+        }
+    } else {
+        Config::set_in_file(&config_path, "core.repositoryformatversion", "0", false)?;
+        Config::set_in_file(
+            &config_path,
+            "core.filemode",
+            if filemode { "true" } else { "false" },
+            false,
+        )?;
+        Config::set_in_file(
+            &config_path,
+            "core.bare",
+            if is_bare { "true" } else { "false" },
+            false,
+        )?;
+        if !is_bare {
+            Config::set_in_file(&config_path, "core.logallrefupdates", "true", false)?;
+        }
+        if ignorecase {
+            Config::set_in_file(&config_path, "core.ignorecase", "true", false)?;
+        }
+        if cfg!(target_os = "macos") {
+            Config::set_in_file(&config_path, "core.precomposeunicode", "true", false)?;
+        }
+        if explicit_work_tree {
+            if let Some(ref wt) = work_tree {
+                let wt_str = wt.to_string_lossy();
+                Config::set_in_file(&config_path, "core.worktree", &wt_str, false)?;
+            }
+        }
+        match shared {
+            SharedPerm::None => {}
+            SharedPerm::False | SharedPerm::Umask => {
+                if explicit_shared {
+                    let _ = Config::unset_in_file(&config_path, "core.sharedrepository", true);
+                }
+            }
+            SharedPerm::Group => {
+                if write_shared_config {
+                    Config::set_in_file(&config_path, "core.sharedrepository", "1", false)?;
+                }
+            }
+            SharedPerm::All => {
+                if write_shared_config {
+                    Config::set_in_file(&config_path, "core.sharedrepository", "2", false)?;
+                }
+            }
+            SharedPerm::Octal(mode) => {
+                if write_shared_config {
+                    Config::set_in_file(
+                        &config_path,
+                        "core.sharedrepository",
+                        &format!("0{:o}", mode),
+                        false,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Apply `--shared` permissions.
+    match shared {
+        SharedPerm::None | SharedPerm::False | SharedPerm::Umask => {}
+        SharedPerm::Group => {
             apply_shared_permissions(&git_dir, 0o2770, 0o660, true)?;
         }
         SharedPerm::All => {
-            if write_shared_config {
-                Config::set_in_file(&config_path, "core.sharedrepository", "2", false)?;
-            }
             apply_shared_permissions(&git_dir, 0o2775, 0o664, true)?;
         }
         SharedPerm::Octal(mode) => {
-            if write_shared_config {
-                Config::set_in_file(
-                    &config_path,
-                    "core.sharedrepository",
-                    &format!("0{:o}", mode),
-                    false,
-                )?;
-            }
             let dir_mode = compute_shared_dir_mode(mode);
             let file_mode = mode & 0o666;
             apply_shared_permissions(&git_dir, dir_mode, file_mode, false)?;
