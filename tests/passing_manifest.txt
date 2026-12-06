@@ -2,7 +2,13 @@
 # Add newly passing tXXXX IDs here, one per line, sorted ascending.
 t0006
 t0018
+t1007
+t1100
 t1303
 t1304
 t1309
 t1310
+t5308
+t5309
+t5315
+t5321
