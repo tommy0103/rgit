@@ -5286,21 +5286,9 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     }
                 }
             } else {
-                let full_str = format!("refs/heads/{}", name.strip_prefix("refs/heads/").unwrap_or(name));
-                let old_oid = repo.refs().resolve(&full_str).ok().flatten();
-                match delete_branch(repo.paths(), repo.refs(), name, force) {
-                    Ok(()) => {
-                        if !quiet {
-                            let short = old_oid
-                                .map(|id| abbrev_oid(repo.odb(), repo.config(), &id, abbrev))
-                                .unwrap_or_default();
-                            println!("Deleted branch {} (was {}).", name, short);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("error: {}", e);
-                        had_err = true;
-                    }
+                if let Err(msg) = delete_local_branch_cli(&repo, name, force, quiet, abbrev) {
+                    eprintln!("error: {}", msg);
+                    had_err = true;
                 }
             }
         }
@@ -5317,7 +5305,12 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             2 => (positional[0].clone(), positional[1].clone()),
             _ => return Err(CliError::fatal("too many arguments for a rename operation")),
         };
-        rename_branch(repo.paths(), repo.refs(), &old_name, &new_name, force)?;
+        let old_short = old_name.strip_prefix("refs/heads/").unwrap_or(&old_name);
+        if !RefName::is_valid_branch_name(old_short) {
+            rename_misnamed_branch_cli(&repo, &old_name, &new_name, force)?;
+        } else {
+            rename_branch(repo.paths(), repo.refs(), &old_name, &new_name, force)?;
+        }
         return Ok(0);
     }
 
@@ -5699,6 +5692,386 @@ fn current_local_branch_name(repo: &Repo) -> Result<String, CliError> {
             .ok_or_else(|| CliError::fatal("HEAD is not pointing to a local branch")),
         Head::Detached { .. } => Err(CliError::fatal("HEAD is detached")),
     }
+}
+
+/// Checks whether `full_ref` is currently checked out in the current non-bare worktree or any
+/// linked worktree, returning a human-readable refusal message when blocked.
+fn check_branch_not_checked_out(
+    repo: &Repo,
+    short: &str,
+    full_ref: &str,
+    verb: &str,
+) -> Result<(), String> {
+    let is_bare_without_wt = repo.paths().is_bare() && repo.paths().work_tree().is_none();
+    if !is_bare_without_wt {
+        if let Ok(Head::Attached { refname, .. } | Head::Unborn { refname }) =
+            repo.refs().read_head()
+        {
+            if refname == full_ref {
+                return Err(format!(
+                    "Cannot {} branch '{}' checked out at current worktree",
+                    verb, short
+                ));
+            }
+        }
+    }
+    if let Ok(wt_list) = WorktreeOps::new(repo.paths()).list() {
+        for wt in wt_list.worktrees {
+            if wt.branch.as_deref() == Some(full_ref) {
+                return Err(format!(
+                    "Cannot {} branch '{}' checked out at '{}'",
+                    verb,
+                    short,
+                    wt.path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enforces Git's `branch -d` merged-ancestry check for misnamed branches (`HEAD`, `-dash`, etc.)
+/// that bypass `rgit_merge_rebase::delete_branch`.
+fn check_special_branch_merged(repo: &Repo, short: &str, branch_oid: &ObjectId) -> Result<(), String> {
+    let upstream_oid = resolve_branch_upstream_fullref(repo.config(), short)
+        .and_then(|refname| repo.refs().resolve(&refname).ok().flatten());
+    let check_tip = if let Some(up) = upstream_oid {
+        Some(up)
+    } else {
+        repo.refs().resolve("HEAD").ok().flatten()
+    };
+    let Some(tip_oid) = check_tip else {
+        return Err(format!(
+            "The branch '{}' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D {}'.",
+            short, short
+        ));
+    };
+    let merged = is_ancestor(repo.odb(), branch_oid, &tip_oid).map_err(|e| e.to_string())?;
+    if !merged {
+        return Err(format!(
+            "The branch '{}' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D {}'.",
+            short, short
+        ));
+    }
+    Ok(())
+}
+
+/// Deletes a local branch for `git branch -d/-D`, reusing `refs_tx` and `refs_packed` for
+/// symrefs (including broken/dangling symrefs), `refs/heads/HEAD`, `refs/heads/-dash`, and
+/// broken refnames while delegating standard valid branches to `rgit_merge_rebase::delete_branch`.
+fn delete_local_branch_cli(
+    repo: &Repo,
+    name: &str,
+    force: bool,
+    quiet: bool,
+    abbrev: Option<usize>,
+) -> Result<(), String> {
+    use crate::cmd::refs_tx::{
+        inspect_ref_no_deref, refname_is_safe, BatchOp, PreparedTx, RefInspection, ReflogCreateMode,
+    };
+
+    let short = name.strip_prefix("refs/heads/").unwrap_or(name);
+    let full_str = format!("refs/heads/{}", short);
+    if !refname_is_safe(&full_str) {
+        return Err(format!("branch '{}' not found.", name));
+    }
+
+    let insp = inspect_ref_no_deref(repo, &full_str).map_err(|e| e.message)?;
+
+    // 1. Symbolic refs under `refs/heads/` (including broken-named and dangling symrefs):
+    //    delete without dereferencing and report `(was <symref-target>)`.
+    if let RefInspection::Symbolic(sym_target) = insp {
+        check_branch_not_checked_out(repo, short, &full_str, "delete")?;
+        let op = BatchOp::Delete {
+            refname: full_str.clone(),
+            old_oid: None,
+            no_deref: true,
+        };
+        PreparedTx::prepare(repo, &[op])
+            .and_then(|tx| tx.commit(ReflogCreateMode::Default, None))
+            .map_err(|e| e.message)?;
+        let local_cfg = repo.paths().common_dir().join("config");
+        let _ = Config::remove_section_in_file(&local_cfg, &format!("branch.{}", short));
+        if !quiet {
+            println!("Deleted branch {} (was {}).", name, sym_target);
+        }
+        return Ok(());
+    }
+
+    // 2. Non-standard branch names rejected by `RefName::is_valid_branch_name`
+    //    (`HEAD`, `-dash`, and broken refnames like `broken...ref`).
+    if !RefName::is_valid_branch_name(short) {
+        match insp {
+            RefInspection::Missing => {
+                return Err(format!("branch '{}' not found.", name));
+            }
+            RefInspection::Direct(oid) | RefInspection::Packed(oid) => {
+                check_branch_not_checked_out(repo, short, &full_str, "delete")?;
+                let is_valid_ref = crate::cmd::refs::validate_ref_format_cli(&full_str, false, false);
+                if is_valid_ref {
+                    if !force {
+                        check_special_branch_merged(repo, short, &oid)?;
+                    }
+                    let op = BatchOp::Delete {
+                        refname: full_str.clone(),
+                        old_oid: Some(oid),
+                        no_deref: true,
+                    };
+                    PreparedTx::prepare(repo, &[op])
+                        .and_then(|tx| tx.commit(ReflogCreateMode::Default, None))
+                        .map_err(|e| e.message)?;
+                    let local_cfg = repo.paths().common_dir().join("config");
+                    let _ = Config::remove_section_in_file(&local_cfg, &format!("branch.{}", short));
+                    if !quiet {
+                        let ab = abbrev_oid(repo.odb(), repo.config(), &oid, abbrev);
+                        println!("Deleted branch {} (was {}).", name, ab);
+                    }
+                } else {
+                    let op = BatchOp::Delete {
+                        refname: full_str.clone(),
+                        old_oid: None,
+                        no_deref: true,
+                    };
+                    PreparedTx::prepare(repo, &[op])
+                        .and_then(|tx| tx.commit(ReflogCreateMode::Default, None))
+                        .map_err(|e| e.message)?;
+                    let local_cfg = repo.paths().common_dir().join("config");
+                    let _ = Config::remove_section_in_file(&local_cfg, &format!("branch.{}", short));
+                    if !quiet {
+                        println!("Deleted branch {} (was broken).", name);
+                    }
+                }
+                return Ok(());
+            }
+            RefInspection::Broken => {
+                check_branch_not_checked_out(repo, short, &full_str, "delete")?;
+                let loose_path = repo.paths().common_dir().join(&full_str);
+                let _ = fs::remove_file(&loose_path);
+                let stop = repo.paths().common_dir().join("refs/heads");
+                crate::cmd::refs_packed::prune_empty_parents_until(&loose_path, &stop);
+                let _ = repo.refs().delete_reflog(&full_str);
+                let local_cfg = repo.paths().common_dir().join("config");
+                let _ = Config::remove_section_in_file(&local_cfg, &format!("branch.{}", short));
+                if !quiet {
+                    println!("Deleted branch {} (was broken).", name);
+                }
+                return Ok(());
+            }
+            RefInspection::Symbolic(_) => unreachable!(),
+        }
+    }
+
+    // 3. Standard valid local branch -> delegate to `rgit_merge_rebase::delete_branch`.
+    let old_oid = repo.refs().resolve(&full_str).ok().flatten();
+    delete_branch(repo.paths(), repo.refs(), name, force).map_err(|e| e.to_string())?;
+    if !quiet {
+        let short_oid = old_oid
+            .map(|id| abbrev_oid(repo.odb(), repo.config(), &id, abbrev))
+            .unwrap_or_default();
+        println!("Deleted branch {} (was {}).", name, short_oid);
+    }
+    Ok(())
+}
+
+/// Renames a misnamed branch (e.g. `HEAD` or `-dash`, where `refs/heads/<old>` is a valid
+/// refname format but rejected by `RefName::is_valid_branch_name`) to a valid new branch name,
+/// reusing `refs_tx::PreparedTx` and `refs_packed`.
+fn rename_misnamed_branch_cli(
+    repo: &Repo,
+    old_name: &str,
+    new_name: &str,
+    force: bool,
+) -> Result<(), CliError> {
+    use crate::cmd::refs_tx::{
+        inspect_ref_no_deref, refname_is_safe, BatchOp, PreparedTx, RefInspection, ReflogCreateMode,
+    };
+
+    let old_short = old_name.strip_prefix("refs/heads/").unwrap_or(old_name);
+    let old_full = format!("refs/heads/{}", old_short);
+    if !refname_is_safe(&old_full)
+        || !crate::cmd::refs::validate_ref_format_cli(&old_full, false, false)
+    {
+        return Err(CliError::fatal(format!(
+            "'{}' is not a valid branch name",
+            old_name
+        )));
+    }
+
+    let new_short = new_name.strip_prefix("refs/heads/").unwrap_or(new_name);
+    if !RefName::is_valid_branch_name(new_short) {
+        return Err(CliError::fatal(format!(
+            "'{}' is not a valid branch name",
+            new_name
+        )));
+    }
+    let new_full = format!("refs/heads/{}", new_short);
+
+    let dest_exists = !matches!(
+        inspect_ref_no_deref(repo, &new_full)?,
+        RefInspection::Missing
+    );
+    if dest_exists {
+        if !force {
+            return Err(CliError::fatal(format!(
+                "a branch named '{}' already exists",
+                new_short
+            )));
+        }
+        check_branch_not_checked_out(repo, new_short, &new_full, "force update")
+            .map_err(CliError::fatal)?;
+    }
+
+    let old_oid = match inspect_ref_no_deref(repo, &old_full)? {
+        RefInspection::Direct(oid) | RefInspection::Packed(oid) => Some(oid),
+        RefInspection::Symbolic(_) => repo.refs().resolve(&old_full)?,
+        RefInspection::Missing | RefInspection::Broken => None,
+    };
+
+    let local_cfg = repo.paths().common_dir().join("config");
+    let Some(oid) = old_oid else {
+        if matches!(
+            repo.refs().read_head(),
+            Ok(Head::Unborn { ref refname }) if refname == &old_full
+        ) {
+            if dest_exists {
+                let del = BatchOp::Delete {
+                    refname: new_full.clone(),
+                    old_oid: None,
+                    no_deref: true,
+                };
+                PreparedTx::prepare(repo, &[del])?.commit(ReflogCreateMode::NoCreate, None)?;
+            }
+            let head_ref = RefName::new("HEAD")?;
+            repo.refs().set_symbolic(&head_ref, &new_full, None)?;
+            if dest_exists {
+                let _ = Config::remove_section_in_file(&local_cfg, &format!("branch.{}", new_short));
+            }
+            let _ = Config::rename_section_in_file(
+                &local_cfg,
+                &format!("branch.{}", old_short),
+                &format!("branch.{}", new_short),
+            );
+            eprintln!("warning: Renamed a misnamed branch '{}' away", old_short);
+            return Ok(());
+        }
+        return Err(CliError::fatal(format!("refname '{}' not found", old_full)));
+    };
+
+    let old_log_path = repo.paths().common_dir().join("logs").join(&old_full);
+    let old_reflog_bytes = fs::read(&old_log_path).ok();
+
+    if dest_exists {
+        let _ = repo.refs().delete_reflog(&new_full);
+    }
+
+    let df_conflict = crate::cmd::refs_packed::refs_have_df_conflict(&old_full, &new_full);
+    if df_conflict {
+        if dest_exists {
+            let del_dest = BatchOp::Delete {
+                refname: new_full.clone(),
+                old_oid: None,
+                no_deref: true,
+            };
+            PreparedTx::prepare(repo, &[del_dest])?.commit(ReflogCreateMode::NoCreate, None)?;
+        }
+        let del_old = BatchOp::Delete {
+            refname: old_full.clone(),
+            old_oid: Some(oid),
+            no_deref: true,
+        };
+        PreparedTx::prepare(repo, &[del_old])?.commit(ReflogCreateMode::NoCreate, None)?;
+        let add_new = BatchOp::Update {
+            refname: new_full.clone(),
+            new_oid: oid,
+            old_oid: Some(ObjectId::null()),
+            no_deref: true,
+        };
+        PreparedTx::prepare(repo, &[add_new])?.commit(ReflogCreateMode::NoCreate, None)?;
+    } else {
+        let ops = vec![
+            BatchOp::Update {
+                refname: new_full.clone(),
+                new_oid: oid,
+                old_oid: if dest_exists {
+                    None
+                } else {
+                    Some(ObjectId::null())
+                },
+                no_deref: true,
+            },
+            BatchOp::Delete {
+                refname: old_full.clone(),
+                old_oid: Some(oid),
+                no_deref: true,
+            },
+        ];
+        PreparedTx::prepare(repo, &ops)?.commit(ReflogCreateMode::NoCreate, None)?;
+    }
+
+    if let Some(bytes) = old_reflog_bytes {
+        let new_log_path = repo.paths().common_dir().join("logs").join(&new_full);
+        if let Some(parent) = new_log_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut lock = LockFile::acquire(&new_log_path)?;
+        lock.write_all(&bytes)?;
+        lock.commit()?;
+    }
+
+    let rename_msg = format!("Branch: renamed {} to {}", old_full, new_full);
+    if let Ok(who) = IdentResolver::new(repo.config()).resolve_committer(None) {
+        let _ = repo
+            .refs()
+            .append_reflog(&new_full, &oid, &oid, &who, &rename_msg);
+
+        // Update HEAD in current and linked worktrees if pointing at `old_full`.
+        let mut head_dirs: Vec<PathBuf> = vec![repo.paths().git_dir().to_path_buf()];
+        let worktrees_dir = repo.paths().common_dir().join("worktrees");
+        if let Ok(rd) = fs::read_dir(&worktrees_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() && !head_dirs.contains(&p) {
+                    head_dirs.push(p);
+                }
+            }
+        }
+        if repo.paths().common_dir() != repo.paths().git_dir() {
+            head_dirs.push(repo.paths().common_dir().to_path_buf());
+        }
+        for gd in head_dirs {
+            let head_path = gd.join("HEAD");
+            if let Ok(text) = fs::read_to_string(&head_path) {
+                let target = text.trim().strip_prefix("ref:").map(str::trim);
+                if target == Some(old_full.as_str()) {
+                    if let Ok(mut lock) = LockFile::acquire(&head_path) {
+                        let _ = lock.write_all(format!("ref: {}\n", new_full).as_bytes());
+                        let _ = lock.commit();
+                    }
+                    let wt_paths = rgit_refs_config::RepoPaths::from_parts(
+                        gd.clone(),
+                        repo.paths().common_dir().to_path_buf(),
+                        None,
+                        false,
+                    );
+                    if let Ok(wt_refs) = rgit_refs_config::RefStore::open(&wt_paths) {
+                        let _ = wt_refs.append_reflog("HEAD", &oid, &oid, &who, &rename_msg);
+                    }
+                }
+            }
+        }
+    }
+
+    if dest_exists {
+        let _ = Config::remove_section_in_file(&local_cfg, &format!("branch.{}", new_short));
+    }
+    let _ = Config::rename_section_in_file(
+        &local_cfg,
+        &format!("branch.{}", old_short),
+        &format!("branch.{}", new_short),
+    );
+
+    eprintln!("warning: Renamed a misnamed branch '{}' away", old_short);
+    Ok(())
 }
 
 fn branch_upstream_tuple(
@@ -6922,6 +7295,84 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(root.join("p.txt")).unwrap(), "remote-div\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branch_delete_and_rename_broken_symrefs_head_and_dash() {
+        let root = make_test_repo("branch-bad-names");
+        let opts = opts_for(&root);
+        let c1 = commit_file(&opts, &root, "a.txt", "v1\n", "c1");
+        let repo = Repo::open(&opts).unwrap();
+
+        // 1. `branch -d` deletes symrefs and dangling symrefs with broken names without dereferencing.
+        let broken_sym = root.join(".git/refs/heads/broken...symref");
+        let broken_dangling = root.join(".git/refs/heads/broken...dangling");
+        fs::write(&broken_sym, "ref: refs/heads/main\n").unwrap();
+        fs::write(&broken_dangling, "ref: refs/heads/does-not-exist\n").unwrap();
+
+        assert_eq!(
+            run(&opts, "branch", &v(&["-d", "broken...symref"])).unwrap(),
+            0
+        );
+        assert!(!broken_sym.exists());
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), Some(c1));
+
+        assert_eq!(
+            run(&opts, "branch", &v(&["-d", "broken...dangling"])).unwrap(),
+            0
+        );
+        assert!(!broken_dangling.exists());
+
+        // 2. `branch -d` and `branch -m` operate on `refs/heads/HEAD`.
+        fs::write(
+            root.join(".git/refs/heads/HEAD"),
+            format!("{}\n", c1.to_hex()),
+        )
+        .unwrap();
+        assert_eq!(run(&opts, "branch", &v(&["-m", "HEAD", "renamed-head"])).unwrap(), 0);
+        assert!(!root.join(".git/refs/heads/HEAD").exists());
+        assert_eq!(
+            repo.refs().resolve("refs/heads/renamed-head").unwrap(),
+            Some(c1)
+        );
+
+        fs::write(
+            root.join(".git/refs/heads/HEAD"),
+            format!("{}\n", c1.to_hex()),
+        )
+        .unwrap();
+        assert_eq!(run(&opts, "branch", &v(&["-d", "HEAD"])).unwrap(), 0);
+        assert!(!root.join(".git/refs/heads/HEAD").exists());
+
+        // 3. `branch -m -- -dash dash` and `branch -d -- -dash` work for leading-dash branches.
+        fs::write(
+            root.join(".git/refs/heads/-dash"),
+            format!("{}\n", c1.to_hex()),
+        )
+        .unwrap();
+        assert_eq!(
+            run(&opts, "branch", &v(&["-m", "--", "-dash", "dash"])).unwrap(),
+            0
+        );
+        assert!(!root.join(".git/refs/heads/-dash").exists());
+        assert_eq!(repo.refs().resolve("refs/heads/dash").unwrap(), Some(c1));
+
+        fs::write(
+            root.join(".git/refs/heads/-dash"),
+            format!("{}\n", c1.to_hex()),
+        )
+        .unwrap();
+        assert_eq!(run(&opts, "branch", &v(&["-d", "--", "-dash"])).unwrap(), 0);
+        assert!(!root.join(".git/refs/heads/-dash").exists());
+
+        // 4. Path-traversal branch names are safely rejected.
+        assert_eq!(
+            run(&opts, "branch", &v(&["-d", "../../HEAD"])).unwrap(),
+            1
+        );
+        assert!(root.join(".git/HEAD").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

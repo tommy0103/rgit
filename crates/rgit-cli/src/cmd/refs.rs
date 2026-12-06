@@ -167,7 +167,7 @@ fn check_ref_format_cli(
     }
 }
 
-fn validate_ref_format_cli(name: &str, allow_onelevel: bool, refspec_pattern: bool) -> bool {
+pub(crate) fn validate_ref_format_cli(name: &str, allow_onelevel: bool, refspec_pattern: bool) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes == b"@" || bytes.starts_with(b"/") || bytes.ends_with(b"/") || bytes.ends_with(b".") {
         return false;

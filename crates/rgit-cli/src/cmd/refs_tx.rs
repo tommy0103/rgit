@@ -276,14 +276,98 @@ fn is_zero_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b == b'0')
 }
 
-fn validate_update_refname(name: &str) -> Result<(), CliError> {
-    if name == "HEAD" || RefName::is_pseudoref(name) || RefName::is_valid(name) {
+/// Returns `true` when `name` matches upstream Git's `is_pseudoref_syntax`:
+/// non-empty, consisting solely of uppercase ASCII letters (`A`–`Z`) and `'_'`.
+pub(crate) fn is_pseudoref_syntax(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+/// Exact port of upstream Git's `refname_is_safe`:
+/// - Any path under `refs/` with at least one non-empty component after `refs/`, no leading/trailing
+///   `/`, no `//`, no NUL bytes, and no `.` or `..` path components (allowing broken refname
+///   characters such as `refs/heads/broken...symref` so they can still be safely inspected or
+///   deleted without escaping `.git/refs/`).
+/// - Otherwise, only strict pseudoref syntax (`HEAD`, `ORIG_HEAD`, `SYMREF`, `PSEUDOREF`, etc.),
+///   explicitly rejecting arbitrary files in `.git/` such as `my-private-file` and absolute paths.
+pub(crate) fn refname_is_safe(name: &str) -> bool {
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("refs/") {
+        if rest.is_empty() || rest.ends_with('/') {
+            return false;
+        }
+        for comp in rest.split('/') {
+            if comp.is_empty() || comp == "." || comp == ".." {
+                return false;
+            }
+        }
+        return true;
+    }
+    is_pseudoref_syntax(name)
+}
+
+/// Validates a reference name for a queued transaction operation:
+/// - `Delete` and `Verify` require `refname_is_safe` (allowing safe deletion of refs/symrefs with
+///   broken refnames under `refs/` while refusing non-ref `.git/` files and path traversal).
+/// - `Update` requires strict `check_refname_format(..., ALLOW_ONELEVEL)` AND, for any multi-level
+///   name, `refname_is_safe` (preventing writes outside `.git/refs/`).
+fn validate_op_refname(name: &str, op: &BatchOp) -> Result<(), CliError> {
+    let ok = match op {
+        BatchOp::Delete { .. } | BatchOp::Verify { .. } => refname_is_safe(name),
+        BatchOp::Update { .. } => {
+            crate::cmd::refs::validate_ref_format_cli(name, true, false)
+                && (!name.contains('/') || refname_is_safe(name))
+        }
+    };
+    if ok {
         Ok(())
     } else {
         Err(CliError::fatal(format!(
-            "cannot lock ref '{}': invalid refname",
+            "refusing to update ref with bad name '{}'",
             name
         )))
+    }
+}
+
+/// Validates a refname parsed from `--stdin` / `--stdin -z` (`check_refname_format` with
+/// `ALLOW_ONELEVEL`), emitting upstream's exact `fatal: invalid ref format: <refname>` diagnostic.
+fn validate_stdin_refname(refname: &str) -> Result<(), CliError> {
+    if crate::cmd::refs::validate_ref_format_cli(refname, true, false) {
+        Ok(())
+    } else {
+        Err(CliError::fatal(format!("invalid ref format: {}", refname)))
+    }
+}
+
+/// Summary of inspecting a single ref without dereferencing symrefs (shared with `cmd::merge`
+/// for `branch -d`/`-m` handling of symrefs, `HEAD`, `-dash`, and broken refnames).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RefInspection {
+    Missing,
+    Direct(ObjectId),
+    Symbolic(String),
+    Packed(ObjectId),
+    Broken,
+}
+
+/// Inspects `refname` across loose + `packed-refs` without dereferencing symbolic refs.
+/// Caller must ensure `refname_is_safe(refname)` holds.
+pub(crate) fn inspect_ref_no_deref(repo: &Repo, refname: &str) -> Result<RefInspection, CliError> {
+    if !refname_is_safe(refname) {
+        return Ok(RefInspection::Missing);
+    }
+    match inspect_loose_path(repo, refname)? {
+        LooseState::Direct(oid) => Ok(RefInspection::Direct(oid)),
+        LooseState::Symbolic(target) => Ok(RefInspection::Symbolic(target)),
+        LooseState::Broken => Ok(RefInspection::Broken),
+        LooseState::Missing | LooseState::EmptyDir | LooseState::NonEmptyDir(_) => {
+            let packed = read_packed_map(repo)?;
+            match lookup_packed(&packed, refname) {
+                Some(oid) => Ok(RefInspection::Packed(oid)),
+                None => Ok(RefInspection::Missing),
+            }
+        }
     }
 }
 
@@ -493,6 +577,12 @@ fn resolve_ref_for_tx(
         let loose = inspect_loose_path(repo, &cur)?;
         match loose {
             LooseState::Symbolic(next) => {
+                if !refname_is_safe(&next) {
+                    return Err(CliError::fatal(format!(
+                        "refusing to update ref with bad name '{}'",
+                        next
+                    )));
+                }
                 chain.push(cur);
                 cur = next;
             }
@@ -541,7 +631,7 @@ fn resolve_symref_oid_best_effort(
 ) -> Result<Option<ObjectId>, CliError> {
     let mut cur = start_target.to_string();
     for _ in 0..MAX_SYMREF_DEPTH {
-        if cur != "HEAD" && !RefName::is_pseudoref(&cur) && !RefName::is_valid(&cur) {
+        if !refname_is_safe(&cur) {
             return Ok(None);
         }
         match inspect_loose_path(repo, &cur)? {
@@ -830,10 +920,10 @@ impl<'a> PreparedTx<'a> {
         for op in ops {
             let orig_ref = op.refname();
             let no_deref = op.no_deref();
-            validate_update_refname(orig_ref)?;
+            validate_op_refname(orig_ref, op)?;
             let (target, sym_chain, target_state) =
                 resolve_ref_for_tx(repo, &packed, orig_ref, no_deref)?;
-            validate_update_refname(&target)?;
+            validate_op_refname(&target, op)?;
 
             let via_symref = !sym_chain.is_empty();
             if let Some((prev_orig, prev_via_sym)) = touched_by_target.get(&target) {
@@ -1594,6 +1684,7 @@ fn parse_line_command(line: &str) -> Result<ParsedCmd, CliError> {
         if refname.is_empty() {
             return Err(CliError::fatal("create: missing <ref>"));
         }
+        validate_stdin_refname(&refname)?;
         let Some(after_sp) = rem.strip_prefix(' ') else {
             return Err(CliError::fatal(format!(
                 "create {}: missing <newvalue>",
@@ -1615,6 +1706,7 @@ fn parse_line_command(line: &str) -> Result<ParsedCmd, CliError> {
         if refname.is_empty() {
             return Err(CliError::fatal("update: missing <ref>"));
         }
+        validate_stdin_refname(&refname)?;
         let Some(after_sp) = rem.strip_prefix(' ') else {
             return Err(CliError::fatal(format!(
                 "update {}: missing <newvalue>",
@@ -1647,6 +1739,7 @@ fn parse_line_command(line: &str) -> Result<ParsedCmd, CliError> {
         if refname.is_empty() {
             return Err(CliError::fatal("delete: missing <ref>"));
         }
+        validate_stdin_refname(&refname)?;
         let (old_raw, rem2) = if let Some(after_sp) = rem.strip_prefix(' ') {
             let (old, r2) = parse_line_arg(after_sp)?;
             (Some(old), r2)
@@ -1667,6 +1760,7 @@ fn parse_line_command(line: &str) -> Result<ParsedCmd, CliError> {
         if refname.is_empty() {
             return Err(CliError::fatal("verify: missing <ref>"));
         }
+        validate_stdin_refname(&refname)?;
         let (old_raw, rem2) = if let Some(after_sp) = rem.strip_prefix(' ') {
             let (old, r2) = parse_line_arg(after_sp)?;
             (Some(old), r2)
@@ -1777,6 +1871,7 @@ fn read_next_nul_command<R: BufRead>(reader: &mut R) -> Result<Option<ParsedCmd>
             return Err(CliError::fatal("create: missing <ref>"));
         }
         let refname = rest.to_string();
+        validate_stdin_refname(&refname)?;
         let new_raw = read_nul_field(reader)?.ok_or_else(|| {
             CliError::fatal(format!(
                 "create {}: unexpected end of input when reading <newvalue>",
@@ -1797,6 +1892,7 @@ fn read_next_nul_command<R: BufRead>(reader: &mut R) -> Result<Option<ParsedCmd>
             return Err(CliError::fatal("update: missing <ref>"));
         }
         let refname = rest.to_string();
+        validate_stdin_refname(&refname)?;
         let new_raw = read_nul_field(reader)?.ok_or_else(|| {
             CliError::fatal(format!(
                 "update {}: unexpected end of input when reading <newvalue>",
@@ -1828,6 +1924,7 @@ fn read_next_nul_command<R: BufRead>(reader: &mut R) -> Result<Option<ParsedCmd>
             return Err(CliError::fatal("delete: missing <ref>"));
         }
         let refname = rest.to_string();
+        validate_stdin_refname(&refname)?;
         let old_field = read_nul_field(reader)?.ok_or_else(|| {
             CliError::fatal(format!(
                 "delete {}: unexpected end of input when reading <oldvalue>",
@@ -1847,6 +1944,7 @@ fn read_next_nul_command<R: BufRead>(reader: &mut R) -> Result<Option<ParsedCmd>
             return Err(CliError::fatal("verify: missing <ref>"));
         }
         let refname = rest.to_string();
+        validate_stdin_refname(&refname)?;
         let old_field = read_nul_field(reader)?.ok_or_else(|| {
             CliError::fatal(format!(
                 "verify {}: unexpected end of input when reading <oldvalue>",
@@ -2350,5 +2448,134 @@ mod tests {
             err.message
         );
         assert_eq!(repo.refs().resolve("refs/heads/tmp2").unwrap(), Some(c1));
+    }
+
+    #[test]
+    fn bad_refname_safety_stdin_and_broken_symref_deletion() {
+        let (tmp, opts, c1, c2) = make_repo("bad-refnames");
+        let repo = Repo::open(&opts).unwrap();
+
+        // 1. `refname_is_safe` vs arbitrary `.git/` files & path traversal.
+        assert!(refname_is_safe("HEAD"));
+        assert!(refname_is_safe("ORIG_HEAD"));
+        assert!(refname_is_safe("refs/heads/main"));
+        assert!(refname_is_safe("refs/heads/HEAD"));
+        assert!(refname_is_safe("refs/heads/-dash"));
+        assert!(refname_is_safe("refs/heads/broken...symref"));
+        assert!(!refname_is_safe("my-private-file"));
+        assert!(!refname_is_safe("/tmp/outside"));
+        assert!(!refname_is_safe("refs/heads/../HEAD"));
+        assert!(!refname_is_safe("refs/heads//double"));
+        assert!(!refname_is_safe("refs/"));
+        assert!(!refname_is_safe("refs/heads/"));
+
+        // 2. `update-ref -d` refuses non-ref files inside `.git/` and absolute paths.
+        let private_file = tmp.0.join(".git/my-private-file");
+        fs::write(&private_file, format!("{}\n", c1.to_hex())).unwrap();
+        let err = cmd_update_ref(&opts, &["-d".to_string(), "my-private-file".to_string()])
+            .unwrap_err();
+        assert!(
+            err.message.contains("refusing to update ref with bad name"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(private_file.exists(), "non-ref .git/ file must not be deleted");
+
+        let abs_path = tmp.0.join("abs-target").to_string_lossy().into_owned();
+        let err = cmd_update_ref(&opts, &["-d".to_string(), abs_path]).unwrap_err();
+        assert!(
+            err.message.contains("refusing to update ref with bad name"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // 3. `--stdin` rejects invalid refnames on create/update/delete with exact diagnostic.
+        for input in [
+            format!("create ~a {}\n", c1.to_hex()),
+            format!("update ~a {}\n", c1.to_hex()),
+            "delete ~a\n".to_string(),
+        ] {
+            let mut out = Vec::new();
+            let err = run_update_ref_stream(
+                &repo,
+                &mut Cursor::new(input.as_bytes()),
+                &mut out,
+                false,
+                ReflogCreateMode::Default,
+                false,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.message, "invalid ref format: ~a");
+        }
+
+        // 4. `--stdin -z` preserves trailing spaces in invalid refname diagnostics.
+        for input in [
+            format!("create ~a \0{}\0", c1.to_hex()),
+            format!("update ~a \0{}\0\0", c1.to_hex()),
+            "delete ~a \0\0".to_string(),
+        ] {
+            let mut out = Vec::new();
+            let err = run_update_ref_stream(
+                &repo,
+                &mut Cursor::new(input.as_bytes()),
+                &mut out,
+                false,
+                ReflogCreateMode::Default,
+                true,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.message, "invalid ref format: ~a ");
+        }
+
+        // 5. `--no-deref -d` deletes broken-named symrefs and dangling symrefs under `refs/`.
+        cmd_update_ref(&opts, &["refs/heads/main".to_string(), c1.to_hex()]).unwrap();
+        let broken_sym = tmp.0.join(".git/refs/heads/broken...symref");
+        let broken_dangling = tmp.0.join(".git/refs/heads/broken...dangling");
+        fs::write(&broken_sym, "ref: refs/heads/main\n").unwrap();
+        fs::write(&broken_dangling, "ref: refs/heads/no-such-target\n").unwrap();
+
+        cmd_update_ref(
+            &opts,
+            &[
+                "--no-deref".to_string(),
+                "-d".to_string(),
+                "refs/heads/broken...symref".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(!broken_sym.exists());
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), Some(c1));
+
+        cmd_update_ref(
+            &opts,
+            &[
+                "--no-deref".to_string(),
+                "-d".to_string(),
+                "refs/heads/broken...dangling".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(!broken_dangling.exists());
+
+        // 6. `update-ref` allows create/update/delete on `refs/heads/HEAD` and `refs/heads/-dash`.
+        for refname in ["refs/heads/HEAD", "refs/heads/-dash"] {
+            cmd_update_ref(&opts, &[refname.to_string(), c1.to_hex()]).unwrap();
+            assert_eq!(
+                inspect_ref_no_deref(&repo, refname).unwrap(),
+                RefInspection::Direct(c1)
+            );
+            cmd_update_ref(&opts, &[refname.to_string(), c2.to_hex(), c1.to_hex()]).unwrap();
+            assert_eq!(
+                inspect_ref_no_deref(&repo, refname).unwrap(),
+                RefInspection::Direct(c2)
+            );
+            cmd_update_ref(&opts, &["-d".to_string(), refname.to_string(), c2.to_hex()]).unwrap();
+            assert_eq!(
+                inspect_ref_no_deref(&repo, refname).unwrap(),
+                RefInspection::Missing
+            );
+        }
     }
 }

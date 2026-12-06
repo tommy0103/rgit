@@ -3190,9 +3190,13 @@ fn perform_branch_switch(
 
     // 1. Handle `--orphan <new-branch> [<start-point>]`
     if let Some(orphan_name) = orphan_branch {
+        if !RefName::is_valid_branch_name(orphan_name) {
+            return Err(CliError::fatal(format!(
+                "'{}' is not a valid branch name",
+                orphan_name
+            )));
+        }
         let full_ref = format!("refs/heads/{}", orphan_name);
-        RefName::new(&full_ref)
-            .map_err(|_| CliError::fatal(format!("'{}' is not a valid branch name", orphan_name)))?;
         if repo.refs().resolve(&full_ref)?.is_some() {
             return Err(CliError::fatal(format!(
                 "a branch named '{}' already exists",
@@ -3248,9 +3252,13 @@ fn perform_branch_switch(
 
     // 2. Handle `-b`/`-B` (or `switch -c`/`-C`)
     if let Some(new_branch) = create_branch {
+        if !RefName::is_valid_branch_name(new_branch) {
+            return Err(CliError::fatal(format!(
+                "'{}' is not a valid branch name",
+                new_branch
+            )));
+        }
         let full_ref = format!("refs/heads/{}", new_branch);
-        RefName::new(&full_ref)
-            .map_err(|_| CliError::fatal(format!("'{}' is not a valid branch name", new_branch)))?;
         let already_exists = repo.refs().resolve(&full_ref)?.is_some();
         if already_exists && !force_create_branch {
             return Err(CliError::fatal(format!(
@@ -6664,6 +6672,41 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "ours\n");
         assert_eq!(run(&opts, "restore", &v(&["--theirs", "a.txt"])).unwrap(), 0);
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "theirs\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_rejects_head_and_dash_branch_names() {
+        let root = make_test_repo("co_reject_head_dash");
+        let opts = opts_for(&root);
+
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(run(&opts, "add", &v(&["a.txt"])).unwrap(), 0);
+        assert_eq!(run(&opts, "commit", &v(&["-m", "c1"])).unwrap(), 0);
+
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        assert_eq!(run(&opts, "add", &v(&["a.txt"])).unwrap(), 0);
+        assert_eq!(run(&opts, "commit", &v(&["-m", "c2"])).unwrap(), 0);
+
+        for args in [
+            &["-b", "HEAD"][..],
+            &["-B", "HEAD", "HEAD^"][..],
+            &["--orphan", "HEAD"][..],
+            &["-b", "-dash"][..],
+            &["-B", "-dash"][..],
+        ] {
+            let err = run(&opts, "checkout", &v(args)).unwrap_err();
+            assert!(
+                err.message.contains("is not a valid branch name"),
+                "args {:?} gave unexpected error: {}",
+                args,
+                err.message
+            );
+        }
+
+        assert!(!root.join(".git/refs/heads/HEAD").exists());
+        assert!(!root.join(".git/refs/heads/-dash").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
