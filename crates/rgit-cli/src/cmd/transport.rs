@@ -3,14 +3,40 @@
 //! `upload-pack`, `receive-pack`, `upload-archive`, `archive`, `shell`, plus `run_dashed`
 //! for `git-{upload-pack,receive-pack,upload-archive,shell}` symlinks.
 
-use crate::cli_util::CliError;
+use crate::cli_util::{resolve_rev, CliError};
+use crate::cmd::merge::{merge_after_fetch, PullMergeOpts};
+use crate::cmd::sequencer::{rebase_after_fetch, PullRebaseOpts};
+use crate::dispatch::split_cmdline;
 use crate::global::GlobalOpts;
+use crate::repo::Repo;
+use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteOptions};
+use rgit_object::{Commit, ObjectId, ObjectKind};
+use rgit_odb_pack::{
+    index_pack, repack, unpack_objects, IndexPackOptions, Odb, RepackOptions, UnpackObjectsOptions,
+};
+use rgit_refs_config::repo::{is_git_directory, parse_gitfile, resolve_common_dir};
+use rgit_refs_config::{Config, Head, LockFile, RefName, RefStore, RefValue, RepoPaths};
+use rgit_transport::{
+    build_invocation_from_env, clone, connect_for_service, default_clone_dir, fetch,
+    is_excluded_by_negative, ls_remote, map_ref_with_specs, parse_refspec, parse_url, push,
+    receive_pack, rewrite_url_with_config, upload_archive, upload_pack, CloneOptions,
+    FetchOptions, Packet, PktLineReader, PktLineWriter, ProtocolVersion, PushOptions,
+    ReceivePackOptions, Remote, RemoteRef, Service, SidebandReader, SshChild,
+    UploadArchiveOptions, UploadPackOptions, Url,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Cursor, Write};
+use std::path::{Path, PathBuf};
 
 /// Entry point when invoked via dashed `argv[0]` symlinks (`git-upload-pack`,
 /// `git-receive-pack`, `git-upload-archive`, `git-shell`).
 pub fn run_dashed(service: &str, args: &[String]) -> i32 {
+    let normalized = service.strip_prefix("git-").unwrap_or(service);
     let opts = GlobalOpts::default();
-    match run(&opts, service, args) {
+    match run(&opts, normalized, args) {
         Ok(code) => code,
         Err(err) => {
             err.print();
@@ -20,9 +46,5940 @@ pub fn run_dashed(service: &str, args: &[String]) -> i32 {
 }
 
 /// Dispatches transport, remote, wire-server, archive, and `pull` subcommands.
-pub fn run(_opts: &GlobalOpts, command: &str, _args: &[String]) -> Result<i32, CliError> {
-    Err(CliError::new(
-        129,
-        format!("fatal: '{}' is not implemented yet", command),
-    ))
+pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, CliError> {
+    match command {
+        "upload-pack" => cmd_upload_pack(opts, args),
+        "receive-pack" => cmd_receive_pack(opts, args),
+        "upload-archive" => cmd_upload_archive(opts, args),
+        "archive" => cmd_archive(opts, args),
+        "shell" => cmd_shell(opts, args),
+        "remote" => cmd_remote(opts, args),
+        "ls-remote" => cmd_ls_remote(opts, args),
+        "clone" => cmd_clone(opts, args),
+        "fetch" => cmd_fetch(opts, args),
+        "fetch-pack" => cmd_fetch_pack(opts, args),
+        "push" => cmd_push(opts, args),
+        "send-pack" => cmd_send_pack(opts, args),
+        "pull" => cmd_pull(opts, args),
+        _ => Err(CliError::usage(format!(
+            "fatal: unknown transport command '{}'",
+            command
+        ))),
+    }
+}
+
+// ============================================================================
+// Shared helpers
+// ============================================================================
+
+fn config_bool(config: &Config, key: &str, default: bool) -> bool {
+    config
+        .get_bool(key)
+        .and_then(|r| r.ok())
+        .unwrap_or(default)
+}
+
+fn protocol_from_config(config: &Config) -> Option<ProtocolVersion> {
+    config
+        .get("protocol.version")
+        .and_then(|v| ProtocolVersion::parse(v.trim()))
+}
+
+fn env_protocol_version() -> Option<ProtocolVersion> {
+    env::var("GIT_PROTOCOL")
+        .ok()
+        .and_then(|v| ProtocolVersion::parse_env(&v))
+}
+
+/// Resolves a server-side repository directory (matching Git's `enter_repo`).
+///
+/// When `strict` is `false`: tries `<dir>/.git`, `<dir>`, and `<dir>.git`.
+/// When `strict` is `true`: tries `<dir>` directly only.
+fn open_server_repo(
+    opts: &GlobalOpts,
+    dir: &Path,
+    strict: bool,
+) -> Result<(RepoPaths, Odb, RefStore, Config), CliError> {
+    let paths = resolve_server_repo_paths(dir, strict)?;
+    let mut config = Config::load(paths.common_dir())?;
+    for (k, v) in &opts.config_overrides {
+        config.add_command_override(k, v.as_deref());
+    }
+    let odb = Odb::open_repo(&paths)?;
+    let refs = RefStore::open(&paths)?;
+    Ok((paths, odb, refs, config))
+}
+
+fn resolve_server_repo_paths(path: &Path, strict: bool) -> Result<RepoPaths, CliError> {
+    if !strict {
+        let dot_git = path.join(".git");
+        if dot_git.is_dir() && is_git_directory(&dot_git) {
+            return Ok(RepoPaths::from_git_dir(dot_git, Some(path.to_path_buf()))?);
+        }
+        if dot_git.is_file() {
+            if let Ok(resolved) = parse_gitfile(&dot_git) {
+                if is_git_directory(&resolved) {
+                    return Ok(RepoPaths::from_git_dir(resolved, Some(path.to_path_buf()))?);
+                }
+            }
+        }
+    }
+
+    if is_git_directory(path) {
+        return open_direct_git_dir(path);
+    }
+
+    if !strict {
+        let mut with_git = OsString::from(path.as_os_str());
+        with_git.push(".git");
+        let suffixed = PathBuf::from(with_git);
+        if is_git_directory(&suffixed) {
+            return open_direct_git_dir(&suffixed);
+        }
+    }
+
+    Err(CliError::fatal(format!(
+        "'{}' does not appear to be a git repository",
+        path.display()
+    )))
+}
+
+fn open_direct_git_dir(git_dir: &Path) -> Result<RepoPaths, CliError> {
+    let common_dir = resolve_common_dir(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+    let is_dot_git = git_dir.file_name().and_then(|n| n.to_str()) == Some(".git");
+    let cfg_bare = Config::load(&common_dir)
+        .ok()
+        .and_then(|cfg| cfg.get_bool("core.bare").and_then(|r| r.ok()));
+
+    if is_dot_git && cfg_bare != Some(true) {
+        let work_tree = git_dir.parent().map(Path::to_path_buf);
+        return Ok(RepoPaths::from_git_dir(git_dir, work_tree)?);
+    }
+
+    let bare = cfg_bare.unwrap_or(true);
+    Ok(RepoPaths::from_parts(git_dir, common_dir, None, bare))
+}
+
+fn current_branch_short(refs: &RefStore) -> Option<String> {
+    match refs.read_head().ok()? {
+        Head::Attached { refname, .. } | Head::Unborn { refname } => {
+            refname.strip_prefix("refs/heads/").map(str::to_string)
+        }
+        Head::Detached { .. } => None,
+    }
+}
+
+fn default_fetch_remote_name(refs: &RefStore, config: &Config) -> Option<String> {
+    if let Some(br) = current_branch_short(refs) {
+        if let Some(rem) = config.get(&format!("branch.{}.remote", br)) {
+            if !rem.is_empty() {
+                return Some(rem);
+            }
+        }
+    }
+    if Remote::from_config(config, "origin").ok().flatten().is_some() {
+        return Some("origin".to_string());
+    }
+    None
+}
+
+fn default_push_remote_name(refs: &RefStore, config: &Config) -> Option<String> {
+    if let Some(br) = current_branch_short(refs) {
+        if let Some(rem) = config.get(&format!("branch.{}.pushremote", br)) {
+            if !rem.is_empty() {
+                return Some(rem);
+            }
+        }
+    }
+    if let Some(rem) = config.get("remote.pushdefault") {
+        if !rem.is_empty() {
+            return Some(rem);
+        }
+    }
+    if let Some(rem) = default_fetch_remote_name(refs, config) {
+        return Some(rem);
+    }
+    // If there is exactly one configured remote, Git defaults to it.
+    if let Ok(all) = Remote::list_all(config) {
+        if all.len() == 1 {
+            return Some(all[0].name.clone());
+        }
+    }
+    None
+}
+
+fn short_ref_display(refname: &str) -> &str {
+    refname
+        .strip_prefix("refs/heads/")
+        .or_else(|| refname.strip_prefix("refs/tags/"))
+        .or_else(|| refname.strip_prefix("refs/remotes/"))
+        .unwrap_or(refname)
+}
+
+fn abbrev7(oid: &ObjectId) -> String {
+    oid.to_hex()[..7].to_string()
+}
+
+fn is_ancestor_in_odb(odb: &Odb, ancestor: ObjectId, descendant: ObjectId) -> bool {
+    if ancestor == descendant {
+        return true;
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(descendant);
+    queue.push_back(descendant);
+    while let Some(cur) = queue.pop_front() {
+        let Ok(Some(obj)) = odb.read(&cur) else {
+            continue;
+        };
+        if obj.kind() != ObjectKind::Commit {
+            continue;
+        }
+        let Ok(commit) = Commit::parse(obj.data()) else {
+            continue;
+        };
+        for &p in commit.parents() {
+            if p == ancestor {
+                return true;
+            }
+            if visited.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    false
+}
+
+/// Checks if a refname matches a `git ls-remote` pattern (exact, `/` tail segment, or `*` glob).
+fn matches_ls_remote_pattern(refname: &str, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern.contains('*') {
+        if wildcard_match(pattern, refname) {
+            return true;
+        }
+        if !pattern.starts_with("refs/") && !pattern.starts_with("*/") {
+            let tail = format!("*/{}", pattern);
+            return wildcard_match(&tail, refname);
+        }
+        return false;
+    }
+    if refname == pattern {
+        return true;
+    }
+    if let Some(prefix) = refname.strip_suffix(pattern) {
+        if prefix.ends_with('/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Natural version comparison (`version:refname` / `v:refname`).
+fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let mut ai = i;
+            while ai < ab.len() && ab[ai] == b'0' {
+                ai += 1;
+            }
+            let mut bj = j;
+            while bj < bb.len() && bb[bj] == b'0' {
+                bj += 1;
+            }
+            let mut a_end = ai;
+            while a_end < ab.len() && ab[a_end].is_ascii_digit() {
+                a_end += 1;
+            }
+            let mut b_end = bj;
+            while b_end < bb.len() && bb[b_end].is_ascii_digit() {
+                b_end += 1;
+            }
+            let a_len = a_end - ai;
+            let b_len = b_end - bj;
+            if a_len != b_len {
+                return a_len.cmp(&b_len);
+            }
+            let ord = ab[ai..a_end].cmp(&bb[bj..b_end]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            if (a_end - i) != (b_end - j) {
+                return (a_end - i).cmp(&(b_end - j));
+            }
+            i = a_end;
+            j = b_end;
+        } else {
+            if ab[i] != bb[j] {
+                return ab[i].cmp(&bb[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+// ============================================================================
+// 1. Wire Server Commands: upload-pack, receive-pack, upload-archive, archive, shell
+// ============================================================================
+
+fn cmd_upload_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    Repo::apply_chdirs(opts)?;
+
+    let mut stateless_rpc = false;
+    let mut advertise_refs = false;
+    let mut strict = false;
+    let mut _timeout: Option<u64> = None;
+    let mut dir: Option<String> = None;
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--stateless-rpc" => {
+                    stateless_rpc = true;
+                    i += 1;
+                    continue;
+                }
+                "--advertise-refs" | "--http-backend-info-refs" => {
+                    advertise_refs = true;
+                    i += 1;
+                    continue;
+                }
+                "--strict" => {
+                    strict = true;
+                    i += 1;
+                    continue;
+                }
+                "--timeout" => {
+                    i += 1;
+                    let val = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--timeout' requires a value"))?;
+                    _timeout = Some(
+                        val.parse::<u64>()
+                            .map_err(|_| CliError::usage(format!("invalid timeout '{}'", val)))?,
+                    );
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--timeout=") => {
+                    let val = &other["--timeout=".len()..];
+                    _timeout = Some(
+                        val.parse::<u64>()
+                            .map_err(|_| CliError::usage(format!("invalid timeout '{}'", val)))?,
+                    );
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for upload-pack",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if dir.is_some() {
+            return Err(CliError::usage("usage: git upload-pack [<options>] <dir>"));
+        }
+        dir = Some(arg.to_string());
+        i += 1;
+    }
+
+    let dir = dir.ok_or_else(|| CliError::usage("usage: git upload-pack [<options>] <dir>"))?;
+    let (paths, odb, refs, config) = open_server_repo(opts, Path::new(&dir), strict)?;
+
+    let env_proto = env_protocol_version();
+    let cfg_proto = protocol_from_config(&config);
+    let protocol_v2 =
+        env_proto == Some(ProtocolVersion::V2) && cfg_proto != Some(ProtocolVersion::V1);
+
+    let allow_reachable = config_bool(&config, "uploadpack.allowreachablesha1inwant", false)
+        || config_bool(&config, "uploadpack.allowanysha1inwant", false);
+
+    let up_opts = UploadPackOptions {
+        protocol_v2,
+        allow_reachable_sha1_in_want: allow_reachable,
+        allow_filter: false,
+        sideband: true,
+        advertise_capabilities: true,
+        stateless_rpc,
+        advertise_refs,
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    upload_pack(&paths, &odb, &refs, &mut reader, &mut writer, &up_opts)?;
+    writer.flush()?;
+    Ok(0)
+}
+
+fn cmd_receive_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    Repo::apply_chdirs(opts)?;
+
+    let mut stateless_rpc = false;
+    let mut advertise_refs = false;
+    let mut _quiet = false;
+    let mut dir: Option<String> = None;
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--stateless-rpc" => {
+                    stateless_rpc = true;
+                    i += 1;
+                    continue;
+                }
+                "--advertise-refs" | "--http-backend-info-refs" => {
+                    advertise_refs = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    _quiet = true;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for receive-pack",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if dir.is_some() {
+            return Err(CliError::usage("usage: git receive-pack [<options>] <dir>"));
+        }
+        dir = Some(arg.to_string());
+        i += 1;
+    }
+
+    let dir = dir.ok_or_else(|| CliError::usage("usage: git receive-pack [<options>] <dir>"))?;
+    let (paths, odb, refs, config) = open_server_repo(opts, Path::new(&dir), false)?;
+
+    let deny_deletes = config_bool(&config, "receive.denydeletes", false);
+    let deny_non_ff = config_bool(&config, "receive.denynonfastforwards", false);
+    let allow_update_current = match config.get("receive.denycurrentbranch") {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "ignore" | "false" | "warn"),
+        None => false,
+    };
+
+    let rp_opts = ReceivePackOptions {
+        allow_delete: !deny_deletes,
+        allow_non_fast_forward: !deny_non_ff,
+        allow_update_current,
+        protocol_v2: false,
+        stateless_rpc,
+        advertise_refs,
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    receive_pack(&paths, &odb, &refs, &mut reader, &mut writer, &rp_opts)?;
+    writer.flush()?;
+    Ok(0)
+}
+
+fn cmd_upload_archive(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    Repo::apply_chdirs(opts)?;
+
+    let mut dir: Option<String> = None;
+    let mut end_opts = false;
+    for arg in args {
+        if !end_opts && arg == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && arg.starts_with('-') {
+            return Err(CliError::usage(format!(
+                "unknown option '{}' for upload-archive",
+                arg
+            )));
+        }
+        if dir.is_some() {
+            return Err(CliError::usage("usage: git upload-archive <repo>"));
+        }
+        dir = Some(arg.clone());
+    }
+
+    let dir = dir.ok_or_else(|| CliError::usage("usage: git upload-archive <repo>"))?;
+    let (paths, odb, refs, _config) = open_server_repo(opts, Path::new(&dir), false)?;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    upload_archive(
+        &paths,
+        &odb,
+        &refs,
+        &mut reader,
+        &mut writer,
+        &UploadArchiveOptions::default(),
+    )?;
+    writer.flush()?;
+    Ok(0)
+}
+
+fn cmd_shell(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    if args.is_empty() {
+        return Err(CliError::fatal("Interactive git shell is not enabled."));
+    }
+    if args.len() != 2 || args[0] != "-c" {
+        return Err(CliError::fatal(
+            "Run with no arguments or with -c cmd",
+        ));
+    }
+    let raw_cmd = args[1].trim();
+    let tokens = split_cmdline(raw_cmd)
+        .map_err(|e| CliError::fatal(format!("bad git-shell command: {}", e)))?;
+    if tokens.is_empty() {
+        return Err(CliError::fatal("unrecognized command ''"));
+    }
+
+    let (service, rest): (&str, &[String]) = match tokens[0].as_str() {
+        "git-upload-pack" => ("upload-pack", &tokens[1..]),
+        "git-receive-pack" => ("receive-pack", &tokens[1..]),
+        "git-upload-archive" => ("upload-archive", &tokens[1..]),
+        "git" if tokens.len() >= 2 => match tokens[1].as_str() {
+            "upload-pack" => ("upload-pack", &tokens[2..]),
+            "receive-pack" => ("receive-pack", &tokens[2..]),
+            "upload-archive" => ("upload-archive", &tokens[2..]),
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "unrecognized command '{}'",
+                    raw_cmd
+                )));
+            }
+        },
+        _ => {
+            return Err(CliError::fatal(format!(
+                "unrecognized command '{}'",
+                raw_cmd
+            )));
+        }
+    };
+
+    match service {
+        "upload-pack" => cmd_upload_pack(opts, rest),
+        "receive-pack" => cmd_receive_pack(opts, rest),
+        "upload-archive" => cmd_upload_archive(opts, rest),
+        _ => unreachable!(),
+    }
+}
+
+fn cmd_archive(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut format: Option<String> = None;
+    let mut prefix = String::new();
+    let mut output_path: Option<PathBuf> = None;
+    let mut remote: Option<String> = None;
+    let mut exec_path: Option<String> = None;
+    let mut list_formats = false;
+    let mut verbose = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-l" | "--list" => {
+                    list_formats = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" => {
+                    verbose = true;
+                    i += 1;
+                    continue;
+                }
+                "--worktree-attributes" => {
+                    i += 1;
+                    continue;
+                }
+                "--format" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--format' requires a value"))?;
+                    format = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--prefix" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--prefix' requires a value"))?;
+                    prefix = v.clone();
+                    i += 1;
+                    continue;
+                }
+                "-o" | "--output" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--output' requires a value"))?;
+                    output_path = Some(PathBuf::from(v));
+                    i += 1;
+                    continue;
+                }
+                "--remote" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--remote' requires a value"))?;
+                    remote = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--exec" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--exec' requires a value"))?;
+                    exec_path = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--format=") => {
+                    format = Some(other["--format=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--prefix=") => {
+                    prefix = other["--prefix=".len()..].to_string();
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--output=") => {
+                    output_path = Some(PathBuf::from(&other["--output=".len()..]));
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-o") && other.len() > 2 => {
+                    output_path = Some(PathBuf::from(&other[2..]));
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--remote=") => {
+                    remote = Some(other["--remote=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--exec=") => {
+                    exec_path = Some(other["--exec=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other
+                    if other.len() == 2
+                        && other.starts_with('-')
+                        && other.as_bytes()[1].is_ascii_digit() =>
+                {
+                    // Compression level `-0`..`-9`
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for archive",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    if list_formats {
+        println!("tar");
+        println!("tar.gz");
+        println!("tgz");
+        return Ok(0);
+    }
+
+    let treeish = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| CliError::usage("usage: git archive [<options>] <tree-ish> [<path>...]"))?;
+    let paths: Vec<String> = positional[1..].to_vec();
+
+    // Infer format from output filename when `--format` is omitted.
+    let effective_format = match format {
+        Some(f) => f,
+        None => {
+            if let Some(ref out) = output_path {
+                let s = out.to_string_lossy();
+                if s.ends_with(".tar.gz") {
+                    "tar.gz".to_string()
+                } else if s.ends_with(".tgz") {
+                    "tgz".to_string()
+                } else {
+                    "tar".to_string()
+                }
+            } else {
+                "tar".to_string()
+            }
+        }
+    };
+
+    if effective_format != "tar" && effective_format != "tar.gz" && effective_format != "tgz" {
+        return Err(CliError::fatal(format!(
+            "Unknown archive format '{}'",
+            effective_format
+        )));
+    }
+
+    let archive_bytes = if let Some(remote_spec) = remote {
+        Repo::apply_chdirs(opts)?;
+        let config = Repo::open_with_config_only(opts)?;
+        let effective_url = if let Some(rem) = Remote::from_config(&config, &remote_spec)? {
+            rem.effective_fetch_url(&config).unwrap_or(remote_spec)
+        } else {
+            rewrite_url_with_config(&remote_spec, &config, false)
+        };
+        let parsed_url = parse_url(&effective_url)?;
+        fetch_remote_archive(
+            opts,
+            &parsed_url,
+            &effective_format,
+            &prefix,
+            &treeish,
+            &paths,
+            exec_path.as_deref(),
+        )?
+    } else {
+        let repo = Repo::open(opts)?;
+        // Resolve <tree-ish> locally so full rev-parse syntax (`HEAD~1`, `HEAD:sub`, tags, abbrevs) works.
+        let resolved_oid = resolve_rev(&repo, &treeish)?;
+        let rel_paths: Vec<String> = if repo.prefix().is_empty() {
+            paths
+        } else if paths.is_empty() {
+            vec![repo.prefix().trim_end_matches('/').to_string()]
+        } else {
+            let mut out = Vec::with_capacity(paths.len());
+            for p in &paths {
+                out.push(repo.rel_path(p)?);
+            }
+            out
+        };
+        run_local_upload_archive(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            &effective_format,
+            &prefix,
+            &resolved_oid.to_hex(),
+            &rel_paths,
+        )?
+    };
+
+    if let Some(ref out_file) = output_path {
+        fs::write(out_file, &archive_bytes)?;
+    } else {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        lock.write_all(&archive_bytes)?;
+        lock.flush()?;
+    }
+
+    if verbose {
+        eprintln!("archive generated ({} bytes)", archive_bytes.len());
+    }
+
+    Ok(0)
+}
+
+fn build_upload_archive_request(
+    format: &str,
+    prefix: &str,
+    treeish: &str,
+    paths: &[String],
+) -> Result<Vec<u8>, CliError> {
+    let mut req = Vec::new();
+    let mut w = PktLineWriter::new(&mut req);
+    w.write_text(&format!("argument --format={}", format))?;
+    if !prefix.is_empty() {
+        w.write_text(&format!("argument --prefix={}", prefix))?;
+    }
+    w.write_text(&format!("argument {}", treeish))?;
+    for p in paths {
+        w.write_text(&format!("argument {}", p))?;
+    }
+    w.write_flush()?;
+    w.flush()?;
+    Ok(req)
+}
+
+fn decode_upload_archive_response<R: BufRead>(input: &mut R) -> Result<Vec<u8>, CliError> {
+    let mut reader = PktLineReader::new(input);
+    match reader.read_packet()? {
+        Packet::Data(raw) => {
+            let text = std::str::from_utf8(raw.strip_suffix(b"\n").unwrap_or(&raw))
+                .unwrap_or("");
+            if text == "ACK" {
+                match reader.read_packet()? {
+                    Packet::Flush => {}
+                    _ => {
+                        return Err(CliError::fatal(
+                            "expected flush after upload-archive ACK",
+                        ));
+                    }
+                }
+            } else if let Some(msg) = text.strip_prefix("NACK ") {
+                return Err(CliError::fatal(format!(
+                    "remote error from upload-archive: {}",
+                    msg
+                )));
+            } else {
+                return Err(CliError::fatal(format!(
+                    "unexpected upload-archive response: {}",
+                    text
+                )));
+            }
+        }
+        _ => {
+            return Err(CliError::fatal(
+                "unexpected packet from upload-archive server",
+            ));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut stderr = io::stderr();
+    let mut sb = SidebandReader::new(reader);
+    sb.demux_to(&mut out, &mut stderr)?;
+    Ok(out)
+}
+
+fn run_local_upload_archive(
+    paths: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    format: &str,
+    prefix: &str,
+    treeish: &str,
+    path_filters: &[String],
+) -> Result<Vec<u8>, CliError> {
+    let req = build_upload_archive_request(format, prefix, treeish, path_filters)?;
+    let mut req_cur = Cursor::new(req);
+    let mut resp = Vec::new();
+    upload_archive(
+        paths,
+        odb,
+        refs,
+        &mut req_cur,
+        &mut resp,
+        &UploadArchiveOptions {
+            default_format: Some(format.to_string()),
+        },
+    )?;
+    let mut resp_cur = Cursor::new(resp);
+    decode_upload_archive_response(&mut resp_cur)
+}
+
+fn fetch_remote_archive(
+    opts: &GlobalOpts,
+    url: &Url,
+    format: &str,
+    prefix: &str,
+    treeish: &str,
+    paths: &[String],
+    exec_path: Option<&str>,
+) -> Result<Vec<u8>, CliError> {
+    match url {
+        Url::Local { path } | Url::File { path } => {
+            let (rpaths, odb, refs, _cfg) = open_server_repo(opts, Path::new(path), false)?;
+            run_local_upload_archive(&rpaths, &odb, &refs, format, prefix, treeish, paths)
+        }
+        Url::Ssh { .. } | Url::Scp { .. } => {
+            let service = exec_path.unwrap_or("git-upload-archive");
+            let inv = build_invocation_from_env(url, service, None)?;
+            let mut child = SshChild::spawn(&inv, None)?;
+            let req = build_upload_archive_request(format, prefix, treeish, paths)?;
+            if let Some(mut stdin) = child.take_writer() {
+                stdin.write_all(&req)?;
+                stdin.flush()?;
+            }
+            let mut reader = child
+                .take_reader()
+                .ok_or_else(|| CliError::fatal("failed to capture upload-archive stdout"))?;
+            let data = decode_upload_archive_response(&mut reader)?;
+            drop(reader);
+            child.finish()?;
+            Ok(data)
+        }
+        Url::Http { .. } => Err(CliError::fatal(
+            "Operation not supported by protocol (archive --remote over HTTP)",
+        )),
+    }
+}
+
+// ============================================================================
+// Placeholder client commands (filled in next edits)
+// ============================================================================
+
+// ============================================================================
+// 2. `remote` subcommand
+// ============================================================================
+
+fn cmd_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut repo = Repo::open(opts)?;
+
+    let mut verbose = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-v" | "--verbose" => {
+                verbose = true;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+
+    if idx >= args.len() {
+        return remote_list(&repo, verbose);
+    }
+
+    let sub = args[idx].as_str();
+    let rest = &args[idx + 1..];
+    match sub {
+        "add" => remote_add(&mut repo, opts, rest),
+        "rename" => remote_rename(&mut repo, rest),
+        "remove" | "rm" => remote_remove(&mut repo, rest),
+        "set-head" => remote_set_head(&repo, rest),
+        "set-branches" => remote_set_branches(&repo, rest),
+        "get-url" => remote_get_url(&repo, rest),
+        "set-url" => remote_set_url(&repo, rest),
+        "show" => remote_show(&repo, rest),
+        "prune" => remote_prune(&repo, rest),
+        "update" => remote_update(&mut repo, opts, rest),
+        other if other.starts_with('-') => Err(CliError::usage(format!(
+            "unknown option '{}' for remote",
+            other
+        ))),
+        other => Err(CliError::usage(format!(
+            "unknown subcommand: `{}`",
+            other
+        ))),
+    }
+}
+
+fn remote_fetch_urls(config: &Config, name: &str) -> Vec<String> {
+    let raw = config.get_all(&format!("remote.{}.url", name));
+    raw.into_iter()
+        .map(|u| rewrite_url_with_config(&u, config, false))
+        .collect()
+}
+
+fn remote_push_urls(config: &Config, name: &str) -> Vec<String> {
+    let push_raw = config.get_all(&format!("remote.{}.pushurl", name));
+    if !push_raw.is_empty() {
+        return push_raw
+            .into_iter()
+            .map(|u| rewrite_url_with_config(&u, config, false))
+            .collect();
+    }
+    let fetch_raw = config.get_all(&format!("remote.{}.url", name));
+    fetch_raw
+        .into_iter()
+        .map(|u| rewrite_url_with_config(&u, config, true))
+        .collect()
+}
+
+fn remote_list(repo: &Repo, verbose: bool) -> Result<i32, CliError> {
+    let remotes = Remote::list_all(repo.config())?;
+    for rem in remotes {
+        if !verbose {
+            println!("{}", rem.name);
+        } else {
+            let fetch_urls = remote_fetch_urls(repo.config(), &rem.name);
+            let push_urls = remote_push_urls(repo.config(), &rem.name);
+            if fetch_urls.is_empty() && push_urls.is_empty() {
+                println!("{}", rem.name);
+            } else {
+                for u in &fetch_urls {
+                    println!("{}\t{} (fetch)", rem.name, u);
+                }
+                for u in &push_urls {
+                    println!("{}\t{} (push)", rem.name, u);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn remote_add(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut tracks: Vec<String> = Vec::new();
+    let mut master: Option<String> = None;
+    let mut do_fetch = false;
+    let mut tag_opt: Option<&'static str> = None;
+    let mut mirror_mode: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-f" | "--fetch" => {
+                    do_fetch = true;
+                    i += 1;
+                    continue;
+                }
+                "--tags" => {
+                    tag_opt = Some("--tags");
+                    i += 1;
+                    continue;
+                }
+                "--no-tags" => {
+                    tag_opt = Some("--no-tags");
+                    i += 1;
+                    continue;
+                }
+                "-t" | "--track" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '-t' requires a value"))?;
+                    tracks.push(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-m" | "--master" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '-m' requires a value"))?;
+                    master = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--mirror" => {
+                    mirror_mode = Some("both".to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-t") && other.len() > 2 => {
+                    tracks.push(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--track=") => {
+                    tracks.push(other["--track=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-m") && other.len() > 2 => {
+                    master = Some(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--master=") => {
+                    master = Some(other["--master=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--mirror=") => {
+                    let val = &other["--mirror=".len()..];
+                    if val != "fetch" && val != "push" {
+                        return Err(CliError::fatal(format!(
+                            "unknown mirror argument: {}",
+                            val
+                        )));
+                    }
+                    mirror_mode = Some(val.to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote add",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err(CliError::usage(
+            "usage: git remote add [<options>] <name> <url>",
+        ));
+    }
+    let name = &positional[0];
+    let url = &positional[1];
+
+    if mirror_mode.is_some() && !tracks.is_empty() {
+        return Err(CliError::fatal(
+            "specifying a track branch makes no sense with --mirror",
+        ));
+    }
+    if mirror_mode.is_some() && master.is_some() {
+        return Err(CliError::fatal(
+            "specifying a master branch makes no sense with --mirror",
+        ));
+    }
+
+    if Remote::from_config(repo.config(), name)?.is_some() {
+        return Err(CliError::new(
+            3,
+            format!("error: remote {} already exists.", name),
+        ));
+    }
+
+    let cfg_path = repo.paths().config_path();
+    Config::set_in_file(&cfg_path, &format!("remote.{}.url", name), url, false)?;
+
+    match mirror_mode.as_deref() {
+        Some("both") => {
+            Config::add_in_file(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
+            Config::set_in_file(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
+        }
+        Some("fetch") => {
+            Config::add_in_file(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
+        }
+        Some("push") => {
+            Config::set_in_file(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
+        }
+        _ => {
+            if tracks.is_empty() {
+                Config::add_in_file(
+                    &cfg_path,
+                    &format!("remote.{}.fetch", name),
+                    &format!("+refs/heads/*:refs/remotes/{}/*", name),
+                )?;
+            } else {
+                for br in &tracks {
+                    Config::add_in_file(
+                        &cfg_path,
+                        &format!("remote.{}.fetch", name),
+                        &format!("+refs/heads/{}:refs/remotes/{}/{}", br, name, br),
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some(topt) = tag_opt {
+        Config::set_in_file(&cfg_path, &format!("remote.{}.tagopt", name), topt, true)?;
+    }
+
+    if do_fetch {
+        // Re-open repo config so newly added remote is visible to fetch.
+        let fresh = Repo::open(opts)?;
+        let fopts = FetchOptions {
+            protocol: protocol_from_config(fresh.config()),
+            ..FetchOptions::default()
+        };
+        let _ = fetch(
+            fresh.paths(),
+            fresh.odb(),
+            fresh.refs(),
+            fresh.config(),
+            name,
+            &fopts,
+        )?;
+    }
+
+    if let Some(m) = master {
+        let head_ref = RefName::new(&format!("refs/remotes/{}/HEAD", name))?;
+        let target = format!("refs/remotes/{}/{}", name, m);
+        repo.refs().set_symbolic(&head_ref, &target, None)?;
+    }
+
+    Ok(0)
+}
+
+fn remote_rename(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "--progress" | "--no-progress" => continue,
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote rename",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+
+    if positional.len() != 2 {
+        return Err(CliError::usage("usage: git remote rename <old> <new>"));
+    }
+    let old_name = &positional[0];
+    let new_name = &positional[1];
+
+    let Some(old_remote) = Remote::from_config(repo.config(), old_name)? else {
+        return Err(CliError::new(
+            2,
+            format!("error: No such remote: '{}'", old_name),
+        ));
+    };
+    if old_name == new_name {
+        return Ok(0);
+    }
+    if Remote::from_config(repo.config(), new_name)?.is_some() {
+        return Err(CliError::new(
+            3,
+            format!("error: remote {} already exists.", new_name),
+        ));
+    }
+
+    let cfg_path = repo.paths().config_path();
+    let old_sec = format!("remote.{}", old_name);
+    let new_sec = format!("remote.{}", new_name);
+    Config::rename_section_in_file(&cfg_path, &old_sec, &new_sec)?;
+
+    // Rewrite default tracking refspecs pointing to `refs/remotes/<old>/`.
+    let old_prefix = format!("refs/remotes/{}/", old_name);
+    let new_prefix = format!("refs/remotes/{}/", new_name);
+    let updated_fetches: Vec<String> = old_remote
+        .fetch
+        .iter()
+        .map(|spec| {
+            if let Some((lhs, rhs)) = spec.split_once(':') {
+                if let Some(tail) = rhs.strip_prefix(&old_prefix) {
+                    return format!("{}:{}{}", lhs, new_prefix, tail);
+                }
+            }
+            spec.clone()
+        })
+        .collect();
+    if updated_fetches != old_remote.fetch {
+        let key = format!("remote.{}.fetch", new_name);
+        Config::unset_in_file(&cfg_path, &key, true)?;
+        for f in &updated_fetches {
+            Config::add_in_file(&cfg_path, &key, f)?;
+        }
+    }
+
+    // Rewrite `branch.<br>.remote` and `branch.<br>.pushRemote`.
+    for br in repo.config().subsections("branch") {
+        let rkey = format!("branch.{}.remote", br);
+        if repo.config().get(&rkey).as_deref() == Some(old_name.as_str()) {
+            Config::set_in_file(&cfg_path, &rkey, new_name, true)?;
+        }
+        let pkey = format!("branch.{}.pushremote", br);
+        if repo.config().get(&pkey).as_deref() == Some(old_name.as_str()) {
+            Config::set_in_file(&cfg_path, &pkey, new_name, true)?;
+        }
+    }
+
+    // Rename remote-tracking refs under `refs/remotes/<old>/`.
+    let tracking_refs = repo.refs().list(&old_prefix)?;
+    let log_msg = format!("remote: renamed {} to {}", old_prefix, new_prefix);
+    let mut to_delete = Vec::new();
+    for entry in tracking_refs {
+        let old_ref = entry.name().as_str();
+        let Some(suffix) = old_ref.strip_prefix(&old_prefix) else {
+            continue;
+        };
+        let new_ref_str = format!("{}{}", new_prefix, suffix);
+        let new_ref = RefName::new(&new_ref_str)?;
+        match entry.value() {
+            RefValue::Direct(oid) => {
+                repo.refs()
+                    .update_no_deref(&new_ref, oid, None, Some(&log_msg))?;
+            }
+            RefValue::Symbolic(target) => {
+                let new_target = match target.strip_prefix(&old_prefix) {
+                    Some(t) => format!("{}{}", new_prefix, t),
+                    None => target.clone(),
+                };
+                repo.refs()
+                    .set_symbolic(&new_ref, &new_target, Some(&log_msg))?;
+            }
+        }
+        to_delete.push(entry.name().clone());
+    }
+    for old_r in to_delete {
+        let _ = repo.refs().delete(&old_r, None);
+    }
+
+    Ok(0)
+}
+
+fn remote_remove(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
+    if args.len() != 1 {
+        return Err(CliError::usage("usage: git remote remove <name>"));
+    }
+    let name = &args[0];
+    if Remote::from_config(repo.config(), name)?.is_none() {
+        return Err(CliError::new(
+            2,
+            format!("error: No such remote: '{}'", name),
+        ));
+    }
+
+    let cfg_path = repo.paths().config_path();
+    Config::remove_section_in_file(&cfg_path, &format!("remote.{}", name))?;
+
+    for br in repo.config().subsections("branch") {
+        let rkey = format!("branch.{}.remote", br);
+        if repo.config().get(&rkey).as_deref() == Some(name.as_str()) {
+            let _ = Config::unset_in_file(&cfg_path, &rkey, true);
+            let _ = Config::unset_in_file(&cfg_path, &format!("branch.{}.merge", br), true);
+        }
+        let pkey = format!("branch.{}.pushremote", br);
+        if repo.config().get(&pkey).as_deref() == Some(name.as_str()) {
+            let _ = Config::unset_in_file(&cfg_path, &pkey, true);
+        }
+    }
+
+    let prefix = format!("refs/remotes/{}/", name);
+    let tracking = repo.refs().list(&prefix)?;
+    for entry in tracking {
+        let _ = repo.refs().delete(entry.name(), None);
+    }
+
+    Ok(0)
+}
+
+fn remote_set_head(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut opt_auto = false;
+    let mut opt_delete = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "-a" | "--auto" => {
+                    opt_auto = true;
+                    continue;
+                }
+                "-d" | "--delete" => {
+                    opt_delete = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote set-head",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+
+    if opt_auto && opt_delete {
+        return Err(CliError::usage(
+            "cannot specify both --auto and --delete",
+        ));
+    }
+    let Some(name) = positional.first() else {
+        return Err(CliError::usage(
+            "usage: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)",
+        ));
+    };
+    let Some(rem) = Remote::from_config(repo.config(), name)? else {
+        return Err(CliError::new(
+            2,
+            format!("error: No such remote: '{}'", name),
+        ));
+    };
+
+    let head_ref_name = format!("refs/remotes/{}/HEAD", name);
+    let head_ref = RefName::new(&head_ref_name)?;
+
+    if opt_delete {
+        if positional.len() != 1 {
+            return Err(CliError::usage("usage: git remote set-head <name> -d"));
+        }
+        if repo.refs().read(&head_ref_name)?.is_some() {
+            repo.refs().delete(&head_ref, None)?;
+        }
+        return Ok(0);
+    }
+
+    if opt_auto {
+        if positional.len() != 1 {
+            return Err(CliError::usage("usage: git remote set-head <name> -a"));
+        }
+        let url = rem
+            .effective_fetch_url(repo.config())
+            .ok_or_else(|| CliError::fatal(format!("remote '{}' has no URL", name)))?;
+        let fopts = FetchOptions {
+            protocol: protocol_from_config(repo.config()),
+            ..FetchOptions::default()
+        };
+        let remote_refs = ls_remote(&url, &fopts)?;
+        let branch = resolve_head_branch_from_remote_refs(&remote_refs).ok_or_else(|| {
+            CliError::fatal(format!("Cannot determine remote HEAD for '{}'", name))
+        })?;
+        let target = format!("refs/remotes/{}/{}", name, branch);
+        repo.refs().set_symbolic(&head_ref, &target, None)?;
+        println!("{}/HEAD set to {}", name, branch);
+        return Ok(0);
+    }
+
+    if positional.len() != 2 {
+        return Err(CliError::usage(
+            "usage: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)",
+        ));
+    }
+    let branch = &positional[1];
+    let target = format!("refs/remotes/{}/{}", name, branch);
+    if repo.refs().resolve(&target)?.is_none() {
+        return Err(CliError::fatal(format!(
+            "Not a valid ref: {}",
+            target
+        )));
+    }
+    repo.refs().set_symbolic(&head_ref, &target, None)?;
+    Ok(0)
+}
+
+fn resolve_head_branch_from_remote_refs(remote_refs: &[RemoteRef]) -> Option<String> {
+    if let Some(head) = remote_refs.iter().find(|r| r.name == "HEAD") {
+        if let Some(ref sym) = head.symref_target {
+            if let Some(br) = sym.strip_prefix("refs/heads/") {
+                return Some(br.to_string());
+            }
+        }
+        if !head.id.is_null() {
+            if let Some(matched) = remote_refs
+                .iter()
+                .find(|r| r.name.starts_with("refs/heads/") && r.id == head.id)
+            {
+                return matched.name.strip_prefix("refs/heads/").map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+fn remote_set_branches(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut add_mode = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "--add" => {
+                    add_mode = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote set-branches",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+
+    if positional.len() < 2 {
+        return Err(CliError::usage(
+            "usage: git remote set-branches [--add] <name> <branch>...",
+        ));
+    }
+    let name = &positional[0];
+    if Remote::from_config(repo.config(), name)?.is_none() {
+        return Err(CliError::new(
+            2,
+            format!("error: No such remote: '{}'", name),
+        ));
+    }
+
+    let cfg_path = repo.paths().config_path();
+    let key = format!("remote.{}.fetch", name);
+    if !add_mode {
+        let _ = Config::unset_in_file(&cfg_path, &key, true)?;
+    }
+    for br in &positional[1..] {
+        let spec = format!("+refs/heads/{}:refs/remotes/{}/{}", br, name, br);
+        Config::add_in_file(&cfg_path, &key, &spec)?;
+    }
+
+    Ok(0)
+}
+
+fn remote_get_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut push_mode = false;
+    let mut all_mode = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "--push" => {
+                    push_mode = true;
+                    continue;
+                }
+                "--all" => {
+                    all_mode = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote get-url",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+
+    if positional.len() != 1 {
+        return Err(CliError::usage(
+            "usage: git remote get-url [--push] [--all] <name>",
+        ));
+    }
+    let name = &positional[0];
+    if Remote::from_config(repo.config(), name)?.is_none() {
+        return Err(CliError::new(
+            2,
+            format!("error: No such remote '{}'", name),
+        ));
+    }
+
+    let urls = if push_mode {
+        remote_push_urls(repo.config(), name)
+    } else {
+        remote_fetch_urls(repo.config(), name)
+    };
+    if urls.is_empty() {
+        return Err(CliError::fatal(format!(
+            "no URL configured for remote '{}'",
+            name
+        )));
+    }
+    if all_mode {
+        for u in urls {
+            println!("{}", u);
+        }
+    } else {
+        println!("{}", urls[0]);
+    }
+    Ok(0)
+}
+
+fn remote_set_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut push_mode = false;
+    let mut add_mode = false;
+    let mut delete_mode = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "--push" => {
+                    push_mode = true;
+                    continue;
+                }
+                "--add" => {
+                    add_mode = true;
+                    continue;
+                }
+                "--delete" => {
+                    delete_mode = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote set-url",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+
+    if add_mode && delete_mode {
+        return Err(CliError::usage(
+            "--add --delete doesn't make sense",
+        ));
+    }
+
+    if positional.len() < 2 || positional.len() > 3 {
+        return Err(CliError::usage(
+            "usage: git remote set-url [--push] <name> <newurl> [<oldurl>]",
+        ));
+    }
+
+    let name = &positional[0];
+    if Remote::from_config(repo.config(), name)?.is_none() {
+        return Err(CliError::new(
+            2,
+            format!("error: No such remote '{}'", name),
+        ));
+    }
+
+    let cfg_path = repo.paths().config_path();
+    let key = if push_mode {
+        format!("remote.{}.pushurl", name)
+    } else {
+        format!("remote.{}.url", name)
+    };
+
+    if add_mode {
+        if positional.len() != 2 {
+            return Err(CliError::usage(
+                "usage: git remote set-url --add [--push] <name> <newurl>",
+            ));
+        }
+        Config::add_in_file(&cfg_path, &key, &positional[1])?;
+        return Ok(0);
+    }
+
+    let existing = repo.config().get_all(&key);
+
+    if delete_mode {
+        if positional.len() != 2 {
+            return Err(CliError::usage(
+                "usage: git remote set-url --delete [--push] <name> <url>",
+            ));
+        }
+        let pat = &positional[1];
+        let remaining: Vec<String> = existing
+            .iter()
+            .filter(|u| !simple_url_matches(u, pat))
+            .cloned()
+            .collect();
+        if remaining.len() == existing.len() {
+            return Err(CliError::fatal(format!(
+                "No such URL found: {}",
+                pat
+            )));
+        }
+        if !push_mode && remaining.is_empty() {
+            return Err(CliError::fatal(
+                "Will not delete all non-push URLs",
+            ));
+        }
+        Config::unset_in_file(&cfg_path, &key, true)?;
+        for u in remaining {
+            Config::add_in_file(&cfg_path, &key, &u)?;
+        }
+        return Ok(0);
+    }
+
+    let new_url = &positional[1];
+    if let Some(old_pat) = positional.get(2) {
+        let mut matched = false;
+        let updated: Vec<String> = existing
+            .iter()
+            .map(|u| {
+                if simple_url_matches(u, old_pat) {
+                    matched = true;
+                    new_url.clone()
+                } else {
+                    u.clone()
+                }
+            })
+            .collect();
+        if !matched {
+            return Err(CliError::fatal(format!(
+                "No such URL found: {}",
+                old_pat
+            )));
+        }
+        Config::unset_in_file(&cfg_path, &key, true)?;
+        for u in updated {
+            Config::add_in_file(&cfg_path, &key, &u)?;
+        }
+    } else if existing.len() <= 1 {
+        Config::set_in_file(&cfg_path, &key, new_url, true)?;
+    } else {
+        // Replace first URL, preserve remaining.
+        let mut updated = existing;
+        updated[0] = new_url.clone();
+        Config::unset_in_file(&cfg_path, &key, true)?;
+        for u in updated {
+            Config::add_in_file(&cfg_path, &key, &u)?;
+        }
+    }
+
+    Ok(0)
+}
+
+/// Matches an existing URL against an `<oldurl>` pattern (exact match, substring, or basic regex anchors `^`/`$`).
+fn simple_url_matches(url: &str, pat: &str) -> bool {
+    if url == pat {
+        return true;
+    }
+    let anchored_start = pat.starts_with('^');
+    let anchored_end = pat.ends_with('$');
+    let core = pat
+        .strip_prefix('^')
+        .unwrap_or(pat)
+        .strip_suffix('$')
+        .unwrap_or(pat.strip_prefix('^').unwrap_or(pat));
+    match (anchored_start, anchored_end) {
+        (true, true) => url == core,
+        (true, false) => url.starts_with(core),
+        (false, true) => url.ends_with(core),
+        (false, false) => url.contains(core),
+    }
+}
+
+fn remote_show(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut no_query = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "-n" => {
+                    no_query = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote show",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        names.push(arg.clone());
+    }
+
+    if names.is_empty() {
+        return remote_list(repo, false);
+    }
+
+    for name in &names {
+        let Some(rem) = Remote::from_config(repo.config(), name)? else {
+            return Err(CliError::fatal(format!(
+                "'{}' does not appear to be a git repository",
+                name
+            )));
+        };
+        let fetch_url = rem
+            .effective_fetch_url(repo.config())
+            .unwrap_or_else(|| "(no URL)".to_string());
+        let push_url = rem
+            .effective_push_url(repo.config())
+            .unwrap_or_else(|| fetch_url.clone());
+
+        println!("* remote {}", name);
+        println!("  Fetch URL: {}", fetch_url);
+        println!("  Push  URL: {}", push_url);
+
+        if no_query {
+            println!("  HEAD branch: (not queried)");
+            let specs = rem.fetch_specs()?;
+            let tracking = repo.refs().list(&format!("refs/remotes/{}/", name))?;
+            if !tracking.is_empty() {
+                println!("  Remote branches: (status not queried)");
+                for entry in tracking {
+                    if matches!(entry.value(), RefValue::Symbolic(_)) {
+                        continue;
+                    }
+                    let short = entry
+                        .name()
+                        .as_str()
+                        .strip_prefix(&format!("refs/remotes/{}/", name))
+                        .unwrap_or(entry.name().as_str());
+                    let _ = &specs;
+                    println!("    {}", short);
+                }
+            }
+        } else {
+            let fopts = FetchOptions {
+                protocol: protocol_from_config(repo.config()),
+                ..FetchOptions::default()
+            };
+            let remote_refs = ls_remote(&fetch_url, &fopts)?;
+            let head_br = resolve_head_branch_from_remote_refs(&remote_refs)
+                .unwrap_or_else(|| "(unknown)".to_string());
+            println!("  HEAD branch: {}", head_br);
+
+            let specs = rem.fetch_specs()?;
+            let remote_heads: BTreeSet<String> = remote_refs
+                .iter()
+                .filter_map(|r| r.name.strip_prefix("refs/heads/").map(str::to_string))
+                .collect();
+
+            let mut statuses: BTreeMap<String, &'static str> = BTreeMap::new();
+            for br in &remote_heads {
+                let full = format!("refs/heads/{}", br);
+                if let Some((dst, _)) = map_ref_with_specs(&specs, &full) {
+                    if repo.refs().resolve(&dst)?.is_some() {
+                        statuses.insert(br.clone(), "tracked");
+                    } else {
+                        statuses.insert(br.clone(), "new (next fetch will store in remotes/origin)");
+                    }
+                } else {
+                    statuses.insert(br.clone(), "new (untracked)");
+                }
+            }
+
+            let local_prefix = format!("refs/remotes/{}/", name);
+            for entry in repo.refs().list(&local_prefix)? {
+                if matches!(entry.value(), RefValue::Symbolic(_)) {
+                    continue;
+                }
+                if let Some(br) = entry.name().as_str().strip_prefix(&local_prefix) {
+                    if !remote_heads.contains(br) {
+                        statuses.insert(br.to_string(), "stale (use 'git remote prune' to remove)");
+                    }
+                }
+            }
+
+            if !statuses.is_empty() {
+                println!("  Remote branches:");
+                for (br, st) in statuses {
+                    println!("    {:<30} {}", br, st);
+                }
+            }
+        }
+
+        // Local branches configured for `git pull`.
+        let mut pull_branches = Vec::new();
+        for br in repo.config().subsections("branch") {
+            if repo
+                .config()
+                .get(&format!("branch.{}.remote", br))
+                .as_deref()
+                == Some(name.as_str())
+            {
+                if let Some(merge_ref) = repo.config().get(&format!("branch.{}.merge", br)) {
+                    let target = short_ref_display(&merge_ref).to_string();
+                    pull_branches.push((br, target));
+                }
+            }
+        }
+        if !pull_branches.is_empty() {
+            println!("  Local branches configured for 'git pull':");
+            for (br, target) in pull_branches {
+                println!("    {} merges with remote {}", br, target);
+            }
+        }
+    }
+
+    Ok(0)
+}
+
+fn remote_prune(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
+    let mut dry_run = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "-n" | "--dry-run" => {
+                    dry_run = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote prune",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        names.push(arg.clone());
+    }
+
+    if names.is_empty() {
+        return Err(CliError::usage(
+            "usage: git remote prune [--dry-run] <name>...",
+        ));
+    }
+
+    for name in &names {
+        let Some(rem) = Remote::from_config(repo.config(), name)? else {
+            return Err(CliError::fatal(format!(
+                "'{}' does not appear to be a git repository",
+                name
+            )));
+        };
+        let url = rem
+            .effective_fetch_url(repo.config())
+            .ok_or_else(|| CliError::fatal(format!("remote '{}' has no URL", name)))?;
+        let fopts = FetchOptions {
+            protocol: protocol_from_config(repo.config()),
+            ..FetchOptions::default()
+        };
+        let remote_refs = ls_remote(&url, &fopts)?;
+        let remote_set: HashSet<&str> = remote_refs
+            .iter()
+            .filter(|r| !r.id.is_null())
+            .map(|r| r.name.as_str())
+            .collect();
+
+        let specs = rem.fetch_specs()?;
+        let local_refs = repo.refs().list("refs/")?;
+        let mut pruned: Vec<RefName> = Vec::new();
+
+        for entry in local_refs {
+            if matches!(entry.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            let local_name = entry.name().as_str();
+            for spec in &specs {
+                if spec.negative || spec.is_delete() || spec.dst.is_empty() {
+                    continue;
+                }
+                if let Some(src) = spec.map_reverse(local_name) {
+                    if !remote_set.contains(src.as_str()) {
+                        pruned.push(entry.name().clone());
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !pruned.is_empty() {
+            println!("Pruning {}", name);
+            println!("URL: {}", url);
+            for r in &pruned {
+                let short = short_ref_display(r.as_str());
+                if dry_run {
+                    println!(" * [would prune] {}", short);
+                } else {
+                    repo.refs().delete(r, None)?;
+                    println!(" * [pruned] {}", short);
+                }
+            }
+        }
+    }
+
+    Ok(0)
+}
+
+fn remote_update(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut prune = false;
+    let mut targets: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for arg in args {
+        if !end_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_opts = true;
+                    continue;
+                }
+                "-p" | "--prune" => {
+                    prune = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for remote update",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        targets.push(arg.clone());
+    }
+
+    let mut remotes_to_fetch: Vec<String> = Vec::new();
+    if targets.is_empty() {
+        let default_vals = repo.config().get_all("remotes.default");
+        if !default_vals.is_empty() {
+            for val in default_vals {
+                for item in val.split_whitespace() {
+                    remotes_to_fetch.push(item.to_string());
+                }
+            }
+        } else {
+            for rem in Remote::list_all(repo.config())? {
+                let skip = config_bool(
+                    repo.config(),
+                    &format!("remote.{}.skipdefaultupdate", rem.name),
+                    false,
+                );
+                if !skip {
+                    remotes_to_fetch.push(rem.name);
+                }
+            }
+        }
+    } else {
+        for t in targets {
+            let grp_vals = repo.config().get_all(&format!("remotes.{}", t));
+            if !grp_vals.is_empty() {
+                for val in grp_vals {
+                    for item in val.split_whitespace() {
+                        remotes_to_fetch.push(item.to_string());
+                    }
+                }
+            } else {
+                remotes_to_fetch.push(t);
+            }
+        }
+    }
+
+    for rname in remotes_to_fetch {
+        println!("Fetching {}", rname);
+        let mut fargs = Vec::new();
+        if prune {
+            fargs.push("--prune".to_string());
+        }
+        fargs.push(rname);
+        cmd_fetch(opts, &fargs)?;
+    }
+
+    Ok(0)
+}
+
+// ============================================================================
+// 3. `ls-remote` subcommand
+// ============================================================================
+
+fn cmd_ls_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut heads_only = false;
+    let mut tags_only = false;
+    let mut refs_only = false;
+    let mut show_symref = false;
+    let mut get_url_only = false;
+    let mut exit_code_mode = false;
+    let mut sort_key: Option<String> = None;
+    let mut _upload_pack_exec: Option<String> = None;
+    let mut _quiet = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--heads" => {
+                    heads_only = true;
+                    i += 1;
+                    continue;
+                }
+                "-t" | "--tags" => {
+                    tags_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--refs" => {
+                    refs_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--symref" => {
+                    show_symref = true;
+                    i += 1;
+                    continue;
+                }
+                "--get-url" => {
+                    get_url_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--exit-code" => {
+                    exit_code_mode = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    _quiet = true;
+                    i += 1;
+                    continue;
+                }
+                "--sort" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--sort' requires a value"))?;
+                    sort_key = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--upload-pack" | "--exec" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--upload-pack' requires a value"))?;
+                    _upload_pack_exec = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--sort=") => {
+                    sort_key = Some(other["--sort=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--upload-pack=") => {
+                    _upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--exec=") => {
+                    _upload_pack_exec = Some(other["--exec=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for ls-remote",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    let maybe_repo = Repo::discover_optional(opts)?;
+    let config = match &maybe_repo {
+        Some(r) => r.config().clone(),
+        None => Repo::open_with_config_only(opts)?,
+    };
+
+    let (remote_arg, patterns): (String, Vec<String>) = if let Some(first) = positional.first() {
+        (first.clone(), positional[1..].to_vec())
+    } else if let Some(ref r) = maybe_repo {
+        let default_rem = default_fetch_remote_name(r.refs(), r.config()).ok_or_else(|| {
+            CliError::fatal(
+                "No remote configured to list refs from.",
+            )
+        })?;
+        (default_rem, Vec::new())
+    } else {
+        return Err(CliError::fatal(
+            "No remote configured to list refs from.",
+        ));
+    };
+
+    let resolved_url = if let Some(rem) = Remote::from_config(&config, &remote_arg)? {
+        rem.effective_fetch_url(&config)
+            .unwrap_or_else(|| remote_arg.clone())
+    } else {
+        rewrite_url_with_config(&remote_arg, &config, false)
+    };
+
+    if get_url_only {
+        println!("{}", resolved_url);
+        return Ok(0);
+    }
+
+    let parsed = parse_url(&resolved_url)?;
+    let proto = protocol_from_config(&config);
+    let mut transport = connect_for_service(&parsed, Service::UploadPack, proto)?;
+    let mut refs = transport.refs()?;
+
+    // Filter by `--heads`, `--tags`, `--refs`.
+    refs.retain(|r| {
+        if heads_only || tags_only {
+            let is_head = r.name.starts_with("refs/heads/");
+            let is_tag = r.name.starts_with("refs/tags/");
+            (heads_only && is_head) || (tags_only && is_tag)
+        } else if refs_only {
+            r.name.starts_with("refs/")
+        } else {
+            true
+        }
+    });
+
+    // Filter by patterns.
+    if !patterns.is_empty() {
+        refs.retain(|r| {
+            patterns
+                .iter()
+                .any(|p| matches_ls_remote_pattern(&r.name, p))
+        });
+    }
+
+    // Sort refs according to `--sort=<key>` (or default refname order with HEAD first).
+    if let Some(ref key) = sort_key {
+        let (desc, field) = match key.strip_prefix('-') {
+            Some(f) => (true, f),
+            None => (false, key.as_str()),
+        };
+        refs.sort_by(|a, b| {
+            let ord = match field {
+                "refname" => a.name.cmp(&b.name),
+                "version:refname" | "v:refname" => version_cmp(&a.name, &b.name),
+                "objectname" => a.id.to_hex().cmp(&b.id.to_hex()),
+                _ => a.name.cmp(&b.name),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+    } else {
+        refs.sort_by(|a, b| {
+            let a_head = a.name == "HEAD";
+            let b_head = b.name == "HEAD";
+            match (a_head, b_head) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.name.cmp(&b.name),
+            }
+        });
+    }
+
+    let mut emitted = 0usize;
+    for r in &refs {
+        if show_symref {
+            if let Some(ref target) = r.symref_target {
+                println!("ref: {}\t{}", target, r.name);
+                emitted += 1;
+            }
+        }
+        if !r.id.is_null() {
+            println!("{}\t{}", r.id.to_hex(), r.name);
+            emitted += 1;
+            if !refs_only {
+                if let Some(peeled) = r.peeled {
+                    println!("{}\t{}^{{}}", peeled.to_hex(), r.name);
+                    emitted += 1;
+                }
+            }
+        }
+    }
+
+    if exit_code_mode && emitted == 0 {
+        return Ok(2);
+    }
+    Ok(0)
+}
+
+// ============================================================================
+// 4. `clone` subcommand
+// ============================================================================
+
+fn copy_template_dir(src: &Path, dst: &Path) -> Result<(), CliError> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_template_dir(&src_path, &dst_path)?;
+        } else if ft.is_file() && !dst_path.exists() {
+            fs::copy(&src_path, &dst_path)?;
+            if let Ok(meta) = fs::metadata(&src_path) {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_git_repo_path(p: &Path) -> bool {
+    if is_git_directory(p) {
+        return true;
+    }
+    let dot_git = p.join(".git");
+    if dot_git.is_dir() && is_git_directory(&dot_git) {
+        return true;
+    }
+    if dot_git.is_file() {
+        if let Ok(resolved) = parse_gitfile(&dot_git) {
+            return is_git_directory(&resolved);
+        }
+    }
+    false
+}
+
+/// Derives the default clone destination directory name from a raw URL/path string,
+/// matching Git's `builtin/clone.c:guess_dir_name` (including SCP auth stripping,
+/// scheme host fallback, and `:` path-segment splitting).
+fn guess_clone_dir_name(raw_url: &str, is_bare: bool) -> Option<String> {
+    let mut s = raw_url.trim_end_matches('/');
+    // Strip trailing `/.git` and repeated slashes.
+    loop {
+        if let Some(stripped) = s.strip_suffix("/.git") {
+            s = stripped.trim_end_matches('/');
+        } else if let Some(stripped) = s.strip_suffix(".git") {
+            if !stripped.is_empty() && !stripped.ends_with('/') && !stripped.ends_with(':') {
+                s = stripped.trim_end_matches('/');
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Separate scheme + authority from path to see if a path segment exists.
+    let base_name = if let Some(scheme_pos) = s.find("://") {
+        let after_scheme = &s[scheme_pos + 3..];
+        if let Some(slash_pos) = after_scheme.find('/') {
+            let path_part = after_scheme[slash_pos + 1..].trim_matches('/');
+            if !path_part.is_empty() {
+                // Take segment after last `/` or `:` (matching Git's `guess_dir_name`).
+                let seg = path_part.rsplit(|c| c == '/' || c == ':').next().unwrap_or("");
+                if !seg.is_empty() {
+                    seg.to_string()
+                } else {
+                    extract_host_from_authority(&after_scheme[..slash_pos])
+                }
+            } else {
+                extract_host_from_authority(&after_scheme[..slash_pos])
+            }
+        } else {
+            extract_host_from_authority(after_scheme)
+        }
+    } else if let Some(colon_pos) = find_scp_colon(s) {
+        let authority = &s[..colon_pos];
+        let path_part = s[colon_pos + 1..].trim_matches('/');
+        if !path_part.is_empty() {
+            let seg = path_part.rsplit(|c| c == '/' || c == ':').next().unwrap_or("");
+            if !seg.is_empty() {
+                seg.to_string()
+            } else {
+                extract_host_from_authority(authority)
+            }
+        } else {
+            extract_host_from_authority(authority)
+        }
+    } else {
+        // Local filesystem path.
+        let seg = s.rsplit('/').next().unwrap_or(s);
+        if seg.is_empty() {
+            return None;
+        }
+        seg.to_string()
+    };
+
+    if base_name.is_empty() {
+        return None;
+    }
+    if is_bare && !base_name.ends_with(".git") {
+        Some(format!("{}.git", base_name))
+    } else {
+        Some(base_name)
+    }
+}
+
+fn find_scp_colon(s: &str) -> Option<usize> {
+    // SCP syntax: `[user[:pass]@]host:path` where no `/` precedes the host separator `:`.
+    // Handle `user:password@host:/path` where a `:` appears before `@` inside userinfo!
+    let host_start = s.rfind('@').map(|pos| pos + 1).unwrap_or(0);
+    let rest = &s[host_start..];
+    let colon_rel = rest.find(':')?;
+    let colon_pos = host_start + colon_rel;
+    // If there is a `/` before the colon (outside userinfo), it's a local path, not SCP.
+    if s[..colon_pos].contains('/') {
+        return None;
+    }
+    Some(colon_pos)
+}
+
+fn extract_host_from_authority(authority: &str) -> String {
+    // Strip `user[:password]@` using the LAST `@` (passwords can contain `@`).
+    let host_port = match authority.rfind('@') {
+        Some(pos) => &authority[pos + 1..],
+        None => authority,
+    };
+    // Strip optional `:port` (preserving IPv6 `[::1]`).
+    if let Some(bracket_end) = host_port.find(']') {
+        host_port[..=bracket_end].to_string()
+    } else if let Some(colon) = host_port.find(':') {
+        host_port[..colon].to_string()
+    } else {
+        host_port.to_string()
+    }
+}
+
+fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    Repo::apply_chdirs(opts)?;
+
+    let mut bare = false;
+    let mut mirror = false;
+    let mut branch: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut no_checkout = false;
+    let mut quiet = false;
+    let mut _verbose = false;
+    let mut local = false;
+    let mut no_local = false;
+    let mut shared = false;
+    let mut reference: Option<String> = None;
+    let mut reference_if_able: Option<String> = None;
+    let mut dissociate = false;
+    let mut separate_git_dir: Option<PathBuf> = None;
+    let mut config_pairs: Vec<String> = Vec::new();
+    let mut single_branch: Option<bool> = None;
+    let mut no_tags = false;
+    let mut template_dir: Option<PathBuf> = None;
+    let mut upload_pack_exec: Option<String> = None;
+    let mut depth: Option<u32> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--bare" => {
+                    bare = true;
+                    i += 1;
+                    continue;
+                }
+                "--mirror" => {
+                    mirror = true;
+                    bare = true;
+                    i += 1;
+                    continue;
+                }
+                "-n" | "--no-checkout" => {
+                    no_checkout = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    quiet = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" => {
+                    _verbose = true;
+                    i += 1;
+                    continue;
+                }
+                "--progress" | "--no-progress" | "--no-hardlinks" | "--hardlinks"
+                | "--recurse-submodules" | "--no-recurse-submodules" | "--shallow-submodules"
+                | "--no-shallow-submodules" | "--remote-submodules" | "--no-remote-submodules"
+                | "--reject-shallow" | "--no-reject-shallow" | "-4" | "--ipv4" | "-6"
+                | "--ipv6" | "--sparse" | "--no-sparse" => {
+                    i += 1;
+                    continue;
+                }
+                "-l" | "--local" => {
+                    local = true;
+                    no_local = false;
+                    i += 1;
+                    continue;
+                }
+                "--no-local" => {
+                    no_local = true;
+                    local = false;
+                    i += 1;
+                    continue;
+                }
+                "-s" | "--shared" => {
+                    shared = true;
+                    i += 1;
+                    continue;
+                }
+                "--dissociate" => {
+                    dissociate = true;
+                    i += 1;
+                    continue;
+                }
+                "--single-branch" => {
+                    single_branch = Some(true);
+                    i += 1;
+                    continue;
+                }
+                "--no-single-branch" => {
+                    single_branch = Some(false);
+                    i += 1;
+                    continue;
+                }
+                "--no-tags" => {
+                    no_tags = true;
+                    i += 1;
+                    continue;
+                }
+                "--tags" => {
+                    no_tags = false;
+                    i += 1;
+                    continue;
+                }
+                "-b" | "--branch" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--branch' requires a value"))?;
+                    branch = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-o" | "--origin" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--origin' requires a value"))?;
+                    origin = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--reference" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--reference' requires a value"))?;
+                    reference = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--reference-if-able" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--reference-if-able' requires a value")
+                    })?;
+                    reference_if_able = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--separate-git-dir" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--separate-git-dir' requires a value")
+                    })?;
+                    separate_git_dir = Some(PathBuf::from(v));
+                    i += 1;
+                    continue;
+                }
+                "-c" | "--config" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--config' requires a value"))?;
+                    config_pairs.push(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--template" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--template' requires a value"))?;
+                    template_dir = Some(PathBuf::from(v));
+                    i += 1;
+                    continue;
+                }
+                "-u" | "--upload-pack" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--upload-pack' requires a value")
+                    })?;
+                    upload_pack_exec = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--depth" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--depth' requires a value"))?;
+                    let n: u32 = v
+                        .parse()
+                        .map_err(|_| CliError::fatal(format!("invalid depth '{}'", v)))?;
+                    depth = Some(n);
+                    i += 1;
+                    continue;
+                }
+                "-j" | "--jobs" | "--server-option" | "--filter" | "--bundle-uri" => {
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with("-b") && other.len() > 2 => {
+                    branch = Some(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--branch=") => {
+                    branch = Some(other["--branch=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-o") && other.len() > 2 => {
+                    origin = Some(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--origin=") => {
+                    origin = Some(other["--origin=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--reference=") => {
+                    reference = Some(other["--reference=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--reference-if-able=") => {
+                    reference_if_able = Some(other["--reference-if-able=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--separate-git-dir=") => {
+                    separate_git_dir =
+                        Some(PathBuf::from(&other["--separate-git-dir=".len()..]));
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-c") && other.len() > 2 => {
+                    config_pairs.push(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--config=") => {
+                    config_pairs.push(other["--config=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--template=") => {
+                    template_dir = Some(PathBuf::from(&other["--template=".len()..]));
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-u") && other.len() > 2 => {
+                    upload_pack_exec = Some(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--upload-pack=") => {
+                    upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--depth=") => {
+                    let v = &other["--depth=".len()..];
+                    let n: u32 = v
+                        .parse()
+                        .map_err(|_| CliError::fatal(format!("invalid depth '{}'", v)))?;
+                    depth = Some(n);
+                    i += 1;
+                    continue;
+                }
+                other
+                    if other.starts_with("--jobs=")
+                        || other.starts_with("-j")
+                        || other.starts_with("--server-option=")
+                        || other.starts_with("--filter=")
+                        || other.starts_with("--recurse-submodules=") =>
+                {
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for clone",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    if positional.is_empty() || positional.len() > 2 {
+        return Err(CliError::usage(
+            "usage: git clone [<options>] [--] <repo> [<dir>]",
+        ));
+    }
+
+    if bare && separate_git_dir.is_some() {
+        return Err(CliError::fatal(
+            "--bare and --separate-git-dir are incompatible",
+        ));
+    }
+
+    let raw_url = &positional[0];
+    let mut cfg = Repo::open_with_config_only(opts)?;
+    for pair in &config_pairs {
+        if let Some((k, v)) = pair.split_once('=') {
+            cfg.add_command_override(k, Some(v));
+        } else {
+            cfg.add_command_override(pair, Some("true"));
+        }
+    }
+
+    let effective_url = rewrite_url_with_config(raw_url, &cfg, false);
+    let parsed_url = parse_url(&effective_url)?;
+
+    let dest_str = if let Some(d) = positional.get(1) {
+        d.clone()
+    } else {
+        guess_clone_dir_name(raw_url, bare)
+            .or_else(|| {
+                let base = default_clone_dir(&parsed_url)?;
+                if bare && !base.ends_with(".git") {
+                    Some(format!("{}.git", base))
+                } else {
+                    Some(base)
+                }
+            })
+            .ok_or_else(|| {
+                CliError::fatal(format!("cannot derive clone directory from '{}'", raw_url))
+            })?
+    };
+    let dest_path = PathBuf::from(&dest_str);
+
+    // Pre-validate `--separate-git-dir` target so we fail before touching destination.
+    if let Some(ref sep) = separate_git_dir {
+        if sep.exists() {
+            if !sep.is_dir() {
+                return Err(CliError::fatal(format!(
+                    "separate git dir '{}' already exists and is not a directory",
+                    sep.display()
+                )));
+            }
+            if fs::read_dir(sep)?.next().is_some() {
+                return Err(CliError::fatal(format!(
+                    "destination path '{}' already exists and is not an empty directory",
+                    sep.display()
+                )));
+            }
+        }
+    }
+
+    // Resolve `--shared` / `--reference` / `--reference-if-able`.
+    let mut effective_reference = reference;
+    if effective_reference.is_none() {
+        if let Some(ref ref_cand) = reference_if_able {
+            let p = Path::new(ref_cand);
+            if is_valid_git_repo_path(p) {
+                effective_reference = Some(ref_cand.clone());
+            } else if !quiet {
+                eprintln!(
+                    "warning: reference repository '{}' is not a local repository.",
+                    ref_cand
+                );
+            }
+        }
+    }
+    if shared {
+        match &parsed_url {
+            Url::Local { path } | Url::File { path } => {
+                if effective_reference.is_none() {
+                    effective_reference = Some(path.clone());
+                }
+            }
+            _ => {
+                return Err(CliError::fatal(
+                    "--shared can only be used with local repositories",
+                ));
+            }
+        }
+    }
+
+    let dest_existed = dest_path.exists();
+    if !quiet {
+        if bare {
+            eprintln!("Cloning into bare repository '{}'...", dest_str);
+        } else {
+            eprintln!("Cloning into '{}'...", dest_str);
+        }
+    }
+
+    let origin_name = origin.clone().unwrap_or_else(|| "origin".to_string());
+    let clone_opts = CloneOptions {
+        branch: branch.clone(),
+        bare,
+        mirror,
+        detached: None,
+        no_checkout,
+        depth,
+        reference: effective_reference.clone(),
+        origin: Some(origin_name.clone()),
+        local: local && !no_local,
+        protocol: protocol_from_config(&cfg),
+    };
+
+    clone(raw_url, &dest_path, &clone_opts)?;
+
+    // Post-clone steps wrapped in cleanup closure so any failure rolls back cleanly.
+    let post_result: Result<(), CliError> = (|| {
+        let initial_git_dir = if bare {
+            dest_path.clone()
+        } else {
+            dest_path.join(".git")
+        };
+
+        if let Some(ref tpl) = template_dir {
+            copy_template_dir(tpl, &initial_git_dir)?;
+        }
+
+        let cfg_path = initial_git_dir.join("config");
+
+        if let Some(ref up) = upload_pack_exec {
+            Config::set_in_file(
+                &cfg_path,
+                &format!("remote.{}.uploadpack", origin_name),
+                up,
+                true,
+            )?;
+        }
+
+        // Apply `clone -c <key>=<val>` into the cloned repository's config.
+        for pair in &config_pairs {
+            if let Some((k, v)) = pair.split_once('=') {
+                Config::set_in_file(&cfg_path, k, v, false)?;
+            } else {
+                Config::set_in_file(&cfg_path, pair, "true", false)?;
+            }
+        }
+
+        // Handle `--separate-git-dir`.
+        let actual_git_dir = if let Some(ref sep_dir) = separate_git_dir {
+            if let Some(parent) = sep_dir.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            if sep_dir.exists() {
+                fs::remove_dir(sep_dir)?;
+            }
+            fs::rename(&initial_git_dir, sep_dir)?;
+            let abs_sep = fs::canonicalize(sep_dir).unwrap_or_else(|_| sep_dir.clone());
+            fs::write(&initial_git_dir, format!("gitdir: {}\n", abs_sep.display()))?;
+            abs_sep
+        } else {
+            initial_git_dir
+        };
+
+        let work_tree = if bare { None } else { Some(dest_path.clone()) };
+        let paths = RepoPaths::from_git_dir(&actual_git_dir, work_tree)?;
+        let odb = Odb::open_repo(&paths)?;
+        let refs = RefStore::open(&paths)?;
+
+        // Handle `--single-branch`.
+        let mut single_branch_kept_tag: Option<String> = None;
+        if single_branch == Some(true) && !mirror && !bare {
+            let fetch_key = format!("remote.{}.fetch", origin_name);
+            let prefix = format!("refs/remotes/{}/", origin_name);
+            let head_ref = format!("refs/remotes/{}/HEAD", origin_name);
+            match refs.read_head()? {
+                Head::Attached { refname, .. } | Head::Unborn { refname } => {
+                    if let Some(br) = refname.strip_prefix("refs/heads/") {
+                        Config::unset_in_file(&paths.config_path(), &fetch_key, true)?;
+                        Config::add_in_file(
+                            &paths.config_path(),
+                            &fetch_key,
+                            &format!("+refs/heads/{}:refs/remotes/{}/{}", br, origin_name, br),
+                        )?;
+                        let keep_ref = format!("refs/remotes/{}/{}", origin_name, br);
+                        for entry in refs.list(&prefix)? {
+                            let rname = entry.name().as_str();
+                            if rname != keep_ref && rname != head_ref {
+                                let _ = refs.delete(entry.name(), None);
+                            }
+                        }
+                    }
+                }
+                Head::Detached { .. } => {
+                    Config::unset_in_file(&paths.config_path(), &fetch_key, true)?;
+                    // Delete all remote-tracking branch refs.
+                    for entry in refs.list(&prefix)? {
+                        let _ = refs.delete(entry.name(), None);
+                    }
+                    // If `-b <tag>` pointed at a tag, keep a single fetch refspec for that tag.
+                    if let Some(ref b) = branch {
+                        let tag_full = if b.starts_with("refs/tags/") {
+                            b.clone()
+                        } else {
+                            format!("refs/tags/{}", b)
+                        };
+                        if refs.resolve(&tag_full)?.is_some() {
+                            Config::add_in_file(
+                                &paths.config_path(),
+                                &fetch_key,
+                                &format!("+{}:{}", tag_full, tag_full),
+                            )?;
+                            single_branch_kept_tag = Some(tag_full);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle `--no-tags`.
+        if no_tags {
+            Config::set_in_file(
+                &paths.config_path(),
+                &format!("remote.{}.tagOpt", origin_name),
+                "--no-tags",
+                true,
+            )?;
+            for entry in refs.list("refs/tags/")? {
+                if single_branch_kept_tag.as_deref() == Some(entry.name().as_str()) {
+                    continue;
+                }
+                let _ = refs.delete(entry.name(), None);
+            }
+        }
+
+        // Handle `--dissociate`: repack all objects locally and drop `objects/info/alternates`.
+        if dissociate && effective_reference.is_some() {
+            let _ = repack(
+                &paths,
+                &odb,
+                &refs,
+                &RepackOptions {
+                    all: true,
+                    delete_redundant: true,
+                    ..RepackOptions::default()
+                },
+            )?;
+            let alt_path = paths.object_dir().join("info").join("alternates");
+            if alt_path.exists() {
+                fs::remove_file(&alt_path)?;
+            }
+        }
+
+        // Populate working tree and index for non-bare clones unless `-n` / `--no-checkout`.
+        if !bare {
+            match refs.read_head()? {
+                Head::Attached { id: oid, .. } | Head::Detached { id: oid } => {
+                    if !no_checkout {
+                        let fresh_odb = Odb::open_repo(&paths)?;
+                        let mut index = Index::new();
+                        checkout_tree(
+                            &paths,
+                            &fresh_odb,
+                            &mut index,
+                            None,
+                            &oid,
+                            &CheckoutTreeOptions::forced(),
+                        )?;
+                        index.write(&paths.index_path(), &IndexWriteOptions::default())?;
+                    }
+                }
+                Head::Unborn { .. } => {
+                    if !quiet {
+                        eprintln!("warning: You appear to have cloned an empty repository.");
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = post_result {
+        if !dest_existed {
+            let _ = fs::remove_dir_all(&dest_path);
+        }
+        if let Some(ref sep) = separate_git_dir {
+            let _ = fs::remove_dir_all(sep);
+        }
+        return Err(err);
+    }
+
+    Ok(0)
+}
+
+// ============================================================================
+// 5. `fetch` and `fetch-pack` subcommands
+// ============================================================================
+
+fn snapshot_local_refs(refs: &RefStore) -> HashMap<String, ObjectId> {
+    let mut map = HashMap::new();
+    if let Ok(entries) = refs.list("refs/") {
+        for e in entries {
+            if matches!(e.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            if let Ok(Some(oid)) = refs.resolve(e.name().as_str()) {
+                map.insert(e.name().as_str().to_string(), oid);
+            }
+        }
+    }
+    map
+}
+
+fn check_fetch_update_head_ok(
+    repo: &Repo,
+    refspecs: &[String],
+    update_head_ok: bool,
+) -> Result<(), CliError> {
+    if update_head_ok || repo.paths().is_bare() {
+        return Ok(());
+    }
+    let Some(cur_branch) = current_branch_short(repo.refs()) else {
+        return Ok(());
+    };
+    let cur_full = format!("refs/heads/{}", cur_branch);
+    for raw in refspecs {
+        let Ok(spec) = parse_refspec(raw) else {
+            continue;
+        };
+        if spec.negative || spec.dst.is_empty() {
+            continue;
+        }
+        let dst = if spec.dst.starts_with("refs/") || spec.dst == "HEAD" {
+            spec.dst.clone()
+        } else {
+            format!("refs/heads/{}", spec.dst)
+        };
+        if dst == cur_full || dst == "HEAD" {
+            return Err(CliError::fatal(format!(
+                "Refusing to fetch into current branch {} of non-bare repository",
+                cur_full
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks for conflicting destination mappings across active fetch refspecs (failing with
+/// `fatal: Cannot fetch both <src1> and <src2> to <dst>`) and emits criss-cross warnings
+/// when explicit CLI refspecs contradict configured `remote.<name>.fetch` mappings.
+fn validate_fetch_refspec_conflicts(
+    config: &Config,
+    remote_name: &str,
+    explicit_refspecs: &[String],
+    protocol: Option<ProtocolVersion>,
+) -> Result<(), CliError> {
+    let configured = Remote::from_config(config, remote_name)?;
+    let configured_specs = match &configured {
+        Some(rem) => rem.fetch_specs()?,
+        None => Vec::new(),
+    };
+
+    let active_specs = if !explicit_refspecs.is_empty() {
+        let mut parsed = Vec::with_capacity(explicit_refspecs.len());
+        for s in explicit_refspecs {
+            parsed.push(parse_refspec(s)?);
+        }
+        parsed
+    } else {
+        configured_specs.clone()
+    };
+
+    // Only need remote ref inspection when there are >= 2 active specs (for dst collision)
+    // OR explicit specs alongside configured specs (for criss-cross warnings).
+    let need_collision_check = active_specs.len() >= 2;
+    let need_crisscross_check = !explicit_refspecs.is_empty() && !configured_specs.is_empty();
+    if !need_collision_check && !need_crisscross_check {
+        return Ok(());
+    }
+
+    let url = configured
+        .as_ref()
+        .and_then(|r| r.effective_fetch_url(config))
+        .unwrap_or_else(|| rewrite_url_with_config(remote_name, config, false));
+
+    let Ok(remote_refs) = ls_remote(
+        &url,
+        &FetchOptions {
+            protocol,
+            ..FetchOptions::default()
+        },
+    ) else {
+        return Ok(());
+    };
+    let remote_names: Vec<&str> = remote_refs
+        .iter()
+        .filter(|r| !r.id.is_null())
+        .map(|r| r.name.as_str())
+        .collect();
+
+    if need_collision_check {
+        let mut dst_to_src: HashMap<String, String> = HashMap::new();
+        for spec in &active_specs {
+            if spec.negative || spec.dst.is_empty() {
+                continue;
+            }
+            if spec.wildcard {
+                for &rname in &remote_names {
+                    if is_excluded_by_negative(&active_specs, rname) {
+                        continue;
+                    }
+                    if let Some(dst) = spec.map(rname) {
+                        if let Some(prev) = dst_to_src.get(&dst) {
+                            if prev != rname {
+                                return Err(CliError::fatal(format!(
+                                    "Cannot fetch both {} and {} to {}",
+                                    prev, rname, dst
+                                )));
+                            }
+                        } else {
+                            dst_to_src.insert(dst, rname.to_string());
+                        }
+                    }
+                }
+            } else {
+                let matched = if remote_names.contains(&spec.src.as_str()) {
+                    spec.src.clone()
+                } else {
+                    let h = format!("refs/heads/{}", spec.src);
+                    let t = format!("refs/tags/{}", spec.src);
+                    if remote_names.contains(&h.as_str()) {
+                        h
+                    } else if remote_names.contains(&t.as_str()) {
+                        t
+                    } else {
+                        spec.src.clone()
+                    }
+                };
+                let dst = if spec.dst.starts_with("refs/") || spec.dst == "HEAD" {
+                    spec.dst.clone()
+                } else if matched.starts_with("refs/tags/") {
+                    format!("refs/tags/{}", spec.dst)
+                } else {
+                    format!("refs/heads/{}", spec.dst)
+                };
+                if let Some(prev) = dst_to_src.get(&dst) {
+                    if prev != &matched {
+                        return Err(CliError::fatal(format!(
+                            "Cannot fetch both {} and {} to {}",
+                            prev, matched, dst
+                        )));
+                    }
+                } else {
+                    dst_to_src.insert(dst, matched);
+                }
+            }
+        }
+    }
+
+    if need_crisscross_check {
+        for spec in &active_specs {
+            if spec.negative || spec.wildcard || spec.dst.is_empty() {
+                continue;
+            }
+            let src = if spec.src.starts_with("refs/") {
+                spec.src.clone()
+            } else {
+                format!("refs/heads/{}", spec.src)
+            };
+            let dst = if spec.dst.starts_with("refs/") {
+                spec.dst.clone()
+            } else {
+                format!("refs/heads/{}", spec.dst)
+            };
+            // Check if any configured fetch spec reverse-maps `dst` to a different source.
+            for cspec in &configured_specs {
+                if cspec.negative || cspec.dst.is_empty() {
+                    continue;
+                }
+                if let Some(expected_src) = cspec.map_reverse(&dst) {
+                    if expected_src != src {
+                        eprintln!(
+                            "warning: {} usually tracks {}, not {}",
+                            dst, expected_src, src
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_single_fetch(
+    repo: &Repo,
+    remote_name: &str,
+    refspecs: &[String],
+    fopts_base: &FetchOptions,
+    no_tags: bool,
+    refmaps: &[String],
+    prune_tags: bool,
+    append_fetch_head: bool,
+    set_upstream: bool,
+    quiet: bool,
+    verbose: bool,
+) -> Result<(), CliError> {
+    // Prepare effective config reflecting CLI `--no-tags` and `--refmap`.
+    let mut eff_config = repo.config().clone();
+    if no_tags {
+        eff_config.add_command_override(&format!("remote.{}.tagopt", remote_name), Some("--no-tags"));
+    }
+    if !refmaps.is_empty() {
+        // Override `remote.<name>.fetch` for refmap evaluation when explicit refspecs are given.
+        let key = format!("remote.{}.fetch", remote_name);
+        for rm in refmaps {
+            if !rm.is_empty() {
+                eff_config.add_command_override(&key, Some(rm));
+            }
+        }
+    }
+
+    let before_refs = snapshot_local_refs(repo.refs());
+    let fh_path = repo.paths().git_dir().join("FETCH_HEAD");
+    let saved_fh = if append_fetch_head && !fopts_base.no_write_fetch_head && !fopts_base.dry_run {
+        fs::read(&fh_path).ok()
+    } else {
+        None
+    };
+
+    let mut fopts = fopts_base.clone();
+    fopts.refspecs = refspecs.to_vec();
+    if no_tags {
+        fopts.tags = false;
+    }
+
+    // Validate fetch refspec destination conflicts & emit criss-cross warnings (`t5536`).
+    validate_fetch_refspec_conflicts(&eff_config, remote_name, refspecs, fopts.protocol)?;
+
+    let updated = fetch(
+        repo.paths(),
+        repo.odb(),
+        repo.refs(),
+        &eff_config,
+        remote_name,
+        &fopts,
+    )?;
+
+    // Restore prepended FETCH_HEAD content when `-a` / `--append` is active.
+    if let Some(prev) = saved_fh {
+        if !prev.is_empty() {
+            let new_bytes = fs::read(&fh_path).unwrap_or_default();
+            let mut lock = LockFile::acquire(&fh_path)?;
+            lock.write_all(&prev)?;
+            lock.write_all(&new_bytes)?;
+            lock.commit()?;
+        }
+    }
+
+    // Handle `-P` / `--prune-tags` (or `fetch.pruneTags = true` when pruning).
+    let effective_prune = fopts.prune
+        || config_bool(&eff_config, "fetch.prune", false)
+        || config_bool(
+            &eff_config,
+            &format!("remote.{}.prune", remote_name),
+            false,
+        );
+    let effective_prune_tags = prune_tags
+        || (effective_prune
+            && (config_bool(&eff_config, "fetch.prunetags", false)
+                || config_bool(
+                    &eff_config,
+                    &format!("remote.{}.prunetags", remote_name),
+                    false,
+                )));
+    let mut pruned_tags: Vec<String> = Vec::new();
+    if effective_prune_tags {
+        let url = Remote::from_config(&eff_config, remote_name)?
+            .and_then(|r| r.effective_fetch_url(&eff_config))
+            .unwrap_or_else(|| rewrite_url_with_config(remote_name, &eff_config, false));
+        let remote_refs = ls_remote(
+            &url,
+            &FetchOptions {
+                protocol: fopts.protocol,
+                ..FetchOptions::default()
+            },
+        )?;
+        let remote_tag_set: HashSet<&str> = remote_refs
+            .iter()
+            .filter(|r| !r.id.is_null() && r.name.starts_with("refs/tags/"))
+            .map(|r| r.name.as_str())
+            .collect();
+        for entry in repo.refs().list("refs/tags/")? {
+            let tname = entry.name().as_str();
+            if !remote_tag_set.contains(tname) {
+                pruned_tags.push(tname.to_string());
+                if !fopts.dry_run {
+                    let _ = repo.refs().delete(entry.name(), None);
+                }
+            }
+        }
+    }
+
+    // Handle `--set-upstream`: configure upstream for current branch when unambiguous (`t5553`).
+    if set_upstream && !fopts.dry_run {
+        let is_named_remote = Remote::from_config(&eff_config, remote_name)?.is_some();
+        let merge_target: Option<String> = if refspecs.len() > 1 {
+            None
+        } else if refspecs.is_empty() {
+            if !is_named_remote {
+                Some("HEAD".to_string())
+            } else {
+                None
+            }
+        } else {
+            let raw = &refspecs[0];
+            if let Ok(spec) = parse_refspec(raw) {
+                if !spec.dst.is_empty() || spec.negative || spec.wildcard {
+                    None
+                } else if spec.src == "HEAD" {
+                    Some("HEAD".to_string())
+                } else if spec.src.starts_with("refs/heads/") {
+                    Some(spec.src.clone())
+                } else if spec.src.starts_with("refs/tags/") {
+                    None
+                } else {
+                    // Distinguish branch vs tag by inspecting FETCH_HEAD description.
+                    let fetched_is_tag = parse_fetch_head_for_merge(repo.paths().git_dir())
+                        .ok()
+                        .and_then(|entries| entries.into_iter().next())
+                        .is_some_and(|(_, desc)| desc.starts_with("tag '"));
+                    if fetched_is_tag {
+                        None
+                    } else {
+                        Some(format!("refs/heads/{}", spec.src))
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(mt) = merge_target {
+            if let Some(cur_br) = current_branch_short(repo.refs()) {
+                let cfg_path = repo.paths().config_path();
+                let _ = Config::set_in_file(
+                    &cfg_path,
+                    &format!("branch.{}.remote", cur_br),
+                    remote_name,
+                    true,
+                );
+                let _ = Config::set_in_file(
+                    &cfg_path,
+                    &format!("branch.{}.merge", cur_br),
+                    &mt,
+                    true,
+                );
+            } else {
+                let short = mt.strip_prefix("refs/heads/").unwrap_or(&mt);
+                eprintln!(
+                    "warning: could not set upstream of HEAD to '{}' from '{}' when it does not point to any branch.",
+                    short, remote_name
+                );
+            }
+        }
+    }
+
+    // Emit human-readable fetch summary to stderr unless `-q`.
+    if !quiet {
+        let after_refs = snapshot_local_refs(repo.refs());
+        let pruned_refs: Vec<String> = before_refs
+            .keys()
+            .filter(|k| !after_refs.contains_key(*k))
+            .cloned()
+            .collect();
+
+        let display_url = Remote::from_config(&eff_config, remote_name)?
+            .and_then(|r| r.effective_fetch_url(&eff_config))
+            .unwrap_or_else(|| remote_name.to_string());
+
+        if !updated.is_empty() || !pruned_refs.is_empty() || !pruned_tags.is_empty() || verbose {
+            let fresh_odb = Odb::open(repo.odb().objects_dir()).ok();
+            eprintln!("From {}", display_url);
+            for (dst, new_oid) in &updated {
+                if !dst.starts_with("refs/") {
+                    eprintln!(" * branch            {} -> FETCH_HEAD", dst);
+                    continue;
+                }
+                let short = short_ref_display(dst);
+                match before_refs.get(dst) {
+                    None => {
+                        let kind = if dst.starts_with("refs/tags/") {
+                            "[new tag]"
+                        } else {
+                            "[new branch]"
+                        };
+                        eprintln!(" * {:<17} -> {}", kind, short);
+                    }
+                    Some(old_oid) => {
+                        let is_ff = fresh_odb
+                            .as_ref()
+                            .map(|o| is_ancestor_in_odb(o, *old_oid, *new_oid))
+                            .unwrap_or(true);
+                        if is_ff {
+                            eprintln!("   {}..{}  -> {}", abbrev7(old_oid), abbrev7(new_oid), short);
+                        } else {
+                            eprintln!(
+                                " + {}...{} -> {}  (forced update)",
+                                abbrev7(old_oid),
+                                abbrev7(new_oid),
+                                short
+                            );
+                        }
+                    }
+                }
+            }
+            for p in &pruned_refs {
+                eprintln!(" - [deleted]         (none) -> {}", short_ref_display(p));
+            }
+            for pt in &pruned_tags {
+                if !pruned_refs.contains(pt) {
+                    eprintln!(" - [deleted]         (none) -> {}", short_ref_display(pt));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let repo = Repo::open(opts)?;
+
+    let mut fetch_all = false;
+    let mut multiple = false;
+    let mut append = false;
+    let mut force = false;
+    let mut prune = false;
+    let mut prune_tags = false;
+    let mut tags = false;
+    let mut no_tags = false;
+    let mut refmaps: Vec<String> = Vec::new();
+    let mut dry_run = false;
+    let mut quiet = false;
+    let mut verbose = false;
+    let mut _upload_pack_exec: Option<String> = None;
+    let mut set_upstream = false;
+    let mut write_fetch_head = true;
+    let mut update_head_ok = false;
+    let mut read_stdin = false;
+    let mut prefetch = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--all" => {
+                    fetch_all = true;
+                    i += 1;
+                    continue;
+                }
+                "-m" | "--multiple" => {
+                    multiple = true;
+                    i += 1;
+                    continue;
+                }
+                "-a" | "--append" => {
+                    append = true;
+                    i += 1;
+                    continue;
+                }
+                "-f" | "--force" => {
+                    force = true;
+                    i += 1;
+                    continue;
+                }
+                "-p" | "--prune" => {
+                    prune = true;
+                    i += 1;
+                    continue;
+                }
+                "-P" | "--prune-tags" => {
+                    prune_tags = true;
+                    prune = true;
+                    i += 1;
+                    continue;
+                }
+                "-t" | "--tags" => {
+                    tags = true;
+                    no_tags = false;
+                    i += 1;
+                    continue;
+                }
+                "-n" | "--no-tags" => {
+                    no_tags = true;
+                    tags = false;
+                    i += 1;
+                    continue;
+                }
+                "--dry-run" => {
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    quiet = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" => {
+                    verbose = true;
+                    i += 1;
+                    continue;
+                }
+                "--set-upstream" => {
+                    set_upstream = true;
+                    i += 1;
+                    continue;
+                }
+                "--write-fetch-head" => {
+                    write_fetch_head = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-write-fetch-head" => {
+                    write_fetch_head = false;
+                    i += 1;
+                    continue;
+                }
+                "-u" | "--update-head-ok" => {
+                    update_head_ok = true;
+                    i += 1;
+                    continue;
+                }
+                "--stdin" => {
+                    read_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "--prefetch" => {
+                    prefetch = true;
+                    write_fetch_head = false;
+                    no_tags = true;
+                    tags = false;
+                    i += 1;
+                    continue;
+                }
+                "--progress" | "--no-progress" | "--auto-maintenance" | "--no-auto-maintenance"
+                | "--auto-gc" | "--no-auto-gc" | "--write-commit-graph"
+                | "--no-write-commit-graph" | "--show-forced-updates"
+                | "--no-show-forced-updates" | "--recurse-submodules"
+                | "--no-recurse-submodules" | "--atomic" | "--no-atomic" | "-k" | "--keep"
+                | "--update-shallow" | "--unshallow" | "-4" | "--ipv4" | "-6"
+                | "--ipv6" => {
+                    i += 1;
+                    continue;
+                }
+                "--refmap" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--refmap' requires a value"))?;
+                    refmaps.push(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--upload-pack" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--upload-pack' requires a value")
+                    })?;
+                    _upload_pack_exec = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-j" | "--jobs" | "-o" | "--server-option" | "--negotiation-tip" => {
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with("--refmap=") => {
+                    refmaps.push(other["--refmap=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--upload-pack=") => {
+                    _upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other
+                    if other.starts_with("--jobs=")
+                        || other.starts_with("-j")
+                        || other.starts_with("--server-option=")
+                        || other.starts_with("--recurse-submodules=")
+                        || other.starts_with("--negotiation-tip=") =>
+                {
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for fetch",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    let fopts = FetchOptions {
+        refspecs: Vec::new(),
+        tags,
+        prune,
+        force,
+        dry_run,
+        no_write_fetch_head: !write_fetch_head,
+        protocol: protocol_from_config(repo.config()),
+    };
+
+    if fetch_all {
+        if !positional.is_empty() {
+            return Err(CliError::fatal(
+                "fetch --all does not take a repository argument",
+            ));
+        }
+        let remotes = Remote::list_all(repo.config())?;
+        let mut first = true;
+        let mut failed = false;
+        for rem in remotes {
+            if config_bool(
+                repo.config(),
+                &format!("remote.{}.skipfetchall", rem.name),
+                false,
+            ) {
+                continue;
+            }
+            if !quiet {
+                eprintln!("Fetching {}", rem.name);
+            }
+            if let Err(err) = run_single_fetch(
+                &repo,
+                &rem.name,
+                &[],
+                &fopts,
+                no_tags,
+                &refmaps,
+                prune_tags,
+                append || !first,
+                false,
+                quiet,
+                verbose,
+            ) {
+                err.print();
+                eprintln!("error: could not fetch {}", rem.name);
+                failed = true;
+            }
+            first = false;
+        }
+        return Ok(if failed { 1 } else { 0 });
+    }
+
+    if multiple {
+        if positional.is_empty() {
+            return Err(CliError::fatal("fetch --multiple requires at least one remote"));
+        }
+        let mut first = true;
+        let mut failed = false;
+        for rem_name in &positional {
+            if !quiet {
+                eprintln!("Fetching {}", rem_name);
+            }
+            if let Err(err) = run_single_fetch(
+                &repo,
+                rem_name,
+                &[],
+                &fopts,
+                no_tags,
+                &refmaps,
+                prune_tags,
+                append || !first,
+                false,
+                quiet,
+                verbose,
+            ) {
+                err.print();
+                eprintln!("error: could not fetch {}", rem_name);
+                failed = true;
+            }
+            first = false;
+        }
+        return Ok(if failed { 1 } else { 0 });
+    }
+
+    let (remote_name, mut refspecs): (String, Vec<String>) = if let Some(first) = positional.first()
+    {
+        (first.clone(), positional[1..].to_vec())
+    } else {
+        let def = default_fetch_remote_name(repo.refs(), repo.config()).ok_or_else(|| {
+            CliError::fatal("No remote repository specified. Please, specify either a URL or a remote name from which new revisions should be fetched.")
+        })?;
+        (def, Vec::new())
+    };
+
+    // Check if `remote_name` refers to a `remotes.<group>` group when no explicit refspecs
+    // were given and no remote of that exact name exists.
+    if refspecs.is_empty() && Remote::from_config(repo.config(), &remote_name)?.is_none() {
+        let grp_vals = repo.config().get_all(&format!("remotes.{}", remote_name));
+        if !grp_vals.is_empty() {
+            let mut members: Vec<String> = Vec::new();
+            for val in grp_vals {
+                for item in val.split_whitespace() {
+                    members.push(item.to_string());
+                }
+            }
+            let mut first = true;
+            let mut failed = false;
+            for member in members {
+                if !quiet {
+                    eprintln!("Fetching {}", member);
+                }
+                if let Err(err) = run_single_fetch(
+                    &repo,
+                    &member,
+                    &[],
+                    &fopts,
+                    no_tags,
+                    &refmaps,
+                    prune_tags,
+                    append || !first,
+                    false,
+                    quiet,
+                    verbose,
+                ) {
+                    err.print();
+                    eprintln!("error: could not fetch {}", member);
+                    failed = true;
+                }
+                first = false;
+            }
+            return Ok(if failed { 1 } else { 0 });
+        }
+    }
+
+    if read_stdin {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                refspecs.push(trimmed.to_string());
+            }
+        }
+    }
+
+    // Reject negative OID refspecs (`^<40-hex>`, per `t5582`).
+    for raw in &refspecs {
+        if let Some(rest) = raw.strip_prefix('^') {
+            if rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CliError::fatal(format!(
+                    "negative refspec '{}' cannot be an object ID",
+                    raw
+                )));
+            }
+        }
+    }
+
+    // Handle `--prefetch`: rewrite configured fetch refspecs into `refs/prefetch/*`
+    // and drop tag refspecs (`t5582`).
+    if prefetch && refspecs.is_empty() {
+        if let Some(rem) = Remote::from_config(repo.config(), &remote_name)? {
+            let mut rewritten: Vec<String> = Vec::new();
+            let mut has_positive = false;
+            for raw in &rem.fetch {
+                let Ok(spec) = parse_refspec(raw) else {
+                    continue;
+                };
+                if spec.negative {
+                    rewritten.push(raw.clone());
+                    continue;
+                }
+                if spec.src.starts_with("refs/tags/") || spec.dst.starts_with("refs/tags/") {
+                    continue;
+                }
+                if spec.dst.is_empty() {
+                    continue;
+                }
+                let dst_tail = spec.dst.strip_prefix("refs/").unwrap_or(&spec.dst);
+                let prefetched = format!("+{}:refs/prefetch/{}", spec.src, dst_tail);
+                rewritten.push(prefetched);
+                has_positive = true;
+            }
+            if !has_positive {
+                return Ok(0);
+            }
+            refspecs = rewritten;
+        }
+    }
+
+    check_fetch_update_head_ok(&repo, &refspecs, update_head_ok)?;
+
+    run_single_fetch(
+        &repo,
+        &remote_name,
+        &refspecs,
+        &fopts,
+        no_tags,
+        &refmaps,
+        prune_tags,
+        append,
+        set_upstream,
+        quiet,
+        verbose,
+    )?;
+
+    Ok(0)
+}
+
+fn cmd_fetch_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let maybe_repo = Repo::discover_optional(opts)?;
+    let config = match &maybe_repo {
+        Some(r) => r.config().clone(),
+        None => Repo::open_with_config_only(opts)?,
+    };
+
+    let mut fetch_all = false;
+    let mut read_stdin = false;
+    let mut keep = false;
+    let mut _quiet = false;
+    let mut _verbose = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--all" => {
+                    fetch_all = true;
+                    i += 1;
+                    continue;
+                }
+                "--stdin" => {
+                    read_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "-k" | "--keep" => {
+                    keep = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    _quiet = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" => {
+                    _verbose = true;
+                    i += 1;
+                    continue;
+                }
+                "--thin" | "--no-progress" | "--include-tag" | "--lock-pack" | "--stateless-rpc"
+                | "--diag-url" | "--from-promisor" | "--refetch" | "--check-self-contained-and-connected" => {
+                    i += 1;
+                    continue;
+                }
+                "--upload-pack" | "--exec" | "--depth" | "--shallow-since" | "--shallow-exclude"
+                | "--server-option" | "--filter" | "--negotiation-tip" => {
+                    i += 2;
+                    continue;
+                }
+                other
+                    if other.starts_with("--upload-pack=")
+                        || other.starts_with("--exec=")
+                        || other.starts_with("--depth=")
+                        || other.starts_with("--server-option=")
+                        || other.starts_with("--filter=") =>
+                {
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for fetch-pack",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    if positional.is_empty() {
+        return Err(CliError::usage(
+            "usage: git fetch-pack [<options>] <host-or-url> [<refs>...]",
+        ));
+    }
+
+    let raw_url = &positional[0];
+    let mut requested: Vec<String> = positional[1..].to_vec();
+    if read_stdin {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                requested.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let resolved_url = rewrite_url_with_config(raw_url, &config, false);
+    let parsed = parse_url(&resolved_url)?;
+    let proto = protocol_from_config(&config);
+    let mut transport = connect_for_service(&parsed, Service::UploadPack, proto)?;
+    let remote_refs = transport.refs()?;
+
+    let mut matched: Vec<&RemoteRef> = Vec::new();
+    for rr in &remote_refs {
+        if rr.id.is_null() {
+            continue;
+        }
+        if fetch_all {
+            if rr.name.starts_with("refs/") || rr.name == "HEAD" {
+                matched.push(rr);
+            }
+        } else if requested.is_empty() {
+            if rr.name == "HEAD" {
+                matched.push(rr);
+            }
+        } else if requested
+            .iter()
+            .any(|req| req == &rr.name || req == &rr.id.to_hex())
+        {
+            matched.push(rr);
+        }
+    }
+
+    let mut wants: Vec<ObjectId> = Vec::new();
+    let mut haves: Vec<ObjectId> = Vec::new();
+    if let Some(ref repo) = maybe_repo {
+        for entry in repo.refs().list("refs/")? {
+            if let Ok(Some(oid)) = repo.refs().resolve(entry.name().as_str()) {
+                if !haves.contains(&oid) {
+                    haves.push(oid);
+                }
+            }
+        }
+        for rr in &matched {
+            if !repo.odb().exists(&rr.id)? && !wants.contains(&rr.id) {
+                wants.push(rr.id);
+            }
+        }
+    } else {
+        for rr in &matched {
+            if !wants.contains(&rr.id) {
+                wants.push(rr.id);
+            }
+        }
+    }
+
+    if !wants.is_empty() {
+        let pack_bytes = transport.fetch_pack(&wants, &haves)?;
+        if let Some(ref repo) = maybe_repo {
+            if !pack_bytes.is_empty() {
+                let pack_dir = repo.odb().objects_dir().join("pack");
+                fs::create_dir_all(&pack_dir)?;
+                let tmp_pack = pack_dir.join(format!("tmp_fetch_pack_{}.pack", std::process::id()));
+                fs::write(&tmp_pack, &pack_bytes)?;
+                if keep || pack_bytes.len() > 64 * 1024 {
+                    let idx_path = index_pack(&tmp_pack, &IndexPackOptions::default())?;
+                    // Rename to canonical pack-<hash>.pack / .idx if tmp name differs.
+                    if let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) {
+                        let final_pack = pack_dir.join(format!("{}.pack", stem));
+                        if final_pack != tmp_pack {
+                            let _ = fs::rename(&tmp_pack, &final_pack);
+                        }
+                        if keep {
+                            let keep_path = pack_dir.join(format!("{}.keep", stem));
+                            let _ = fs::write(&keep_path, b"fetch-pack\n");
+                        }
+                    }
+                } else {
+                    let _ = unpack_objects(
+                        repo.odb(),
+                        &tmp_pack,
+                        &UnpackObjectsOptions::default(),
+                    )?;
+                    let _ = fs::remove_file(&tmp_pack);
+                }
+            }
+        }
+    }
+
+    for rr in &matched {
+        println!("{} {}", rr.id.to_hex(), rr.name);
+    }
+
+    Ok(0)
+}
+
+// ============================================================================
+// 6. `push` and `send-pack` subcommands
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum LeaseSpec {
+    Default,
+    Explicit {
+        refname: String,
+        expected: Option<String>,
+    },
+}
+
+fn qualify_push_ref_for_lease(name: &str) -> String {
+    if name.starts_with("refs/") {
+        name.to_string()
+    } else {
+        format!("refs/heads/{}", name)
+    }
+}
+
+fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let repo = Repo::open(opts)?;
+
+    let mut push_all = false;
+    let mut mirror = false;
+    let mut tags = false;
+    let mut follow_tags = false;
+    let mut delete = false;
+    let mut force = false;
+    let mut lease_specs: Vec<LeaseSpec> = Vec::new();
+    let mut force_if_includes = false;
+    let mut dry_run = false;
+    let mut porcelain = false;
+    let mut set_upstream = false;
+    let mut prune = false;
+    let mut _atomic = false;
+    let mut _no_verify = false;
+    let mut quiet = false;
+    let mut _verbose = false;
+    let mut _receive_pack_exec: Option<String> = None;
+    let mut repo_opt: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--all" | "--branches" => {
+                    push_all = true;
+                    i += 1;
+                    continue;
+                }
+                "--mirror" => {
+                    mirror = true;
+                    i += 1;
+                    continue;
+                }
+                "--tags" => {
+                    tags = true;
+                    i += 1;
+                    continue;
+                }
+                "--follow-tags" => {
+                    follow_tags = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-follow-tags" => {
+                    follow_tags = false;
+                    i += 1;
+                    continue;
+                }
+                "-d" | "--delete" => {
+                    delete = true;
+                    i += 1;
+                    continue;
+                }
+                "-f" | "--force" => {
+                    force = true;
+                    i += 1;
+                    continue;
+                }
+                "--force-with-lease" => {
+                    lease_specs.push(LeaseSpec::Default);
+                    i += 1;
+                    continue;
+                }
+                "--no-force-with-lease" => {
+                    lease_specs.clear();
+                    i += 1;
+                    continue;
+                }
+                "--force-if-includes" => {
+                    force_if_includes = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-force-if-includes" => {
+                    force_if_includes = false;
+                    i += 1;
+                    continue;
+                }
+                "-n" | "--dry-run" => {
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
+                "--porcelain" => {
+                    porcelain = true;
+                    i += 1;
+                    continue;
+                }
+                "-u" | "--set-upstream" => {
+                    set_upstream = true;
+                    i += 1;
+                    continue;
+                }
+                "--prune" => {
+                    prune = true;
+                    i += 1;
+                    continue;
+                }
+                "--atomic" => {
+                    _atomic = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-atomic" => {
+                    _atomic = false;
+                    i += 1;
+                    continue;
+                }
+                "--no-verify" => {
+                    _no_verify = true;
+                    i += 1;
+                    continue;
+                }
+                "--verify" => {
+                    _no_verify = false;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    quiet = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" => {
+                    _verbose = true;
+                    i += 1;
+                    continue;
+                }
+                "--progress" | "--no-progress" | "--thin" | "--no-thin" | "--signed"
+                | "--no-signed" | "-4" | "--ipv4" | "-6" | "--ipv6" | "--no-recurse-submodules" => {
+                    i += 1;
+                    continue;
+                }
+                "--receive-pack" | "--exec" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--receive-pack' requires a value")
+                    })?;
+                    _receive_pack_exec = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--repo" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--repo' requires a value"))?;
+                    repo_opt = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-o" | "--push-option" | "--recurse-submodules" => {
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with("--force-with-lease=") => {
+                    let val = &other["--force-with-lease=".len()..];
+                    if let Some((r, exp)) = val.split_once(':') {
+                        lease_specs.push(LeaseSpec::Explicit {
+                            refname: qualify_push_ref_for_lease(r),
+                            expected: Some(exp.to_string()),
+                        });
+                    } else if !val.is_empty() {
+                        lease_specs.push(LeaseSpec::Explicit {
+                            refname: qualify_push_ref_for_lease(val),
+                            expected: None,
+                        });
+                    } else {
+                        lease_specs.push(LeaseSpec::Default);
+                    }
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--receive-pack=") => {
+                    _receive_pack_exec = Some(other["--receive-pack=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--exec=") => {
+                    _receive_pack_exec = Some(other["--exec=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--repo=") => {
+                    repo_opt = Some(other["--repo=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other
+                    if other.starts_with("--push-option=")
+                        || other.starts_with("--signed=")
+                        || other.starts_with("--recurse-submodules=") =>
+                {
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for push",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    if push_all && mirror {
+        return Err(CliError::fatal("--all and --mirror are incompatible"));
+    }
+    if delete && (push_all || mirror) {
+        return Err(CliError::fatal("--delete cannot be combined with --all or --mirror"));
+    }
+
+    let (remote_name, mut refspecs): (String, Vec<String>) = if let Some(first) = positional.first()
+    {
+        (first.clone(), positional[1..].to_vec())
+    } else if let Some(r) = repo_opt {
+        (r, Vec::new())
+    } else {
+        let def = default_push_remote_name(repo.refs(), repo.config()).ok_or_else(|| {
+            CliError::fatal("No configured push destination.")
+        })?;
+        (def, Vec::new())
+    };
+
+    if push_all && !refspecs.is_empty() {
+        return Err(CliError::fatal(
+            "--all can't be combined with refspecs",
+        ));
+    }
+    if mirror && !refspecs.is_empty() {
+        return Err(CliError::fatal(
+            "--mirror can't be combined with refspecs",
+        ));
+    }
+
+    // Resolve remote URL and snapshot remote refs for reporting / `--prune` / explicit lease checks.
+    let configured_remote = Remote::from_config(repo.config(), &remote_name)?;
+    let display_url = configured_remote
+        .as_ref()
+        .and_then(|r| r.effective_push_url(repo.config()))
+        .unwrap_or_else(|| rewrite_url_with_config(&remote_name, repo.config(), true));
+
+    let proto = protocol_from_config(repo.config());
+    let before_remote_map: HashMap<String, ObjectId> = {
+        if let Ok(parsed) = parse_url(&display_url) {
+            if let Ok(mut tr) = connect_for_service(&parsed, Service::ReceivePack, proto) {
+                if let Ok(rrefs) = tr.refs() {
+                    rrefs
+                        .into_iter()
+                        .filter(|r| !r.id.is_null())
+                        .map(|r| (r.name, r.id))
+                        .collect()
+                } else {
+                    HashMap::new()
+                }
+            } else {
+                HashMap::new()
+            }
+        } else {
+            HashMap::new()
+        }
+    };
+
+    // If no explicit refspecs were provided and `remote.<name>.push` contains matching
+    // refspec `:` / `+:` (possibly alongside negative refspecs), pull those into `refspecs`
+    // so matching + negative filtering runs uniformly (`t5582`).
+    if refspecs.is_empty() && !push_all && !mirror && !delete {
+        if let Some(ref rem) = configured_remote {
+            if rem.push.iter().any(|s| s == ":" || s == "+:") {
+                refspecs = rem.push.clone();
+            }
+        }
+    }
+
+    // Expand matching refspec `:` or `+:` (push all local `refs/heads/*` that exist on remote),
+    // honoring any negative refspecs (`^...`) in the same refspec list (`t5582`).
+    if !delete && !mirror && refspecs.iter().any(|s| s == ":" || s == "+:") {
+        let neg_specs: Vec<_> = refspecs
+            .iter()
+            .filter_map(|s| parse_refspec(s).ok())
+            .filter(|sp| sp.negative)
+            .collect();
+        let has_negatives = !neg_specs.is_empty();
+        let mut expanded = Vec::new();
+        for s in refspecs {
+            if s == ":" || s == "+:" {
+                let prefix = if s.starts_with('+') { "+" } else { "" };
+                let mut local_heads: Vec<String> = repo
+                    .refs()
+                    .list("refs/heads/")?
+                    .into_iter()
+                    .filter(|e| !matches!(e.value(), RefValue::Symbolic(_)))
+                    .map(|e| e.name().as_str().to_string())
+                    .collect();
+                local_heads.sort();
+                for name in local_heads {
+                    if is_excluded_by_negative(&neg_specs, &name) {
+                        continue;
+                    }
+                    if before_remote_map.contains_key(&name) {
+                        expanded.push(format!("{}{}:{}", prefix, name, name));
+                    }
+                }
+            } else if !s.starts_with('^') {
+                expanded.push(s);
+            }
+        }
+        if expanded.is_empty() {
+            if has_negatives {
+                if !quiet {
+                    eprintln!("Everything up-to-date");
+                }
+                return Ok(0);
+            }
+            return Err(CliError::new(
+                1,
+                "error: No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.",
+            ));
+        }
+        refspecs = expanded;
+    }
+
+    // Expand `--all` into local `refs/heads/*` refspecs.
+    if push_all {
+        for entry in repo.refs().list("refs/heads/")? {
+            if matches!(entry.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            let name = entry.name().as_str();
+            refspecs.push(format!("{}:{}", name, name));
+        }
+    }
+
+    // Enforce Git 2.39.5 `push.default` semantics when no explicit refspecs / `--all` /
+    // `--mirror` / `--tags` and no configured `remote.<name>.push` refspecs exist.
+    let remote_has_mirror = configured_remote.as_ref().is_some_and(|r| r.mirror);
+    let remote_has_push_specs = configured_remote
+        .as_ref()
+        .is_some_and(|r| !r.push.is_empty());
+    if refspecs.is_empty() && !push_all && !mirror && !remote_has_mirror && !tags && !delete && !remote_has_push_specs {
+        let push_default = repo
+            .config()
+            .get("push.default")
+            .unwrap_or_else(|| "simple".to_string())
+            .to_ascii_lowercase();
+        let auto_setup = config_bool(repo.config(), "push.autosetupremote", false);
+
+        match push_default.as_str() {
+            "nothing" => {
+                return Err(CliError::fatal(
+                    "You didn't specify any refspecs to push, and push.default is \"nothing\".",
+                ));
+            }
+            "matching" => {
+                let mut matched = Vec::new();
+                for entry in repo.refs().list("refs/heads/")? {
+                    let name = entry.name().as_str();
+                    if before_remote_map.contains_key(name) {
+                        matched.push(format!("{}:{}", name, name));
+                    }
+                }
+                if matched.is_empty() {
+                    return Err(CliError::new(
+                        1,
+                        "error: No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.",
+                    ));
+                }
+                refspecs = matched;
+            }
+            "current" => {
+                let cur = current_branch_short(repo.refs()).ok_or_else(|| {
+                    CliError::fatal("You are not currently on a branch.")
+                })?;
+                let full = format!("refs/heads/{}", cur);
+                refspecs.push(format!("{}:{}", full, full));
+            }
+            "upstream" | "tracking" => {
+                let cur = current_branch_short(repo.refs()).ok_or_else(|| {
+                    CliError::fatal("You are not currently on a branch.")
+                })?;
+                let br_remote = repo.config().get(&format!("branch.{}.remote", cur));
+                let br_merge = repo.config().get(&format!("branch.{}.merge", cur));
+                if let Some(ref upstream_ref) = br_merge {
+                    if let Some(ref br_rem) = br_remote {
+                        if br_rem != &remote_name {
+                            return Err(CliError::fatal(format!(
+                                "You are pushing to remote '{}', which is not the upstream of your current branch '{}', without telling me what to push.",
+                                remote_name, cur
+                            )));
+                        }
+                    }
+                    let dst = if upstream_ref.starts_with("refs/") {
+                        upstream_ref.clone()
+                    } else {
+                        format!("refs/heads/{}", upstream_ref)
+                    };
+                    refspecs.push(format!("refs/heads/{}:{}", cur, dst));
+                } else if auto_setup {
+                    refspecs.push(format!("refs/heads/{}:refs/heads/{}", cur, cur));
+                    set_upstream = true;
+                } else {
+                    return Err(CliError::fatal(format!(
+                        "The current branch {} has no upstream branch.",
+                        cur
+                    )));
+                }
+            }
+            "simple" => {
+                let cur = current_branch_short(repo.refs()).ok_or_else(|| {
+                    CliError::fatal("You are not currently on a branch.")
+                })?;
+                let br_remote = repo.config().get(&format!("branch.{}.remote", cur));
+                let br_merge = repo.config().get(&format!("branch.{}.merge", cur));
+                let is_triangular = match br_remote.as_deref() {
+                    Some(br_rem) => br_rem != remote_name.as_str(),
+                    None => {
+                        let fetch_def = default_fetch_remote_name(repo.refs(), repo.config());
+                        fetch_def.as_deref().is_some_and(|f| f != remote_name.as_str())
+                    }
+                };
+                if is_triangular {
+                    refspecs.push(format!("refs/heads/{}:refs/heads/{}", cur, cur));
+                } else if let Some(ref upstream_ref) = br_merge {
+                    let expected = format!("refs/heads/{}", cur);
+                    let qualified = if upstream_ref.starts_with("refs/") {
+                        upstream_ref.clone()
+                    } else {
+                        format!("refs/heads/{}", upstream_ref)
+                    };
+                    if qualified != expected {
+                        return Err(CliError::fatal(format!(
+                            "The upstream branch of your current branch does not match the name of your current branch."
+                        )));
+                    }
+                    refspecs.push(format!("{}:{}", expected, expected));
+                } else if auto_setup {
+                    refspecs.push(format!("refs/heads/{}:refs/heads/{}", cur, cur));
+                    set_upstream = true;
+                } else {
+                    return Err(CliError::fatal(format!(
+                        "The current branch {} has no upstream branch.",
+                        cur
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Handle `--prune`: delete remote branches absent locally, honoring explicit refspecs
+    // and negative destination refspecs (`t5582`).
+    if prune && !mirror && !delete {
+        let local_refs_set: HashSet<String> = repo
+            .refs()
+            .list("refs/")?
+            .into_iter()
+            .filter(|e| !matches!(e.value(), RefValue::Symbolic(_)))
+            .map(|e| e.name().as_str().to_string())
+            .collect();
+        let mut remote_keys: Vec<&String> = before_remote_map.keys().collect();
+        remote_keys.sort();
+
+        if push_all || refspecs.is_empty() {
+            if refspecs.is_empty() {
+                let mut local_heads: Vec<&String> = local_refs_set
+                    .iter()
+                    .filter(|r| r.starts_with("refs/heads/"))
+                    .collect();
+                local_heads.sort();
+                for h in local_heads {
+                    refspecs.push(format!("{}:{}", h, h));
+                }
+            }
+            for rname in remote_keys {
+                if rname.starts_with("refs/heads/") && !local_refs_set.contains(rname) {
+                    refspecs.push(format!(":{}", rname));
+                }
+            }
+        } else {
+            let parsed_specs: Vec<_> = refspecs
+                .iter()
+                .filter_map(|s| parse_refspec(s).ok())
+                .collect();
+            let mut to_prune = Vec::new();
+            for rname in remote_keys {
+                if is_excluded_by_negative(&parsed_specs, rname) {
+                    continue;
+                }
+                for sp in &parsed_specs {
+                    if sp.negative || sp.is_delete() {
+                        continue;
+                    }
+                    // For explicit push refspecs like `refs/heads/prune/*` (no `:dst`),
+                    // destination pattern equals `src`.
+                    let mapped_src = if sp.dst.is_empty() {
+                        if sp.matches_src(rname) {
+                            Some(rname.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        sp.map_reverse(rname)
+                    };
+                    if let Some(src_ref) = mapped_src {
+                        if !local_refs_set.contains(&src_ref) {
+                            to_prune.push(format!(":{}", rname));
+                        }
+                        break;
+                    }
+                }
+            }
+            refspecs.extend(to_prune);
+        }
+    }
+
+    // Handle `--follow-tags` (or `push.followTags = true`): push annotated tags reachable from
+    // local commits not already present on the remote.
+    let eff_follow_tags = follow_tags || config_bool(repo.config(), "push.followtags", false);
+    if eff_follow_tags && !tags && !mirror && !delete {
+        for entry in repo.refs().list("refs/tags/")? {
+            let tname = entry.name().as_str();
+            if before_remote_map.contains_key(tname) {
+                continue;
+            }
+            let Some(oid) = repo.refs().resolve(tname)? else {
+                continue;
+            };
+            // Only annotated tags qualify for `--follow-tags`.
+            if let Ok(Some(obj)) = repo.odb().read(&oid) {
+                if obj.kind() == ObjectKind::Tag {
+                    refspecs.push(format!("{}:{}", tname, tname));
+                }
+            }
+        }
+    }
+
+    // Validate explicit `--force-with-lease=<ref>[:<expect>]` entries against remote state.
+    let mut use_default_lease = false;
+    let mut lease_validated_force = false;
+    for ls in &lease_specs {
+        match ls {
+            LeaseSpec::Default => {
+                use_default_lease = true;
+            }
+            LeaseSpec::Explicit { refname, expected } => {
+                let remote_oid = before_remote_map
+                    .get(refname)
+                    .copied()
+                    .unwrap_or_else(ObjectId::null);
+                match expected {
+                    Some(exp) if exp.is_empty() => {
+                        if !remote_oid.is_null() {
+                            return Err(CliError::new(
+                                1,
+                                format!(
+                                    " ! [rejected]        {} (stale info)",
+                                    short_ref_display(refname)
+                                ),
+                            ));
+                        }
+                    }
+                    Some(exp) => {
+                        let exp_oid = resolve_rev(&repo, exp)?;
+                        if remote_oid != exp_oid {
+                            return Err(CliError::new(
+                                1,
+                                format!(
+                                    " ! [rejected]        {} (stale info)",
+                                    short_ref_display(refname)
+                                ),
+                            ));
+                        }
+                    }
+                    None => {
+                        // Look up remote tracking ref.
+                        let tracking_specs = match &configured_remote {
+                            Some(rem) => rem.fetch_specs().unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        let expected_oid = map_ref_with_specs(&tracking_specs, refname)
+                            .and_then(|(tr, _)| repo.refs().resolve(&tr).ok().flatten())
+                            .unwrap_or_else(ObjectId::null);
+                        if remote_oid != expected_oid {
+                            return Err(CliError::new(
+                                1,
+                                format!(
+                                    " ! [rejected]        {} (stale info)",
+                                    short_ref_display(refname)
+                                ),
+                            ));
+                        }
+                    }
+                }
+                lease_validated_force = true;
+            }
+        }
+    }
+
+    // Check `--force-if-includes` when force-with-lease is used.
+    if force_if_includes && (use_default_lease || lease_validated_force) {
+        if let Some(ref rem) = configured_remote {
+            let tracking_specs = rem.fetch_specs().unwrap_or_default();
+            if let Ok(Head::Attached { refname, id: local_oid }) = repo.refs().read_head() {
+                if let Some((tr, _)) = map_ref_with_specs(&tracking_specs, &refname) {
+                    if let Ok(Some(tr_oid)) = repo.refs().resolve(&tr) {
+                        if !is_ancestor_in_odb(repo.odb(), tr_oid, local_oid) {
+                            return Err(CliError::new(
+                                1,
+                                format!(
+                                    " ! [rejected]        {} (remote ref updated since checkout)",
+                                    short_ref_display(&refname)
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let popts = PushOptions {
+        refspecs,
+        force: force || lease_validated_force,
+        delete,
+        tags,
+        mirror,
+        force_with_lease: use_default_lease,
+        dry_run,
+        set_upstream,
+        protocol: proto,
+    };
+
+    let statuses = match push(
+        repo.paths(),
+        repo.odb(),
+        repo.refs(),
+        repo.config(),
+        &remote_name,
+        &popts,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(CliError::new(1, format!("error: failed to push some refs to '{}'\n{}", display_url, e)));
+        }
+    };
+
+    let mut any_failed = false;
+
+    if porcelain {
+        println!("To {}", display_url);
+        for (dst, status) in &statuses {
+            let old_oid = before_remote_map.get(dst).copied();
+            if status != "ok" {
+                any_failed = true;
+                println!("!\t:{}\t[remote rejected] ({})", dst, status);
+            } else if delete {
+                println!("-\t:{}\t[deleted]", dst);
+            } else if old_oid.is_none() {
+                let kind = if dst.starts_with("refs/tags/") {
+                    "[new tag]"
+                } else {
+                    "[new branch]"
+                };
+                println!("*\t{}:{}\t{}", dst, dst, kind);
+            } else {
+                println!(" \t{}:{}\t[updated]", dst, dst);
+            }
+        }
+        println!("Done");
+    } else if !quiet {
+        if statuses.is_empty() {
+            eprintln!("Everything up-to-date");
+        } else {
+            eprintln!("To {}", display_url);
+            for (dst, status) in &statuses {
+                let short = short_ref_display(dst);
+                if status != "ok" {
+                    any_failed = true;
+                    eprintln!(" ! [remote rejected] {} -> {} ({})", short, short, status);
+                } else if delete {
+                    eprintln!(" - [deleted]         {}", short);
+                } else if !before_remote_map.contains_key(dst) {
+                    let kind = if dst.starts_with("refs/tags/") {
+                        "[new tag]"
+                    } else {
+                        "[new branch]"
+                    };
+                    eprintln!(" * {:<17} {} -> {}", kind, short, short);
+                } else if force || use_default_lease || lease_validated_force {
+                    eprintln!(" + {} -> {} (forced update)", short, short);
+                } else {
+                    eprintln!("   {} -> {}", short, short);
+                }
+            }
+        }
+    } else {
+        any_failed = statuses.iter().any(|(_, s)| s != "ok");
+    }
+
+    if any_failed {
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn cmd_send_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let repo = Repo::open(opts)?;
+
+    let mut push_all = false;
+    let mut dry_run = false;
+    let mut force = false;
+    let mut read_stdin = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--all" => {
+                    push_all = true;
+                    i += 1;
+                    continue;
+                }
+                "-n" | "--dry-run" => {
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
+                "-f" | "--force" => {
+                    force = true;
+                    i += 1;
+                    continue;
+                }
+                "--stdin" => {
+                    read_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" | "--thin" | "--atomic" | "--stateless-rpc" | "--helper-status"
+                | "--signed" | "--no-signed" => {
+                    i += 1;
+                    continue;
+                }
+                "--receive-pack" | "--exec" | "--push-option" | "--force-with-lease" => {
+                    i += 2;
+                    continue;
+                }
+                other
+                    if other.starts_with("--receive-pack=")
+                        || other.starts_with("--exec=")
+                        || other.starts_with("--push-option=")
+                        || other.starts_with("--force-with-lease=") =>
+                {
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for send-pack",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    if positional.is_empty() {
+        return Err(CliError::usage(
+            "usage: git send-pack [<options>] <host-or-url> [<ref>...]",
+        ));
+    }
+
+    let remote_url = &positional[0];
+    let mut refspecs: Vec<String> = positional[1..].to_vec();
+    if read_stdin {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                refspecs.push(trimmed.to_string());
+            }
+        }
+    }
+    if push_all {
+        for entry in repo.refs().list("refs/heads/")? {
+            if matches!(entry.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            let name = entry.name().as_str();
+            refspecs.push(format!("{}:{}", name, name));
+        }
+    }
+
+    // Detect duplicate destinations in ordered refspecs (cmdline first, then `--stdin`):
+    // Git's `send-pack` writes the first refspec for each destination and fails with an error
+    // for duplicates (`t5408`).
+    let mut deduped: Vec<String> = Vec::with_capacity(refspecs.len());
+    let mut seen_dsts: HashSet<String> = HashSet::new();
+    let mut had_duplicate_dst = false;
+    for raw in &refspecs {
+        let dst_key = match parse_refspec(raw) {
+            Ok(spec) => {
+                let d = if spec.dst.is_empty() {
+                    spec.src.clone()
+                } else {
+                    spec.dst.clone()
+                };
+                if d.starts_with("refs/") {
+                    d
+                } else {
+                    format!("refs/heads/{}", d)
+                }
+            }
+            Err(_) => raw.clone(),
+        };
+        if seen_dsts.insert(dst_key) {
+            deduped.push(raw.clone());
+        } else {
+            had_duplicate_dst = true;
+            eprintln!("error: dst refspec matches more than one");
+        }
+    }
+
+    let popts = PushOptions {
+        refspecs: deduped,
+        force,
+        dry_run,
+        protocol: protocol_from_config(repo.config()),
+        ..PushOptions::default()
+    };
+
+    let statuses = push(
+        repo.paths(),
+        repo.odb(),
+        repo.refs(),
+        repo.config(),
+        remote_url,
+        &popts,
+    )?;
+
+    if had_duplicate_dst || statuses.iter().any(|(_, s)| s != "ok") {
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+// ============================================================================
+// 7. `pull` subcommand (composed from `fetch` + `merge_after_fetch` / `rebase_after_fetch`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullRebaseMode {
+    False,
+    True,
+    Merges,
+    Interactive,
+}
+
+fn parse_rebase_mode(val: &str) -> Result<PullRebaseMode, CliError> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => Ok(PullRebaseMode::False),
+        "true" | "yes" | "on" | "1" => Ok(PullRebaseMode::True),
+        "merges" | "m" | "preserve" | "p" => Ok(PullRebaseMode::Merges),
+        "interactive" | "i" => Ok(PullRebaseMode::Interactive),
+        other => Err(CliError::fatal(format!(
+            "Invalid value for pull.rebase: {}",
+            other
+        ))),
+    }
+}
+
+/// Parses `.git/FETCH_HEAD` and returns all entries marked for merge `(oid, description)`.
+fn parse_fetch_head_for_merge(git_dir: &Path) -> Result<Vec<(ObjectId, String)>, CliError> {
+    let fh_path = git_dir.join("FETCH_HEAD");
+    if !fh_path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&fh_path)?;
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(hex) = parts.next() else { continue };
+        let Some(flag) = parts.next() else { continue };
+        let desc = parts.next().unwrap_or("").trim().to_string();
+        if flag.trim() == "not-for-merge" {
+            continue;
+        }
+        if hex.len() == 40 {
+            if let Ok(oid) = ObjectId::from_hex(hex) {
+                out.push((oid, desc));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut repo = Repo::open(opts)?;
+
+    if repo.paths().is_bare() {
+        return Err(CliError::fatal("this operation must be run in a work tree"));
+    }
+
+    // Refuse pull if an unfinished merge or cherry-pick is active.
+    if repo.paths().git_dir().join("MERGE_HEAD").exists() {
+        return Err(CliError::fatal(
+            "You have not concluded your merge (MERGE_HEAD exists).",
+        ));
+    }
+
+    let mut opt_ff: Option<bool> = None; // Some(true) = --ff, Some(false) = --no-ff
+    let mut opt_ff_only = false;
+    let mut opt_rebase: Option<PullRebaseMode> = None;
+    let mut squash = false;
+    let mut no_commit = false;
+    let mut allow_unrelated = false;
+    let mut strategy: Option<String> = None;
+    let mut strategy_opts: Vec<String> = Vec::new();
+    let mut message: Option<String> = None;
+    let mut opt_autostash: Option<bool> = None;
+    let mut tags = false;
+    let mut no_tags = false;
+    let mut prune = false;
+    let mut force = false;
+    let mut append = false;
+    let mut fetch_all = false;
+    let mut quiet = false;
+    let mut verbose = false;
+    let mut set_upstream = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_opts {
+            match arg {
+                "--" => {
+                    end_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--ff" => {
+                    opt_ff = Some(true);
+                    opt_ff_only = false;
+                    i += 1;
+                    continue;
+                }
+                "--no-ff" => {
+                    opt_ff = Some(false);
+                    opt_ff_only = false;
+                    i += 1;
+                    continue;
+                }
+                "--ff-only" => {
+                    opt_ff_only = true;
+                    opt_ff = None;
+                    i += 1;
+                    continue;
+                }
+                "-r" | "--rebase" => {
+                    opt_rebase = Some(PullRebaseMode::True);
+                    i += 1;
+                    continue;
+                }
+                "--no-rebase" => {
+                    opt_rebase = Some(PullRebaseMode::False);
+                    i += 1;
+                    continue;
+                }
+                "--squash" => {
+                    squash = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-squash" => {
+                    squash = false;
+                    i += 1;
+                    continue;
+                }
+                "--no-commit" => {
+                    no_commit = true;
+                    i += 1;
+                    continue;
+                }
+                "--commit" => {
+                    no_commit = false;
+                    i += 1;
+                    continue;
+                }
+                "--allow-unrelated-histories" => {
+                    allow_unrelated = true;
+                    i += 1;
+                    continue;
+                }
+                "--autostash" => {
+                    opt_autostash = Some(true);
+                    i += 1;
+                    continue;
+                }
+                "--no-autostash" => {
+                    opt_autostash = Some(false);
+                    i += 1;
+                    continue;
+                }
+                "-t" | "--tags" => {
+                    tags = true;
+                    no_tags = false;
+                    i += 1;
+                    continue;
+                }
+                "--no-tags" => {
+                    no_tags = true;
+                    tags = false;
+                    i += 1;
+                    continue;
+                }
+                "-p" | "--prune" => {
+                    prune = true;
+                    i += 1;
+                    continue;
+                }
+                "-f" | "--force" => {
+                    force = true;
+                    i += 1;
+                    continue;
+                }
+                "-a" | "--append" => {
+                    append = true;
+                    i += 1;
+                    continue;
+                }
+                "--all" => {
+                    fetch_all = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    quiet = true;
+                    i += 1;
+                    continue;
+                }
+                "-v" | "--verbose" => {
+                    verbose = true;
+                    i += 1;
+                    continue;
+                }
+                "--set-upstream" => {
+                    set_upstream = true;
+                    i += 1;
+                    continue;
+                }
+                "--edit" | "-e" | "--no-edit" | "--stat" | "-n" | "--no-stat" | "--log"
+                | "--no-log" | "--signoff" | "--no-signoff" | "--verify-signatures"
+                | "--no-verify-signatures" | "--progress" | "--no-progress" | "--update-shallow"
+                | "--recurse-submodules" | "--no-recurse-submodules" | "-4" | "--ipv4" | "-6"
+                | "--ipv6" | "--verify" | "--no-verify" => {
+                    i += 1;
+                    continue;
+                }
+                "-s" | "--strategy" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--strategy' requires a value"))?;
+                    strategy = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-X" | "--strategy-option" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--strategy-option' requires a value")
+                    })?;
+                    strategy_opts.push(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-m" | "--message" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--message' requires a value"))?;
+                    message = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--upload-pack" | "-j" | "--jobs" | "-o" | "--server-option" | "--cleanup" => {
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with("--rebase=") => {
+                    opt_rebase = Some(parse_rebase_mode(&other["--rebase=".len()..])?);
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-s") && other.len() > 2 => {
+                    strategy = Some(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--strategy=") => {
+                    strategy = Some(other["--strategy=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-X") && other.len() > 2 => {
+                    strategy_opts.push(other[2..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--strategy-option=") => {
+                    strategy_opts.push(other["--strategy-option=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--message=") => {
+                    message = Some(other["--message=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other
+                    if other.starts_with("--upload-pack=")
+                        || other.starts_with("--jobs=")
+                        || other.starts_with("-j")
+                        || other.starts_with("--server-option=")
+                        || other.starts_with("--cleanup=")
+                        || other.starts_with("--log=")
+                        || other.starts_with("--recurse-submodules=") =>
+                {
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "unknown option '{}' for pull",
+                        other
+                    )));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.to_string());
+        i += 1;
+    }
+
+    // Resolve rebase mode from CLI > `branch.<cur>.rebase` > `pull.rebase` > False.
+    let cur_branch = current_branch_short(repo.refs());
+    let rebase_mode = match opt_rebase {
+        Some(m) => m,
+        None => {
+            let cfg_val = cur_branch
+                .as_ref()
+                .and_then(|br| repo.config().get(&format!("branch.{}.rebase", br)))
+                .or_else(|| repo.config().get("pull.rebase"));
+            match cfg_val {
+                Some(v) => parse_rebase_mode(&v)?,
+                None => PullRebaseMode::False,
+            }
+        }
+    };
+
+    if rebase_mode != PullRebaseMode::False && squash {
+        return Err(CliError::fatal(
+            "Cannot rebase onto multiple branches / --squash is incompatible with --rebase",
+        ));
+    }
+
+    // Resolve FF policy from CLI > `pull.ff`.
+    let (ff_only, no_ff) = if opt_ff_only {
+        (true, false)
+    } else if let Some(ff) = opt_ff {
+        (false, !ff)
+    } else if let Some(val) = repo.config().get("pull.ff") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "only" => (true, false),
+            "false" | "no" | "0" => (false, true),
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+
+    // Determine remote & fetch refspecs.
+    let (remote_name, refspecs): (String, Vec<String>) = if let Some(first) = positional.first() {
+        (first.clone(), positional[1..].to_vec())
+    } else {
+        let Some(ref br) = cur_branch else {
+            return Err(CliError::fatal(
+                "You are not currently on a branch.\nPlease specify which branch you want to merge with.",
+            ));
+        };
+        let branch_remote = repo.config().get(&format!("branch.{}.remote", br));
+        let branch_merge = repo.config().get(&format!("branch.{}.merge", br));
+        if branch_remote.is_none() || branch_merge.is_none() {
+            return Err(CliError::new(
+                1,
+                format!(
+                    "There is no tracking information for the current branch.\nPlease specify which branch you want to merge with."
+                ),
+            ));
+        }
+        (branch_remote.unwrap(), Vec::new())
+    };
+
+    // Step 1: Perform fetch.
+    let fopts = FetchOptions {
+        refspecs: Vec::new(),
+        tags,
+        prune,
+        force,
+        dry_run: false,
+        no_write_fetch_head: false,
+        protocol: protocol_from_config(repo.config()),
+    };
+
+    if fetch_all {
+        let remotes = Remote::list_all(repo.config())?;
+        let mut first = true;
+        for rem in remotes {
+            run_single_fetch(
+                &repo,
+                &rem.name,
+                &[],
+                &fopts,
+                no_tags,
+                &[],
+                false,
+                append || !first,
+                false,
+                quiet,
+                verbose,
+            )?;
+            first = false;
+        }
+    } else {
+        run_single_fetch(
+            &repo,
+            &remote_name,
+            &refspecs,
+            &fopts,
+            no_tags,
+            &[],
+            false,
+            append,
+            set_upstream,
+            quiet,
+            verbose,
+        )?;
+    }
+
+    // Refresh ODB so newly fetched packfiles are immediately readable.
+    repo.odb_mut().refresh()?;
+
+    // Step 2: Determine merge target from FETCH_HEAD.
+    let merge_entries = parse_fetch_head_for_merge(repo.paths().git_dir())?;
+    let Some((fetch_head_oid, fetch_desc)) = merge_entries.first().cloned() else {
+        return Err(CliError::new(
+            1,
+            "Your configuration specifies to merge with a ref from the remote, but no such ref was fetched.",
+        ));
+    };
+
+    // Special case: Unborn HEAD (pulling into an empty repository) fast-forwards directly.
+    if let Head::Unborn { refname } = repo.refs().read_head()? {
+        let r = RefName::new(&refname)?;
+        repo.refs()
+            .update_no_deref(&r, &fetch_head_oid, None, Some("pull: Fast-forward"))?;
+        let mut index = Index::new();
+        checkout_tree(
+            repo.paths(),
+            repo.odb(),
+            &mut index,
+            None,
+            &fetch_head_oid,
+            &CheckoutTreeOptions::forced(),
+        )?;
+        index.write(repo.index_path(), &IndexWriteOptions::default())?;
+        return Ok(0);
+    }
+
+    // Step 3: Compose with `rebase_after_fetch` or `merge_after_fetch`.
+    let autostash = opt_autostash.unwrap_or(false);
+    match rebase_mode {
+        PullRebaseMode::False => {
+            let label = if fetch_desc.is_empty() {
+                fetch_head_oid.to_hex()
+            } else {
+                fetch_desc
+            };
+            let mopts = PullMergeOpts {
+                ff_only,
+                no_ff,
+                squash,
+                no_commit,
+                allow_unrelated_histories: allow_unrelated,
+                strategy,
+                strategy_opts,
+                message,
+                autostash,
+                quiet,
+                verbose,
+            };
+            merge_after_fetch(&mut repo, &fetch_head_oid, &label, &mopts)
+        }
+        PullRebaseMode::True | PullRebaseMode::Merges | PullRebaseMode::Interactive => {
+            let ropts = PullRebaseOpts {
+                rebase_merges: rebase_mode == PullRebaseMode::Merges,
+                interactive: rebase_mode == PullRebaseMode::Interactive,
+                autostash,
+                onto: None,
+                quiet,
+                verbose,
+            };
+            rebase_after_fetch(&mut repo, &fetch_head_oid, &ropts)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgit_object::{FileMode, Signature, Timestamp, Tree, TreeEntry};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "rgit_cli_transport_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn repo_opts(work_tree: &Path) -> GlobalOpts {
+        GlobalOpts {
+            git_dir: Some(work_tree.join(".git")),
+            work_tree: Some(work_tree.to_path_buf()),
+            config_overrides: vec![
+                ("user.name".to_string(), Some("Transport Test".to_string())),
+                ("user.email".to_string(), Some("transport@test.local".to_string())),
+            ],
+            ..GlobalOpts::default()
+        }
+    }
+
+    fn bare_opts(git_dir: &Path) -> GlobalOpts {
+        GlobalOpts {
+            git_dir: Some(git_dir.to_path_buf()),
+            bare: true,
+            ..GlobalOpts::default()
+        }
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    /// Initializes a clean non-bare repository with one initial commit on `refs/heads/main`.
+    fn init_seed_repo(dir: &Path, files: &[(&str, &[u8])]) -> ObjectId {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/tags")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[user]\n\tname = Seed\n\temail = seed@test.local\n",
+        )
+        .unwrap();
+
+        let paths = RepoPaths::from_git_dir(&git_dir, Some(dir.to_path_buf())).unwrap();
+        let odb = Odb::open_repo(&paths).unwrap();
+        let refs = RefStore::open(&paths).unwrap();
+
+        let oid = write_commit(&paths, &odb, &refs, "refs/heads/main", &[], files, "initial commit", 1_700_000_000);
+        // Populate working tree + index so merge/rebase/pull work immediately.
+        let mut idx = Index::new();
+        checkout_tree(&paths, &odb, &mut idx, None, &oid, &CheckoutTreeOptions::forced()).unwrap();
+        idx.write(&paths.index_path(), &IndexWriteOptions::default()).unwrap();
+        oid
+    }
+
+    fn init_bare_repo(dir: &Path) {
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        fs::create_dir_all(dir.join("refs/tags")).unwrap();
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n",
+        )
+        .unwrap();
+    }
+
+    fn write_commit(
+        _paths: &RepoPaths,
+        odb: &Odb,
+        refs: &RefStore,
+        branch_ref: &str,
+        parents: &[ObjectId],
+        files: &[(&str, &[u8])],
+        msg: &str,
+        ts: i64,
+    ) -> ObjectId {
+        let mut tree = Tree::new();
+        for (name, content) in files {
+            let blob_id = odb.write(ObjectKind::Blob, content).unwrap();
+            tree.insert(TreeEntry::new(FileMode::Regular, name.as_bytes().to_vec(), blob_id));
+        }
+        let tree_id = odb.write(ObjectKind::Tree, &tree.serialize()).unwrap();
+
+        let sig = Signature::new(
+            "Test User",
+            "test@example.com",
+            Timestamp::new(ts, 0),
+        );
+        let commit = Commit::new(
+            tree_id,
+            parents.to_vec(),
+            sig.clone(),
+            sig,
+            Vec::new(),
+            format!("{}\n", msg),
+        );
+        let commit_id = odb.write(ObjectKind::Commit, &commit.serialize()).unwrap();
+        let rname = RefName::new(branch_ref).unwrap();
+        refs.update_no_deref(&rname, &commit_id, None, Some(msg)).unwrap();
+        commit_id
+    }
+
+    #[test]
+    fn test_guess_clone_dir_name_cases() {
+        assert_eq!(guess_clone_dir_name("host:foo", false).as_deref(), Some("foo"));
+        assert_eq!(guess_clone_dir_name("host:foo", true).as_deref(), Some("foo.git"));
+        assert_eq!(guess_clone_dir_name("host:foo.git", false).as_deref(), Some("foo"));
+        assert_eq!(guess_clone_dir_name("host:foo/.git/", false).as_deref(), Some("foo"));
+        assert_eq!(
+            guess_clone_dir_name("user:passw@rd@host:/", false).as_deref(),
+            Some("host")
+        );
+        assert_eq!(
+            guess_clone_dir_name("ssh://user:password@host/test:1234.git", false).as_deref(),
+            Some("1234")
+        );
+        assert_eq!(
+            guess_clone_dir_name("ssh://user:passw@rd@host:1234/", false).as_deref(),
+            Some("host")
+        );
+    }
+
+    #[test]
+    fn test_remote_lifecycle_commands() {
+        let root = temp_dir("remote");
+        let upstream = root.join("upstream");
+        let work = root.join("work");
+        init_seed_repo(&upstream, &[("a.txt", b"hello\n")]);
+        init_seed_repo(&work, &[("a.txt", b"hello\n")]);
+
+        let opts = repo_opts(&work);
+        let up_str = upstream.to_string_lossy().into_owned();
+
+        // add + get-url + set-url
+        assert_eq!(run(&opts, "remote", &s(&["add", "up", &up_str])).unwrap(), 0);
+        assert_eq!(run(&opts, "remote", &s(&["-v"])).unwrap(), 0);
+        assert_eq!(run(&opts, "remote", &s(&["get-url", "up"])).unwrap(), 0);
+        assert_eq!(
+            run(&opts, "remote", &s(&["set-url", "up", &up_str])).unwrap(),
+            0
+        );
+        // set-branches + set-head + show
+        assert_eq!(
+            run(&opts, "remote", &s(&["set-branches", "up", "main"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&opts, "remote", &s(&["set-head", "up", "-a"])).unwrap(),
+            0
+        );
+        assert_eq!(run(&opts, "remote", &s(&["show", "up"])).unwrap(), 0);
+        // rename + remove
+        assert_eq!(
+            run(&opts, "remote", &s(&["rename", "up", "origin"])).unwrap(),
+            0
+        );
+        let cfg = Config::load(&work.join(".git")).unwrap();
+        assert!(Remote::from_config(&cfg, "up").unwrap().is_none());
+        assert!(Remote::from_config(&cfg, "origin").unwrap().is_some());
+
+        assert_eq!(run(&opts, "remote", &s(&["rm", "origin"])).unwrap(), 0);
+        let cfg2 = Config::load(&work.join(".git")).unwrap();
+        assert!(Remote::from_config(&cfg2, "origin").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ls_remote_flags_and_exit_code() {
+        let root = temp_dir("ls_remote");
+        let repo_dir = root.join("repo");
+        let c1 = init_seed_repo(&repo_dir, &[("hello.txt", b"hi\n")]);
+        let paths = RepoPaths::from_git_dir(&repo_dir.join(".git"), Some(repo_dir.clone())).unwrap();
+        let refs = RefStore::open(&paths).unwrap();
+        refs.update_no_deref(&RefName::new("refs/tags/v1.0").unwrap(), &c1, None, None)
+            .unwrap();
+
+        let opts = GlobalOpts::default();
+        let url = repo_dir.to_string_lossy().into_owned();
+        assert_eq!(run(&opts, "ls-remote", &s(&["--heads", "--symref", &url])).unwrap(), 0);
+        assert_eq!(run(&opts, "ls-remote", &s(&["--tags", "--sort=-v:refname", &url])).unwrap(), 0);
+        assert_eq!(run(&opts, "ls-remote", &s(&["--get-url", &url])).unwrap(), 0);
+        assert_eq!(
+            run(&opts, "ls-remote", &s(&["--exit-code", &url, "refs/heads/nonexistent"])).unwrap(),
+            2
+        );
+        assert_eq!(
+            run(&opts, "ls-remote", &s(&["--exit-code", &url, "main"])).unwrap(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clone_variants_and_cleanup() {
+        let root = temp_dir("clone");
+        let src = root.join("src");
+        let c1 = init_seed_repo(&src, &[("README.md", b"clone payload\n")]);
+        let src_paths = RepoPaths::from_git_dir(&src.join(".git"), Some(src.clone())).unwrap();
+        let src_refs = RefStore::open(&src_paths).unwrap();
+        src_refs
+            .update_no_deref(&RefName::new("refs/heads/side").unwrap(), &c1, None, None)
+            .unwrap();
+        src_refs
+            .update_no_deref(&RefName::new("refs/tags/v1").unwrap(), &c1, None, None)
+            .unwrap();
+
+        let opts = GlobalOpts::default();
+        let src_url = src.to_string_lossy().into_owned();
+
+        // Standard non-bare clone populates worktree and index.
+        let wt = root.join("wt");
+        assert_eq!(
+            run(&opts, "clone", &s(&["-q", "-c", "core.autocrlf=false", &src_url, wt.to_str().unwrap()])).unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(wt.join("README.md")).unwrap(), "clone payload\n");
+        assert!(wt.join(".git/index").exists());
+
+        // Bare clone + separate-git-dir clone + single-branch --no-tags clone.
+        let bare = root.join("bare.git");
+        assert_eq!(
+            run(&opts, "clone", &s(&["-q", "--bare", &src_url, bare.to_str().unwrap()])).unwrap(),
+            0
+        );
+        assert!(bare.join("HEAD").exists());
+        assert!(!bare.join("README.md").exists());
+
+        let sep_wt = root.join("sep_wt");
+        let sep_git = root.join("sep_git");
+        assert_eq!(
+            run(
+                &opts,
+                "clone",
+                &s(&[
+                    "-q",
+                    "--separate-git-dir",
+                    sep_git.to_str().unwrap(),
+                    "--single-branch",
+                    "--no-tags",
+                    "-b",
+                    "side",
+                    &src_url,
+                    sep_wt.to_str().unwrap()
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert!(sep_wt.join(".git").is_file());
+        assert!(sep_git.join("HEAD").exists());
+        assert_eq!(fs::read_to_string(sep_wt.join("README.md")).unwrap(), "clone payload\n");
+        let sep_paths = RepoPaths::from_git_dir(&sep_git, Some(sep_wt.clone())).unwrap();
+        let sep_refs = RefStore::open(&sep_paths).unwrap();
+        assert!(sep_refs.list("refs/tags/").unwrap().is_empty());
+        assert!(sep_refs.resolve("refs/remotes/origin/main").unwrap().is_none());
+        assert!(sep_refs.resolve("refs/remotes/origin/side").unwrap().is_some());
+
+        // Failed clone cleans up destination.
+        let missing_dst = root.join("should_not_exist");
+        assert!(run(
+            &opts,
+            "clone",
+            &s(&["-q", root.join("does_not_exist").to_str().unwrap(), missing_dst.to_str().unwrap()])
+        )
+        .is_err());
+        assert!(!missing_dst.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_fetch_push_and_pull_roundtrip() {
+        let root = temp_dir("roundtrip");
+        let bare = root.join("origin.git");
+        let seed = root.join("seed");
+        init_bare_repo(&bare);
+        let c1 = init_seed_repo(&seed, &[("file.txt", b"v1\n")]);
+
+        // Push seed -> bare via `cmd_push` with `-u`.
+        let seed_opts = repo_opts(&seed);
+        let bare_str = bare.to_string_lossy().into_owned();
+        assert_eq!(
+            run(&seed_opts, "remote", &s(&["add", "origin", &bare_str])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&seed_opts, "push", &s(&["-q", "-u", "origin", "main"])).unwrap(),
+            0
+        );
+
+        // Clone bare -> clone_a and clone_b.
+        let gopts = GlobalOpts::default();
+        let clone_a = root.join("clone_a");
+        let clone_b = root.join("clone_b");
+        assert_eq!(
+            run(&gopts, "clone", &s(&["-q", &bare_str, clone_a.to_str().unwrap()])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&gopts, "clone", &s(&["-q", &bare_str, clone_b.to_str().unwrap()])).unwrap(),
+            0
+        );
+
+        // Advance clone_a with commit c2 and push with `--porcelain`.
+        let a_paths = RepoPaths::from_git_dir(&clone_a.join(".git"), Some(clone_a.clone())).unwrap();
+        let a_odb = Odb::open_repo(&a_paths).unwrap();
+        let a_refs = RefStore::open(&a_paths).unwrap();
+        let c2 = write_commit(
+            &a_paths,
+            &a_odb,
+            &a_refs,
+            "refs/heads/main",
+            &[c1],
+            &[("file.txt", b"v2\n")],
+            "second commit",
+            1_700_000_100,
+        );
+        let a_opts = repo_opts(&clone_a);
+        assert_eq!(
+            run(&a_opts, "push", &s(&["--porcelain", "origin", "main"])).unwrap(),
+            0
+        );
+
+        // Fetch in clone_b with `--dry-run` first (must not move origin/main), then real fetch.
+        let b_opts = repo_opts(&clone_b);
+        assert_eq!(run(&b_opts, "fetch", &s(&["-q", "--dry-run", "origin"])).unwrap(), 0);
+        let b_paths = RepoPaths::from_git_dir(&clone_b.join(".git"), Some(clone_b.clone())).unwrap();
+        let b_refs = RefStore::open(&b_paths).unwrap();
+        assert_eq!(b_refs.resolve("refs/remotes/origin/main").unwrap(), Some(c1));
+
+        // Pull (fast-forward) in clone_b brings HEAD and worktree to c2.
+        assert_eq!(run(&b_opts, "pull", &s(&["-q", "--ff-only"])).unwrap(), 0);
+        assert_eq!(b_refs.resolve("HEAD").unwrap(), Some(c2));
+        assert_eq!(fs::read_to_string(clone_b.join("file.txt")).unwrap(), "v2\n");
+
+        // Advance clone_a to c3, advance clone_b locally to c4 on another file, then pull --rebase.
+        let c3 = write_commit(
+            &a_paths,
+            &a_odb,
+            &a_refs,
+            "refs/heads/main",
+            &[c2],
+            &[("file.txt", b"v2\n"), ("from_a.txt", b"a\n")],
+            "commit from a",
+            1_700_000_200,
+        );
+        assert_eq!(run(&a_opts, "push", &s(&["-q", "origin", "main"])).unwrap(), 0);
+
+        let b_odb = Odb::open_repo(&b_paths).unwrap();
+        let _c4 = write_commit(
+            &b_paths,
+            &b_odb,
+            &b_refs,
+            "refs/heads/main",
+            &[c2],
+            &[("file.txt", b"v2\n"), ("from_b.txt", b"b\n")],
+            "commit from b",
+            1_700_000_300,
+        );
+        let mut b_idx = Index::new();
+        checkout_tree(&b_paths, &b_odb, &mut b_idx, None, &_c4, &CheckoutTreeOptions::forced()).unwrap();
+        b_idx.write(&b_paths.index_path(), &IndexWriteOptions::default()).unwrap();
+
+        assert_eq!(run(&b_opts, "pull", &s(&["-q", "--rebase"])).unwrap(), 0);
+        let rebased_head = b_refs.resolve("HEAD").unwrap().unwrap();
+        let b_odb_after = Odb::open_repo(&b_paths).unwrap();
+        let head_obj = b_odb_after.read(&rebased_head).unwrap().unwrap();
+        let head_commit = Commit::parse(head_obj.data()).unwrap();
+        assert_eq!(head_commit.parents(), &[c3]);
+        assert_eq!(fs::read_to_string(clone_b.join("from_a.txt")).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(clone_b.join("from_b.txt")).unwrap(), "b\n");
+
+        // Bare repo check via `bare_opts`
+        assert_eq!(run(&bare_opts(&bare), "remote", &s(&[])).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_archive_local_and_remote() {
+        let root = temp_dir("archive");
+        let repo_dir = root.join("repo");
+        init_seed_repo(&repo_dir, &[("hello.txt", b"archive content\n")]);
+
+        let opts = repo_opts(&repo_dir);
+        let out_tar = root.join("out.tar");
+        assert_eq!(
+            run(
+                &opts,
+                "archive",
+                &s(&[
+                    "--format=tar",
+                    "--prefix=proj/",
+                    "-o",
+                    out_tar.to_str().unwrap(),
+                    "HEAD"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        let tar_bytes = fs::read(&out_tar).unwrap();
+        assert!(tar_bytes.len() >= 1024);
+        assert!(tar_bytes.windows(14).any(|w| w == b"proj/hello.txt"));
+        assert!(tar_bytes.windows(16).any(|w| w == b"archive content\n"));
+
+        // Archive via `--remote=<local_path>`.
+        let remote_tar = root.join("remote.tar");
+        let gopts = GlobalOpts::default();
+        assert_eq!(
+            run(
+                &gopts,
+                "archive",
+                &s(&[
+                    "--format=tar",
+                    "--remote",
+                    repo_dir.to_str().unwrap(),
+                    "-o",
+                    remote_tar.to_str().unwrap(),
+                    "HEAD"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        let remote_bytes = fs::read(&remote_tar).unwrap();
+        assert!(remote_bytes.windows(9).any(|w| w == b"hello.txt"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_run_dashed_routing_and_shell() {
+        let root = temp_dir("dashed");
+        let repo_dir = root.join("repo");
+        init_seed_repo(&repo_dir, &[("x.txt", b"x\n")]);
+
+        // `git-upload-pack --advertise-refs <dir>` succeeds with exit 0.
+        assert_eq!(
+            run_dashed(
+                "git-upload-pack",
+                &s(&["--advertise-refs", repo_dir.to_str().unwrap()])
+            ),
+            0
+        );
+        // `git-receive-pack --advertise-refs <dir>` succeeds with exit 0.
+        assert_eq!(
+            run_dashed(
+                "git-receive-pack",
+                &s(&["--advertise-refs", repo_dir.to_str().unwrap()])
+            ),
+            0
+        );
+        // `git-shell -c "git-upload-pack --advertise-refs '<dir>'"` routes cleanly.
+        let shell_cmd = format!(
+            "git-upload-pack --advertise-refs '{}'",
+            repo_dir.display()
+        );
+        assert_eq!(run_dashed("git-shell", &s(&["-c", &shell_cmd])), 0);
+        // Disallowed command under `git-shell -c` is rejected with non-zero code.
+        assert_ne!(run_dashed("git-shell", &s(&["-c", "rm -rf /tmp"])), 0);
+        // Unknown dashed service returns non-zero code.
+        assert_ne!(run_dashed("git-unknown-service", &s(&[])), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
