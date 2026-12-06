@@ -2832,16 +2832,91 @@ fn gc_with_opts(opts: &GlobalOpts, args: &[String]) -> Result<(), CliError> {
 
 fn cmd_fsck(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let stdout = io::stdout();
+    let stderr = io::stderr();
     let mut out = BufWriter::new(stdout.lock());
-    let code = fsck_with_io(opts, args, &mut out)?;
+    let mut err = BufWriter::new(stderr.lock());
+    let code = fsck_with_streams(opts, args, &mut out, &mut err)?;
     out.flush()?;
+    err.flush()?;
     Ok(code)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn fsck_with_io<W: Write>(
     opts: &GlobalOpts,
     args: &[String],
     out: &mut W,
+) -> Result<i32, CliError> {
+    let mut err = Vec::new();
+    fsck_with_streams(opts, args, out, &mut err)
+}
+
+fn format_loose_object_display_path(repo: &Repo, oid_hex: &str) -> String {
+    let objects_dir = repo.odb().objects_dir();
+    let cwd = fs::canonicalize(repo.cwd()).unwrap_or_else(|_| repo.cwd().to_path_buf());
+    let canon_obj = fs::canonicalize(objects_dir).unwrap_or_else(|_| objects_dir.to_path_buf());
+    let prefix = if let Ok(rel) = canon_obj.strip_prefix(&cwd) {
+        let rel_str = rel.to_string_lossy();
+        if rel_str.is_empty() {
+            ".".to_string()
+        } else if rel_str == "objects" {
+            "./objects".to_string()
+        } else {
+            rel_str.into_owned()
+        }
+    } else {
+        objects_dir.display().to_string()
+    };
+    if oid_hex.len() >= 2 {
+        format!("{}/{}/{}", prefix, &oid_hex[..2], &oid_hex[2..])
+    } else {
+        format!("{}/{}", prefix, oid_hex)
+    }
+}
+
+fn emit_fsck_problem<E: Write>(repo: &Repo, prob: &str, err: &mut E) -> io::Result<()> {
+    if let Some(rest) = prob.strip_prefix("corrupt loose object ") {
+        if let Some((oid_hex, detail)) = rest.split_once(": ") {
+            let display_path = format_loose_object_display_path(repo, oid_hex);
+            if let Some((_, actual)) = detail.split_once("SHA-1 mismatch: computed ") {
+                let actual_oid = actual.trim();
+                writeln!(
+                    err,
+                    "error: {}: hash-path mismatch, found at: {}",
+                    actual_oid, display_path
+                )?;
+                return Ok(());
+            }
+            if detail.contains("corrupt zlib stream") {
+                writeln!(
+                    err,
+                    "error: inflate: data stream error (incorrect header check)"
+                )?;
+                writeln!(err, "error: unable to unpack header of {}", display_path)?;
+                writeln!(
+                    err,
+                    "error: {}: object corrupt or missing: {}",
+                    oid_hex, display_path
+                )?;
+                return Ok(());
+            }
+            writeln!(err, "error: unable to unpack header of {}", display_path)?;
+            writeln!(
+                err,
+                "error: {}: object corrupt or missing: {}",
+                oid_hex, display_path
+            )?;
+            return Ok(());
+        }
+    }
+    writeln!(err, "error: {}", prob)
+}
+
+fn fsck_with_streams<W: Write, E: Write>(
+    opts: &GlobalOpts,
+    args: &[String],
+    out: &mut W,
+    err: &mut E,
 ) -> Result<i32, CliError> {
     let mut full = true;
     let mut strict = false;
@@ -2965,7 +3040,7 @@ fn fsck_with_io<W: Write>(
         )?;
         let mut missing_reported: BTreeSet<(String, String)> = BTreeSet::new();
         for prob in &report.problems {
-            writeln!(out, "error: {}", prob)?;
+            emit_fsck_problem(&repo, prob, err)?;
             // Also emit upstream-compatible `missing <type> <oid>` lines for broken links.
             if let Some(rest) = prob.strip_prefix("broken link from ") {
                 if let Some((before_to, oid_str)) = rest.rsplit_once(" to missing object ") {
@@ -3650,6 +3725,47 @@ mod tests {
         assert_eq!(fs::read(&info_refs_path).unwrap(), info_bytes_before);
         assert_eq!(cmd_update_server_info(&opts, &s(&["-f"])).unwrap(), 0);
         assert_eq!(fs::read(&info_refs_path).unwrap(), info_bytes_before);
+    }
+
+    #[test]
+    fn fsck_reports_loose_hash_mismatch_and_zlib_corruption_on_stderr() {
+        let tr = TempRepo::new("fsck_corrupt");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+        let empty_id = repo.odb().write(ObjectKind::Blob, b"").unwrap();
+        let other_id = repo.odb().write(ObjectKind::Blob, b"other\n").unwrap();
+        let empty_path = repo.odb().loose().path_for(&empty_id);
+        let other_path = repo.odb().loose().path_for(&other_id);
+        drop(repo);
+
+        // 1. Swap other blob into empty blob path -> hash-path mismatch on stderr.
+        fs::rename(&other_path, &empty_path).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = fsck_with_streams(&opts, &[], &mut out, &mut err).unwrap();
+        assert_ne!(code, 0);
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(
+            err_s.contains(&format!("error: {}: hash-path mismatch, found at:", other_id)),
+            "unexpected stderr: {}",
+            err_s
+        );
+
+        // 2. Overwrite with non-zlib bytes -> 3-line upstream error on stderr.
+        fs::remove_file(&empty_path).unwrap();
+        fs::write(&empty_path, b"not-zlib-content\n").unwrap();
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = fsck_with_streams(&opts, &[], &mut out2, &mut err2).unwrap();
+        assert_ne!(code2, 0);
+        let err2_s = String::from_utf8(err2).unwrap();
+        assert!(
+            err2_s.contains("error: inflate: data stream error (incorrect header check)\n"),
+            "unexpected stderr: {}",
+            err2_s
+        );
+        assert!(err2_s.contains("error: unable to unpack header of "));
+        assert!(err2_s.contains(&format!("error: {}: object corrupt or missing: ", empty_id)));
     }
 }
 

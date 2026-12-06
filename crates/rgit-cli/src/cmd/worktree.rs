@@ -566,10 +566,43 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     // Build pathspec / explicit paths.
+    // A path containing glob metacharacters (e.g. `a[a]/three`) without pathspec magic
+    // matches literally when that exact path exists in the worktree or index (unless
+    // `--glob-pathspecs` forces globbing).
+    let ps_opts_eff = opts.effective_pathspec_options(None);
+    let has_magic = |p: &str| {
+        p.starts_with(":(") || p.starts_with(":/") || p.starts_with(":!") || p.starts_with(":^")
+    };
+    let exists_literally = |p: &str| -> bool {
+        if has_magic(p) || ps_opts_eff.glob {
+            return false;
+        }
+        if let Ok(rel) = repo.rel_path(p) {
+            let rel_b = rel.as_bytes();
+            return index.get(rel_b, 0).is_some()
+                || fs::symlink_metadata(join_wt(&work_tree, rel_b)).is_ok();
+        }
+        false
+    };
+    let needs_pathspec = !positionals.is_empty()
+        && positionals
+            .iter()
+            .any(|p| has_pathspec_magic_or_glob(p) && !exists_literally(p));
+
     let ps_opt: Option<Pathspec> = if let Some(ref pf) = pathspec_from_file {
         Some(build_pathspec(opts, repo.prefix(), &[], Some(pf), pathspec_file_nul)?)
-    } else if !positionals.is_empty() && positionals.iter().any(|p| has_pathspec_magic_or_glob(p)) {
-        let norm = normalize_pathspecs_for_repo(&repo, &positionals)?;
+    } else if needs_pathspec {
+        let adjusted: Vec<String> = positionals
+            .iter()
+            .map(|p| {
+                if has_pathspec_magic_or_glob(p) && exists_literally(p) {
+                    format!(":(literal){}", p)
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        let norm = normalize_pathspecs_for_repo(&repo, &adjusted)?;
         Some(build_pathspec(opts, repo.prefix(), &norm, None, false)?)
     } else {
         None

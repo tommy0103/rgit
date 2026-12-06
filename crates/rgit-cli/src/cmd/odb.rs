@@ -1,15 +1,16 @@
 //! Object database plumbing subcommands:
-//! `hash-object`, `cat-file`, `mktree`, `mktag`, `write-tree`, `commit-tree`, `ls-tree`,
+//! `hash-object`, `mktree`, `mktag`, `write-tree`, `commit-tree`, `ls-tree`,
 //! `unpack-file`, `count-objects`, `fast-import`, `notes`.
 
 use crate::cli_util::{
     abbrev_oid, adjust_shared_perm_repo, emit_odb_permission_denied, is_odb_permission_denied_idx,
-    peel_to_commit, peel_to_tree, quote_path, quote_path_for_config, resolve_rev_with_index,
-    unquote_c_style, CliError, IdentResolver,
+    peel_to_commit, peel_to_tree, quote_path, quote_path_for_config, unquote_c_style, CliError,
+    IdentResolver,
 };
+use crate::cmd::cat_file::{lookup_path_in_tree, resolve_object_fast, TreeLookup};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
-use rgit_hash_zlib::{deflate_zlib, inflate_zlib, CompressionLevel, Sha1};
+use rgit_hash_zlib::{deflate_zlib, CompressionLevel, Sha1};
 use rgit_index_worktree::{Index, IndexWriteOptions};
 use rgit_object::{
     hash_object, Commit, FileMode, ObjectId, ObjectKind, Signature, Tag, Timestamp, Tree,
@@ -17,8 +18,7 @@ use rgit_object::{
 };
 use rgit_odb_pack::Odb;
 use rgit_refs_config::refname::CheckRefFormatOptions;
-use rgit_refs_config::{AttributeStack, AttributeValue, Config, Pathspec, RefName};
-use rgit_revwalk_diff::peel;
+use rgit_refs_config::{AttributeStack, AttributeValue, Config, RefName};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -32,7 +32,6 @@ static UNPACK_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, CliError> {
     match command {
         "hash-object" => cmd_hash_object(opts, args),
-        "cat-file" => cmd_cat_file(opts, args),
         "mktree" => cmd_mktree(opts, args),
         "mktag" => cmd_mktag(opts, args),
         "write-tree" => cmd_write_tree(opts, args),
@@ -50,7 +49,7 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
 }
 
 // ============================================================================
-// Raw object helpers (supports `--literally` and `--allow-unknown-type`)
+// Raw object helpers (supports `--literally`)
 // ============================================================================
 
 fn hash_raw_object(type_name: &str, payload: &[u8]) -> ObjectId {
@@ -94,92 +93,6 @@ fn write_raw_loose_object(odb: &Odb, type_name: &str, payload: &[u8]) -> Result<
         }
     }
     Ok(id)
-}
-
-/// Reads an object as `(type_name, payload)`, supporting unknown types stored loosely when
-/// `allow_unknown` is true.
-fn read_object_maybe_unknown(
-    odb: &Odb,
-    id: &ObjectId,
-    allow_unknown: bool,
-) -> Result<Option<(String, Vec<u8>)>, CliError> {
-    match odb.read(id) {
-        Ok(Some(obj)) => Ok(Some((obj.kind().as_str().to_string(), obj.into_data()))),
-        Ok(None) => Ok(None),
-        Err(err) => {
-            if !allow_unknown {
-                return Err(CliError::from(err));
-            }
-            read_raw_loose_unknown(odb, id)
-        }
-    }
-}
-
-/// Reads an object header `(type_name, size)`, supporting unknown types when `allow_unknown` is true.
-fn read_header_maybe_unknown(
-    odb: &Odb,
-    id: &ObjectId,
-    allow_unknown: bool,
-) -> Result<Option<(String, u64)>, CliError> {
-    match odb.read_header(id) {
-        Ok(Some((kind, size))) => Ok(Some((kind.as_str().to_string(), size))),
-        Ok(None) => Ok(None),
-        Err(err) => {
-            if !allow_unknown {
-                return Err(CliError::from(err));
-            }
-            Ok(read_raw_loose_unknown(odb, id)?.map(|(t, data)| (t, data.len() as u64)))
-        }
-    }
-}
-
-fn read_raw_loose_unknown(odb: &Odb, id: &ObjectId) -> Result<Option<(String, Vec<u8>)>, CliError> {
-    let path = odb.loose().path_for(id);
-    if !path.is_file() {
-        for alt in odb.alternates() {
-            if let Some(found) = read_raw_loose_unknown(alt, id)? {
-                return Ok(Some(found));
-            }
-        }
-        return Ok(None);
-    }
-    let compressed = fs::read(&path)?;
-    let inflated = inflate_zlib(&compressed, None)
-        .map_err(|e| CliError::fatal(format!("failed to inflate object {}: {}", id, e)))?;
-    let nul = inflated
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| CliError::fatal(format!("corrupt loose object {}: missing NUL header", id)))?;
-    let hdr = std::str::from_utf8(&inflated[..nul])
-        .map_err(|_| CliError::fatal(format!("corrupt loose object {}: invalid UTF-8 header", id)))?;
-    let (kind_str, size_str) = hdr
-        .split_once(' ')
-        .ok_or_else(|| CliError::fatal(format!("corrupt loose object {}: malformed header", id)))?;
-    let declared_size: usize = size_str
-        .parse()
-        .map_err(|_| CliError::fatal(format!("corrupt loose object {}: invalid size", id)))?;
-    let payload = inflated[nul + 1..].to_vec();
-    if payload.len() != declared_size {
-        return Err(CliError::fatal(format!(
-            "corrupt loose object {}: size mismatch",
-            id
-        )));
-    }
-    Ok(Some((kind_str.to_string(), payload)))
-}
-
-fn resolve_object_fast(repo: &Repo, spec: &str) -> Result<ObjectId, CliError> {
-    // Fast path for exact 40-hex OIDs so `cat-file -p <sha>` on huge repos touches only `.idx`/`.pack`.
-    if spec.len() == 40 {
-        if let Ok(oid) = ObjectId::from_hex(spec) {
-            if repo.odb().exists(&oid)? {
-                return Ok(oid);
-            }
-        }
-    }
-    let idx = repo.index().ok();
-    let idx_ref = idx.as_ref().map(|i| i as &dyn rgit_revwalk_diff::IndexView);
-    resolve_rev_with_index(repo, idx_ref, spec)
 }
 
 fn parse_octal_mode(s: &str) -> Option<FileMode> {
@@ -541,1121 +454,6 @@ fn clean_blob_for_checkin(repo: &Repo, user_path: &str, data: &[u8]) -> Option<V
         }
     }
     Some(out)
-}
-
-// ============================================================================
-// `git cat-file`
-// ============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CatFileMode {
-    Type,
-    Size,
-    Exists,
-    Pretty,
-    Textconv,
-    Filters,
-    RawType(String),
-    Batch(String),
-    BatchCheck(String),
-    BatchCommand(String),
-}
-
-impl CatFileMode {
-    fn flag_name(&self) -> &'static str {
-        match self {
-            CatFileMode::Type => "-t",
-            CatFileMode::Size => "-s",
-            CatFileMode::Exists => "-e",
-            CatFileMode::Pretty => "-p",
-            CatFileMode::Textconv => "--textconv",
-            CatFileMode::Filters => "--filters",
-            CatFileMode::RawType(_) => "<type>",
-            CatFileMode::Batch(_) => "--batch",
-            CatFileMode::BatchCheck(_) => "--batch-check",
-            CatFileMode::BatchCommand(_) => "--batch-command",
-        }
-    }
-}
-
-const DEFAULT_BATCH_FORMAT: &str = "%(objectname) %(objecttype) %(objectsize)";
-
-fn cmd_cat_file(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let code = cat_file_with_io(opts, args, stdin.lock(), &mut out)?;
-    out.flush()?;
-    Ok(code)
-}
-
-fn cat_file_with_io<R: BufRead, W: Write>(
-    opts: &GlobalOpts,
-    args: &[String],
-    mut stdin: R,
-    out: &mut W,
-) -> Result<i32, CliError> {
-    let mut mode: Option<CatFileMode> = None;
-    let mut batch_all_objects = false;
-    let mut buffer_output = false;
-    let mut saw_buffer_flag = false;
-    let mut unordered = false;
-    let mut follow_symlinks = false;
-    let mut allow_unknown_type = false;
-    let mut nul_input = false;
-    let mut nul_both = false;
-    let mut path_opt: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-
-    let set_mode = |slot: &mut Option<CatFileMode>, m: CatFileMode| -> Result<(), CliError> {
-        if let Some(prev) = slot.as_ref() {
-            return Err(CliError::usage(format!(
-                "error: option `{}' is incompatible with `{}'",
-                m.flag_name(),
-                prev.flag_name()
-            )));
-        }
-        *slot = Some(m);
-        Ok(())
-    };
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-t" => {
-                set_mode(&mut mode, CatFileMode::Type)?;
-                i += 1;
-            }
-            "-s" => {
-                set_mode(&mut mode, CatFileMode::Size)?;
-                i += 1;
-            }
-            "-e" => {
-                set_mode(&mut mode, CatFileMode::Exists)?;
-                i += 1;
-            }
-            "-p" => {
-                set_mode(&mut mode, CatFileMode::Pretty)?;
-                i += 1;
-            }
-            "--batch" => {
-                set_mode(&mut mode, CatFileMode::Batch(DEFAULT_BATCH_FORMAT.to_string()))?;
-                i += 1;
-            }
-            "--batch-check" => {
-                set_mode(
-                    &mut mode,
-                    CatFileMode::BatchCheck(DEFAULT_BATCH_FORMAT.to_string()),
-                )?;
-                i += 1;
-            }
-            "--batch-command" => {
-                set_mode(
-                    &mut mode,
-                    CatFileMode::BatchCommand(DEFAULT_BATCH_FORMAT.to_string()),
-                )?;
-                i += 1;
-            }
-            "--batch-all-objects" => {
-                batch_all_objects = true;
-                i += 1;
-            }
-            "--buffer" => {
-                buffer_output = true;
-                saw_buffer_flag = true;
-                i += 1;
-            }
-            "--no-buffer" => {
-                buffer_output = false;
-                saw_buffer_flag = true;
-                i += 1;
-            }
-            "--unordered" => {
-                unordered = true;
-                i += 1;
-            }
-            "--follow-symlinks" => {
-                follow_symlinks = true;
-                i += 1;
-            }
-            "--allow-unknown-type" => {
-                allow_unknown_type = true;
-                i += 1;
-            }
-            "-z" => {
-                nul_input = true;
-                i += 1;
-            }
-            "-Z" => {
-                nul_input = true;
-                nul_both = true;
-                i += 1;
-            }
-            "--textconv" => {
-                set_mode(&mut mode, CatFileMode::Textconv)?;
-                i += 1;
-            }
-            "--filters" => {
-                set_mode(&mut mode, CatFileMode::Filters)?;
-                i += 1;
-            }
-            "--path" => {
-                path_opt = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| CliError::usage("option `--path' requires a value"))?
-                        .clone(),
-                );
-                i += 2;
-            }
-            "-h" | "--help" => {
-                writeln!(
-                    out,
-                    "usage: git cat-file (-t | -s | -e | -p | <type>) <object>\n\
-                     \t\tor: git cat-file (--batch[=<format>] | --batch-check[=<format>] | --batch-command)"
-                )?;
-                return Ok(0);
-            }
-            "--" => {
-                positional.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            other if other.starts_with("--batch=") => {
-                let fmt = other["--batch=".len()..].to_string();
-                set_mode(&mut mode, CatFileMode::Batch(fmt))?;
-                i += 1;
-            }
-            other if other.starts_with("--batch-check=") => {
-                let fmt = other["--batch-check=".len()..].to_string();
-                set_mode(&mut mode, CatFileMode::BatchCheck(fmt))?;
-                i += 1;
-            }
-            other if other.starts_with("--batch-command=") => {
-                let fmt = other["--batch-command=".len()..].to_string();
-                set_mode(&mut mode, CatFileMode::BatchCommand(fmt))?;
-                i += 1;
-            }
-            other if other.starts_with("--path=") => {
-                path_opt = Some(other["--path=".len()..].to_string());
-                i += 1;
-            }
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(CliError::usage(format!("unknown option: {}", other)));
-            }
-            _ => {
-                positional.push(args[i].clone());
-                i += 1;
-            }
-        }
-    }
-
-    let is_batch = matches!(
-        mode,
-        Some(CatFileMode::Batch(_) | CatFileMode::BatchCheck(_) | CatFileMode::BatchCommand(_))
-    );
-
-    if batch_all_objects && !is_batch {
-        if let Some(ref m) = mode {
-            return Err(CliError::usage(format!(
-                "error: option `--batch-all-objects' is incompatible with `{}'",
-                m.flag_name()
-            )));
-        }
-        return Err(CliError::usage(
-            "error: option `--batch-all-objects' requires batch mode",
-        ));
-    }
-
-    if let Some(ref _p) = path_opt {
-        match mode {
-            Some(CatFileMode::Textconv | CatFileMode::Filters) => {}
-            Some(ref m) => {
-                return Err(CliError::usage(format!(
-                    "error: option `--path' is incompatible with `{}'",
-                    m.flag_name()
-                )));
-            }
-            None => {
-                return Err(CliError::usage(
-                    "error: option `--path' requires `--textconv' or `--filters'",
-                ));
-            }
-        }
-    }
-
-    if !is_batch {
-        if saw_buffer_flag {
-            return Err(CliError::usage(
-                "error: option `--buffer' requires batch mode",
-            ));
-        }
-        if nul_input {
-            return Err(CliError::usage(
-                "error: option `-z' requires batch mode",
-            ));
-        }
-        if unordered {
-            return Err(CliError::usage(
-                "error: option `--unordered' requires `--batch-all-objects'",
-            ));
-        }
-        if follow_symlinks {
-            return Err(CliError::usage(
-                "error: option `--follow-symlinks' requires `--batch' or `--batch-check'",
-            ));
-        }
-    }
-
-    // Validate positional argument counts BEFORE opening repo (matches Git's parse_options).
-    match mode {
-        Some(
-            CatFileMode::Type
-            | CatFileMode::Size
-            | CatFileMode::Exists
-            | CatFileMode::Pretty
-            | CatFileMode::Textconv
-            | CatFileMode::Filters,
-        ) => {
-            if positional.is_empty() {
-                return Err(CliError::new(129, "fatal: <object> required"));
-            }
-            if positional.len() > 1 {
-                return Err(CliError::new(129, "fatal: too many arguments"));
-            }
-        }
-        Some(CatFileMode::Batch(_) | CatFileMode::BatchCheck(_) | CatFileMode::BatchCommand(_)) => {
-            if !positional.is_empty() {
-                return Err(CliError::usage(format!(
-                    "error: option `{}' takes no positional arguments",
-                    mode.as_ref().unwrap().flag_name()
-                )));
-            }
-        }
-        None => {
-            if positional.len() < 2 {
-                return Err(CliError::new(129, "fatal: <type> and <object> required"));
-            }
-            if positional.len() > 2 {
-                return Err(CliError::new(129, "fatal: too many arguments"));
-            }
-        }
-        Some(CatFileMode::RawType(_)) => {}
-    }
-
-    if allow_unknown_type
-        && !matches!(mode, Some(CatFileMode::Type | CatFileMode::Size))
-    {
-        return Err(CliError::fatal(
-            "cat-file --allow-unknown-type is only supported with -t or -s",
-        ));
-    }
-
-    let repo = Repo::open(opts)?;
-
-    // Determine effective mode when positional args supply `<type> <object>`.
-    let effective_mode = match mode {
-        Some(m) => m,
-        None => {
-            let type_arg = positional.remove(0);
-            CatFileMode::RawType(type_arg)
-        }
-    };
-
-    match effective_mode {
-        CatFileMode::Type => {
-            let oid = resolve_object_fast(&repo, &positional[0])?;
-            let (kind_str, _) = read_header_maybe_unknown(repo.odb(), &oid, allow_unknown_type)?
-                .ok_or_else(|| {
-                    CliError::fatal(format!("git cat-file {}: bad file", positional[0]))
-                })?;
-            writeln!(out, "{}", kind_str)?;
-            Ok(0)
-        }
-        CatFileMode::Size => {
-            let oid = resolve_object_fast(&repo, &positional[0])?;
-            let (_, size) = read_header_maybe_unknown(repo.odb(), &oid, allow_unknown_type)?
-                .ok_or_else(|| {
-                    CliError::fatal(format!("git cat-file {}: bad file", positional[0]))
-                })?;
-            writeln!(out, "{}", size)?;
-            Ok(0)
-        }
-        CatFileMode::Exists => {
-            let oid = match resolve_object_fast(&repo, &positional[0]) {
-                Ok(id) => id,
-                Err(_) => return Ok(1),
-            };
-            // `-e` succeeds if the object exists in ODB (even with an unknown loose type).
-            match read_header_maybe_unknown(repo.odb(), &oid, true) {
-                Ok(Some(_)) => Ok(0),
-                _ => Ok(1),
-            }
-        }
-        CatFileMode::Pretty => {
-            let oid = resolve_object_fast(&repo, &positional[0])?;
-            let (kind_str, payload) =
-                read_object_maybe_unknown(repo.odb(), &oid, false)?.ok_or_else(|| {
-                    CliError::fatal(format!("git cat-file {}: bad file", positional[0]))
-                })?;
-            if kind_str == "tree" {
-                let tree = Tree::parse(&payload)?;
-                for entry in tree.entries() {
-                    let quoted = quote_path_for_config(entry.name(), repo.config());
-                    writeln!(
-                        out,
-                        "{} {} {}\t{}",
-                        format_mode_octal(entry.mode()),
-                        mode_object_type(entry.mode()),
-                        entry.id(),
-                        quoted
-                    )?;
-                }
-            } else {
-                out.write_all(&payload)?;
-            }
-            Ok(0)
-        }
-        CatFileMode::Textconv | CatFileMode::Filters => {
-            let oid = resolve_object_fast(&repo, &positional[0])?;
-            let obj = repo.odb().read(&oid)?.ok_or_else(|| {
-                CliError::fatal(format!("git cat-file {}: bad file", positional[0]))
-            })?;
-            out.write_all(obj.data())?;
-            Ok(0)
-        }
-        CatFileMode::RawType(req_type) => {
-            if positional.len() != 1 {
-                return Err(CliError::usage("usage: git cat-file <type> <object>"));
-            }
-            let oid = resolve_object_fast(&repo, &positional[0])?;
-            if let Ok(req_kind) = ObjectKind::from_name(&req_type) {
-                let peeled = match peel(repo.odb(), &oid, req_kind)? {
-                    Some(target) => target,
-                    None => {
-                        return Err(CliError::fatal(format!(
-                            "git cat-file {}: bad file",
-                            positional[0]
-                        )));
-                    }
-                };
-                let obj = repo.odb().read(&peeled)?.ok_or_else(|| {
-                    CliError::fatal(format!("git cat-file {}: bad file", positional[0]))
-                })?;
-                if obj.kind() != req_kind {
-                    return Err(CliError::fatal(format!(
-                        "git cat-file {}: bad file",
-                        positional[0]
-                    )));
-                }
-                out.write_all(obj.data())?;
-                Ok(0)
-            } else if allow_unknown_type {
-                let (actual_type, payload) =
-                    read_object_maybe_unknown(repo.odb(), &oid, true)?.ok_or_else(|| {
-                        CliError::fatal(format!("git cat-file {}: bad file", positional[0]))
-                    })?;
-                if actual_type != req_type {
-                    return Err(CliError::fatal(format!(
-                        "git cat-file {}: bad file",
-                        positional[0]
-                    )));
-                }
-                out.write_all(&payload)?;
-                Ok(0)
-            } else {
-                Err(CliError::fatal(format!(
-                    "invalid object type \"{}\"",
-                    req_type
-                )))
-            }
-        }
-        CatFileMode::Batch(fmt) => {
-            if !positional.is_empty() {
-                return Err(CliError::usage("--batch takes no positional arguments"));
-            }
-            run_cat_file_batch(
-                &repo,
-                &fmt,
-                true,
-                batch_all_objects,
-                unordered,
-                buffer_output,
-                follow_symlinks,
-                allow_unknown_type,
-                nul_input,
-                nul_both,
-                &mut stdin,
-                out,
-            )?;
-            Ok(0)
-        }
-        CatFileMode::BatchCheck(fmt) => {
-            if !positional.is_empty() {
-                return Err(CliError::usage(
-                    "--batch-check takes no positional arguments",
-                ));
-            }
-            run_cat_file_batch(
-                &repo,
-                &fmt,
-                false,
-                batch_all_objects,
-                unordered,
-                buffer_output,
-                follow_symlinks,
-                allow_unknown_type,
-                nul_input,
-                nul_both,
-                &mut stdin,
-                out,
-            )?;
-            Ok(0)
-        }
-        CatFileMode::BatchCommand(fmt) => {
-            if !positional.is_empty() {
-                return Err(CliError::usage(
-                    "--batch-command takes no positional arguments",
-                ));
-            }
-            run_cat_file_batch_command(
-                &repo,
-                &fmt,
-                buffer_output,
-                follow_symlinks,
-                allow_unknown_type,
-                nul_input,
-                nul_both,
-                &mut stdin,
-                out,
-            )?;
-            Ok(0)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_cat_file_batch<R: BufRead, W: Write>(
-    repo: &Repo,
-    fmt: &str,
-    include_contents: bool,
-    batch_all_objects: bool,
-    unordered: bool,
-    buffer_output: bool,
-    follow_symlinks: bool,
-    allow_unknown_type: bool,
-    nul_input: bool,
-    nul_both: bool,
-    stdin: &mut R,
-    out: &mut W,
-) -> Result<(), CliError> {
-    let delim = if nul_both { b'\0' } else { b'\n' };
-
-    if batch_all_objects {
-        let mut ids: Vec<ObjectId> = Vec::new();
-        repo.odb().for_each_id(&mut |id| {
-            ids.push(id);
-            Ok(())
-        })?;
-        if !unordered {
-            ids.sort();
-            ids.dedup();
-        }
-        for id in ids {
-            emit_batch_object(
-                repo,
-                fmt,
-                &id,
-                "",
-                include_contents,
-                allow_unknown_type,
-                delim,
-                out,
-            )?;
-            if !buffer_output {
-                out.flush()?;
-            }
-        }
-        return Ok(());
-    }
-
-    let in_delim = if nul_input { b'\0' } else { b'\n' };
-    let mut raw = Vec::new();
-    loop {
-        raw.clear();
-        let n = stdin.read_until(in_delim, &mut raw)?;
-        if n == 0 {
-            break;
-        }
-        if raw.last() == Some(&in_delim) {
-            raw.pop();
-        }
-        if !nul_input && raw.last() == Some(&b'\r') {
-            raw.pop();
-        }
-        let line = String::from_utf8_lossy(&raw);
-        let (obj_spec, rest) = split_batch_input(&line, fmt.contains("%(rest)"));
-        emit_batch_spec(
-            repo,
-            fmt,
-            obj_spec,
-            rest,
-            include_contents,
-            follow_symlinks,
-            allow_unknown_type,
-            delim,
-            out,
-        )?;
-        if !buffer_output {
-            out.flush()?;
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_cat_file_batch_command<R: BufRead, W: Write>(
-    repo: &Repo,
-    fmt: &str,
-    buffer_output: bool,
-    follow_symlinks: bool,
-    allow_unknown_type: bool,
-    nul_input: bool,
-    nul_both: bool,
-    stdin: &mut R,
-    out: &mut W,
-) -> Result<(), CliError> {
-    let in_delim = if nul_input { b'\0' } else { b'\n' };
-    let out_delim = if nul_both { b'\0' } else { b'\n' };
-    let mut raw = Vec::new();
-    loop {
-        raw.clear();
-        let n = stdin.read_until(in_delim, &mut raw)?;
-        if n == 0 {
-            break;
-        }
-        if raw.last() == Some(&in_delim) {
-            raw.pop();
-        }
-        if !nul_input && raw.last() == Some(&b'\r') {
-            raw.pop();
-        }
-        let line = String::from_utf8_lossy(&raw);
-        if line.is_empty() {
-            return Err(CliError::fatal("empty command in input"));
-        }
-        if line.as_bytes()[0].is_ascii_whitespace() {
-            return Err(CliError::fatal(format!(
-                "whitespace before command: '{}'",
-                line
-            )));
-        }
-        let (cmd, remainder) = match line.find(|c: char| c.is_ascii_whitespace()) {
-            Some(pos) => (&line[..pos], line[pos + 1..].trim_start_matches([' ', '\t'])),
-            None => (line.as_ref(), ""),
-        };
-        let has_rest = fmt.contains("%(rest)");
-        match cmd {
-            "contents" => {
-                if remainder.is_empty() {
-                    return Err(CliError::fatal("contents requires arguments"));
-                }
-                let (obj_spec, rest) = split_batch_input(remainder, has_rest);
-                emit_batch_spec(
-                    repo,
-                    fmt,
-                    obj_spec,
-                    rest,
-                    true,
-                    follow_symlinks,
-                    allow_unknown_type,
-                    out_delim,
-                    out,
-                )?;
-                if !buffer_output {
-                    out.flush()?;
-                }
-            }
-            "info" => {
-                if remainder.is_empty() {
-                    return Err(CliError::fatal("info requires arguments"));
-                }
-                let (obj_spec, rest) = split_batch_input(remainder, has_rest);
-                emit_batch_spec(
-                    repo,
-                    fmt,
-                    obj_spec,
-                    rest,
-                    false,
-                    follow_symlinks,
-                    allow_unknown_type,
-                    out_delim,
-                    out,
-                )?;
-                if !buffer_output {
-                    out.flush()?;
-                }
-            }
-            "flush" => {
-                if !remainder.is_empty() {
-                    return Err(CliError::fatal("flush takes no arguments"));
-                }
-                if !buffer_output {
-                    return Err(CliError::fatal("flush is only for --buffer mode"));
-                }
-                out.flush()?;
-            }
-            other => {
-                return Err(CliError::fatal(format!("unknown command: {}", other)));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn split_batch_input(line: &str, split_rest: bool) -> (&str, &str) {
-    if !split_rest {
-        return (line, "");
-    }
-    match line.find(|c: char| c == ' ' || c == '\t') {
-        Some(pos) => (&line[..pos], &line[pos + 1..]),
-        None => (line, ""),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_batch_spec<W: Write>(
-    repo: &Repo,
-    fmt: &str,
-    obj_spec: &str,
-    rest: &str,
-    include_contents: bool,
-    follow_symlinks: bool,
-    allow_unknown_type: bool,
-    delim: u8,
-    out: &mut W,
-) -> Result<(), CliError> {
-    if obj_spec.is_empty() {
-        out.write_all(b" missing")?;
-        out.write_all(&[delim])?;
-        return Ok(());
-    }
-
-    if follow_symlinks {
-        if let Some((rev_part, path_part)) = obj_spec.split_once(':') {
-            if !rev_part.is_empty() {
-                match resolve_follow_symlink(repo, rev_part, path_part)? {
-                    SymlinkOutcome::Found(oid) => {
-                        return emit_batch_object(
-                            repo,
-                            fmt,
-                            &oid,
-                            rest,
-                            include_contents,
-                            allow_unknown_type,
-                            delim,
-                            out,
-                        );
-                    }
-                    SymlinkOutcome::Dangling(target) => {
-                        write!(out, "dangling {}", target.len())?;
-                        out.write_all(&[delim])?;
-                        out.write_all(target.as_bytes())?;
-                        out.write_all(&[delim])?;
-                        return Ok(());
-                    }
-                    SymlinkOutcome::Loop(path) => {
-                        write!(out, "loop {}", path.len())?;
-                        out.write_all(&[delim])?;
-                        out.write_all(path.as_bytes())?;
-                        out.write_all(&[delim])?;
-                        return Ok(());
-                    }
-                    SymlinkOutcome::Outside(target) => {
-                        write!(out, "symlink {}", target.len())?;
-                        out.write_all(&[delim])?;
-                        out.write_all(target.as_bytes())?;
-                        out.write_all(&[delim])?;
-                        return Ok(());
-                    }
-                    SymlinkOutcome::NotDir(path) => {
-                        write!(out, "notdir {}", path.len())?;
-                        out.write_all(&[delim])?;
-                        out.write_all(path.as_bytes())?;
-                        out.write_all(&[delim])?;
-                        return Ok(());
-                    }
-                    SymlinkOutcome::Missing => {
-                        write!(out, "{} missing", obj_spec)?;
-                        out.write_all(&[delim])?;
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-
-    // Check for ambiguous hex prefix explicitly when short hex string given.
-    if (4..40).contains(&obj_spec.len()) && obj_spec.bytes().all(|b| b.is_ascii_hexdigit()) {
-        if let Ok(matches) = repo.odb().resolve_prefix(obj_spec) {
-            if matches.len() > 1 {
-                write!(out, "{} ambiguous", obj_spec)?;
-                out.write_all(&[delim])?;
-                return Ok(());
-            }
-        }
-    }
-
-    match resolve_object_fast(repo, obj_spec) {
-        Ok(oid) => emit_batch_object(
-            repo,
-            fmt,
-            &oid,
-            rest,
-            include_contents,
-            allow_unknown_type,
-            delim,
-            out,
-        ),
-        Err(_) => {
-            write!(out, "{} missing", obj_spec)?;
-            out.write_all(&[delim])?;
-            Ok(())
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_batch_object<W: Write>(
-    repo: &Repo,
-    fmt: &str,
-    oid: &ObjectId,
-    rest: &str,
-    include_contents: bool,
-    allow_unknown_type: bool,
-    delim: u8,
-    out: &mut W,
-) -> Result<(), CliError> {
-    let (kind_str, size, payload_opt) = if include_contents {
-        match read_object_maybe_unknown(repo.odb(), oid, allow_unknown_type)? {
-            Some((k, data)) => {
-                let sz = data.len() as u64;
-                (k, sz, Some(data))
-            }
-            None => {
-                write!(out, "{} missing", oid)?;
-                out.write_all(&[delim])?;
-                return Ok(());
-            }
-        }
-    } else {
-        match read_header_maybe_unknown(repo.odb(), oid, allow_unknown_type)? {
-            Some((k, sz)) => (k, sz, None),
-            None => {
-                write!(out, "{} missing", oid)?;
-                out.write_all(&[delim])?;
-                return Ok(());
-            }
-        }
-    };
-
-    let formatted = format_batch_header(repo.odb(), fmt, oid, &kind_str, size, rest);
-    out.write_all(formatted.as_bytes())?;
-    out.write_all(&[delim])?;
-    if let Some(payload) = payload_opt {
-        out.write_all(&payload)?;
-        out.write_all(&[delim])?;
-    }
-    Ok(())
-}
-
-fn format_batch_header(
-    odb: &Odb,
-    fmt: &str,
-    oid: &ObjectId,
-    kind_str: &str,
-    size: u64,
-    rest: &str,
-) -> String {
-    let mut out = String::with_capacity(fmt.len() + 48);
-    let bytes = fmt.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                out.push('%');
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                if let Some(end_rel) = fmt[i + 2..].find(')') {
-                    let atom = &fmt[i + 2..i + 2 + end_rel];
-                    match atom {
-                        "objectname" => out.push_str(&oid.to_hex()),
-                        "objecttype" => out.push_str(kind_str),
-                        "objectsize" => out.push_str(&size.to_string()),
-                        "objectsize:disk" => {
-                            let disk = object_disk_size(odb, oid).unwrap_or(size);
-                            out.push_str(&disk.to_string());
-                        }
-                        "deltabase" => {
-                            let base = object_delta_base(odb, oid).unwrap_or_else(ObjectId::null);
-                            out.push_str(&base.to_hex());
-                        }
-                        "rest" => out.push_str(rest),
-                        _ => {
-                            out.push_str(&fmt[i..i + 2 + end_rel + 1]);
-                        }
-                    }
-                    i += 2 + end_rel + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = fmt[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn object_disk_size(odb: &Odb, oid: &ObjectId) -> Option<u64> {
-    // Check packs first (matching Odb lookup priority).
-    for pack in odb.packs() {
-        if let Ok(Some(off)) = pack.index().offset_of(oid) {
-            // Find next offset in the pack to determine exact compressed size in packfile.
-            let idx = pack.index();
-            let count = idx.object_count();
-            let mut next_off = pack.file_len().saturating_sub(20);
-            for n in 0..count {
-                if let Ok(o) = idx.offset_at(n) {
-                    if o > off && o < next_off {
-                        next_off = o;
-                    }
-                }
-            }
-            return Some(next_off.saturating_sub(off));
-        }
-    }
-    let loose_path = odb.loose().path_for(oid);
-    if let Ok(meta) = fs::metadata(&loose_path) {
-        return Some(meta.len());
-    }
-    for alt in odb.alternates() {
-        if let Some(sz) = object_disk_size(alt, oid) {
-            return Some(sz);
-        }
-    }
-    None
-}
-
-fn object_delta_base(odb: &Odb, oid: &ObjectId) -> Option<ObjectId> {
-    use std::io::{Read, Seek, SeekFrom};
-    for pack in odb.packs() {
-        if let Ok(Some(off)) = pack.index().offset_of(oid) {
-            let mut f = fs::File::open(pack.pack_path()).ok()?;
-            f.seek(SeekFrom::Start(off)).ok()?;
-            let mut hdr = [0u8; 40];
-            let n = f.read(&mut hdr).ok()?;
-            if n == 0 {
-                return Some(ObjectId::null());
-            }
-            let obj_type = (hdr[0] >> 4) & 0x07;
-            let mut pos = 1usize;
-            let mut b = hdr[0];
-            while (b & 0x80) != 0 && pos < n {
-                b = hdr[pos];
-                pos += 1;
-            }
-            if obj_type == 6 {
-                // OFS_DELTA: decode negative offset distance.
-                if pos >= n {
-                    return Some(ObjectId::null());
-                }
-                let mut c = hdr[pos];
-                pos += 1;
-                let mut dist: u64 = (c & 0x7f) as u64;
-                while (c & 0x80) != 0 && pos < n {
-                    c = hdr[pos];
-                    pos += 1;
-                    dist = ((dist + 1) << 7) | ((c & 0x7f) as u64);
-                }
-                let base_off = off.checked_sub(dist)?;
-                let idx = pack.index();
-                for k in 0..idx.object_count() {
-                    if idx.offset_at(k).ok() == Some(base_off) {
-                        return idx.id_at(k).ok();
-                    }
-                }
-                return Some(ObjectId::null());
-            } else if obj_type == 7 {
-                // REF_DELTA: 20-byte base OID follows immediately.
-                if pos + 20 <= n {
-                    let mut raw = [0u8; 20];
-                    raw.copy_from_slice(&hdr[pos..pos + 20]);
-                    return Some(ObjectId::from_bytes(raw));
-                }
-            }
-            return Some(ObjectId::null());
-        }
-    }
-    for alt in odb.alternates() {
-        if let Some(base) = object_delta_base(alt, oid) {
-            return Some(base);
-        }
-    }
-    None
-}
-
-enum SymlinkOutcome {
-    Found(ObjectId),
-    Dangling(String),
-    Loop(String),
-    Outside(String),
-    NotDir(String),
-    Missing,
-}
-
-fn resolve_follow_symlink(
-    repo: &Repo,
-    rev_part: &str,
-    path_part: &str,
-) -> Result<SymlinkOutcome, CliError> {
-    let root_oid = match resolve_object_fast(repo, rev_part) {
-        Ok(id) => id,
-        Err(_) => return Ok(SymlinkOutcome::Missing),
-    };
-    let root_tree_oid = match peel_to_tree(repo.odb(), &root_oid) {
-        Ok(t) => t,
-        Err(_) => return Ok(SymlinkOutcome::Missing),
-    };
-
-    let mut pending: Vec<String> = path_part
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if pending.is_empty() {
-        return Ok(SymlinkOutcome::Found(root_tree_oid));
-    }
-
-    let mut cur_parts: Vec<String> = Vec::new();
-    let mut symlinks_followed = 0usize;
-    let mut idx = 0usize;
-
-    while idx < pending.len() {
-        let comp = pending[idx].clone();
-        idx += 1;
-        if comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if cur_parts.pop().is_none() {
-                let mut rest = vec!["..".to_string()];
-                rest.extend_from_slice(&pending[idx..]);
-                return Ok(SymlinkOutcome::Outside(rest.join("/")));
-            }
-            continue;
-        }
-        cur_parts.push(comp);
-
-        // Look up cur_parts in root_tree_oid.
-        match lookup_path_in_tree(repo.odb(), &root_tree_oid, &cur_parts)? {
-            TreeLookup::Missing => {
-                if symlinks_followed > 0 {
-                    let mut full = cur_parts.clone();
-                    full.extend_from_slice(&pending[idx..]);
-                    return Ok(SymlinkOutcome::Dangling(full.join("/")));
-                }
-                return Ok(SymlinkOutcome::Missing);
-            }
-            TreeLookup::Entry(mode, oid) => {
-                if mode == FileMode::Symlink {
-                    symlinks_followed += 1;
-                    if symlinks_followed > 40 {
-                        let mut full = cur_parts.clone();
-                        full.extend_from_slice(&pending[idx..]);
-                        return Ok(SymlinkOutcome::Loop(full.join("/")));
-                    }
-                    let obj = repo.odb().read(&oid)?.ok_or_else(|| {
-                        CliError::fatal(format!("missing symlink blob {}", oid))
-                    })?;
-                    let target = String::from_utf8_lossy(obj.data()).into_owned();
-                    cur_parts.pop(); // symlink resolves relative to its parent dir
-                    let mut next_pending: Vec<String> = Vec::new();
-                    if target.starts_with('/') {
-                        let mut full_out = target;
-                        if idx < pending.len() {
-                            if !full_out.ends_with('/') {
-                                full_out.push('/');
-                            }
-                            full_out.push_str(&pending[idx..].join("/"));
-                        }
-                        return Ok(SymlinkOutcome::Outside(full_out));
-                    }
-                    for part in target.split('/').filter(|s| !s.is_empty()) {
-                        next_pending.push(part.to_string());
-                    }
-                    next_pending.extend_from_slice(&pending[idx..]);
-                    pending = next_pending;
-                    idx = 0;
-                } else if idx < pending.len() {
-                    if mode != FileMode::Tree {
-                        return Ok(SymlinkOutcome::NotDir(cur_parts.join("/")));
-                    }
-                } else {
-                    return Ok(SymlinkOutcome::Found(oid));
-                }
-            }
-        }
-    }
-
-    // Reached root or a directory after resolving `..`.
-    if cur_parts.is_empty() {
-        return Ok(SymlinkOutcome::Found(root_tree_oid));
-    }
-    match lookup_path_in_tree(repo.odb(), &root_tree_oid, &cur_parts)? {
-        TreeLookup::Entry(_, oid) => Ok(SymlinkOutcome::Found(oid)),
-        TreeLookup::Missing => {
-            if symlinks_followed > 0 {
-                Ok(SymlinkOutcome::Dangling(cur_parts.join("/")))
-            } else {
-                Ok(SymlinkOutcome::Missing)
-            }
-        }
-    }
-}
-
-enum TreeLookup {
-    Missing,
-    Entry(FileMode, ObjectId),
-}
-
-fn lookup_path_in_tree(
-    odb: &Odb,
-    root_tree: &ObjectId,
-    parts: &[String],
-) -> Result<TreeLookup, CliError> {
-    let mut cur_tree_id = *root_tree;
-    for (i, comp) in parts.iter().enumerate() {
-        let obj = odb
-            .read(&cur_tree_id)?
-            .ok_or_else(|| CliError::fatal(format!("missing tree {}", cur_tree_id)))?;
-        if obj.kind() != ObjectKind::Tree {
-            return Ok(TreeLookup::Missing);
-        }
-        let tree = Tree::parse(obj.data())?;
-        let Some(entry) = tree.get(comp.as_bytes()) else {
-            return Ok(TreeLookup::Missing);
-        };
-        if i + 1 == parts.len() {
-            return Ok(TreeLookup::Entry(entry.mode(), *entry.id()));
-        }
-        if entry.mode() != FileMode::Tree {
-            return Ok(TreeLookup::Entry(entry.mode(), *entry.id()));
-        }
-        cur_tree_id = *entry.id();
-    }
-    Ok(TreeLookup::Entry(FileMode::Tree, *root_tree))
 }
 
 // ============================================================================
@@ -2232,6 +1030,7 @@ enum LsTreeFormat {
     Default,
     Long,
     NameOnly,
+    NameStatus,
     ObjectOnly,
     Custom(String),
 }
@@ -2298,8 +1097,12 @@ fn ls_tree_with_io<W: Write>(
                 nul_term = true;
                 i += 1;
             }
-            "--name-only" | "--name-status" => {
+            "--name-only" => {
                 set_fmt(&mut format, &mut saw_fmt_opt, LsTreeFormat::NameOnly)?;
+                i += 1;
+            }
+            "--name-status" => {
+                set_fmt(&mut format, &mut saw_fmt_opt, LsTreeFormat::NameStatus)?;
                 i += 1;
             }
             "--object-only" => {
@@ -2403,15 +1206,15 @@ fn ls_tree_with_io<W: Write>(
         repo.prefix()
     };
 
-    // Build pathspecs (preserving trailing slash semantics: `dir/` means descend into `dir`).
+    // Build literal pathspecs (preserving trailing slash semantics: `dir/` means descend into `dir`).
     let mut filter_specs: Vec<LsTreePattern> = Vec::new();
     if raw_paths.is_empty() {
         if !prefix.is_empty() {
-            filter_specs.push(LsTreePattern::from_raw(prefix, "", opts)?);
+            filter_specs.push(LsTreePattern::from_raw(prefix, "")?);
         }
     } else {
         for p in raw_paths {
-            filter_specs.push(LsTreePattern::from_raw(p, prefix, opts)?);
+            filter_specs.push(LsTreePattern::from_raw(p, prefix)?);
         }
     }
 
@@ -2436,64 +1239,79 @@ struct LsTreePattern {
     norm: String,
     /// True if user supplied a trailing `/` (meaning list contents inside directory).
     trailing_slash: bool,
-    /// True if pattern contains glob/magic characters.
-    has_glob: bool,
-    pathspec: Pathspec,
 }
 
 impl LsTreePattern {
-    fn from_raw(raw: &str, prefix: &str, opts: &GlobalOpts) -> Result<Self, CliError> {
-        let trailing_slash = raw.ends_with('/') || raw == "." || raw == "./";
-        let ps_opts = opts.effective_pathspec_options(None);
-        let pathspec = Pathspec::parse(&[raw.to_string()], &ps_opts, Path::new(prefix))?;
-
-        let has_glob = raw.contains('*')
-            || raw.contains('?')
-            || raw.contains('[')
-            || raw.starts_with(":(")
-            || raw.starts_with(":/");
-
-        let norm = if has_glob {
-            String::new()
-        } else {
-            let trimmed = raw.trim_end_matches('/');
-            if trimmed.is_empty() || trimmed == "." {
-                prefix.trim_matches('/').to_string()
-            } else {
-                crate::cli_util::adjust_path_for_prefix(prefix, trimmed)?
+    /// Parses an `ls-tree` pathspec literally (matching Git's `PATHSPEC_LITERAL_PATH`),
+    /// permitting only `:/` / `:(top)` / `:(literal)` magic and rejecting unsupported magic.
+    fn from_raw(raw: &str, prefix: &str) -> Result<Self, CliError> {
+        let mut eff_prefix = prefix;
+        let body: &str = if let Some(rest) = raw.strip_prefix(":/") {
+            eff_prefix = "";
+            rest
+        } else if let Some(rest) = raw.strip_prefix(":(") {
+            let close = rest.find(')').ok_or_else(|| {
+                CliError::fatal(format!("Invalid pathspec magic on '{}'", raw))
+            })?;
+            let magic_list = &rest[..close];
+            let tail = &rest[close + 1..];
+            for item in magic_list.split(',').filter(|s| !s.is_empty()) {
+                match item {
+                    "top" => eff_prefix = "",
+                    "literal" => {}
+                    other => {
+                        return Err(CliError::fatal(format!(
+                            "{}: pathspec magic not supported by this command: '{}'",
+                            raw, other
+                        )));
+                    }
+                }
             }
+            tail
+        } else if raw.starts_with(":!") || raw.starts_with(":^") {
+            return Err(CliError::fatal(format!(
+                "{}: pathspec magic not supported by this command: 'exclude' (mnemonic: '!')",
+                raw
+            )));
+        } else {
+            raw
+        };
+
+        let trailing_slash = body.is_empty()
+            || body.ends_with('/')
+            || body == "."
+            || body == ".."
+            || body.ends_with("/.")
+            || body.ends_with("/..");
+
+        let trimmed = body.trim_end_matches('/');
+        let norm = if trimmed.is_empty() || trimmed == "." {
+            eff_prefix.trim_matches('/').to_string()
+        } else {
+            crate::cli_util::adjust_path_for_prefix(eff_prefix, trimmed)?
         };
 
         Ok(LsTreePattern {
             norm,
             trailing_slash,
-            has_glob,
-            pathspec,
         })
     }
 
     /// True if this pattern directly matches `entry_path` (a repo-relative path).
-    fn matches_entry(&self, entry_path: &str, is_dir: bool) -> bool {
-        if self.has_glob {
-            return self.pathspec.matches(entry_path.as_bytes(), is_dir);
-        }
+    fn matches_entry(&self, entry_path: &str, _is_dir: bool) -> bool {
         if self.norm.is_empty() {
             return true;
         }
         if entry_path == self.norm {
-            // If user wrote `dir/`, do NOT emit `dir` itself unless `-d`? Actually in Git:
-            // `git ls-tree HEAD dir/` descends into `dir` and lists its children (does not emit `dir` itself).
-            return !(is_dir && self.trailing_slash);
+            // Trailing slash requires a directory whose contents are listed (never emit the
+            // matching entry itself, and never match a non-directory such as `1.txt/`).
+            return !self.trailing_slash;
         }
         entry_path.starts_with(&format!("{}/", self.norm))
     }
 
     /// True if we need to descend into directory `dir_path` to find matches for this pattern.
     fn should_descend(&self, dir_path: &str) -> bool {
-        if self.has_glob {
-            // Conservative: descend when glob might match deeper paths.
-            return true;
-        }
         if self.norm.is_empty() {
             return false;
         }
@@ -2505,9 +1323,6 @@ impl LsTreePattern {
 
     /// True if `dir_path` is strictly inside `self.norm` (already matched an ancestor).
     fn is_inside(&self, dir_path: &str) -> bool {
-        if self.has_glob {
-            return false;
-        }
         if self.norm.is_empty() {
             return true;
         }
@@ -2650,7 +1465,7 @@ fn emit_ls_tree_entry<W: Write>(
                 mode_str, type_str, oid_str, sz_str, rendered_path
             )?;
         }
-        LsTreeFormat::NameOnly => {
+        LsTreeFormat::NameOnly | LsTreeFormat::NameStatus => {
             out.write_all(rendered_path.as_bytes())?;
         }
         LsTreeFormat::ObjectOnly => {
@@ -4595,6 +3410,7 @@ fn save_marks_file(path: &Path, marks: &BTreeMap<u64, ObjectId>) -> Result<(), C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::cat_file::cat_file_with_io;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -5139,6 +3955,133 @@ done
             "expected one delta base pair, got {:?}",
             db_lines
         );
+    }
+
+    #[test]
+    fn ls_tree_trailing_slash_literal_wildcards_prefix_and_flag_conflicts() {
+        let tr = TempRepo::new("ls_tree_edge");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+        let empty_blob = repo.odb().write(ObjectKind::Blob, b"").unwrap();
+        let b1 = repo.odb().write(ObjectKind::Blob, b"111\n").unwrap();
+        let b2 = repo.odb().write(ObjectKind::Blob, b"222\n").unwrap();
+
+        let write_tree = |entries: Vec<TreeEntry>| {
+            let mut t = Tree::new();
+            for e in entries {
+                t.insert(e);
+            }
+            repo.odb().write(ObjectKind::Tree, &t.serialize()).unwrap()
+        };
+
+        // Build tree with: 1.txt, path3/1.txt, path3/2.txt, a/one, aa/two, a[a]/three
+        let path3_oid = write_tree(vec![
+            TreeEntry::new(FileMode::Regular, b"1.txt".to_vec(), b1),
+            TreeEntry::new(FileMode::Regular, b"2.txt".to_vec(), b2),
+        ]);
+        let a_oid = write_tree(vec![TreeEntry::new(
+            FileMode::Regular,
+            b"one".to_vec(),
+            empty_blob,
+        )]);
+        let aa_oid = write_tree(vec![TreeEntry::new(
+            FileMode::Regular,
+            b"two".to_vec(),
+            empty_blob,
+        )]);
+        let bracket_oid = write_tree(vec![TreeEntry::new(
+            FileMode::Regular,
+            b"three".to_vec(),
+            empty_blob,
+        )]);
+        let root_oid = write_tree(vec![
+            TreeEntry::new(FileMode::Regular, b"1.txt".to_vec(), b1),
+            TreeEntry::new(FileMode::Tree, b"a".to_vec(), a_oid),
+            TreeEntry::new(FileMode::Tree, b"a[a]".to_vec(), bracket_oid),
+            TreeEntry::new(FileMode::Tree, b"aa".to_vec(), aa_oid),
+            TreeEntry::new(FileMode::Tree, b"path3".to_vec(), path3_oid),
+        ]);
+        let root_hex = root_oid.to_hex();
+        drop(repo);
+
+        // 1. Trailing slashes on non-directory/missing files produce empty output (t3101.9).
+        let mut out = Vec::new();
+        ls_tree_with_io(
+            &opts,
+            &s(&[&root_hex, "1.txt/", "abc.txt", "path3//23.txt", "path3/2.txt///"]),
+            &mut out,
+        )
+        .unwrap();
+        assert!(out.is_empty(), "expected empty output, got {:?}", String::from_utf8_lossy(&out));
+
+        // 2. Literal matching for wildcard metacharacters `a[a]` (t3102.2).
+        let mut out = Vec::new();
+        ls_tree_with_io(&opts, &s(&["-r", &root_hex, "a[a]"]), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("100644 blob {}\ta[a]/three\n", empty_blob)
+        );
+
+        // 3. Relative path outside subdir prefix `../a[a]` from `aa/` (t3102.3) — tested without
+        //    mutating process-global cwd so parallel tests remain isolated.
+        let pat = LsTreePattern::from_raw("../a[a]", "aa/").unwrap();
+        assert_eq!(pat.norm, "a[a]");
+        assert!(!pat.trailing_slash);
+        let repo = Repo::open(&opts).unwrap();
+        let filters = vec![pat];
+        let fmt = LsTreeFormat::Default;
+        let mut ctx = LsTreeCtx {
+            repo: &repo,
+            show_tree_only: false,
+            recurse: true,
+            show_trees_in_recurse: false,
+            nul_term: false,
+            abbrev: None,
+            format: &fmt,
+            display_prefix: "aa/",
+            filters: &filters,
+        };
+        let mut out = Vec::new();
+        walk_ls_tree(&mut ctx, &root_oid, "", &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("100644 blob {}\t../a[a]/three\n", empty_blob)
+        );
+        drop(repo);
+
+        // 4. Unsupported pathspec magic like `:(exclude)a` fails with exit 128 (t3102.4).
+        let mut sink = Vec::new();
+        let err = ls_tree_with_io(
+            &opts,
+            &s(&["--name-only", "-r", &root_hex, ":(exclude)a", "a*"]),
+            &mut sink,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, 128);
+
+        // 5. Incompatible format flags exit 129, including `--name-only --name-status` (t3103).
+        for bad in [
+            &["--long", "--name-only", &root_hex][..],
+            &["--name-only", "--name-status", &root_hex][..],
+            &["--name-status", "--object-only", &root_hex][..],
+            &["--object-only", "--long", &root_hex][..],
+            &["--name-only", "--format=fmt", &root_hex][..],
+            &["--name-status", "--format=fmt", &root_hex][..],
+        ] {
+            let mut sink = Vec::new();
+            let err = ls_tree_with_io(&opts, &s(bad), &mut sink).unwrap_err();
+            assert_eq!(err.code, 129, "expected usage 129 for {:?}", bad);
+        }
+
+        // Repeated identical `--name-only --name-only` remains allowed.
+        let mut out = Vec::new();
+        ls_tree_with_io(
+            &opts,
+            &s(&["--name-only", "--name-only", &root_hex, "1.txt"]),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "1.txt\n");
     }
 }
 

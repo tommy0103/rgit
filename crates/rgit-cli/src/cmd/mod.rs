@@ -1,6 +1,7 @@
 //! Subcommand modules grouped by subsystem family.
 
 pub mod apply_blame_grep;
+pub mod cat_file;
 pub mod diff;
 pub mod index;
 pub mod merge;

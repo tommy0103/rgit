@@ -85,6 +85,7 @@ pub const COMMANDS: &[&str] = &[
     "reflog",
     "remote",
     "repack",
+    "replace",
     "rerere",
     "reset",
     "restore",
@@ -471,9 +472,12 @@ pub fn route_builtin(
         "check-ref-format" | "symbolic-ref" | "update-ref" | "show-ref" | "for-each-ref"
         | "pack-refs" | "reflog" => Some(cmd::refs::run(opts, command, args)),
 
+        // Object inspection & replacement plumbing
+        "cat-file" | "replace" => Some(cmd::cat_file::run(opts, command, args)),
+
         // Object database plumbing
-        "hash-object" | "cat-file" | "mktree" | "mktag" | "write-tree" | "commit-tree"
-        | "ls-tree" | "unpack-file" | "count-objects" | "fast-import" | "notes" => {
+        "hash-object" | "mktree" | "mktag" | "write-tree" | "commit-tree" | "ls-tree"
+        | "unpack-file" | "count-objects" | "fast-import" | "notes" => {
             Some(cmd::odb::run(opts, command, args))
         }
 

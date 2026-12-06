@@ -65,8 +65,11 @@ impl GlobalOpts {
     }
 
     /// Merges CLI `--no-replace-objects` with `GIT_NO_REPLACE_OBJECTS`.
+    ///
+    /// Upstream Git disables replace refs whenever `GIT_NO_REPLACE_OBJECTS` is set in the
+    /// environment (even to `"0"` or `""`).
     pub fn effective_no_replace_objects(&self) -> bool {
-        self.no_replace_objects || matches!(env_bool("GIT_NO_REPLACE_OBJECTS"), Some(true))
+        self.no_replace_objects || std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
     }
 
     /// Merges CLI `--namespace` with `GIT_NAMESPACE`.
