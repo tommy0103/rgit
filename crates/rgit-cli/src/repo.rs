@@ -9,7 +9,7 @@ use rgit_index_worktree::Index;
 use rgit_odb_pack::Odb;
 use rgit_refs_config::config::expand_tilde;
 use rgit_refs_config::repo::{is_git_directory, parse_gitfile, resolve_common_dir};
-use rgit_refs_config::{Config, RefStore, RepoOverrides, RepoPaths};
+use rgit_refs_config::{Config, IncludeContext, RefStore, RepoOverrides, RepoPaths};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -154,7 +154,12 @@ impl Repo {
         let overrides = Self::overrides(opts);
         let mut config = if start.is_dir() {
             match discover_repo_layout(opts, &start, &overrides) {
-                Ok(layout) => Config::load(layout.paths.git_dir())?,
+                Ok(layout) => {
+                    let gd = layout.paths.git_dir();
+                    let cd = layout.paths.common_dir();
+                    let ctx = build_include_context(gd, opts);
+                    Config::load_with_context(Some(gd), Some(cd), &ctx)?
+                }
                 Err(_) => Config::load_without_repo()?,
             }
         } else {
@@ -196,7 +201,9 @@ impl Repo {
         check_safe_directory(&pre_config, repo_root_for_safe)?;
         check_safe_bare_repository(&pre_config, &paths, explicit_git_dir)?;
 
-        let mut config = Config::load(paths.git_dir())?;
+        let ctx = build_include_context(paths.git_dir(), opts);
+        let mut config =
+            Config::load_with_context(Some(paths.git_dir()), Some(paths.common_dir()), &ctx)?;
         apply_env_config_parameters(&mut config)?;
         for (key, value) in &opts.config_overrides {
             config.add_command_override(key, value.as_deref());
@@ -400,6 +407,140 @@ pub fn relative_to_prefix(prefix: &str, repo_rel: &str) -> String {
     } else {
         out.join("/")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Conditional include (`includeIf`) context with logical `$PWD` / `$HOME` parity
+// ---------------------------------------------------------------------------
+
+/// Builds an [`IncludeContext`] for `git_dir` using the logical `$PWD`-derived (or `$HOME`-aligned)
+/// path alongside the current `HEAD` branch name (including unborn branches), so `includeIf`
+/// conditions (`gitdir:`, `gitdir/i:`, `gitdir:~/`, `onbranch:`) evaluate accurately across
+/// symlinked directories and macOS `/var` -> `/private/var`.
+pub fn build_include_context(git_dir: &Path, opts: &GlobalOpts) -> IncludeContext {
+    let logical_gd = compute_logical_git_dir(git_dir, opts);
+    let branch = read_head_branch_name(git_dir);
+    IncludeContext {
+        git_dir: Some(logical_gd),
+        branch,
+    }
+}
+
+fn read_head_branch_name(git_dir: &Path) -> Option<String> {
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let target = head.trim().strip_prefix("ref:")?.trim();
+    target.strip_prefix("refs/heads/").map(str::to_string)
+}
+
+fn apply_chdirs_lexical(base: &Path, chdirs: &[PathBuf]) -> PathBuf {
+    let mut cur = base.to_path_buf();
+    for dir in chdirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        cur = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            cur.join(dir)
+        };
+    }
+    normalize_lexical(&cur)
+}
+
+fn logical_cwd_for_opts(opts: &GlobalOpts) -> Option<PathBuf> {
+    let pwd_os = env::var_os("PWD")?;
+    let pwd = PathBuf::from(pwd_os);
+    if !pwd.is_absolute() {
+        return None;
+    }
+    let cur_dir = env::current_dir().ok()?;
+    let cur_canon = fs::canonicalize(&cur_dir).ok()?;
+
+    let pwd_after = apply_chdirs_lexical(&pwd, &opts.chdirs);
+    if let Ok(c) = fs::canonicalize(&pwd_after) {
+        if c == cur_canon {
+            return Some(pwd_after);
+        }
+        let cur_after = apply_chdirs_lexical(&cur_dir, &opts.chdirs);
+        if let Ok(ca) = fs::canonicalize(&cur_after) {
+            if c == ca {
+                return Some(pwd_after);
+            }
+        }
+    }
+
+    if let Ok(pwd_canon) = fs::canonicalize(&pwd) {
+        if let Ok(rel) = cur_canon.strip_prefix(&pwd_canon) {
+            let cand = if rel.as_os_str().is_empty() {
+                normalize_lexical(&pwd)
+            } else {
+                normalize_lexical(&pwd.join(rel))
+            };
+            if fs::canonicalize(&cand).ok().as_deref() == Some(cur_canon.as_path()) {
+                return Some(cand);
+            }
+        }
+    }
+
+    None
+}
+
+fn compute_logical_git_dir(git_dir: &Path, opts: &GlobalOpts) -> PathBuf {
+    let norm_gd = normalize_lexical(git_dir);
+    let canon_gd = fs::canonicalize(&norm_gd).unwrap_or_else(|_| norm_gd.clone());
+
+    // If `git_dir` already preserves an uncanonicalized symlink path (e.g. explicit `GIT_DIR`),
+    // keep it so `match_gitdir` sees both the raw symlink path and the canonicalized path.
+    if norm_gd != canon_gd {
+        return norm_gd;
+    }
+
+    if let Some(lcwd) = logical_cwd_for_opts(opts) {
+        for anc in lcwd.ancestors() {
+            if anc == Path::new("/") || anc.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_anc) = fs::canonicalize(anc) {
+                if let Ok(rel) = canon_gd.strip_prefix(&canon_anc) {
+                    let cand = if rel.as_os_str().is_empty() {
+                        anc.to_path_buf()
+                    } else {
+                        anc.join(rel)
+                    };
+                    let cand = normalize_lexical(&cand);
+                    if cand != canon_gd
+                        && fs::canonicalize(&cand).ok().as_deref() == Some(canon_gd.as_path())
+                    {
+                        return cand;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: if `git_dir` sits under `$HOME` and `$HOME` contains symlinks (such as macOS
+    // `/var` -> `/private/var`), rewrite the canonical `$HOME` prefix back to `$HOME`.
+    if let Some(home_os) = env::var_os("HOME") {
+        let home = normalize_lexical(Path::new(&home_os));
+        if home.is_absolute() {
+            if let Ok(canon_home) = fs::canonicalize(&home) {
+                if canon_home != home {
+                    if let Ok(rel) = canon_gd.strip_prefix(&canon_home) {
+                        let cand = if rel.as_os_str().is_empty() {
+                            home
+                        } else {
+                            home.join(rel)
+                        };
+                        if fs::canonicalize(&cand).ok().as_deref() == Some(canon_gd.as_path()) {
+                            return normalize_lexical(&cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    norm_gd
 }
 
 // ---------------------------------------------------------------------------

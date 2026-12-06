@@ -161,8 +161,10 @@ pub fn expand_alias(
         }
 
         let key = format!("alias.{}", cur_cmd);
-        let Some(raw_alias) = config.get(&key) else {
-            return Ok(AliasResolution::NotFound(cur_cmd));
+        let raw_alias = match config.get_raw(&key) {
+            Some(Some(val)) => val,
+            Some(None) => return Err(format_missing_alias_value_error(config, &cur_cmd)),
+            None => return Ok(AliasResolution::NotFound(cur_cmd)),
         };
 
         let lower = cur_cmd.to_ascii_lowercase();
@@ -636,6 +638,88 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> i32 {
     }
 }
 
+fn format_missing_alias_value_error(config: &Config, alias_name: &str) -> CliError {
+    let key_lower = format!("alias.{}", alias_name.to_ascii_lowercase());
+    let origin_file = config
+        .entries_with_origin()
+        .into_iter()
+        .rev()
+        .find(|e| e.key == key_lower && e.value.is_none())
+        .and_then(|e| e.file);
+
+    let detail = match origin_file {
+        Some(path) => {
+            let line_no = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| find_bare_alias_line_in_config_text(&text, alias_name))
+                .unwrap_or(1);
+            let display_path = display_config_path_for_error(&path);
+            format!("fatal: bad config line {} in file {}", line_no, display_path)
+        }
+        None => format!(
+            "fatal: bad config variable 'alias.{}' in command line",
+            alias_name
+        ),
+    };
+
+    CliError::fatal(format!(
+        "error: missing value for 'alias.{}'\n{}",
+        alias_name, detail
+    ))
+}
+
+fn find_bare_alias_line_in_config_text(text: &str, alias_name: &str) -> Option<usize> {
+    let target = alias_name.to_ascii_lowercase();
+    let mut in_alias_section = false;
+    let mut last_match = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut s = raw_line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
+            continue;
+        }
+        if s.starts_with('[') {
+            if let Some(close) = s.find(']') {
+                let header = s[1..close].trim();
+                in_alias_section = header.eq_ignore_ascii_case("alias");
+                s = s[close + 1..].trim();
+                if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if !in_alias_section {
+            continue;
+        }
+        let before_comment = s.split(['#', ';']).next().unwrap_or("").trim();
+        if before_comment.contains('=') {
+            continue;
+        }
+        if before_comment.eq_ignore_ascii_case(&target) {
+            last_match = Some(line_no);
+        }
+    }
+    last_match
+}
+
+fn display_config_path_for_error(path: &std::path::Path) -> String {
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(rel) = path.strip_prefix(&cwd) {
+            return rel.display().to_string();
+        }
+        if let (Ok(cwd_c), Ok(path_c)) = (std::fs::canonicalize(&cwd), std::fs::canonicalize(path))
+        {
+            if let Ok(rel) = path_c.strip_prefix(&cwd_c) {
+                return rel.display().to_string();
+            }
+        }
+    }
+    path.display().to_string()
+}
+
 fn finish_result(res: Result<i32, CliError>) -> i32 {
     match res {
         Ok(code) => code,
@@ -871,5 +955,47 @@ mod tests {
             ),
             "trace: run_command: git-custom plain/path-1.2_ok 'hello world' 'it'\\''s' ''\\''' '$HOME' +,-./:=@^_\n"
         );
+    }
+
+    #[test]
+    fn bare_alias_key_reports_missing_value_with_file_and_line() {
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!(
+            "rgit-dispatch-bare-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("config");
+        std::fs::write(&cfg_path, "[alias]\n\tbr\n").unwrap();
+
+        let cfg = Config::from_file(&cfg_path).unwrap();
+        let err = expand_alias(&cfg, "br", &[]).unwrap_err();
+        assert_eq!(err.code, 128);
+        assert!(
+            err.message.contains("missing value for 'alias.br'"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("fatal: bad config line 2 in file "),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("config"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // Command-line bare alias (`-c alias.br`) also exits 128 with missing value message.
+        let mut cli_cfg = Config::new();
+        cli_cfg.add_command_override("alias.br", None);
+        let cli_err = expand_alias(&cli_cfg, "br", &[]).unwrap_err();
+        assert_eq!(cli_err.code, 128);
+        assert!(cli_err.message.contains("missing value for 'alias.br'"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

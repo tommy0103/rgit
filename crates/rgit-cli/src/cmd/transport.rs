@@ -2676,6 +2676,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut _verbose = false;
     let mut local = false;
     let mut no_local = false;
+    let mut no_hardlinks = false;
     let mut shared = false;
     let mut reference: Option<String> = None;
     let mut reference_if_able: Option<String> = None;
@@ -2726,7 +2727,17 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     i += 1;
                     continue;
                 }
-                "--progress" | "--no-progress" | "--no-hardlinks" | "--hardlinks"
+                "--no-hardlinks" => {
+                    no_hardlinks = true;
+                    i += 1;
+                    continue;
+                }
+                "--hardlinks" => {
+                    no_hardlinks = false;
+                    i += 1;
+                    continue;
+                }
+                "--progress" | "--no-progress"
                 | "--recurse-submodules" | "--no-recurse-submodules" | "--shallow-submodules"
                 | "--no-shallow-submodules" | "--remote-submodules" | "--no-remote-submodules"
                 | "--reject-shallow" | "--no-reject-shallow" | "-4" | "--ipv4" | "-6"
@@ -3117,6 +3128,19 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             dest_path.join(".git")
         };
 
+        // Upstream `git clone <local-path>` (without `--no-local`, `--shared`, or `--depth`)
+        // hardlinks/copies objects directly from the source repository's ODB, including staged
+        // loose objects in empty/unborn repositories (needed by `t0003.23`).
+        if matches!(parsed_url, Url::Local { .. }) && !no_local && !shared && depth.is_none() {
+            if let Some(ref src_gd) = resolved_local_git_dir {
+                copy_missing_local_loose_objects(
+                    Path::new(src_gd),
+                    &initial_git_dir,
+                    no_hardlinks,
+                )?;
+            }
+        }
+
         if let Some(ref tpl) = template_dir {
             copy_template_dir(tpl, &initial_git_dir)?;
         }
@@ -3302,6 +3326,68 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 // ============================================================================
 // 5. `fetch` and `fetch-pack` subcommands
 // ============================================================================
+
+/// Hardlinks (or copies if `no_hardlinks` is set or hardlinking fails) any loose objects from
+/// `src_git_dir`'s object directory that are not yet present in `dst_git_dir`'s object database.
+fn copy_missing_local_loose_objects(
+    src_git_dir: &Path,
+    dst_git_dir: &Path,
+    no_hardlinks: bool,
+) -> Result<(), CliError> {
+    let src_common = resolve_common_dir(src_git_dir).unwrap_or_else(|_| src_git_dir.to_path_buf());
+    let src_objects = src_common.join("objects");
+    if !src_objects.is_dir() {
+        return Ok(());
+    }
+    let dst_objects = dst_git_dir.join("objects");
+    let dst_odb = Odb::open(&dst_objects)?;
+
+    let Ok(entries) = fs::read_dir(&src_objects) else {
+        return Ok(());
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(fanout) = name.to_str() else {
+            continue;
+        };
+        if fanout.len() != 2 || !fanout.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let fanout_dir = ent.path();
+        if !fanout_dir.is_dir() {
+            continue;
+        }
+        let Ok(obj_entries) = fs::read_dir(&fanout_dir) else {
+            continue;
+        };
+        for obj_ent in obj_entries.flatten() {
+            let obj_name = obj_ent.file_name();
+            let Some(rest) = obj_name.to_str() else {
+                continue;
+            };
+            if rest.len() != 38 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let hex = format!("{}{}", fanout, rest);
+            let Ok(oid) = ObjectId::from_hex(&hex) else {
+                continue;
+            };
+            if dst_odb.exists(&oid)? {
+                continue;
+            }
+            let dst_fanout = dst_objects.join(fanout);
+            fs::create_dir_all(&dst_fanout)?;
+            let dst_file = dst_fanout.join(rest);
+            if !dst_file.exists() {
+                let src_file = obj_ent.path();
+                if no_hardlinks || fs::hard_link(&src_file, &dst_file).is_err() {
+                    fs::copy(&src_file, &dst_file)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 fn snapshot_local_refs(refs: &RefStore) -> HashMap<String, ObjectId> {
     let mut map = HashMap::new();

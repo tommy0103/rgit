@@ -1545,7 +1545,7 @@ fn cmd_check_ignore(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
         repo.index().ok()
     };
 
-    let base_stack = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+    let base_stack = load_check_ignore_base_stack(repo.paths(), repo.config(), &wt)?;
     let mut any_matched = false;
     let mut stdout = io::stdout();
 
@@ -1567,6 +1567,9 @@ fn cmd_check_ignore(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
             }
             return Ok(());
         }
+
+        // Validate strict ancestor components for symlink traversal and submodule boundaries.
+        validate_check_ignore_ancestors(&wt, index.as_ref(), &rel, raw_arg)?;
 
         // Check if path is tracked in index (unless --no-index).
         if let Some(ref idx) = index {
@@ -1694,6 +1697,122 @@ fn cmd_check_ignore(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
     Ok(if any_matched { 0 } else { 1 })
 }
 
+fn load_check_ignore_base_stack(
+    paths: &RepoPaths,
+    config: &Config,
+    wt: &Path,
+) -> Result<IgnoreStack, CliError> {
+    let mut stack = IgnoreStack::new();
+    if let Some(Ok(ic)) = config.get_bool("core.ignorecase") {
+        stack.set_ignore_case(ic);
+    }
+
+    // 1. Lowest precedence: `core.excludesfile` (resolving relative paths against the worktree
+    // root so subdirectory invocations find them), or XDG default. Symlinks ARE followed here.
+    let global_excludes = if let Some(p) = config.get_path("core.excludesfile") {
+        if p.as_os_str().is_empty() {
+            None
+        } else if p.is_relative() {
+            Some(wt.join(p))
+        } else {
+            Some(p)
+        }
+    } else if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(PathBuf::from(xdg).join("git/ignore"))
+    } else {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".config/git/ignore"))
+    };
+    if let Some(p) = global_excludes {
+        if p.is_file() {
+            stack.add_file(Path::new(""), &p)?;
+        }
+    }
+
+    // 2. Repository-local `<common_dir>/info/exclude` (symlinks ARE followed here).
+    let info_exclude = paths.common_dir().join("info/exclude");
+    if info_exclude.is_file() {
+        stack.add_file(Path::new(""), &info_exclude)?;
+    }
+
+    Ok(stack)
+}
+
+/// Validates that no strict ancestor component of `rel` crosses a symbolic link or enters a
+/// submodule/gitlink boundary, returning upstream Git's exact fatal errors.
+fn validate_check_ignore_ancestors(
+    wt: &Path,
+    index: Option<&Index>,
+    rel: &str,
+    raw_arg: &str,
+) -> Result<(), CliError> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() <= 1 {
+        return Ok(());
+    }
+    let mut prefix = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx + 1 == parts.len() {
+            break;
+        }
+        if idx > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+
+        let anc_path = wt.join(&prefix);
+        if let Ok(meta) = fs::symlink_metadata(&anc_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::fatal(format!(
+                    "pathspec '{}' is beyond a symbolic link",
+                    raw_arg
+                )));
+            }
+        }
+
+        let is_gitlink_in_index = index.is_some_and(|idx_ref| {
+            (0..=3).any(|stage| {
+                idx_ref
+                    .get(prefix.as_bytes(), stage)
+                    .is_some_and(|e| e.mode() == 0o160000)
+            })
+        });
+        let has_nested_git = fs::symlink_metadata(anc_path.join(".git")).is_ok();
+        if is_gitlink_in_index || has_nested_git {
+            return Err(CliError::fatal(format!(
+                "Pathspec '{}' is in submodule '{}'",
+                raw_arg, prefix
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Loads an in-tree `.gitignore` file, rejecting symbolic links (matching Git's `O_NOFOLLOW`)
+/// with a warning on stderr.
+fn add_intree_gitignore_no_symlink(
+    stack: &mut IgnoreStack,
+    base: &Path,
+    file_path: &Path,
+    display_rel: &str,
+) -> Result<(), CliError> {
+    let Ok(meta) = fs::symlink_metadata(file_path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        eprintln!(
+            "warning: unable to access '{}': Too many levels of symbolic links",
+            display_rel
+        );
+        return Ok(());
+    }
+    if meta.is_file() {
+        stack.add_file(base, file_path)?;
+    }
+    Ok(())
+}
+
 fn check_ignore_with_worktree(
     base_stack: &IgnoreStack,
     wt: &Path,
@@ -1702,11 +1821,9 @@ fn check_ignore_with_worktree(
 ) -> Result<Option<IgnoreMatch>, CliError> {
     let mut stack = base_stack.clone();
 
-    // Load root `.gitignore` if present.
+    // Load root `.gitignore` if present (rejecting symlinks).
     let root_gi = wt.join(".gitignore");
-    if root_gi.is_file() {
-        stack.add_file(Path::new(""), &root_gi)?;
-    }
+    add_intree_gitignore_no_symlink(&mut stack, Path::new(""), &root_gi, ".gitignore")?;
 
     // Check every ancestor directory first (matching Git's parent-dir exclusion rule).
     let parts: Vec<&str> = rel.split('/').collect();
@@ -1725,11 +1842,10 @@ fn check_ignore_with_worktree(
                     return Ok(Some(m));
                 }
             }
-            // Descend into this directory: load `<prefix>/.gitignore` if present.
+            // Descend into this directory: load `<prefix>/.gitignore` if present (rejecting symlinks).
             let sub_gi = wt.join(&prefix).join(".gitignore");
-            if sub_gi.is_file() {
-                stack.add_file(Path::new(&prefix), &sub_gi)?;
-            }
+            let sub_rel = format!("{}/.gitignore", prefix);
+            add_intree_gitignore_no_symlink(&mut stack, Path::new(&prefix), &sub_gi, &sub_rel)?;
         } else {
             return Ok(stack.check_detailed(rel.as_bytes(), is_dir));
         }
@@ -3565,8 +3681,7 @@ fn load_config_entries(
                     spec
                 )));
             }
-            let text = String::from_utf8_lossy(obj.data());
-            let cfg = Config::parse(&text)?;
+            let cfg = parse_blob_config(spec, obj.data())?;
             let mut out = Vec::new();
             for (_, k, v) in cfg.entries() {
                 out.push(RichConfigEntry {
@@ -3584,6 +3699,27 @@ fn load_config_entries(
             Ok(out)
         }
     }
+}
+
+/// Parses config text loaded from a Git blob (`--blob=<spec>`), stripping a trailing CR at EOF
+/// and attributing any parse error to `spec`.
+fn parse_blob_config(spec: &str, data: &[u8]) -> Result<Config, CliError> {
+    let raw = String::from_utf8_lossy(data);
+    let normalized = raw.strip_suffix('\r').unwrap_or(&raw);
+    Config::parse(normalized).map_err(|err| {
+        let msg = err.to_string();
+        let clean = msg.strip_prefix("config error: ").unwrap_or(&msg);
+        if let Some(rest) = clean.strip_prefix("bad config line ") {
+            let line_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !line_digits.is_empty() {
+                return CliError::fatal(format!(
+                    "bad config line {} in blob {}",
+                    line_digits, spec
+                ));
+            }
+        }
+        CliError::fatal(format!("{} in blob {}", clean, spec))
+    })
 }
 
 fn expand_non_file_include(
@@ -3625,18 +3761,7 @@ fn load_single_file_entries(
 ) -> Result<Vec<RichConfigEntry>, CliError> {
     if respect_includes {
         let ctx = match Repo::discover_optional(opts).ok().flatten() {
-            Some(repo) => {
-                let branch = repo
-                    .refs()
-                    .read_head()
-                    .ok()
-                    .and_then(|h| h.refname().map(str::to_string))
-                    .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_string));
-                IncludeContext {
-                    git_dir: Some(repo.paths().git_dir().to_path_buf()),
-                    branch,
-                }
-            }
+            Some(repo) => crate::repo::build_include_context(repo.paths().git_dir(), opts),
             None => IncludeContext::default(),
         };
         let cfg = Config::from_file_with_context(path, scope, &ctx)?;
@@ -5109,5 +5234,96 @@ mod tests {
         let err_z = run(&repo_opts, "check-ignore", &s(&["-z", "a"])).unwrap_err();
         assert_eq!(err_z.code, 128);
         assert!(err_z.message.contains("-z only makes sense with --stdin"));
+    }
+
+    #[test]
+    fn blob_config_error_attribution_and_trailing_cr() {
+        // Trailing CR at EOF (`t1307.12`) is stripped cleanly before parsing.
+        let cfg = parse_blob_config("HEAD:config", b"[some]key = value\r").unwrap();
+        assert_eq!(cfg.get("some.key").as_deref(), Some("value"));
+
+        // Parse error (`t1307.11`) attributes line number and blob spec with exit code 128.
+        let err = parse_blob_config("HEAD:config", b"[some]\n\tvalue = \"\n").unwrap_err();
+        assert_eq!(err.code, 128);
+        assert!(
+            err.message.contains("HEAD:config"),
+            "expected blob spec attribution, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("bad config line 2"),
+            "expected line 2 attribution, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn check_ignore_symlink_submodule_and_intree_gitignore_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("check_ignore_symlinks");
+        let root = dir.path();
+        let wt = root.join("repo");
+        fs::create_dir_all(wt.join("a/b")).unwrap();
+        fs::create_dir_all(wt.join("a/submodule/.git")).unwrap();
+        fs::create_dir_all(wt.join(".git/info")).unwrap();
+        fs::create_dir_all(wt.join(".git/objects")).unwrap();
+        fs::create_dir_all(wt.join(".git/refs")).unwrap();
+        fs::write(wt.join(".git/HEAD"), "ref: refs/heads/master\n").unwrap();
+        symlink("b", wt.join("a/symlink")).unwrap();
+
+        // Symlink leaf itself is allowed; paths beyond a symlink are rejected (exit 128).
+        validate_check_ignore_ancestors(&wt, None, "a/symlink", "a/symlink").unwrap();
+        let err_sym =
+            validate_check_ignore_ancestors(&wt, None, "a/symlink/foo", "symlink/foo").unwrap_err();
+        assert_eq!(err_sym.code, 128);
+        assert_eq!(
+            err_sym.message,
+            "pathspec 'symlink/foo' is beyond a symbolic link"
+        );
+
+        // Paths inside a submodule are rejected with upstream casing & submodule path.
+        let err_sub =
+            validate_check_ignore_ancestors(&wt, None, "a/submodule/one", "submodule/one")
+                .unwrap_err();
+        assert_eq!(err_sub.code, 128);
+        assert_eq!(
+            err_sub.message,
+            "Pathspec 'submodule/one' is in submodule 'a/submodule'"
+        );
+
+        // In-tree `.gitignore` symlinks are NOT followed (`t0008.396`).
+        fs::write(wt.join("ignore-target"), "*\n").unwrap();
+        symlink("ignore-target", wt.join(".gitignore")).unwrap();
+        symlink("../ignore-target", wt.join("a/.gitignore")).unwrap();
+        let empty_base = IgnoreStack::new();
+        assert!(
+            check_ignore_with_worktree(&empty_base, &wt, "a/file", false)
+                .unwrap()
+                .is_none(),
+            "in-tree symlinked .gitignore must not match"
+        );
+
+        // Symlinks in `core.excludesfile` and `info/exclude` ARE followed, and relative
+        // `core.excludesfile` resolves against the worktree root.
+        symlink("ignore-target", wt.join("global-sym")).unwrap();
+        let mut cfg = Config::new();
+        cfg.add_command_override("core.excludesfile", Some("global-sym"));
+        let paths =
+            RepoPaths::discover(&wt, &rgit_refs_config::RepoOverrides::default()).unwrap();
+        let base_with_global = load_check_ignore_base_stack(&paths, &cfg, &wt).unwrap();
+        assert_eq!(
+            base_with_global.check(b"anything", false),
+            MatchResult::Ignored
+        );
+
+        symlink("../../ignore-target", wt.join(".git/info/exclude")).unwrap();
+        let mut empty_cfg = Config::new();
+        empty_cfg.add_command_override("core.excludesfile", Some(""));
+        let base_with_info = load_check_ignore_base_stack(&paths, &empty_cfg, &wt).unwrap();
+        assert_eq!(
+            base_with_info.check(b"anything", false),
+            MatchResult::Ignored
+        );
     }
 }

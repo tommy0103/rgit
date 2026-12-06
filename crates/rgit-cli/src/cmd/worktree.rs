@@ -3038,6 +3038,21 @@ fn perform_branch_switch(
 
         let sp_resolved = target_arg
             .map(|s| resolve_at_minus_syntax(repo, s).unwrap_or_else(|| s.to_string()));
+        if sp_resolved.is_none() && read_head_commit_oid(repo)?.is_none() {
+            if already_exists {
+                return Err(CliError::fatal("You are on a branch yet to be born"));
+            }
+            let log_msg = format!("checkout: moving from {} to {}", old_head_label, new_branch);
+            update_head(
+                repo.paths(),
+                &HeadTarget::Orphan(new_branch.to_string()),
+                Some(&log_msg),
+            )?;
+            if !quiet {
+                eprintln!("Switched to a new branch '{}'", new_branch);
+            }
+            return Ok(0);
+        }
         let start_oid = match sp_resolved.as_deref() {
             Some(sp) => {
                 let raw = resolve_rev(repo, sp)?;
