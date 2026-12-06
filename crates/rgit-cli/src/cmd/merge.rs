@@ -4463,6 +4463,18 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         .map(|r| crate::cli_util::should_log_ref(&repo, r, false))
         .unwrap_or(false);
 
+    let head_log_path = repo.paths().git_dir().join("logs/HEAD");
+    let head_pre_bytes = fs::read(&head_log_path).ok();
+    let head_pre_len = repo.refs().reflog("HEAD").map(|v| v.len()).unwrap_or(0);
+
+    let branch_log_info = head_target_ref.as_ref().map(|br| {
+        let logs_root = repo.paths().common_dir().join("logs");
+        let log_path = logs_root.join(br);
+        let pre_bytes = fs::read(&log_path).ok();
+        let pre_len = repo.refs().reflog(br).map(|v| v.len()).unwrap_or(0);
+        (br.clone(), logs_root, log_path, pre_bytes, pre_len)
+    });
+
     let label = rev_spec.as_deref().unwrap_or("HEAD");
     reset_with_reflog_label(
         repo.paths(),
@@ -4473,15 +4485,63 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         Some(label),
     )?;
 
+    let reflog_sig = crate::cli_util::resolve_reflog_signature(&repo);
     if !should_log_head {
-        let _ = fs::remove_file(repo.paths().git_dir().join("logs/HEAD"));
+        match head_pre_bytes {
+            Some(bytes) => {
+                let _ = fs::write(&head_log_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&head_log_path);
+            }
+        }
+    } else if let Ok(mut entries) = repo.refs().reflog("HEAD") {
+        if entries.len() > head_pre_len {
+            for entry in entries.iter_mut().skip(head_pre_len) {
+                *entry = rgit_refs_config::ReflogEntry::new(
+                    *entry.old(),
+                    *entry.new_id(),
+                    reflog_sig.clone(),
+                    entry.message().to_string(),
+                );
+            }
+            let head_logs_root = repo.paths().git_dir().join("logs");
+            let _ = crate::cmd::reflog::write_reflog_file_atomic(
+                repo.config(),
+                &head_logs_root,
+                &head_log_path,
+                &entries,
+            );
+        }
     }
-    if let Some(ref br) = head_target_ref {
+    if let Some((br, logs_root, log_path, pre_bytes, pre_len)) = branch_log_info {
         if !should_log_branch {
-            let logs_root = repo.paths().common_dir().join("logs");
-            let p = logs_root.join(br);
-            let _ = fs::remove_file(&p);
-            crate::cmd::refs_packed::prune_empty_parents_until(&p, &logs_root);
+            match pre_bytes {
+                Some(bytes) => {
+                    let _ = fs::write(&log_path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&log_path);
+                    crate::cmd::refs_packed::prune_empty_parents_until(&log_path, &logs_root);
+                }
+            }
+        } else if let Ok(mut entries) = repo.refs().reflog(&br) {
+            if entries.len() > pre_len {
+                for entry in entries.iter_mut().skip(pre_len) {
+                    *entry = rgit_refs_config::ReflogEntry::new(
+                        *entry.old(),
+                        *entry.new_id(),
+                        reflog_sig.clone(),
+                        entry.message().to_string(),
+                    );
+                }
+                let _ = crate::cmd::reflog::write_reflog_file_atomic(
+                    repo.config(),
+                    &logs_root,
+                    &log_path,
+                    &entries,
+                );
+            }
         }
     }
 

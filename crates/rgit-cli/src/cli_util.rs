@@ -2921,6 +2921,112 @@ pub fn adjust_shared_perm_repo(repo: &Repo) -> Result<(), CliError> {
 }
 
 // ---------------------------------------------------------------------------
+// File mtime & object freshening (matching Git's `freshen_file` / `freshen_packed_object`)
+// ---------------------------------------------------------------------------
+
+/// Sets the modification time of `path` to `mtime` without using `unsafe`.
+///
+/// Tries read-only `File::open` + `File::set_modified` first (which works on POSIX/macOS for
+/// owned `0o444` loose objects via `futimens`), falling back to briefly clearing the read-only
+/// flag if needed and restoring the original permissions afterward.
+pub fn set_file_mtime(path: &Path, mtime: SystemTime) -> bool {
+    if let Ok(file) = fs::File::open(path) {
+        if file.set_modified(mtime).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        if file.set_modified(mtime).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let orig = meta.permissions();
+        if orig.readonly() {
+            let mut writable = orig.clone();
+            writable.set_readonly(false);
+            if fs::set_permissions(path, writable).is_ok() {
+                let ok = fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .and_then(|f| f.set_modified(mtime))
+                    .is_ok();
+                let _ = fs::set_permissions(path, orig);
+                return ok;
+            }
+        }
+    }
+    false
+}
+
+/// Updates `path`'s mtime to `SystemTime::now()`, returning `true` on success.
+pub fn freshen_file(path: &Path) -> bool {
+    set_file_mtime(path, SystemTime::now())
+}
+
+/// Freshens the mtime of an existing local object (in a local packfile or as a local loose file).
+///
+/// Returns `true` if `oid` was found locally and its containing `.pack` or loose object file
+/// was freshened.
+pub fn freshen_object(odb: &Odb, oid: &ObjectId) -> bool {
+    for pack in odb.packs() {
+        if pack.index().offset_of(oid).ok().flatten().is_some()
+            && freshen_file(pack.pack_path())
+        {
+            return true;
+        }
+    }
+    let loose_path = odb.loose().path_for(oid);
+    if loose_path.is_file() && freshen_file(&loose_path) {
+        return true;
+    }
+    false
+}
+
+/// Writes an object to `odb` and freshens any pre-existing local loose file or containing `.pack`
+/// file so concurrent `git gc --prune=<expire>` / `git prune --expire=<expire>` retains it.
+///
+/// Matches upstream Git's `write_object_file_prepare`: if `oid` already exists in a local pack or
+/// loose file and freshening succeeds, returns `oid` without creating a duplicate loose file.
+pub fn write_object_and_freshen(
+    odb: &Odb,
+    kind: ObjectKind,
+    data: &[u8],
+) -> Result<ObjectId, CliError> {
+    let id = hash_object(kind, data);
+    if freshen_object(odb, &id) {
+        return Ok(id);
+    }
+    Ok(odb.write(kind, data)?)
+}
+
+/// Freshens `root_tree_oid` and every child subtree OID reachable from it in `odb`.
+///
+/// Used after `Index::write_tree_and_cache` so re-writing an already-existing tree object updates
+/// its loose or pack mtime.
+pub fn freshen_tree_objects(odb: &Odb, root_tree_oid: &ObjectId) {
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut stack = vec![*root_tree_oid];
+    while let Some(tree_oid) = stack.pop() {
+        if !visited.insert(tree_oid) {
+            continue;
+        }
+        let _ = freshen_object(odb, &tree_oid);
+        if let Ok(Some(obj)) = odb.read(&tree_oid) {
+            if obj.kind() == ObjectKind::Tree {
+                if let Ok(tree) = Tree::parse(obj.data()) {
+                    for entry in tree.entries() {
+                        if entry.mode() == FileMode::Tree {
+                            stack.push(*entry.id());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -3716,5 +3822,55 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("warning: log for ref refs/heads/main unexpectedly ended on"));
+    }
+
+    #[test]
+    fn write_object_and_freshen_updates_loose_and_pack_mtimes() {
+        use rgit_odb_pack::{PackWriter, PackWriterOptions};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-freshen-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let objects_dir = root.join("objects");
+        fs::create_dir_all(objects_dir.join("pack")).unwrap();
+
+        let odb = Odb::open(&objects_dir).unwrap();
+        let data = b"freshen-me\n";
+        let oid = write_object_and_freshen(&odb, ObjectKind::Blob, data).unwrap();
+        let loose_path = odb.loose().path_for(&oid);
+        assert!(loose_path.is_file());
+
+        // Set loose object mtime 2 days in the past (even though loose objects are 0o444).
+        let old_time = SystemTime::now() - Duration::from_secs(2 * 86_400);
+        assert!(set_file_mtime(&loose_path, old_time));
+        let mtime_before = fs::metadata(&loose_path).unwrap().modified().unwrap();
+        assert!(mtime_before < SystemTime::now() - Duration::from_secs(86_400));
+
+        // Re-writing the same blob freshens the loose object mtime to ~now.
+        let oid2 = write_object_and_freshen(&odb, ObjectKind::Blob, data).unwrap();
+        assert_eq!(oid, oid2);
+        let mtime_after = fs::metadata(&loose_path).unwrap().modified().unwrap();
+        assert!(mtime_after > SystemTime::now() - Duration::from_secs(60));
+
+        // Pack the blob, remove loose copy, backdate the pack, and re-write: pack is freshened
+        // and no redundant loose copy is written.
+        let mut pw = PackWriter::new(objects_dir.join("pack"), PackWriterOptions::default());
+        pw.add(ObjectKind::Blob, oid, data).unwrap();
+        let res = pw.finish().unwrap();
+        odb.loose().remove(&oid).unwrap();
+        assert!(!loose_path.exists());
+
+        assert!(set_file_mtime(&res.pack_path, old_time));
+        let odb_packed = Odb::open(&objects_dir).unwrap();
+        let oid3 = write_object_and_freshen(&odb_packed, ObjectKind::Blob, data).unwrap();
+        assert_eq!(oid, oid3);
+        let pack_mtime_after = fs::metadata(&res.pack_path).unwrap().modified().unwrap();
+        assert!(pack_mtime_after > SystemTime::now() - Duration::from_secs(60));
+        assert!(!loose_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

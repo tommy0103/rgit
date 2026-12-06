@@ -172,6 +172,37 @@ impl Repo {
         Ok(config)
     }
 
+    /// Discovers repository paths and object directory without eagerly opening every packfile
+    /// (used by diagnostic commands like `count-objects` that must tolerate corrupt `.idx` files).
+    pub fn open_paths_for_inspection(
+        opts: &GlobalOpts,
+    ) -> Result<(RepoPaths, PathBuf, PathBuf), CliError> {
+        Self::apply_chdirs(opts)?;
+        let cwd = env::current_dir()?;
+        let overrides = Self::overrides(opts);
+        let layout = discover_repo_layout(opts, &cwd, &overrides).map_err(|e| match e {
+            DiscoverError::NotFound(msg) => CliError::fatal(msg),
+            DiscoverError::Fatal(err) => err,
+        })?;
+        let paths = layout.paths;
+        let explicit_git_dir = layout.explicit_git_dir_raw.is_some();
+
+        let mut pre_config = Config::load_without_repo()?;
+        apply_env_config_parameters(&mut pre_config)?;
+        for (key, value) in &opts.config_overrides {
+            pre_config.add_command_override(key, value.as_deref());
+        }
+        let repo_root_for_safe = paths.work_tree().unwrap_or_else(|| paths.git_dir());
+        check_safe_directory(&pre_config, repo_root_for_safe)?;
+        check_safe_bare_repository(&pre_config, &paths, explicit_git_dir)?;
+
+        let object_dir = match env::var_os("GIT_OBJECT_DIRECTORY").filter(|v| !v.is_empty()) {
+            Some(v) => resolve_rel(&cwd, Path::new(&v)),
+            None => paths.object_dir(),
+        };
+        Ok((paths, cwd, object_dir))
+    }
+
     fn open_from_dir(opts: &GlobalOpts, cwd: &Path) -> Result<Repo, CliError> {
         let overrides = Self::overrides(opts);
         let layout = discover_repo_layout(opts, cwd, &overrides).map_err(|e| match e {

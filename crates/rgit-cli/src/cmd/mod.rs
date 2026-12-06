@@ -7,6 +7,7 @@ pub mod index;
 pub mod merge;
 pub mod odb;
 pub mod pack;
+pub mod prune_repack;
 pub mod reflog;
 pub mod refs;
 pub mod refs_packed;

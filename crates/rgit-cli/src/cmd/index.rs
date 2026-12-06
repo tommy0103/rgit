@@ -3,8 +3,8 @@
 
 use crate::cli_util::{
     abbrev_oid, adjust_path_for_prefix, adjust_shared_perm_repo, emit_odb_permission_denied,
-    has_symlink_leading_path, is_odb_permission_denied_odb, peel_to_tree, quote_path_for_config,
-    resolve_rev_with_index, unquote_c_style, CliError,
+    freshen_object, has_symlink_leading_path, is_odb_permission_denied_odb, peel_to_tree,
+    quote_path_for_config, resolve_rev_with_index, unquote_c_style, CliError,
 };
 use crate::global::GlobalOpts;
 use crate::repo::{relative_to_prefix, Repo};
@@ -385,7 +385,10 @@ fn hash_worktree_path(
     };
     if write_odb {
         match repo.odb().write(ObjectKind::Blob, &bytes) {
-            Ok(oid) => Ok(oid),
+            Ok(oid) => {
+                freshen_object(repo.odb(), &oid);
+                Ok(oid)
+            }
             Err(e) if is_odb_permission_denied_odb(&e) => {
                 emit_odb_permission_denied(repo);
                 eprintln!("error: {}: failed to insert into database", raw_path);

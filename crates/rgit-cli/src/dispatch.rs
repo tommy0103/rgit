@@ -481,10 +481,13 @@ pub fn route_builtin(
             Some(cmd::odb::run(opts, command, args))
         }
 
-        // Packfile plumbing & maintenance
+        // Packfile plumbing
         "pack-objects" | "index-pack" | "unpack-objects" | "verify-pack" | "show-index"
-        | "repack" | "prune" | "prune-packed" | "gc" | "fsck" | "update-server-info" => {
-            Some(cmd::pack::run(opts, command, args))
+        | "fsck" | "update-server-info" => Some(cmd::pack::run(opts, command, args)),
+
+        // Database maintenance & repacking
+        "repack" | "prune" | "prune-packed" | "gc" => {
+            Some(cmd::prune_repack::run(opts, command, args))
         }
 
         // Index plumbing

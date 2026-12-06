@@ -3,9 +3,9 @@
 //! `unpack-file`, `count-objects`, `fast-import`, `notes`.
 
 use crate::cli_util::{
-    abbrev_oid, adjust_shared_perm_repo, emit_odb_permission_denied, is_odb_permission_denied_idx,
-    peel_to_commit, peel_to_tree, quote_path, quote_path_for_config, unquote_c_style, CliError,
-    IdentResolver,
+    abbrev_oid, adjust_shared_perm_repo, emit_odb_permission_denied, freshen_file,
+    freshen_tree_objects, is_odb_permission_denied_idx, peel_to_commit, peel_to_tree, quote_path,
+    quote_path_for_config, unquote_c_style, write_object_and_freshen, CliError, IdentResolver,
 };
 use crate::cmd::cat_file::{lookup_path_in_tree, resolve_object_fast, TreeLookup};
 use crate::global::GlobalOpts;
@@ -16,7 +16,7 @@ use rgit_object::{
     hash_object, Commit, FileMode, ObjectId, ObjectKind, Signature, Tag, Timestamp, Tree,
     TreeEntry,
 };
-use rgit_odb_pack::Odb;
+use rgit_odb_pack::{Odb, PackFile};
 use rgit_refs_config::refname::CheckRefFormatOptions;
 use rgit_refs_config::{AttributeStack, AttributeValue, Config, RefName};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,11 +62,12 @@ fn hash_raw_object(type_name: &str, payload: &[u8]) -> ObjectId {
 
 fn write_raw_loose_object(odb: &Odb, type_name: &str, payload: &[u8]) -> Result<ObjectId, CliError> {
     if let Ok(kind) = ObjectKind::from_name(type_name) {
-        return odb.write(kind, payload).map_err(CliError::from);
+        return write_object_and_freshen(odb, kind, payload);
     }
     let id = hash_raw_object(type_name, payload);
     let dest = odb.loose().path_for(&id);
     if dest.exists() {
+        freshen_file(&dest);
         return Ok(id);
     }
     if let Some(parent) = dest.parent() {
@@ -278,7 +279,7 @@ fn hash_object_with_io<R: BufRead, W: Write>(
                     write_raw_loose_object(r.odb(), &obj_type, data)?
                 } else {
                     let kind = ObjectKind::from_name(&obj_type)?;
-                    r.odb().write(kind, data)?
+                    write_object_and_freshen(r.odb(), kind, data)?
                 }
             } else if literally {
                 hash_raw_object(&obj_type, data)
@@ -532,7 +533,7 @@ fn mktree_with_io<R: BufRead, W: Write>(
             break;
         }
         let payload = tree.serialize();
-        let oid = repo.odb().write(ObjectKind::Tree, &payload)?;
+        let oid = write_object_and_freshen(repo.odb(), ObjectKind::Tree, &payload)?;
         writeln!(out, "{}", oid)?;
 
         if !batch || hit_eof {
@@ -659,7 +660,7 @@ fn mktag_with_io<R: BufRead, W: Write>(
     stdin.read_to_end(&mut raw)?;
 
     validate_mktag_payload(&raw, strict, repo.odb())?;
-    let oid = repo.odb().write(ObjectKind::Tag, &raw)?;
+    let oid = write_object_and_freshen(repo.odb(), ObjectKind::Tag, &raw)?;
     writeln!(out, "{}", oid)?;
     Ok(())
 }
@@ -829,6 +830,7 @@ fn write_tree_with_io<W: Write>(
         }
         Err(e) => return Err(CliError::from(e)),
     };
+    freshen_tree_objects(repo.odb(), &root_tree_oid);
     if !repo.no_optional_locks() && repo.index_path().exists() {
         let _ = index.write(repo.index_path(), &IndexWriteOptions::default());
     }
@@ -1016,7 +1018,7 @@ fn commit_tree_with_io<R: BufRead, W: Write>(
     }
 
     let commit = Commit::new(tree_oid, parents, author, committer, extra_headers, message);
-    let oid = repo.odb().write(ObjectKind::Commit, &commit.serialize())?;
+    let oid = write_object_and_freshen(repo.odb(), ObjectKind::Commit, &commit.serialize())?;
     writeln!(out, "{}", oid)?;
     Ok(())
 }
@@ -1660,8 +1662,7 @@ fn count_objects_with_io<W: Write>(
         }
     }
 
-    let repo = Repo::open(opts)?;
-    let obj_dir = repo.object_dir();
+    let (_paths, cwd, obj_dir) = Repo::open_paths_for_inspection(opts)?;
 
     let mut loose_count: u64 = 0;
     let mut loose_bytes: u64 = 0;
@@ -1669,32 +1670,97 @@ fn count_objects_with_io<W: Write>(
     let mut garbage_count: u64 = 0;
     let mut garbage_bytes: u64 = 0;
 
-    // Collect packed OIDs to compute `prune-packable`.
+    // Collect packed OIDs to compute `prune-packable` (tolerating corrupt `.idx` files so
+    // `count-objects -v` can report them instead of aborting).
     let mut packed_oids: HashSet<ObjectId> = HashSet::new();
     let mut in_pack: u64 = 0;
     let mut pack_count: u64 = 0;
     let mut pack_bytes: u64 = 0;
+    let mut alternate_dirs: Vec<PathBuf> = Vec::new();
 
-    for pack in repo.odb().packs() {
-        pack_count += 1;
-        let idx = pack.index();
-        let n = idx.object_count();
-        in_pack += n as u64;
-        for j in 0..n {
-            if let Ok(id) = idx.id_at(j) {
-                packed_oids.insert(id);
+    match Odb::open(&obj_dir) {
+        Ok(odb) => {
+            for pack in odb.packs() {
+                pack_count += 1;
+                let idx = pack.index();
+                let n = idx.object_count();
+                in_pack += n as u64;
+                for j in 0..n {
+                    if let Ok(id) = idx.id_at(j) {
+                        packed_oids.insert(id);
+                    }
+                }
+                if let Ok(m) = fs::metadata(pack.pack_path()) {
+                    pack_bytes += m.len();
+                }
+                if let Ok(m) = fs::metadata(idx.path()) {
+                    pack_bytes += m.len();
+                }
+            }
+            for alt in odb.alternates() {
+                alternate_dirs.push(alt.objects_dir().to_path_buf());
             }
         }
-        if let Ok(m) = fs::metadata(pack.pack_path()) {
-            pack_bytes += m.len();
-        }
-        if let Ok(m) = fs::metadata(idx.path()) {
-            pack_bytes += m.len();
+        Err(_) => {
+            let pack_dir = obj_dir.join("pack");
+            if let Ok(rd) = fs::read_dir(&pack_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("pack") {
+                        continue;
+                    }
+                    if let Ok(pack) = PackFile::open(&p) {
+                        pack_count += 1;
+                        let idx = pack.index();
+                        let n = idx.object_count();
+                        in_pack += n as u64;
+                        for j in 0..n {
+                            if let Ok(id) = idx.id_at(j) {
+                                packed_oids.insert(id);
+                            }
+                        }
+                        if let Ok(m) = fs::metadata(pack.pack_path()) {
+                            pack_bytes += m.len();
+                        }
+                        if let Ok(m) = fs::metadata(idx.path()) {
+                            pack_bytes += m.len();
+                        }
+                    }
+                }
+            }
+            let alt_file = obj_dir.join("info/alternates");
+            if let Ok(text) = fs::read_to_string(&alt_file) {
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let alt_path = Path::new(trimmed);
+                    let resolved = if alt_path.is_absolute() {
+                        alt_path.to_path_buf()
+                    } else {
+                        obj_dir.join(alt_path)
+                    };
+                    alternate_dirs.push(resolved);
+                }
+            }
         }
     }
 
+    let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let format_disp = |path: &Path| -> String {
+        if let Ok(rel) = path.strip_prefix(&cwd) {
+            return rel.display().to_string();
+        }
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(rel) = canon.strip_prefix(&canon_cwd) {
+            return rel.display().to_string();
+        }
+        path.display().to_string()
+    };
+
     // Scan 2-hex fanout directories for loose objects and garbage.
-    if let Ok(rd) = fs::read_dir(obj_dir) {
+    if let Ok(rd) = fs::read_dir(&obj_dir) {
         for entry_res in rd {
             let Ok(entry) = entry_res else { continue };
             let name = entry.file_name();
@@ -1728,26 +1794,108 @@ fn count_objects_with_io<W: Write>(
                         if meta.is_file() {
                             garbage_count += 1;
                             garbage_bytes += file_size;
+                            if verbose {
+                                eprintln!("warning: garbage found: {}", format_disp(&sub_path));
+                            }
                         }
                     }
                 }
             } else if name_str == "pack" {
-                if let Ok(pack_rd) = fs::read_dir(entry.path()) {
+                let pack_dir = entry.path();
+                let mut pack_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+                let mut pack_stems: HashSet<String> = HashSet::new();
+                let mut idx_stems: HashSet<String> = HashSet::new();
+                if let Ok(pack_rd) = fs::read_dir(&pack_dir) {
                     for p_res in pack_rd {
                         let Ok(p_entry) = p_res else { continue };
                         let p_name = p_entry.file_name();
                         let Some(ps) = p_name.to_str() else { continue };
-                        let valid_pack_ext = ps.ends_with(".pack")
-                            || ps.ends_with(".idx")
-                            || ps.ends_with(".keep")
-                            || ps.ends_with(".bitmap")
-                            || ps.ends_with(".rev")
-                            || ps.ends_with(".promisor");
-                        if !valid_pack_ext {
-                            if let Ok(meta) = fs::metadata(p_entry.path()) {
-                                if meta.is_file() {
-                                    garbage_count += 1;
-                                    garbage_bytes += disk_bytes(&meta);
+                        let p_path = p_entry.path();
+                        let Ok(meta) = fs::metadata(&p_path) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        if let Some(stem) = ps.strip_suffix(".pack") {
+                            pack_stems.insert(stem.to_string());
+                        } else if let Some(stem) = ps.strip_suffix(".idx") {
+                            idx_stems.insert(stem.to_string());
+                        }
+                        pack_entries.push((ps.to_string(), p_path, meta));
+                    }
+                }
+                pack_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+                const KNOWN_PACK_EXTS: &[&str] = &[
+                    ".pack",
+                    ".idx",
+                    ".keep",
+                    ".bitmap",
+                    ".rev",
+                    ".promisor",
+                    ".mtimes",
+                ];
+
+                for (ps, p_path, meta) in pack_entries {
+                    if ps == "multi-pack-index"
+                        || (ps.starts_with("multi-pack-index-")
+                            && (ps.ends_with(".bitmap") || ps.ends_with(".rev")))
+                    {
+                        continue;
+                    }
+                    let matched_ext = KNOWN_PACK_EXTS
+                        .iter()
+                        .find_map(|ext| ps.strip_suffix(ext).map(|stem| (stem, *ext)));
+                    let disp = format_disp(&p_path);
+                    match matched_ext {
+                        None => {
+                            garbage_count += 1;
+                            garbage_bytes += disk_bytes(&meta);
+                            if verbose {
+                                eprintln!("warning: garbage found: {}", disp);
+                            }
+                        }
+                        Some((stem, ".idx")) => {
+                            if !pack_stems.contains(stem) {
+                                garbage_count += 1;
+                                garbage_bytes += disk_bytes(&meta);
+                                if verbose {
+                                    eprintln!("warning: no corresponding .pack: {}", disp);
+                                }
+                            } else if meta.len() < 1064 && verbose {
+                                eprintln!("error: index file {} is too small", disp);
+                            }
+                        }
+                        Some((stem, ".pack")) => {
+                            if !idx_stems.contains(stem) {
+                                garbage_count += 1;
+                                garbage_bytes += disk_bytes(&meta);
+                                if verbose {
+                                    eprintln!("warning: no corresponding .idx: {}", disp);
+                                }
+                            }
+                        }
+                        Some((stem, _companion)) => {
+                            let has_idx = idx_stems.contains(stem);
+                            let has_pack = pack_stems.contains(stem);
+                            if !has_idx && !has_pack {
+                                garbage_count += 1;
+                                garbage_bytes += disk_bytes(&meta);
+                                if verbose {
+                                    eprintln!("warning: no corresponding .idx or .pack: {}", disp);
+                                }
+                            } else if !has_idx {
+                                garbage_count += 1;
+                                garbage_bytes += disk_bytes(&meta);
+                                if verbose {
+                                    eprintln!("warning: no corresponding .idx: {}", disp);
+                                }
+                            } else if !has_pack {
+                                garbage_count += 1;
+                                garbage_bytes += disk_bytes(&meta);
+                                if verbose {
+                                    eprintln!("warning: no corresponding .pack: {}", disp);
                                 }
                             }
                         }
@@ -1774,8 +1922,8 @@ fn count_objects_with_io<W: Write>(
         writeln!(out, "prune-packable: {}", prune_packable)?;
         writeln!(out, "garbage: {}", garbage_count)?;
         writeln!(out, "size-garbage: {}", fmt_size(garbage_bytes))?;
-        for alt in repo.odb().alternates() {
-            writeln!(out, "alternate: {}", alt.objects_dir().display())?;
+        for alt in &alternate_dirs {
+            writeln!(out, "alternate: {}", alt.display())?;
         }
     } else if human {
         writeln!(
@@ -2054,7 +2202,7 @@ fn notes_with_io<R: BufRead, W: Write>(
                     save_notes_map(&repo, &notes_ref, &notes_map, "Notes removed by 'git notes'")?;
                 }
             } else {
-                let blob_oid = repo.odb().write(ObjectKind::Blob, &new_body)?;
+                let blob_oid = write_object_and_freshen(repo.odb(), ObjectKind::Blob, &new_body)?;
                 notes_map.insert(target, blob_oid);
                 save_notes_map(&repo, &notes_ref, &notes_map, "Notes added by 'git notes'")?;
             }
@@ -2283,7 +2431,7 @@ fn save_notes_map(
             *note_oid,
         ));
     }
-    let tree_oid = repo.odb().write(ObjectKind::Tree, &tree.serialize())?;
+    let tree_oid = write_object_and_freshen(repo.odb(), ObjectKind::Tree, &tree.serialize())?;
     let parent = repo.refs().resolve(notes_ref)?;
     let parents = parent.into_iter().collect::<Vec<_>>();
     let resolver = IdentResolver::new(repo.config());
@@ -2297,7 +2445,8 @@ fn save_notes_map(
         Vec::new(),
         format!("{}\n", message),
     );
-    let commit_oid = repo.odb().write(ObjectKind::Commit, &commit.serialize())?;
+    let commit_oid =
+        write_object_and_freshen(repo.odb(), ObjectKind::Commit, &commit.serialize())?;
     let rname = RefName::new(notes_ref)?;
     repo.refs()
         .update(&rname, &commit_oid, parent.as_ref(), Some(message))?;
@@ -2391,7 +2540,7 @@ impl FiNode {
         match self {
             FiNode::Empty => {
                 let empty = Tree::new();
-                Ok(odb.write(ObjectKind::Tree, &empty.serialize())?)
+                write_object_and_freshen(odb, ObjectKind::Tree, &empty.serialize())
             }
             FiNode::Leaf { oid, .. } => Ok(*oid),
             FiNode::Dir(entries) => {
@@ -2409,7 +2558,7 @@ impl FiNode {
                         }
                     }
                 }
-                Ok(odb.write(ObjectKind::Tree, &tree.serialize())?)
+                write_object_and_freshen(odb, ObjectKind::Tree, &tree.serialize())
             }
         }
     }
@@ -2643,7 +2792,7 @@ fn fast_import_with_io<R: BufRead, W: Write>(
                     )));
                 }
             }
-            let oid = repo.odb().write(ObjectKind::Blob, &data)?;
+            let oid = write_object_and_freshen(repo.odb(), ObjectKind::Blob, &data)?;
             blobs_written += 1;
             if let Some(m) = mark_id {
                 marks.insert(m, oid);
@@ -2804,7 +2953,8 @@ fn fast_import_with_io<R: BufRead, W: Write>(
             }
             let message = String::from_utf8_lossy(&msg_bytes).into_owned();
             let commit = Commit::new(tree_oid, parents, author, committer, extra, message);
-            let commit_oid = repo.odb().write(ObjectKind::Commit, &commit.serialize())?;
+            let commit_oid =
+                write_object_and_freshen(repo.odb(), ObjectKind::Commit, &commit.serialize())?;
             commits_written += 1;
 
             if let Some(m) = mark_id {
@@ -2849,7 +2999,7 @@ fn fast_import_with_io<R: BufRead, W: Write>(
                 .ok_or_else(|| CliError::fatal(format!("missing tag target {}", target_oid)))?;
             let msg = String::from_utf8_lossy(&msg_bytes).into_owned();
             let tag = Tag::new(target_oid, target_kind, tag_name.clone(), tagger_sig, msg);
-            let tag_oid = repo.odb().write(ObjectKind::Tag, &tag.serialize())?;
+            let tag_oid = write_object_and_freshen(repo.odb(), ObjectKind::Tag, &tag.serialize())?;
             tags_written += 1;
 
             let full_ref = if tag_name.starts_with("refs/") {
@@ -3136,7 +3286,7 @@ fn parse_fi_modify<R: BufRead>(
             .strip_prefix("data ")
             .ok_or_else(|| CliError::fatal("expected 'data' after M ... inline"))?;
         let payload = reader.read_data_payload(spec)?;
-        odb.write(ObjectKind::Blob, &payload)?
+        write_object_and_freshen(odb, ObjectKind::Blob, &payload)?
     } else if let Some(m) = dataref.strip_prefix(':') {
         let num = parse_mark_num(m)?;
         *marks
@@ -3171,7 +3321,7 @@ fn parse_fi_note<R: BufRead>(
             .strip_prefix("data ")
             .ok_or_else(|| CliError::fatal("expected 'data' after N inline"))?;
         let payload = reader.read_data_payload(spec)?;
-        Some(odb.write(ObjectKind::Blob, &payload)?)
+        Some(write_object_and_freshen(odb, ObjectKind::Blob, &payload)?)
     } else if dataref.chars().all(|c| c == '0') && dataref.len() == 40 {
         None
     } else if let Some(m) = dataref.strip_prefix(':') {

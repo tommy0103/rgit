@@ -3327,8 +3327,8 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 // 5. `fetch` and `fetch-pack` subcommands
 // ============================================================================
 
-/// Hardlinks (or copies if `no_hardlinks` is set or hardlinking fails) any loose objects from
-/// `src_git_dir`'s object directory that are not yet present in `dst_git_dir`'s object database.
+/// Hardlinks (or copies if `no_hardlinks` is set or hardlinking fails, preserving mtimes) any
+/// valid packfiles and loose objects from `src_git_dir`'s object directory into `dst_git_dir`.
 fn copy_missing_local_loose_objects(
     src_git_dir: &Path,
     dst_git_dir: &Path,
@@ -3340,52 +3340,126 @@ fn copy_missing_local_loose_objects(
         return Ok(());
     }
     let dst_objects = dst_git_dir.join("objects");
-    let dst_odb = Odb::open(&dst_objects)?;
 
-    let Ok(entries) = fs::read_dir(&src_objects) else {
-        return Ok(());
-    };
-    for ent in entries.flatten() {
-        let name = ent.file_name();
-        let Some(fanout) = name.to_str() else {
-            continue;
-        };
-        if fanout.len() != 2 || !fanout.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
+    let link_or_copy = |src: &Path, dst: &Path| -> Result<(), CliError> {
+        if dst.exists() {
+            return Ok(());
         }
-        let fanout_dir = ent.path();
-        if !fanout_dir.is_dir() {
-            continue;
-        }
-        let Ok(obj_entries) = fs::read_dir(&fanout_dir) else {
-            continue;
-        };
-        for obj_ent in obj_entries.flatten() {
-            let obj_name = obj_ent.file_name();
-            let Some(rest) = obj_name.to_str() else {
-                continue;
-            };
-            if rest.len() != 38 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let hex = format!("{}{}", fanout, rest);
-            let Ok(oid) = ObjectId::from_hex(&hex) else {
-                continue;
-            };
-            if dst_odb.exists(&oid)? {
-                continue;
-            }
-            let dst_fanout = dst_objects.join(fanout);
-            fs::create_dir_all(&dst_fanout)?;
-            let dst_file = dst_fanout.join(rest);
-            if !dst_file.exists() {
-                let src_file = obj_ent.path();
-                if no_hardlinks || fs::hard_link(&src_file, &dst_file).is_err() {
-                    fs::copy(&src_file, &dst_file)?;
+        if no_hardlinks || fs::hard_link(src, dst).is_err() {
+            fs::copy(src, dst)?;
+            if let Ok(meta) = fs::metadata(src) {
+                if let Ok(mtime) = meta.modified() {
+                    let _ = crate::cli_util::set_file_mtime(dst, mtime);
                 }
             }
         }
+        Ok(())
+    };
+
+    // 1. Hardlink/copy valid `.pack` + `.idx` pairs from `<src>/objects/pack/`.
+    let src_pack_dir = src_objects.join("pack");
+    let mut copied_any_pack = false;
+    if src_pack_dir.is_dir() {
+        let dst_pack_dir = dst_objects.join("pack");
+        if let Ok(rd) = fs::read_dir(&src_pack_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(stem) = name_str.strip_suffix(".pack") else {
+                    continue;
+                };
+                let src_pack = ent.path();
+                let src_idx = src_pack_dir.join(format!("{}.idx", stem));
+                if !src_pack.is_file() || !src_idx.is_file() {
+                    continue;
+                }
+                fs::create_dir_all(&dst_pack_dir)?;
+                link_or_copy(&src_idx, &dst_pack_dir.join(format!("{}.idx", stem)))?;
+                link_or_copy(&src_pack, &dst_pack_dir.join(name_str))?;
+                copied_any_pack = true;
+            }
+        }
     }
+
+    // 2. Collect loose objects present in source and copy/hardlink any missing in destination.
+    let dst_odb = Odb::open(&dst_objects)?;
+    let mut src_loose_oids: HashSet<ObjectId> = HashSet::new();
+
+    if let Ok(entries) = fs::read_dir(&src_objects) {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let Some(fanout) = name.to_str() else {
+                continue;
+            };
+            if fanout.len() != 2 || !fanout.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let fanout_dir = ent.path();
+            if !fanout_dir.is_dir() {
+                continue;
+            }
+            let Ok(obj_entries) = fs::read_dir(&fanout_dir) else {
+                continue;
+            };
+            for obj_ent in obj_entries.flatten() {
+                let obj_name = obj_ent.file_name();
+                let Some(rest) = obj_name.to_str() else {
+                    continue;
+                };
+                if rest.len() != 38 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let hex = format!("{}{}", fanout, rest);
+                let Ok(oid) = ObjectId::from_hex(&hex) else {
+                    continue;
+                };
+                src_loose_oids.insert(oid);
+                if dst_odb.exists(&oid)? {
+                    continue;
+                }
+                let dst_fanout = dst_objects.join(fanout);
+                fs::create_dir_all(&dst_fanout)?;
+                let dst_file = dst_fanout.join(rest);
+                link_or_copy(&obj_ent.path(), &dst_file)?;
+            }
+        }
+    }
+
+    // 3. Prune redundant loose objects created by `clone()` that are now covered by the
+    //    copied source packs and were not loose in source.
+    if copied_any_pack {
+        let mut packed_oids: HashSet<ObjectId> = HashSet::new();
+        for pack in dst_odb.packs() {
+            let idx = pack.index();
+            for n in 0..idx.object_count() {
+                if let Ok(oid) = idx.id_at(n) {
+                    packed_oids.insert(oid);
+                }
+            }
+        }
+        let mut to_remove: Vec<ObjectId> = Vec::new();
+        let _ = dst_odb.loose().for_each_id(&mut |oid| {
+            if packed_oids.contains(&oid) && !src_loose_oids.contains(&oid) {
+                to_remove.push(oid);
+            }
+            Ok(())
+        });
+        let mut touched_dirs = HashSet::new();
+        for oid in &to_remove {
+            let p = dst_odb.loose().path_for(oid);
+            if dst_odb.loose().remove(oid).unwrap_or(false) {
+                if let Some(parent) = p.parent() {
+                    touched_dirs.insert(parent.to_path_buf());
+                }
+            }
+        }
+        for dir in touched_dirs {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
     Ok(())
 }
 

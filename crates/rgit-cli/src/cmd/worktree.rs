@@ -3,11 +3,11 @@
 
 use crate::cli_util::{
     abbrev_oid, adjust_shared_perm_repo, build_pathspec, canonicalize_dir_case_for_index,
-    checkout_tree_case_aware, core_ignorecase, emit_odb_permission_denied,
-    has_symlink_leading_path, is_odb_permission_denied_idx, is_odb_permission_denied_odb,
-    parse_git_date_now, peel_to_commit, peel_to_tree, quote_path_for_config,
-    resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref, CliError,
-    IdentResolver,
+    checkout_tree_case_aware, core_ignorecase, emit_odb_permission_denied, freshen_object,
+    freshen_tree_objects, has_symlink_leading_path, is_odb_permission_denied_idx,
+    is_odb_permission_denied_odb, parse_git_date_now, peel_to_commit, peel_to_tree,
+    quote_path_for_config, resolve_reflog_signature, resolve_rev, resolve_rev_with_index,
+    should_log_ref, write_object_and_freshen, CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -730,7 +730,7 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             let new_oid = if dry_run {
                 hash_object(ObjectKind::Blob, &data)
             } else {
-                repo.odb().write(ObjectKind::Blob, &data)?
+                write_object_and_freshen(repo.odb(), ObjectKind::Blob, &data)?
             };
             if let Some(entry) = index.get_mut(&rel, 0) {
                 if entry.id() != &new_oid {
@@ -913,6 +913,14 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
         Err(e) => return Err(CliError::from(e)),
     };
+
+    if !dry_run {
+        for p in &affected {
+            if let Some(entry) = work_index.get(p, 0) {
+                freshen_object(repo.odb(), entry.id());
+            }
+        }
+    }
 
     // If a glob pathspec matched nothing (not even already-tracked files), fail like Git.
     if let Some(ref ps) = ps_opt {
@@ -5353,8 +5361,13 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             update_only: true,
             ..AddOptions::default()
         };
-        add_paths(repo.paths(), repo.odb(), &mut idx, &ignore, &[], &add_opts)?;
+        let added = add_paths(repo.paths(), repo.odb(), &mut idx, &ignore, &[], &add_opts)?;
         if !dry_run {
+            for p in &added {
+                if let Some(entry) = idx.get(p, 0) {
+                    freshen_object(repo.odb(), entry.id());
+                }
+            }
             real_index = idx.clone();
         }
         idx
@@ -5496,6 +5509,7 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
         Err(e) => return Err(CliError::from(e)),
     };
+    freshen_tree_objects(repo.odb(), &new_tree_oid);
     let is_empty_change = match compare_tree_oid {
         Some(ref prev_tree) => *prev_tree == new_tree_oid,
         None => commit_index.entries().is_empty(),
@@ -5703,7 +5717,10 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         final_msg.clone(),
     );
     let new_commit_oid = match repo.odb().write(ObjectKind::Commit, &commit.serialize()) {
-        Ok(oid) => oid,
+        Ok(oid) => {
+            freshen_object(repo.odb(), &oid);
+            oid
+        }
         Err(e) if is_odb_permission_denied_odb(&e) => {
             emit_odb_permission_denied(&repo);
             return Err(CliError::fail("failed to write commit object"));

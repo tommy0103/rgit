@@ -672,13 +672,21 @@ fn cmd_reflog_expire(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             if !prune_it && need_reach {
                 if let Some(ucut) = unreach_cutoff {
                     if ts < ucut {
-                        let reachable = is_entry_reachable(
-                            repo.odb(),
-                            entry.new_id(),
-                            tip_commit.as_ref(),
-                            head_commit.as_ref(),
-                        );
-                        if !reachable {
+                        let old_reachable = entry.old().is_null()
+                            || is_entry_reachable(
+                                repo.odb(),
+                                entry.old(),
+                                tip_commit.as_ref(),
+                                head_commit.as_ref(),
+                            );
+                        let new_reachable = entry.new_id().is_null()
+                            || is_entry_reachable(
+                                repo.odb(),
+                                entry.new_id(),
+                                tip_commit.as_ref(),
+                                head_commit.as_ref(),
+                            );
+                        if !old_reachable || !new_reachable {
                             prune_it = true;
                         }
                     }

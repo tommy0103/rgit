@@ -1,19 +1,16 @@
-//! Packfile plumbing and database maintenance subcommands:
-//! `pack-objects`, `index-pack`, `unpack-objects`, `verify-pack`, `show-index`, `repack`,
-//! `prune`, `prune-packed`, `gc`, `fsck`, `update-server-info`.
+//! Packfile plumbing and database verification subcommands:
+//! `pack-objects`, `index-pack`, `unpack-objects`, `verify-pack`, `show-index`,
+//! `fsck`, `update-server-info` (with `repack`, `prune`, `prune-packed`, `gc`
+//! routed to `cmd::prune_repack`).
 
-use crate::cli_util::{
-    adjust_shared_perm, adjust_shared_perm_repo, current_unix_seconds, parse_git_date_now,
-    resolve_rev, CliError,
-};
+use crate::cli_util::{adjust_shared_perm, resolve_rev, CliError};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::{crc32, deflate_zlib, CompressionLevel, InflateStream, Sha1};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{
-    apply_delta, fsck, gc, index_pack, repack, unpack_objects, FsckOptions, GcOptions,
-    IndexPackOptions, Odb, PackFile, PackIndex, PackWriter, PackWriterOptions, RepackOptions,
-    UnpackObjectsOptions,
+    apply_delta, fsck, index_pack, unpack_objects, FsckOptions, IndexPackOptions, Odb, PackFile,
+    PackIndex, PackWriter, PackWriterOptions, UnpackObjectsOptions,
 };
 use rgit_refs_config::RefValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,7 +18,6 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
 
 static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -33,10 +29,9 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
         "unpack-objects" => cmd_unpack_objects(opts, args),
         "verify-pack" => cmd_verify_pack(opts, args),
         "show-index" => cmd_show_index(opts, args),
-        "repack" => cmd_repack(opts, args),
-        "prune" => cmd_prune(opts, args),
-        "prune-packed" => cmd_prune_packed(opts, args),
-        "gc" => cmd_gc(opts, args),
+        "repack" | "prune" | "prune-packed" | "gc" => {
+            crate::cmd::prune_repack::run(opts, command, args)
+        }
         "fsck" => cmd_fsck(opts, args),
         "update-server-info" => cmd_update_server_info(opts, args),
         _ => Err(CliError::usage(format!(
@@ -59,7 +54,7 @@ fn make_temp_dir(base: &Path, prefix: &str) -> Result<PathBuf, CliError> {
     Err(CliError::fatal("unable to create temporary pack directory"))
 }
 
-fn parse_compression_level(val: &str) -> Result<CompressionLevel, CliError> {
+pub(crate) fn parse_compression_level(val: &str) -> Result<CompressionLevel, CliError> {
     let n: i32 = val
         .parse()
         .map_err(|_| CliError::usage(format!("invalid compression level '{}'", val)))?;
@@ -95,21 +90,7 @@ fn parse_size_arg(val: &str) -> Result<u64, CliError> {
         .ok_or_else(|| CliError::usage(format!("size overflow '{}'", val)))
 }
 
-fn parse_expire_seconds(spec: &str) -> Result<Option<u64>, CliError> {
-    let trimmed = spec.trim();
-    if trimmed.eq_ignore_ascii_case("now") || trimmed.eq_ignore_ascii_case("all") {
-        return Ok(Some(0));
-    }
-    if trimmed.eq_ignore_ascii_case("never") || trimmed.eq_ignore_ascii_case("false") {
-        return Ok(None);
-    }
-    let now = current_unix_seconds();
-    let ts = parse_git_date_now(trimmed)?;
-    let diff = now.saturating_sub(ts.seconds());
-    Ok(Some(diff.max(0) as u64))
-}
-
-fn peel_tag_final(odb: &Odb, oid: &ObjectId) -> Option<ObjectId> {
+pub(crate) fn peel_tag_final(odb: &Odb, oid: &ObjectId) -> Option<ObjectId> {
     let mut cur = *oid;
     let mut peeled = false;
     let mut seen = HashSet::new();
@@ -128,7 +109,7 @@ fn peel_tag_final(odb: &Odb, oid: &ObjectId) -> Option<ObjectId> {
     None
 }
 
-fn collect_all_ref_oids(repo: &Repo) -> Result<Vec<ObjectId>, CliError> {
+pub(crate) fn collect_all_ref_oids(repo: &Repo) -> Result<Vec<ObjectId>, CliError> {
     let mut oids = Vec::new();
     let mut seen = HashSet::new();
     for entry in repo.refs().list("")? {
@@ -2116,717 +2097,6 @@ fn show_index_with_io<R: Read, W: Write>(
 }
 
 // ============================================================================
-// `git repack`
-// ============================================================================
-
-fn cmd_repack(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    repack_with_opts(opts, args)?;
-    Ok(0)
-}
-
-fn repack_with_opts(opts: &GlobalOpts, args: &[String]) -> Result<Vec<PathBuf>, CliError> {
-    let mut all = false;
-    let mut keep_unreachable = false; // -k
-    let mut unpack_unreachable_flag = false; // -A
-    let mut unpack_unreachable_expire: Option<u64> = None;
-    let mut delete_redundant = false; // -d
-    let mut no_update_server_info = false; // -n
-    let mut quiet = false; // -q
-    let mut writer = PackWriterOptions::default();
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-a" => {
-                all = true;
-                i += 1;
-            }
-            "-A" => {
-                all = true;
-                unpack_unreachable_flag = true;
-                i += 1;
-            }
-            "-d" => {
-                delete_redundant = true;
-                i += 1;
-            }
-            "-k" | "--keep-unreachable" => {
-                keep_unreachable = true;
-                i += 1;
-            }
-            "-f" | "-F" | "-l" | "--pack-kept-objects" | "--write-bitmap-index"
-            | "--no-write-bitmap-index" | "--write-midx" => {
-                i += 1;
-            }
-            "-q" | "--quiet" => {
-                quiet = true;
-                i += 1;
-            }
-            "-n" => {
-                no_update_server_info = true;
-                i += 1;
-            }
-            "--window" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option `--window' requires a value"))?;
-                writer.window = v
-                    .parse()
-                    .map_err(|_| CliError::usage(format!("invalid --window '{}'", v)))?;
-                i += 2;
-            }
-            "--depth" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option `--depth' requires a value"))?;
-                writer.depth = v
-                    .parse()
-                    .map_err(|_| CliError::usage(format!("invalid --depth '{}'", v)))?;
-                i += 2;
-            }
-            "--unpack-unreachable" => {
-                unpack_unreachable_flag = true;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!("usage: git repack [<options>]");
-                return Ok(Vec::new());
-            }
-            "--" => break,
-            other if other.starts_with("--window=") => {
-                let v = &other["--window=".len()..];
-                writer.window = v
-                    .parse()
-                    .map_err(|_| CliError::usage(format!("invalid --window '{}'", v)))?;
-                i += 1;
-            }
-            other if other.starts_with("--depth=") => {
-                let v = &other["--depth=".len()..];
-                writer.depth = v
-                    .parse()
-                    .map_err(|_| CliError::usage(format!("invalid --depth '{}'", v)))?;
-                i += 1;
-            }
-            other if other.starts_with("--unpack-unreachable=") => {
-                unpack_unreachable_flag = true;
-                unpack_unreachable_expire =
-                    parse_expire_seconds(&other["--unpack-unreachable=".len()..])?;
-                i += 1;
-            }
-            other
-                if other.starts_with("--window-memory=")
-                    || other.starts_with("--max-pack-size=")
-                    || other.starts_with("--keep-pack=")
-                    || other.starts_with("--geometric=")
-                    || other.starts_with("--threads=") =>
-            {
-                i += 1;
-            }
-            // Combined short flags like `-ad`, `-adf`, `-Ad`, `-adq`, `-adl`
-            other
-                if other.starts_with('-')
-                    && !other.starts_with("--")
-                    && other.len() > 2
-                    && other[1..]
-                        .bytes()
-                        .all(|b| matches!(b, b'a' | b'A' | b'd' | b'f' | b'F' | b'l' | b'q' | b'n' | b'k')) =>
-            {
-                for b in other[1..].bytes() {
-                    match b {
-                        b'a' => all = true,
-                        b'A' => {
-                            all = true;
-                            unpack_unreachable_flag = true;
-                        }
-                        b'd' => delete_redundant = true,
-                        b'q' => quiet = true,
-                        b'n' => no_update_server_info = true,
-                        b'k' => keep_unreachable = true,
-                        b'f' | b'F' | b'l' => {}
-                        _ => unreachable!(),
-                    }
-                }
-                i += 1;
-            }
-            other => return Err(CliError::usage(format!("unknown option: {}", other))),
-        }
-    }
-
-    let _ = quiet;
-    let repo = Repo::open(opts)?;
-
-    // If `-A` with `-d`, loosen unreachable objects from existing non-kept packs before
-    // `repack` deletes those old packs (honouring optional `--unpack-unreachable=<when>`).
-    if unpack_unreachable_flag && delete_redundant && all {
-        loosen_unreachable_packed_objects(&repo, unpack_unreachable_expire)?;
-    }
-
-    if let Some(v) = repo
-        .config()
-        .get("pack.compression")
-        .or_else(|| repo.config().get("core.compression"))
-    {
-        writer.compression_level = parse_compression_level(v.trim())?;
-    }
-
-    let repack_opts = RepackOptions {
-        all,
-        delete_redundant,
-        writer,
-        keep_unreachable,
-    };
-    let written = repack(repo.paths(), repo.odb(), repo.refs(), &repack_opts)?;
-
-    // When `-a -d` (without `-k`) finds 0 reachable objects outside `.keep` packs,
-    // `rgit_odb_pack::repack` returns `written.is_empty()` without removing old non-kept packs
-    // containing only unreachable objects. Remove those redundant non-kept packs here.
-    if written.is_empty() && all && delete_redundant && !keep_unreachable {
-        for old_pack in repo.odb().packs() {
-            let old_path = old_pack.pack_path();
-            if old_path.with_extension("keep").exists() {
-                continue;
-            }
-            let _ = fs::remove_file(old_path.with_extension("idx"));
-            let _ = fs::remove_file(old_path.with_extension("bitmap"));
-            let _ = fs::remove_file(old_path);
-        }
-    }
-
-    if !no_update_server_info {
-        let should_update = repo
-            .config()
-            .get_bool("repack.updateserverinfo")
-            .and_then(|r| r.ok())
-            .unwrap_or(true);
-        if should_update && repo.paths().git_dir().join("info/refs").is_file() {
-            let _ = write_server_info(&repo, false);
-        }
-    }
-
-    adjust_shared_perm_repo(&repo)?;
-
-    Ok(written)
-}
-
-fn loosen_unreachable_packed_objects(
-    repo: &Repo,
-    expire_secs: Option<u64>,
-) -> Result<(), CliError> {
-    let roots = collect_all_ref_oids(repo)?;
-    let (reachable_vec, _) = collect_reachable_objects_excluding(repo.odb(), &roots, &[])?;
-    let reachable: HashSet<ObjectId> = reachable_vec.into_iter().collect();
-
-    let cutoff = expire_secs.map(|secs| {
-        std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(secs))
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-
-    for pack in repo.odb().packs() {
-        if pack.pack_path().with_extension("keep").exists() {
-            continue;
-        }
-        if let Some(cutoff_time) = cutoff {
-            if let Ok(meta) = fs::metadata(pack.pack_path()) {
-                if let Ok(mtime) = meta.modified() {
-                    if mtime <= cutoff_time {
-                        continue;
-                    }
-                }
-            }
-        }
-        let idx = pack.index();
-        for n in 0..idx.object_count() {
-            let oid = idx.id_at(n)?;
-            if reachable.contains(&oid) || repo.odb().loose().exists(&oid) {
-                continue;
-            }
-            if let Some(obj) = repo.odb().read(&oid)? {
-                repo.odb().loose().write(obj.kind(), obj.data())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-// ============================================================================
-// `git prune`
-// ============================================================================
-
-fn cmd_prune(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    prune_with_io(opts, args, &mut out)?;
-    out.flush()?;
-    Ok(0)
-}
-
-fn prune_with_io<W: Write>(
-    opts: &GlobalOpts,
-    args: &[String],
-    out: &mut W,
-) -> Result<(), CliError> {
-    let mut dry_run = false;
-    let mut verbose = false;
-    let mut expire: Option<u64> = None;
-    let mut expire_never = false;
-    let mut extra_head_specs: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "-n" | "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            "-v" | "--verbose" => {
-                verbose = true;
-                i += 1;
-            }
-            "--progress" | "--no-progress" => {
-                i += 1;
-            }
-            "--expire" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option `--expire' requires a value"))?;
-                match parse_expire_seconds(v)? {
-                    Some(secs) => {
-                        expire = Some(secs);
-                        expire_never = false;
-                    }
-                    None => expire_never = true,
-                }
-                i += 2;
-            }
-            "-h" | "--help" => {
-                writeln!(
-                    out,
-                    "usage: git prune [-n] [-v] [--progress] [--expire <time>] [--] [<head>...]"
-                )?;
-                return Ok(());
-            }
-            "--" => {
-                extra_head_specs.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            other if other.starts_with("--expire=") => {
-                let v = &other["--expire=".len()..];
-                match parse_expire_seconds(v)? {
-                    Some(secs) => {
-                        expire = Some(secs);
-                        expire_never = false;
-                    }
-                    None => expire_never = true,
-                }
-                i += 1;
-            }
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(CliError::usage(format!("unknown option: {}", other)));
-            }
-            _ => {
-                extra_head_specs.push(args[i].clone());
-                i += 1;
-            }
-        }
-    }
-
-    let repo = Repo::open(opts)?;
-    if expire_never {
-        return Ok(());
-    }
-
-    let mut roots: HashSet<ObjectId> = HashSet::new();
-    // 1. All refs and HEAD (explicitly excluding ORIG_HEAD, matching upstream `git prune`).
-    for id in collect_all_ref_oids(&repo)? {
-        roots.insert(id);
-    }
-    // 2. Active merge/sequencer/fetch pseudorefs (NOT ORIG_HEAD).
-    for pseudo in [
-        "MERGE_HEAD",
-        "FETCH_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "BISECT_HEAD",
-        "AUTO_MERGE",
-    ] {
-        if let Ok(Some(oid)) = repo.refs().resolve(pseudo) {
-            if !oid.is_null() {
-                roots.insert(oid);
-            }
-        }
-        if pseudo == "MERGE_HEAD" || pseudo == "FETCH_HEAD" {
-            let p = repo.paths().git_dir().join(pseudo);
-            if let Ok(content) = fs::read_to_string(&p) {
-                for line in content.lines() {
-                    let token = line.split_whitespace().next().unwrap_or("");
-                    if token.len() == 40 {
-                        if let Ok(oid) = ObjectId::from_hex(token) {
-                            if !oid.is_null() {
-                                roots.insert(oid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 3. Reflogs across current worktree, common dir, and any linked worktrees.
-    collect_reflog_oids_dir(&repo.paths().git_dir().join("logs"), &mut roots);
-    if repo.paths().common_dir() != repo.paths().git_dir() {
-        collect_reflog_oids_dir(&repo.paths().common_dir().join("logs"), &mut roots);
-    }
-    let worktrees_dir = repo.paths().common_dir().join("worktrees");
-    if worktrees_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&worktrees_dir) {
-            for ent in rd.flatten() {
-                let wt = ent.path();
-                if wt.is_dir() {
-                    collect_reflog_oids_dir(&wt.join("logs"), &mut roots);
-                    let wt_paths = rgit_refs_config::RepoPaths::from_parts(
-                        wt.clone(),
-                        repo.paths().common_dir().to_path_buf(),
-                        None,
-                        repo.paths().is_bare(),
-                    );
-                    if let Ok(wt_refs) = rgit_refs_config::RefStore::open(&wt_paths) {
-                        if let Ok(Some(oid)) = wt_refs.resolve("HEAD") {
-                            if !oid.is_null() {
-                                roots.insert(oid);
-                            }
-                        }
-                    }
-                    let wt_index = wt.join("index");
-                    if wt_index.is_file() {
-                        if let Ok(idx) = rgit_index_worktree::Index::read(&wt_index) {
-                            for entry in idx.entries() {
-                                if entry.mode() != FileMode::Gitlink.to_octal()
-                                    && !entry.id().is_null()
-                                {
-                                    roots.insert(*entry.id());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 4. Extra CLI heads and current worktree `.git/index`.
-    for spec in &extra_head_specs {
-        let oid = resolve_rev(&repo, spec)?;
-        if !oid.is_null() {
-            roots.insert(oid);
-        }
-    }
-    if let Ok(index) = repo.index() {
-        for entry in index.entries() {
-            if entry.mode() != FileMode::Gitlink.to_octal() && !entry.id().is_null() {
-                roots.insert(*entry.id());
-            }
-        }
-    }
-
-    // Walk reachable object graph tolerating missing/stale objects.
-    let mut reachable: HashSet<ObjectId> = HashSet::new();
-    let mut stack: Vec<ObjectId> = Vec::with_capacity(roots.len());
-    for r in roots {
-        if reachable.insert(r) {
-            stack.push(r);
-        }
-    }
-    while let Some(id) = stack.pop() {
-        let obj = match repo.odb().read(&id) {
-            Ok(Some(o)) => o,
-            _ => continue,
-        };
-        match obj.kind() {
-            ObjectKind::Blob => {}
-            ObjectKind::Commit => {
-                if let Ok(commit) = Commit::parse(obj.data()) {
-                    if reachable.insert(*commit.tree()) {
-                        stack.push(*commit.tree());
-                    }
-                    for &p in commit.parents() {
-                        if reachable.insert(p) {
-                            stack.push(p);
-                        }
-                    }
-                }
-            }
-            ObjectKind::Tree => {
-                if let Ok(tree) = Tree::parse(obj.data()) {
-                    for e in tree.entries() {
-                        if e.mode() != FileMode::Gitlink && reachable.insert(*e.id()) {
-                            stack.push(*e.id());
-                        }
-                    }
-                }
-            }
-            ObjectKind::Tag => {
-                if let Ok(tag) = Tag::parse(obj.data()) {
-                    if reachable.insert(*tag.object()) {
-                        stack.push(*tag.object());
-                    }
-                }
-            }
-        }
-    }
-
-    let cutoff: Option<SystemTime> = expire.map(|secs| {
-        SystemTime::now()
-            .checked_sub(Duration::from_secs(secs))
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    });
-
-    let mut candidates: Vec<ObjectId> = Vec::new();
-    repo.odb().loose().for_each_id(&mut |id| {
-        if reachable.contains(&id) {
-            return Ok(());
-        }
-        if let Some(cutoff_time) = cutoff {
-            let path = repo.odb().loose().path_for(&id);
-            if let Ok(meta) = fs::metadata(&path) {
-                if let Ok(mtime) = meta.modified() {
-                    if mtime > cutoff_time {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        candidates.push(id);
-        Ok(())
-    })?;
-    candidates.sort();
-
-    if dry_run || verbose {
-        for oid in &candidates {
-            let kind_str = repo
-                .odb()
-                .read_header(oid)?
-                .map(|(k, _)| k.as_str())
-                .unwrap_or("unknown");
-            writeln!(out, "{} {}", oid, kind_str)?;
-        }
-    }
-
-    if !dry_run {
-        let mut touched_dirs = HashSet::new();
-        for id in &candidates {
-            let path = repo.odb().loose().path_for(id);
-            if repo.odb().loose().remove(id)? {
-                if let Some(parent) = path.parent() {
-                    touched_dirs.insert(parent.to_path_buf());
-                }
-            }
-        }
-        for dir in touched_dirs {
-            let _ = fs::remove_dir(&dir);
-        }
-    }
-
-    Ok(())
-}
-
-// ============================================================================
-// `git prune-packed`
-// ============================================================================
-
-fn cmd_prune_packed(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    prune_packed_with_io(opts, args, &mut out)?;
-    out.flush()?;
-    Ok(0)
-}
-
-fn prune_packed_with_io<W: Write>(
-    opts: &GlobalOpts,
-    args: &[String],
-    out: &mut W,
-) -> Result<(), CliError> {
-    let mut dry_run = false;
-    let mut quiet = false;
-
-    for arg in args {
-        match arg.as_str() {
-            "-n" | "--dry-run" => dry_run = true,
-            "-q" | "--quiet" => quiet = true,
-            "-h" | "--help" => {
-                writeln!(out, "usage: git prune-packed [-n | --dry-run] [-q | --quiet]")?;
-                return Ok(());
-            }
-            "--" => break,
-            other => return Err(CliError::usage(format!("unknown option: {}", other))),
-        }
-    }
-    let _ = quiet;
-    let repo = Repo::open(opts)?;
-
-    let mut packed_oids: HashSet<ObjectId> = HashSet::new();
-    for pack in repo.odb().packs() {
-        let idx = pack.index();
-        for n in 0..idx.object_count() {
-            packed_oids.insert(idx.id_at(n)?);
-        }
-    }
-    if packed_oids.is_empty() {
-        return Ok(());
-    }
-
-    let mut to_remove: Vec<ObjectId> = Vec::new();
-    repo.odb().loose().for_each_id(&mut |id| {
-        if packed_oids.contains(&id) {
-            to_remove.push(id);
-        }
-        Ok(())
-    })?;
-    to_remove.sort();
-
-    if dry_run {
-        for oid in &to_remove {
-            writeln!(out, "rm -f {}", repo.odb().loose().path_for(oid).display())?;
-        }
-    } else {
-        let mut dirs = HashSet::new();
-        for oid in &to_remove {
-            let p = repo.odb().loose().path_for(oid);
-            if repo.odb().loose().remove(oid)? {
-                if let Some(parent) = p.parent() {
-                    dirs.insert(parent.to_path_buf());
-                }
-            }
-        }
-        for d in dirs {
-            let _ = fs::remove_dir(&d);
-        }
-    }
-    Ok(())
-}
-
-// ============================================================================
-// `git gc`
-// ============================================================================
-
-fn cmd_gc(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    gc_with_opts(opts, args)?;
-    Ok(0)
-}
-
-fn gc_with_opts(opts: &GlobalOpts, args: &[String]) -> Result<(), CliError> {
-    let mut auto = false;
-    let mut aggressive = false;
-    let mut quiet = false;
-    let mut no_prune = false;
-    // Default prune expiry: 2 weeks (14 * 86400 seconds), matching upstream Git.
-    let mut prune_expire: Option<u64> = Some(14 * 86_400);
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "--auto" => {
-                auto = true;
-                i += 1;
-            }
-            "--aggressive" => {
-                aggressive = true;
-                i += 1;
-            }
-            "-q" | "--quiet" => {
-                quiet = true;
-                i += 1;
-            }
-            "--no-prune" => {
-                no_prune = true;
-                i += 1;
-            }
-            "--prune" => {
-                no_prune = false;
-                prune_expire = Some(14 * 86_400);
-                i += 1;
-            }
-            "--force" | "--keep-largest-pack" | "--cruft" | "--no-cruft" => {
-                i += 1;
-            }
-            "-h" | "--help" => {
-                println!("usage: git gc [<options>]");
-                return Ok(());
-            }
-            "--" => break,
-            other if other.starts_with("--prune=") => {
-                let spec = &other["--prune=".len()..];
-                match parse_expire_seconds(spec)? {
-                    Some(secs) => {
-                        no_prune = false;
-                        prune_expire = Some(secs);
-                    }
-                    None => {
-                        no_prune = true;
-                    }
-                }
-                i += 1;
-            }
-            other if other.starts_with("--max-cruft-size=") => {
-                i += 1;
-            }
-            other => return Err(CliError::usage(format!("unknown option: {}", other))),
-        }
-    }
-
-    let _ = quiet;
-    let repo = Repo::open(opts)?;
-
-    if auto {
-        let auto_threshold: usize = repo
-            .config()
-            .get("gc.auto")
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(6700);
-        if auto_threshold == 0 {
-            return Ok(());
-        }
-        let auto_pack_limit: usize = repo
-            .config()
-            .get("gc.autopacklimit")
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(50);
-
-        let pack_count = repo.odb().packs().len();
-        let mut loose_count = 0usize;
-        repo.odb().loose().for_each_id(&mut |_| {
-            loose_count += 1;
-            Ok(())
-        })?;
-        let exceeds_packs = auto_pack_limit > 0 && pack_count >= auto_pack_limit;
-        let exceeds_loose = loose_count >= auto_threshold;
-        if !exceeds_packs && !exceeds_loose {
-            return Ok(());
-        }
-    }
-
-    if let Some(cfg_prune) = repo.config().get("gc.pruneexpire") {
-        // Only apply config if user didn't override via CLI.
-        if !args.iter().any(|a| a.starts_with("--prune") || a == "--no-prune") {
-            match parse_expire_seconds(&cfg_prune)? {
-                Some(secs) => prune_expire = Some(secs),
-                None => no_prune = true,
-            }
-        }
-    }
-
-    let gc_opts = GcOptions {
-        aggressive,
-        prune_expire,
-        no_prune,
-    };
-    gc(repo.paths(), repo.odb(), repo.refs(), &gc_opts)?;
-    Ok(())
-}
-
-// ============================================================================
 // `git fsck`
 // ============================================================================
 
@@ -3249,7 +2519,7 @@ fn fsck_with_streams<W: Write, E: Write>(
     Ok(exit_code)
 }
 
-fn collect_reflog_oids_dir(logs_dir: &Path, out: &mut HashSet<ObjectId>) {
+pub(crate) fn collect_reflog_oids_dir(logs_dir: &Path, out: &mut HashSet<ObjectId>) {
     if !logs_dir.is_dir() {
         return;
     }
@@ -3303,7 +2573,7 @@ fn cmd_update_server_info(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
     Ok(0)
 }
 
-fn write_server_info(repo: &Repo, force: bool) -> Result<(), CliError> {
+pub(crate) fn write_server_info(repo: &Repo, force: bool) -> Result<(), CliError> {
     // 1. Write `<git_dir>/info/refs`.
     let info_dir = repo.paths().git_dir().join("info");
     fs::create_dir_all(&info_dir)?;
@@ -3551,7 +2821,7 @@ mod tests {
             .contains(&format!("dangling blob {}", dangling_blob)));
 
         // repack -a -d packs reachable objects and cleans covered loose objects.
-        let written = repack_with_opts(&opts, &s(&["-a", "-d"])).unwrap();
+        let written = crate::cmd::prune_repack::repack_with_opts(&opts, &s(&["-a", "-d"])).unwrap();
         assert_eq!(written.len(), 1);
         let repo_after = Repo::open(&opts).unwrap();
         assert!(repo_after.odb().exists(&c2).unwrap());
@@ -3561,14 +2831,15 @@ mod tests {
 
         // prune --expire=now removes orphan loose blob.
         let mut prune_out = Vec::new();
-        prune_with_io(&opts, &s(&["-v", "--expire=now"]), &mut prune_out).unwrap();
+        crate::cmd::prune_repack::prune_with_io(&opts, &s(&["-v", "--expire=now"]), &mut prune_out)
+            .unwrap();
         assert!(String::from_utf8(prune_out)
             .unwrap()
             .contains(&dangling_blob.to_hex()));
         assert!(!repo_after.odb().loose().exists(&dangling_blob));
 
         // gc --prune=now and update-server-info.
-        gc_with_opts(&opts, &s(&["--prune=now"])).unwrap();
+        crate::cmd::prune_repack::gc_with_opts(&opts, &s(&["--prune=now"])).unwrap();
         assert_eq!(cmd_update_server_info(&opts, &[]).unwrap(), 0);
         let info_refs = fs::read_to_string(tr.root.join(".git/info/refs")).unwrap();
         assert!(info_refs.contains(&format!("{}\trefs/heads/main\n", c2)));
@@ -3708,13 +2979,13 @@ mod tests {
         )
         .unwrap();
         let mut pp_out = Vec::new();
-        prune_packed_with_io(&opts_k, &[], &mut pp_out).unwrap();
+        crate::cmd::prune_repack::prune_packed_with_io(&opts_k, &[], &mut pp_out).unwrap();
         assert!(!Repo::open(&opts_k).unwrap().odb().loose().exists(&unreach));
 
-        repack_with_opts(&opts_k, &s(&["-adk"])).unwrap();
+        crate::cmd::prune_repack::repack_with_opts(&opts_k, &s(&["-adk"])).unwrap();
         assert!(Repo::open(&opts_k).unwrap().odb().exists(&unreach).unwrap());
 
-        repack_with_opts(&opts_k, &s(&["-ad"])).unwrap();
+        crate::cmd::prune_repack::repack_with_opts(&opts_k, &s(&["-ad"])).unwrap();
         assert!(!Repo::open(&opts_k).unwrap().odb().exists(&unreach).unwrap());
 
         // 5. `update-server-info` skips rewriting unchanged files unless `-f` is given.
