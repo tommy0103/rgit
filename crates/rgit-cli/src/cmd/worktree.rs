@@ -2,17 +2,20 @@
 //! `add`, `rm`, `mv`, `clean`, `status`, `checkout`, `switch`, `restore`, `worktree`, `commit`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, parse_git_date_now, peel_to_commit, peel_to_tree,
-    quote_path_for_config, resolve_rev, resolve_rev_with_index, CliError, IdentResolver,
+    abbrev_oid, build_pathspec, canonicalize_dir_case_for_index, checkout_tree_case_aware,
+    core_ignorecase, emit_odb_permission_denied, has_symlink_leading_path,
+    is_odb_permission_denied_idx, is_odb_permission_denied_odb, parse_git_date_now, peel_to_commit,
+    peel_to_tree, quote_path_for_config, resolve_rev, resolve_rev_with_index, CliError,
+    IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
-    add_paths, checkout_tree, clean_paths, move_paths, remove_paths, restore_paths, status,
-    update_head, AddOptions, CheckoutTreeOptions, CleanOptions, ConflictSide, EntryFlags,
-    HeadTarget, Index, IndexEntry, IndexWriteOptions, MoveOptions, RefreshOptions, RemoveOptions,
-    RestoreOptions, StatData, StatusEntry, StatusOptions, StatusReport, StatusState,
-    WorktreeAddOptions, WorktreeOps, WorktreeRemoveOptions,
+    add_paths, clean_paths, move_paths, remove_paths, restore_paths, status, update_head,
+    AddOptions, CheckoutTreeOptions, CleanOptions, ConflictSide, EntryFlags, HeadTarget, Index,
+    IndexEntry, IndexWriteOptions, MoveOptions, RefreshOptions, RemoveOptions, RestoreOptions,
+    StatData, StatusEntry, StatusOptions, StatusReport, StatusState, WorktreeAddOptions,
+    WorktreeOps, WorktreeRemoveOptions,
 };
 use rgit_merge_rebase::{merge_blobs, BlobMergeOptions, ConflictStyle};
 use rgit_object::{hash_object, Commit, FileMode, ObjectId, ObjectKind, Signature, Tree};
@@ -570,13 +573,52 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         None
     };
 
+    let ignorecase = core_ignorecase(repo.config());
     let explicit_paths: Vec<PathBuf> = if ps_opt.is_some() {
+        for p in &positionals {
+            if !p.starts_with(":(") && !p.starts_with(":/") && !p.starts_with(":!") {
+                if let Ok(rel) = repo.rel_path(p) {
+                    let check_rel: Vec<u8> = if p.ends_with('/') && !rel.is_empty() {
+                        let mut v = rel.as_bytes().to_vec();
+                        v.push(b'/');
+                        v
+                    } else {
+                        rel.as_bytes().to_vec()
+                    };
+                    if has_symlink_leading_path(&work_tree, &check_rel) {
+                        return Err(CliError::fatal(format!(
+                            "pathspec '{}' is beyond a symbolic link",
+                            p
+                        )));
+                    }
+                }
+            }
+        }
         Vec::new()
     } else {
         let mut out = Vec::with_capacity(positionals.len());
         for p in &positionals {
             let rel = repo.rel_path(p)?;
-            out.push(PathBuf::from(rel));
+            let check_rel: Vec<u8> = if p.ends_with('/') && !rel.is_empty() {
+                let mut v = rel.as_bytes().to_vec();
+                v.push(b'/');
+                v
+            } else {
+                rel.as_bytes().to_vec()
+            };
+            if has_symlink_leading_path(&work_tree, &check_rel) {
+                return Err(CliError::fatal(format!(
+                    "pathspec '{}' is beyond a symbolic link",
+                    p
+                )));
+            }
+            let pb = PathBuf::from(&rel);
+            let pb = if ignorecase {
+                canonicalize_dir_case_for_index(&work_tree, &index, &pb)
+            } else {
+                pb
+            };
+            out.push(pb);
         }
         out
     };
@@ -793,6 +835,45 @@ fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     p
                 )));
             }
+        }
+        Err(e) if is_odb_permission_denied_idx(&e) => {
+            emit_odb_permission_denied(&repo);
+            let mut failing: Option<String> = None;
+            for p in &explicit_paths {
+                let rel = p.as_os_str().as_bytes();
+                let fs_path = join_wt(&work_tree, rel);
+                if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                    if !meta.is_dir() {
+                        let blob_bytes = if meta.file_type().is_symlink() {
+                            fs::read_link(&fs_path)
+                                .ok()
+                                .map(|t| t.as_os_str().as_bytes().to_vec())
+                        } else {
+                            fs::read(&fs_path).ok()
+                        };
+                        if let Some(bytes) = blob_bytes {
+                            let oid = hash_object(ObjectKind::Blob, &bytes);
+                            if !repo.odb().exists(&oid).unwrap_or(false) {
+                                failing = Some(format_display_path(&repo, rel, true, false));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if failing.is_none() && explicit_paths.len() == 1 {
+                failing = Some(format_display_path(
+                    &repo,
+                    explicit_paths[0].as_os_str().as_bytes(),
+                    true,
+                    false,
+                ));
+            }
+            if let Some(p) = failing {
+                eprintln!("error: {}: failed to insert into database", p);
+                eprintln!("error: unable to index file '{}'", p);
+            }
+            return Err(CliError::fatal("updating files failed"));
         }
         Err(e) => return Err(CliError::from(e)),
     };
@@ -1209,6 +1290,151 @@ fn cmd_mv(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     for s in &positionals {
         let rel = repo.rel_path(s)?;
         src_paths.push(PathBuf::from(rel));
+    }
+
+    // Handle case-only renames on case-insensitive filesystems (`core.ignorecase = true`),
+    // for both files and directories (`t0050.4`: `git mv camelcase CamelCase`).
+    if core_ignorecase(repo.config()) && src_paths.len() == 1 {
+        let src_bytes = src_paths[0].as_os_str().as_bytes();
+        let dst_bytes = dst_rel.as_bytes();
+        if !src_bytes.is_empty()
+            && src_bytes.eq_ignore_ascii_case(dst_bytes)
+            && src_bytes != dst_bytes
+        {
+            let src_fs = join_wt(&work_tree, src_bytes);
+            let dst_fs = join_wt(&work_tree, dst_bytes);
+            let src_meta = match fs::symlink_metadata(&src_fs) {
+                Ok(m) => m,
+                Err(_) => {
+                    if skip_errors {
+                        return Ok(0);
+                    }
+                    return Err(CliError::fatal(format!(
+                        "bad source, source={}, destination={}",
+                        format_display_path(&repo, src_bytes, true, false),
+                        dst_raw
+                    )));
+                }
+            };
+            let is_file_tracked = index.entries().iter().any(|e| e.path() == src_bytes);
+            let is_dir_tracked = src_meta.is_dir()
+                && index
+                    .entries()
+                    .iter()
+                    .any(|e| is_strict_descendant(e.path(), src_bytes));
+            if !is_file_tracked && !is_dir_tracked {
+                if skip_errors {
+                    return Ok(0);
+                }
+                return Err(CliError::fatal(format!(
+                    "not under version control, source={}, destination={}",
+                    format_display_path(&repo, src_bytes, true, false),
+                    dst_raw
+                )));
+            }
+            let dst_in_index = index
+                .entries()
+                .iter()
+                .any(|e| e.path() == dst_bytes || is_strict_descendant(e.path(), dst_bytes));
+            if dst_in_index && !force {
+                if skip_errors {
+                    return Ok(0);
+                }
+                return Err(CliError::fatal(format!(
+                    "destination exists, source={}, destination={}",
+                    format_display_path(&repo, src_bytes, true, false),
+                    format_display_path(&repo, dst_bytes, true, false)
+                )));
+            }
+            if dry_run {
+                println!(
+                    "Checking rename of '{}' to '{}'",
+                    format_display_path(&repo, src_bytes, true, false),
+                    format_display_path(&repo, dst_bytes, true, false)
+                );
+                println!(
+                    "Renaming {} to {}",
+                    format_display_path(&repo, src_bytes, true, false),
+                    format_display_path(&repo, dst_bytes, true, false)
+                );
+                return Ok(0);
+            }
+
+            fs::rename(&src_fs, &dst_fs)?;
+
+            if dst_in_index && force {
+                let to_drop: Vec<Vec<u8>> = index
+                    .entries()
+                    .iter()
+                    .filter(|e| e.path() == dst_bytes || is_strict_descendant(e.path(), dst_bytes))
+                    .map(|e| e.path().to_vec())
+                    .collect();
+                for p in to_drop {
+                    index.remove(&p, None);
+                }
+            }
+
+            if is_dir_tracked && src_meta.is_dir() {
+                let old_entries: Vec<IndexEntry> = index
+                    .entries()
+                    .iter()
+                    .filter(|e| is_strict_descendant(e.path(), src_bytes))
+                    .cloned()
+                    .collect();
+                for oe in &old_entries {
+                    index.remove(oe.path(), Some(oe.stage()));
+                }
+                for oe in old_entries {
+                    let mut new_path = Vec::with_capacity(oe.path().len());
+                    new_path.extend_from_slice(dst_bytes);
+                    new_path.extend_from_slice(&oe.path()[src_bytes.len()..]);
+                    let new_fs = join_wt(&work_tree, &new_path);
+                    let stat = fs::symlink_metadata(&new_fs)
+                        .map(|m| StatData::from_metadata(&m))
+                        .unwrap_or_else(|_| *oe.stat());
+                    index.insert(IndexEntry::new(
+                        stat,
+                        oe.mode(),
+                        *oe.id(),
+                        oe.stage(),
+                        new_path,
+                        *oe.flags(),
+                    ));
+                }
+            } else {
+                let old_entries: Vec<IndexEntry> = index
+                    .entries()
+                    .iter()
+                    .filter(|e| e.path() == src_bytes)
+                    .cloned()
+                    .collect();
+                index.remove(src_bytes, None);
+                let new_stat = fs::symlink_metadata(&dst_fs)
+                    .map(|m| StatData::from_metadata(&m))
+                    .ok();
+                for oe in old_entries {
+                    let stat = new_stat.unwrap_or_else(|| *oe.stat());
+                    index.insert(IndexEntry::new(
+                        stat,
+                        oe.mode(),
+                        *oe.id(),
+                        oe.stage(),
+                        dst_bytes.to_vec(),
+                        *oe.flags(),
+                    ));
+                }
+            }
+
+            write_index(&repo, &mut index)?;
+            if verbose {
+                println!(
+                    "Renaming {} to {}",
+                    format_display_path(&repo, src_bytes, true, false),
+                    format_display_path(&repo, dst_bytes, true, false)
+                );
+            }
+            return Ok(0);
+        }
     }
 
     if dry_run {
@@ -2771,9 +2997,8 @@ fn checkout_tree_with_merge(
 
     // First try normal safe checkout_tree if no conflicting dirty files.
     if dirty_paths.is_empty() {
-        checkout_tree(
-            repo.paths(),
-            repo.odb(),
+        checkout_tree_case_aware(
+            repo,
             index,
             old_tree_id,
             target_tree_id,
@@ -2783,9 +3008,8 @@ fn checkout_tree_with_merge(
     }
 
     // Force-switch tree first, then replay 3-way blob merges on dirty paths.
-    checkout_tree(
-        repo.paths(),
-        repo.odb(),
+    checkout_tree_case_aware(
+        repo,
         index,
         old_tree_id,
         target_tree_id,
@@ -2998,9 +3222,8 @@ fn perform_branch_switch(
             } else {
                 CheckoutTreeOptions::safe()
             };
-            checkout_tree(
-                repo.paths(),
-                repo.odb(),
+            checkout_tree_case_aware(
+                repo,
                 &mut index,
                 old_tree_id.as_ref(),
                 &target_tree,
@@ -3078,9 +3301,8 @@ fn perform_branch_switch(
             } else {
                 CheckoutTreeOptions::safe()
             };
-            checkout_tree(
-                repo.paths(),
-                repo.odb(),
+            checkout_tree_case_aware(
+                repo,
                 &mut index,
                 old_tree_id.as_ref(),
                 &target_tree,
@@ -3121,9 +3343,8 @@ fn perform_branch_switch(
                 let head_oid = read_head_commit_oid(repo)?
                     .ok_or_else(|| CliError::fatal("You are on a branch yet to be born"))?;
                 let target_tree = peel_to_tree(repo.odb(), &head_oid)?;
-                checkout_tree(
-                    repo.paths(),
-                    repo.odb(),
+                checkout_tree_case_aware(
+                    repo,
                     &mut index,
                     old_tree_id.as_ref(),
                     &target_tree,
@@ -3175,9 +3396,8 @@ fn perform_branch_switch(
             } else {
                 CheckoutTreeOptions::safe()
             };
-            checkout_tree(
-                repo.paths(),
-                repo.odb(),
+            checkout_tree_case_aware(
+                repo,
                 &mut index,
                 old_tree_id.as_ref(),
                 &target_tree,
@@ -3230,9 +3450,8 @@ fn perform_branch_switch(
             } else {
                 CheckoutTreeOptions::safe()
             };
-            checkout_tree(
-                repo.paths(),
-                repo.odb(),
+            checkout_tree_case_aware(
+                repo,
                 &mut index,
                 old_tree_id.as_ref(),
                 &target_tree,
@@ -3289,9 +3508,8 @@ fn perform_branch_switch(
         } else {
             CheckoutTreeOptions::safe()
         };
-        checkout_tree(
-            repo.paths(),
-            repo.odb(),
+        checkout_tree_case_aware(
+            repo,
             &mut index,
             old_tree_id.as_ref(),
             &target_tree,
@@ -5178,7 +5396,14 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     // Write tree object and check for empty commit.
-    let new_tree_oid = commit_index.write_tree_and_cache(repo.odb())?;
+    let new_tree_oid = match commit_index.write_tree_and_cache(repo.odb()) {
+        Ok(oid) => oid,
+        Err(e) if is_odb_permission_denied_idx(&e) => {
+            emit_odb_permission_denied(&repo);
+            return Err(CliError::fail("Error building trees"));
+        }
+        Err(e) => return Err(CliError::from(e)),
+    };
     let is_empty_change = match compare_tree_oid {
         Some(ref prev_tree) => *prev_tree == new_tree_oid,
         None => commit_index.entries().is_empty(),
@@ -5385,7 +5610,14 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         Vec::new(),
         final_msg.clone(),
     );
-    let new_commit_oid = repo.odb().write(ObjectKind::Commit, &commit.serialize())?;
+    let new_commit_oid = match repo.odb().write(ObjectKind::Commit, &commit.serialize()) {
+        Ok(oid) => oid,
+        Err(e) if is_odb_permission_denied_odb(&e) => {
+            emit_odb_permission_denied(&repo);
+            return Err(CliError::fail("failed to write commit object"));
+        }
+        Err(e) => return Err(CliError::from(e)),
+    };
 
     // Save index (with updated CACHE_TREE when committing full real index).
     if !has_pathspecs || include_paths {

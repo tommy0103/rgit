@@ -4,16 +4,16 @@
 //! `merge_after_fetch` composition hook for `pull`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, peel_to_commit, peel_to_tree, quote_path_for_config, resolve_rev,
-    CliError, IdentResolver,
+    abbrev_oid, build_pathspec, checkout_tree_case_aware, core_ignorecase, peel_to_commit,
+    peel_to_tree, quote_path_for_config, resolve_rev, CliError, IdentResolver,
 };
 use crate::cmd::diff::{parse_diff_opt, render_tree_diff, DiffCliOpts};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::Sha1;
 use rgit_index_worktree::{
-    checkout_tree, status, CheckoutTreeOptions, EntryFlags, Index, IndexEntry, IndexWriteOptions,
-    StatData, StatusOptions, StatusState, WorktreeOps,
+    status, CheckoutTreeOptions, EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData,
+    StatusOptions, StatusState, WorktreeOps,
 };
 use rgit_merge_rebase::{
     abort_merge, apply_merge_to_worktree, clear_merge_state, copy_branch, create_branch,
@@ -906,9 +906,8 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         let target_commit = read_commit(repo.odb(), &target_oid)?;
         let mut idx = repo.index()?;
         ensure_unborn_worktree_safe(repo, &idx, target_commit.tree(), req.overwrite_ignore)?;
-        checkout_tree(
-            repo.paths(),
-            repo.odb(),
+        checkout_tree_case_aware(
+            repo,
             &mut idx,
             None,
             target_commit.tree(),
@@ -986,9 +985,8 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                     remote_commit.tree(),
                     req.overwrite_ignore,
                 )?;
-                checkout_tree(
-                    repo.paths(),
-                    repo.odb(),
+                checkout_tree_case_aware(
+                    repo,
                     &mut idx,
                     Some(&head_tree),
                     remote_commit.tree(),
@@ -1681,10 +1679,15 @@ fn ensure_worktree_safe_for_tree_switch(
     let new_leaves = flatten_tree_leaves(repo.odb(), new_tree)?;
     let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
 
+    let ignorecase = core_ignorecase(repo.config());
     let mut stage0: HashMap<&[u8], &IndexEntry> = HashMap::new();
+    let mut stage0_lower: HashMap<Vec<u8>, &IndexEntry> = HashMap::new();
     for e in index.entries() {
         if e.stage() == 0 {
             stage0.insert(e.path(), e);
+            if ignorecase {
+                stage0_lower.insert(e.path().to_ascii_lowercase(), e);
+            }
         }
     }
 
@@ -1705,7 +1708,10 @@ fn ensure_worktree_safe_for_tree_switch(
                     prefix.push('/');
                 }
                 prefix.push_str(comp);
-                if !stage0.contains_key(prefix.as_bytes()) {
+                let tracked_lead = stage0.contains_key(prefix.as_bytes())
+                    || (ignorecase
+                        && stage0_lower.contains_key(&prefix.as_bytes().to_ascii_lowercase()));
+                if !tracked_lead {
                     let lead_fs = wt.join(&prefix);
                     if let Ok(meta) = fs::symlink_metadata(&lead_fs) {
                         if !meta.is_dir() {
@@ -1741,6 +1747,11 @@ fn ensure_worktree_safe_for_tree_switch(
                     }
                 }
             }
+        } else if ignorecase && stage0_lower.contains_key(&path.to_ascii_lowercase()) {
+            // Case-colliding tracked stage-0 entry (e.g., `camelcase` -> `CamelCase`);
+            // not an untracked file. Any local dirty state on the tracked entry is checked
+            // in the deleted-files pass below.
+            continue;
         } else if let Ok(meta) = fs::symlink_metadata(&fs_path) {
             if !meta.is_dir() {
                 // Untracked file in the way.
@@ -1755,6 +1766,7 @@ fn ensure_worktree_safe_for_tree_switch(
                     wt,
                     &fs_path,
                     &stage0,
+                    if ignorecase { Some(&stage0_lower) } else { None },
                     &ignore,
                     overwrite_ignore,
                     &mut untracked_overwritten,
@@ -1814,6 +1826,7 @@ fn collect_untracked_under_dir(
     wt: &Path,
     dir: &Path,
     stage0: &HashMap<&[u8], &IndexEntry>,
+    stage0_lower: Option<&HashMap<Vec<u8>, &IndexEntry>>,
     ignore: &IgnoreStack,
     overwrite_ignore: bool,
     out: &mut BTreeSet<String>,
@@ -1830,10 +1843,12 @@ fn collect_untracked_under_dir(
             if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
                 continue;
             }
-            collect_untracked_under_dir(wt, &p, stage0, ignore, overwrite_ignore, out);
+            collect_untracked_under_dir(wt, &p, stage0, stage0_lower, ignore, overwrite_ignore, out);
         } else if let Ok(rel) = p.strip_prefix(wt) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !stage0.contains_key(rel_str.as_bytes()) {
+            let is_tracked = stage0.contains_key(rel_str.as_bytes())
+                || stage0_lower.is_some_and(|m| m.contains_key(&rel_str.as_bytes().to_ascii_lowercase()));
+            if !is_tracked {
                 let is_ign = ignore.is_ignored(rel_str.as_bytes(), false);
                 if !(overwrite_ignore && is_ign) {
                     out.insert(rel_str);

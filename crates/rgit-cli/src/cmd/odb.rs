@@ -3,8 +3,9 @@
 //! `unpack-file`, `count-objects`, `fast-import`, `notes`.
 
 use crate::cli_util::{
-    abbrev_oid, peel_to_commit, peel_to_tree, quote_path, quote_path_for_config,
-    resolve_rev_with_index, unquote_c_style, CliError, IdentResolver,
+    abbrev_oid, emit_odb_permission_denied, is_odb_permission_denied_idx, peel_to_commit,
+    peel_to_tree, quote_path, quote_path_for_config, resolve_rev_with_index, unquote_c_style,
+    CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -2022,7 +2023,14 @@ fn write_tree_with_io<W: Write>(
         }
     }
 
-    let root_tree_oid = index.write_tree_and_cache(repo.odb())?;
+    let root_tree_oid = match index.write_tree_and_cache(repo.odb()) {
+        Ok(oid) => oid,
+        Err(e) if is_odb_permission_denied_idx(&e) => {
+            emit_odb_permission_denied(&repo);
+            return Err(CliError::fatal("git-write-tree: error building trees"));
+        }
+        Err(e) => return Err(CliError::from(e)),
+    };
     if !repo.no_optional_locks() && repo.index_path().exists() {
         let _ = index.write(repo.index_path(), &IndexWriteOptions::default());
     }

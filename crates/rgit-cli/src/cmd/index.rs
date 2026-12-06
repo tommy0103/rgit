@@ -2,8 +2,9 @@
 //! `update-index`, `read-tree`, `ls-files`, `checkout-index`.
 
 use crate::cli_util::{
-    abbrev_oid, adjust_path_for_prefix, peel_to_tree, quote_path_for_config,
-    resolve_rev_with_index, unquote_c_style, CliError,
+    abbrev_oid, adjust_path_for_prefix, emit_odb_permission_denied, has_symlink_leading_path,
+    is_odb_permission_denied_odb, peel_to_tree, quote_path_for_config, resolve_rev_with_index,
+    unquote_c_style, CliError,
 };
 use crate::global::GlobalOpts;
 use crate::repo::{relative_to_prefix, Repo};
@@ -370,7 +371,8 @@ fn has_df_conflict(index: &Index, rel: &[u8]) -> Option<Vec<u8>> {
 /// Hashes a worktree file or symlink into `odb` (when `write_odb` is true) or computes its blob
 /// OID only (`info_only`).
 fn hash_worktree_path(
-    odb: &Odb,
+    repo: &Repo,
+    raw_path: &str,
     fs_path: &Path,
     meta: &fs::Metadata,
     write_odb: bool,
@@ -382,7 +384,18 @@ fn hash_worktree_path(
         fs::read(fs_path)?
     };
     if write_odb {
-        odb.write(ObjectKind::Blob, &bytes).map_err(CliError::from)
+        match repo.odb().write(ObjectKind::Blob, &bytes) {
+            Ok(oid) => Ok(oid),
+            Err(e) if is_odb_permission_denied_odb(&e) => {
+                emit_odb_permission_denied(repo);
+                eprintln!("error: {}: failed to insert into database", raw_path);
+                Err(CliError::fatal(format!(
+                    "Unable to process path {}",
+                    raw_path
+                )))
+            }
+            Err(e) => Err(CliError::from(e)),
+        }
     } else {
         Ok(hash_object(ObjectKind::Blob, &bytes))
     }
@@ -1229,6 +1242,21 @@ fn update_single_rel_path(
     let wt = repo.work_tree()?;
     validate_index_path(&rel)?;
 
+    let check_rel: Vec<u8> = if raw_path.ends_with('/') && !rel.is_empty() {
+        let mut v = rel.clone();
+        v.push(b'/');
+        v
+    } else {
+        rel.clone()
+    };
+    if has_symlink_leading_path(wt, &check_rel) {
+        eprintln!("error: '{}' is beyond a symbolic link", raw_path);
+        return Err(CliError::fatal(format!(
+            "Unable to process path {}",
+            raw_path
+        )));
+    }
+
     let fs_path = join_wt(wt, &rel);
     match fs::symlink_metadata(&fs_path) {
         Ok(meta) => {
@@ -1321,7 +1349,10 @@ fn update_single_rel_path(
                 }
             }
 
-            let oid = hash_worktree_path(repo.odb(), &fs_path, &meta, !st.info_only)?;
+            let oid = match hash_worktree_path(repo, raw_path, &fs_path, &meta, !st.info_only) {
+                Ok(oid) => oid,
+                Err(e) => return Err(e),
+            };
             let flags = existing.as_ref().map(|e| *e.flags()).unwrap_or_default();
 
             if st.verbose {

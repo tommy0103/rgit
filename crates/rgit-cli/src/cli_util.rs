@@ -4,14 +4,22 @@
 
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
-use rgit_object::{sanitize_ident_field, ObjectId, ObjectKind, Signature, Timestamp};
+use rgit_index_worktree::{
+    checkout_tree, CheckoutTreeOptions, CheckoutTreeReport, Index, StatData,
+};
+use rgit_object::{
+    hash_object, sanitize_ident_field, FileMode, ObjectId, ObjectKind, Signature, Timestamp, Tree,
+};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, Pathspec};
+use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec};
 use rgit_revwalk_diff::{peel, resolve_single_object, IndexView};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1898,6 +1906,674 @@ pub fn abbrev_oid(
 }
 
 // ---------------------------------------------------------------------------
+// Unwritable ODB permission diagnostics (`t0004`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `err` represents POSIX `EACCES` / `EPERM` (`PermissionDenied`).
+pub fn is_permission_denied_io(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(1) | Some(13))
+}
+
+fn is_permission_denied_msg(msg: &str) -> bool {
+    msg.contains("Permission denied")
+        || msg.contains("os error 13")
+        || msg.contains("Operation not permitted")
+}
+
+/// Returns `true` if an `rgit_odb_pack::Error` was caused by unwritable ODB permissions.
+pub fn is_odb_permission_denied_odb(err: &rgit_odb_pack::Error) -> bool {
+    match err {
+        rgit_odb_pack::Error::Io(e) => is_permission_denied_io(e),
+        rgit_odb_pack::Error::Other(msg) => is_permission_denied_msg(msg),
+        _ => false,
+    }
+}
+
+/// Returns `true` if an `rgit_index_worktree::Error` was caused by unwritable ODB permissions.
+pub fn is_odb_permission_denied_idx(err: &rgit_index_worktree::Error) -> bool {
+    match err {
+        rgit_index_worktree::Error::Io(e) => is_permission_denied_io(e),
+        rgit_index_worktree::Error::Other(msg) => is_permission_denied_msg(msg),
+        _ => false,
+    }
+}
+
+/// Formats the repository's object database path for upstream-matching diagnostics
+/// (e.g., `.git/objects` when relative to the current working directory).
+pub fn display_object_dir(repo: &Repo) -> String {
+    let obj_dir = repo.object_dir();
+    if let Ok(rel) = obj_dir.strip_prefix(repo.cwd()) {
+        let s = rel.to_string_lossy();
+        if !s.is_empty() {
+            return s.into_owned();
+        }
+    }
+    if let (Ok(canon_obj), Ok(canon_cwd)) = (fs::canonicalize(obj_dir), fs::canonicalize(repo.cwd()))
+    {
+        if let Ok(rel) = canon_obj.strip_prefix(&canon_cwd) {
+            let s = rel.to_string_lossy();
+            if !s.is_empty() {
+                return s.into_owned();
+            }
+        }
+    }
+    obj_dir.to_string_lossy().into_owned()
+}
+
+/// Prints Git's standard unwritable-ODB permission diagnostic line to stderr.
+pub fn emit_odb_permission_denied(repo: &Repo) {
+    eprintln!(
+        "error: insufficient permission for adding an object to repository database {}",
+        display_object_dir(repo)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Beyond-symlink path guard (`t0055`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if any proper ancestor directory component of `rel` inside `work_tree`
+/// is a symbolic link (`lstat`), or if `rel` ends with `/` and its final component is a symlink.
+///
+/// A symlink at the final component itself without a trailing slash (e.g., staging symlink `c`)
+/// returns `false`; traversing beyond a symlink (e.g., `c/d`, `c/sub/d`, or `c/`) returns `true`.
+pub fn has_symlink_leading_path(work_tree: &Path, rel: &[u8]) -> bool {
+    let trailing_slash = rel.ends_with(b"/");
+    let parts: Vec<&[u8]> = rel.split(|&b| b == b'/').filter(|p| !p.is_empty()).collect();
+    let check_count = if trailing_slash {
+        parts.len()
+    } else {
+        parts.len().saturating_sub(1)
+    };
+    if check_count == 0 {
+        return false;
+    }
+    let mut cur = work_tree.to_path_buf();
+    for comp in &parts[..check_count] {
+        cur.push(OsStr::from_bytes(comp));
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Case-insensitive filesystem helpers (`t0050`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `core.ignorecase` is configured to true.
+pub fn core_ignorecase(config: &Config) -> bool {
+    config
+        .get_bool("core.ignorecase")
+        .and_then(|r| r.ok())
+        .unwrap_or(false)
+}
+
+/// Canonicalizes leading directory components of `rel` on a case-insensitive filesystem
+/// (`core.ignorecase = true`) against existing directory prefixes in `index` (and actual
+/// on-disk directory entry names when not yet in `index`).
+///
+/// Matches upstream Git 2.39.5 (`dir.c`): directory prefixes are canonicalized to the
+/// existing tracked/on-disk case (e.g., `dir1/DIR2/b` -> `dir1/dir2/b` when `dir1/dir2/a`
+/// is in the index), while the final file basename is left untouched.
+pub fn canonicalize_dir_case_for_index(work_tree: &Path, index: &Index, rel: &Path) -> PathBuf {
+    let raw = rel.as_os_str().as_bytes();
+    if raw.is_empty() {
+        return rel.to_path_buf();
+    }
+    let comps: Vec<&[u8]> = raw.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
+    if comps.is_empty() {
+        return rel.to_path_buf();
+    }
+    // Check if the path itself is an existing directory on disk; if so canonicalize all
+    // components, otherwise canonicalize only the leading directory components (`0..len-1`).
+    let mut probe_fs = work_tree.to_path_buf();
+    for c in &comps {
+        probe_fs.push(OsStr::from_bytes(c));
+    }
+    let is_dir_arg = fs::symlink_metadata(&probe_fs)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let dir_comp_count = if is_dir_arg {
+        comps.len()
+    } else {
+        comps.len().saturating_sub(1)
+    };
+    if dir_comp_count == 0 {
+        return rel.to_path_buf();
+    }
+
+    // Index existing directory prefixes (lowercased -> canonical prefix bytes).
+    let mut idx_dirs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for e in index.entries() {
+        let p = e.path();
+        for (pos, &b) in p.iter().enumerate() {
+            if b == b'/' {
+                let dir_prefix = &p[..pos];
+                let key = dir_prefix.to_ascii_lowercase();
+                idx_dirs.entry(key).or_insert_with(|| dir_prefix.to_vec());
+            }
+        }
+    }
+
+    let mut resolved_parts: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
+    let mut cur_fs = work_tree.to_path_buf();
+    let mut cur_rel_lower = Vec::new();
+    for (idx_i, &comp) in comps.iter().enumerate() {
+        if idx_i < dir_comp_count {
+            if !cur_rel_lower.is_empty() {
+                cur_rel_lower.push(b'/');
+            }
+            cur_rel_lower.extend_from_slice(&comp.to_ascii_lowercase());
+            if let Some(canon_prefix) = idx_dirs.get(&cur_rel_lower) {
+                let seg = canon_prefix
+                    .rsplit(|&b| b == b'/')
+                    .next()
+                    .unwrap_or(comp);
+                resolved_parts.push(seg.to_vec());
+                cur_fs.push(OsStr::from_bytes(seg));
+                continue;
+            }
+            // Fallback: check actual directory entry name on disk.
+            let mut matched_seg: Option<Vec<u8>> = None;
+            if let Ok(rd) = fs::read_dir(&cur_fs) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name();
+                    let nb = name.as_os_str().as_bytes();
+                    if nb.eq_ignore_ascii_case(comp) {
+                        matched_seg = Some(nb.to_vec());
+                        break;
+                    }
+                }
+            }
+            let chosen = matched_seg.unwrap_or_else(|| comp.to_vec());
+            cur_fs.push(OsStr::from_bytes(&chosen));
+            resolved_parts.push(chosen);
+        } else {
+            resolved_parts.push(comp.to_vec());
+        }
+    }
+
+    let mut joined = Vec::new();
+    for (k, part) in resolved_parts.iter().enumerate() {
+        if k > 0 {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(part);
+    }
+    PathBuf::from(OsStr::from_bytes(&joined))
+}
+
+fn flatten_tree_paths_recursive(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    prefix: &[u8],
+    out: &mut BTreeSet<Vec<u8>>,
+) -> Result<(), CliError> {
+    let Some(obj) = odb.read(tree_oid)? else {
+        return Ok(());
+    };
+    let tree = Tree::parse(obj.data())?;
+    for entry in tree.entries() {
+        let mut path = Vec::with_capacity(prefix.len() + 1 + entry.name().len());
+        if !prefix.is_empty() {
+            path.extend_from_slice(prefix);
+            path.push(b'/');
+        }
+        path.extend_from_slice(entry.name());
+        if entry.mode() == FileMode::Tree {
+            flatten_tree_paths_recursive(odb, entry.id(), &path, out)?;
+        } else {
+            out.insert(path);
+        }
+    }
+    Ok(())
+}
+
+fn flatten_tree_leaves_recursive(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    prefix: &[u8],
+    out: &mut HashMap<Vec<u8>, (u32, ObjectId)>,
+) -> Result<(), CliError> {
+    let Some(obj) = odb.read(tree_oid)? else {
+        return Ok(());
+    };
+    let tree = Tree::parse(obj.data())?;
+    for entry in tree.entries() {
+        let mut path = Vec::with_capacity(prefix.len() + 1 + entry.name().len());
+        if !prefix.is_empty() {
+            path.extend_from_slice(prefix);
+            path.push(b'/');
+        }
+        path.extend_from_slice(entry.name());
+        if entry.mode() == FileMode::Tree {
+            flatten_tree_leaves_recursive(odb, entry.id(), &path, out)?;
+        } else {
+            out.insert(path, (entry.mode().to_octal(), *entry.id()));
+        }
+    }
+    Ok(())
+}
+
+fn dir_has_unremoved_unignored_files_icase(
+    work_tree: &Path,
+    dir_rel: &[u8],
+    removed_lower: &HashSet<Vec<u8>>,
+    ignore: &IgnoreStack,
+) -> bool {
+    let mut stack = vec![dir_rel.to_vec()];
+    while let Some(rel) = stack.pop() {
+        let fs_dir = work_tree.join(OsStr::from_bytes(&rel));
+        let Ok(rd) = fs::read_dir(&fs_dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let nb = name.as_os_str().as_bytes();
+            if nb == b".git" {
+                continue;
+            }
+            let mut child_rel = Vec::with_capacity(rel.len() + 1 + nb.len());
+            if !rel.is_empty() {
+                child_rel.extend_from_slice(&rel);
+                child_rel.push(b'/');
+            }
+            child_rel.extend_from_slice(nb);
+            let Ok(meta) = fs::symlink_metadata(ent.path()) else {
+                continue;
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(child_rel);
+            } else if !removed_lower.contains(&child_rel.to_ascii_lowercase())
+                && !ignore.is_ignored(&child_rel, false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// On case-insensitive filesystems (`core.ignorecase = true`), resolves case-only rename
+/// (`camelcase` -> `CamelCase`) and case-colliding directory/file transitions
+/// (`gitweb/subdir/file` <-> `Gitweb`) safely before calling `rgit_index_worktree::checkout_tree`.
+///
+/// Only touches tracked entries that are being removed in `new_tree` and collide ASCII
+/// case-insensitively with a path or directory prefix being added in `new_tree`, after
+/// verifying the colliding files are clean and no unignored untracked files would be lost.
+pub fn prepare_case_insensitive_tree_switch(
+    repo: &Repo,
+    index: &Index,
+    old_tree: Option<&ObjectId>,
+    new_tree: &ObjectId,
+    force: bool,
+) -> Result<(), CliError> {
+    if !core_ignorecase(repo.config()) || index.entries().is_empty() {
+        return Ok(());
+    }
+    let Ok(work_tree) = repo.work_tree() else {
+        return Ok(());
+    };
+
+    let mut new_paths = BTreeSet::new();
+    flatten_tree_paths_recursive(repo.odb(), new_tree, b"", &mut new_paths)?;
+
+    let mut new_leaves_lower: HashSet<Vec<u8>> = HashSet::new();
+    let mut new_dirs_lower: HashSet<Vec<u8>> = HashSet::new();
+    for p in &new_paths {
+        let low = p.to_ascii_lowercase();
+        for (pos, &b) in low.iter().enumerate() {
+            if b == b'/' {
+                new_dirs_lower.insert(low[..pos].to_vec());
+            }
+        }
+        new_leaves_lower.insert(low);
+    }
+
+    // Collect stage-0 entries present in `index` that are absent (exact match) from `new_paths`
+    // and collide ASCII case-insensitively with either a leaf or directory prefix in `new_paths`.
+    let mut colliding_removed: Vec<Vec<u8>> = Vec::new();
+    let mut colliding_dirs_to_check: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut removed_lower: HashSet<Vec<u8>> = HashSet::new();
+
+    for e in index.entries() {
+        if e.stage() != 0 {
+            continue;
+        }
+        let p = e.path();
+        if new_paths.contains(p) {
+            continue;
+        }
+        let low = p.to_ascii_lowercase();
+        removed_lower.insert(low.clone());
+
+        let mut collides = new_leaves_lower.contains(&low) || new_dirs_lower.contains(&low);
+        if !collides {
+            for (pos, &b) in low.iter().enumerate() {
+                if b == b'/' && new_leaves_lower.contains(&low[..pos]) {
+                    collides = true;
+                    colliding_dirs_to_check.insert(p[..pos].to_vec());
+                    break;
+                }
+            }
+        }
+        if collides {
+            colliding_removed.push(p.to_vec());
+        }
+    }
+
+    if colliding_removed.is_empty() {
+        return Ok(());
+    }
+
+    if !force {
+        let old_leaves = if let Some(ot) = old_tree {
+            let mut m = HashMap::new();
+            flatten_tree_leaves_recursive(repo.odb(), ot, b"", &mut m)?;
+            Some(m)
+        } else {
+            None
+        };
+        for rel in &colliding_removed {
+            if let Some(oe) = index.get(rel, 0) {
+                if let Some(ref om) = old_leaves {
+                    if om.get(rel).copied() != Some((oe.mode(), *oe.id())) {
+                        return Err(CliError::fatal(format!(
+                            "local changes to '{}' would be overwritten by checkout",
+                            String::from_utf8_lossy(rel)
+                        )));
+                    }
+                }
+                let fs_path = work_tree.join(OsStr::from_bytes(rel));
+                if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                    let is_dirty = if meta.file_type().is_symlink() {
+                        if !oe.is_symlink() {
+                            true
+                        } else {
+                            let st = StatData::from_metadata(&meta);
+                            let stat_matches = !oe.stat().is_zero()
+                                && oe.stat().matches(&st)
+                                && !index.is_entry_racy(oe);
+                            if stat_matches {
+                                false
+                            } else {
+                                fs::read_link(&fs_path)
+                                    .map(|t| {
+                                        hash_object(ObjectKind::Blob, t.as_os_str().as_bytes())
+                                            != *oe.id()
+                                    })
+                                    .unwrap_or(true)
+                            }
+                        }
+                    } else if meta.is_file() {
+                        if oe.is_symlink() || oe.is_gitlink() {
+                            true
+                        } else {
+                            let st = StatData::from_metadata(&meta);
+                            let stat_matches = !oe.stat().is_zero()
+                                && oe.stat().matches(&st)
+                                && !index.is_entry_racy(oe);
+                            if stat_matches {
+                                false
+                            } else {
+                                fs::read(&fs_path)
+                                    .map(|bytes| {
+                                        hash_object(ObjectKind::Blob, &bytes) != *oe.id()
+                                    })
+                                    .unwrap_or(true)
+                            }
+                        }
+                    } else if meta.is_dir() {
+                        !oe.is_gitlink()
+                    } else {
+                        true
+                    };
+                    if is_dirty {
+                        return Err(CliError::fatal(format!(
+                            "local changes to '{}' would be overwritten by checkout",
+                            String::from_utf8_lossy(rel)
+                        )));
+                    }
+                }
+            }
+        }
+        if !colliding_dirs_to_check.is_empty() {
+            let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+            for dir_rel in &colliding_dirs_to_check {
+                if dir_has_unremoved_unignored_files_icase(
+                    work_tree,
+                    dir_rel,
+                    &removed_lower,
+                    &ignore,
+                ) {
+                    return Err(CliError::fatal(format!(
+                        "untracked working tree directory '{}' would be overwritten by checkout",
+                        String::from_utf8_lossy(dir_rel)
+                    )));
+                }
+            }
+        }
+    }
+
+    // Safe to remove colliding tracked files and prune now-empty parent directories.
+    colliding_removed.sort_by(|a, b| {
+        let da = a.iter().filter(|&&x| x == b'/').count();
+        let db = b.iter().filter(|&&x| x == b'/').count();
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+    for rel in &colliding_removed {
+        let fs_path = work_tree.join(OsStr::from_bytes(rel));
+        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir(&fs_path);
+            } else {
+                let _ = fs::remove_file(&fs_path);
+            }
+            let mut cur = fs_path.parent();
+            while let Some(dir) = cur {
+                if dir == work_tree || !dir.starts_with(work_tree) {
+                    break;
+                }
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Case-insensitive-aware wrapper around `rgit_index_worktree::checkout_tree`.
+pub fn checkout_tree_case_aware(
+    repo: &Repo,
+    index: &mut Index,
+    old_tree: Option<&ObjectId>,
+    new_tree: &ObjectId,
+    opts: &CheckoutTreeOptions,
+) -> Result<CheckoutTreeReport, CliError> {
+    prepare_case_insensitive_tree_switch(repo, index, old_tree, new_tree, opts.force)?;
+    checkout_tree(repo.paths(), repo.odb(), index, old_tree, new_tree, opts).map_err(CliError::from)
+}
+
+// ---------------------------------------------------------------------------
+// Shared repository permission adjustment (`t1301`)
+// ---------------------------------------------------------------------------
+
+/// Parsed `core.sharedRepository` / `git init --shared=<value>` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedRepository {
+    /// `false`, `umask`, `0`, or unset — honor process umask without modification.
+    Umask,
+    /// `true`, `group`, `1` — additive `0o660` (preserves bits preset by umask).
+    Group,
+    /// `all`, `world`, `everybody`, `2` — additive `0o664`.
+    All,
+    /// Explicit octal permission `0xxx` (owner `0o600` required) — forced mode.
+    Forced(u32),
+}
+
+/// Parses a `core.sharedRepository` / `--shared` value matching upstream Git's `git_config_perm`.
+pub fn parse_shared_repository(val: &str) -> Result<SharedRepository, CliError> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "false" | "umask" | "0" => Ok(SharedRepository::Umask),
+        "true" | "group" | "1" => Ok(SharedRepository::Group),
+        "all" | "world" | "everybody" | "2" => Ok(SharedRepository::All),
+        other => {
+            if let Some(oct) = other.strip_prefix('0') {
+                if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                    let mode = u32::from_str_radix(oct, 8).map_err(|_| {
+                        CliError::fatal(format!("bad numeric value for --shared: '{}'", val))
+                    })?;
+                    if mode & 0o600 != 0o600 {
+                        return Err(CliError::fatal(format!(
+                            "problem with core.sharedRepository filemode value (0{:o}).\n\
+                             The owner of files must always have read and write permissions.",
+                            mode
+                        )));
+                    }
+                    return Ok(SharedRepository::Forced(mode & 0o777));
+                }
+            }
+            Err(CliError::fatal(format!(
+                "invalid value for --shared: '{}'",
+                val
+            )))
+        }
+    }
+}
+
+/// Reads `core.sharedRepository` from `config` (defaults to [`SharedRepository::Umask`]).
+pub fn shared_repository_from_config(config: &Config) -> SharedRepository {
+    match config.get("core.sharedrepository") {
+        Some(raw) => parse_shared_repository(&raw).unwrap_or(SharedRepository::Umask),
+        None => SharedRepository::Umask,
+    }
+}
+
+/// Computes the adjusted POSIX mode bits for a file or directory under `shared`, matching
+/// upstream Git's `path.c:calc_shared_perm` + `adjust_shared_perm`.
+///
+/// Returns `None` when `shared == SharedRepository::Umask`.
+pub fn calc_shared_perm(cur_mode: u32, is_dir: bool, shared: SharedRepository) -> Option<u32> {
+    let (mut tweak, forced) = match shared {
+        SharedRepository::Umask => return None,
+        SharedRepository::Group => (0o660u32, false),
+        SharedRepository::All => (0o664u32, false),
+        SharedRepository::Forced(m) => (m & 0o777, true),
+    };
+    let mut mode = cur_mode & 0o7777;
+    if (mode & 0o200) == 0 {
+        // Owner write bit is absent (e.g., read-only object or umask 0277): do not grant write bits.
+        tweak &= !0o222;
+    }
+    if (mode & 0o100) != 0 || is_dir {
+        // Copy read bits to execute bits for executables and directories.
+        tweak |= (tweak & 0o444) >> 2;
+    }
+    if forced {
+        mode = (mode & !0o777) | tweak;
+    } else {
+        mode |= tweak;
+    }
+    if is_dir {
+        mode |= (mode & 0o444) >> 2;
+        mode |= 0o2000;
+    }
+    Some(mode)
+}
+
+/// Adjusts permissions on a single file or directory `path` according to `shared`.
+///
+/// Fast no-op when `shared == SharedRepository::Umask` or `path` is a symbolic link.
+pub fn adjust_shared_perm_with(shared: SharedRepository, path: &Path) -> Result<(), CliError> {
+    if shared == SharedRepository::Umask {
+        return Ok(());
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let is_dir = meta.is_dir();
+    let cur = meta.permissions().mode() & 0o7777;
+    let Some(target) = calc_shared_perm(cur, is_dir, shared) else {
+        return Ok(());
+    };
+    if target != cur {
+        if fs::set_permissions(path, fs::Permissions::from_mode(target)).is_err() && is_dir {
+            // Retry without setgid if OS/mount forbids setting S_ISGID.
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(target & !0o2000));
+        }
+    }
+    Ok(())
+}
+
+/// Adjusts permissions on `path` according to `config`'s `core.sharedRepository` setting.
+pub fn adjust_shared_perm(config: &Config, path: &Path) -> Result<(), CliError> {
+    adjust_shared_perm_with(shared_repository_from_config(config), path)
+}
+
+/// Recursively adjusts permissions across `root` (and all subdirectories/files) according to `shared`.
+///
+/// Fast no-op when `shared == SharedRepository::Umask`.
+pub fn adjust_shared_perm_tree_with(shared: SharedRepository, root: &Path) -> Result<(), CliError> {
+    if shared == SharedRepository::Umask {
+        return Ok(());
+    }
+    adjust_shared_perm_with(shared, root)?;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                adjust_shared_perm_tree_with(shared, &p)?;
+            } else {
+                adjust_shared_perm_with(shared, &p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively adjusts permissions across `root` according to `config`'s `core.sharedRepository`.
+pub fn adjust_shared_perm_tree(config: &Config, root: &Path) -> Result<(), CliError> {
+    adjust_shared_perm_tree_with(shared_repository_from_config(config), root)
+}
+
+/// Adjusts repository metadata permissions when `core.sharedRepository` is configured.
+///
+/// Zero-syscall no-op for non-shared repositories (`core.sharedRepository` unset/false/umask).
+pub fn adjust_shared_perm_repo(repo: &Repo) -> Result<(), CliError> {
+    let shared = shared_repository_from_config(repo.config());
+    if shared == SharedRepository::Umask {
+        return Ok(());
+    }
+    let gd = repo.paths().git_dir();
+    let cd = repo.paths().common_dir();
+    let od = repo.object_dir();
+    adjust_shared_perm_tree_with(shared, gd)?;
+    if cd != gd {
+        adjust_shared_perm_tree_with(shared, cd)?;
+    }
+    if !od.starts_with(gd) && !od.starts_with(cd) {
+        adjust_shared_perm_tree_with(shared, od)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -2325,5 +3001,189 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&bare_root);
+    }
+
+    #[test]
+    fn parse_and_calc_shared_repository_perms() {
+        assert_eq!(parse_shared_repository("false").unwrap(), SharedRepository::Umask);
+        assert_eq!(parse_shared_repository("umask").unwrap(), SharedRepository::Umask);
+        assert_eq!(parse_shared_repository("0").unwrap(), SharedRepository::Umask);
+        assert_eq!(parse_shared_repository("true").unwrap(), SharedRepository::Group);
+        assert_eq!(parse_shared_repository("group").unwrap(), SharedRepository::Group);
+        assert_eq!(parse_shared_repository("1").unwrap(), SharedRepository::Group);
+        assert_eq!(parse_shared_repository("all").unwrap(), SharedRepository::All);
+        assert_eq!(parse_shared_repository("world").unwrap(), SharedRepository::All);
+        assert_eq!(parse_shared_repository("everybody").unwrap(), SharedRepository::All);
+        assert_eq!(parse_shared_repository("2").unwrap(), SharedRepository::All);
+        assert_eq!(
+            parse_shared_repository("0660").unwrap(),
+            SharedRepository::Forced(0o660)
+        );
+        assert_eq!(
+            parse_shared_repository("0640").unwrap(),
+            SharedRepository::Forced(0o640)
+        );
+        assert!(parse_shared_repository("0444").is_err());
+        assert!(parse_shared_repository("bogus").is_err());
+
+        // Umask returns None.
+        assert_eq!(calc_shared_perm(0o644, false, SharedRepository::Umask), None);
+
+        // Group preserves umask bits and adds group read/write (+ exec on dirs/exec files).
+        assert_eq!(
+            calc_shared_perm(0o644, false, SharedRepository::Group),
+            Some(0o664)
+        );
+        assert_eq!(
+            calc_shared_perm(0o600, false, SharedRepository::Group),
+            Some(0o660)
+        );
+        assert_eq!(
+            calc_shared_perm(0o400, false, SharedRepository::Group),
+            Some(0o440)
+        );
+        assert_eq!(
+            calc_shared_perm(0o700, false, SharedRepository::Group),
+            Some(0o770)
+        );
+        assert_eq!(
+            calc_shared_perm(0o700, true, SharedRepository::Group),
+            Some(0o2770)
+        );
+
+        // All adds world read (+ exec on dirs).
+        assert_eq!(
+            calc_shared_perm(0o600, false, SharedRepository::All),
+            Some(0o664)
+        );
+        assert_eq!(
+            calc_shared_perm(0o700, true, SharedRepository::All),
+            Some(0o2775)
+        );
+
+        // Forced octal overrides other bits while respecting read-only owner mode.
+        assert_eq!(
+            calc_shared_perm(0o644, false, SharedRepository::Forced(0o660)),
+            Some(0o660)
+        );
+        assert_eq!(
+            calc_shared_perm(0o444, false, SharedRepository::Forced(0o660)),
+            Some(0o440)
+        );
+        assert_eq!(
+            calc_shared_perm(0o755, true, SharedRepository::Forced(0o660)),
+            Some(0o2770)
+        );
+        assert_eq!(
+            calc_shared_perm(0o755, false, SharedRepository::Forced(0o640)),
+            Some(0o750)
+        );
+    }
+
+    #[test]
+    fn symlink_leading_path_detection() {
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-symlink-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("b/sub")).unwrap();
+        fs::write(root.join("b/d"), b"ok").unwrap();
+        std::os::unix::fs::symlink("b", root.join("c")).unwrap();
+
+        assert!(!has_symlink_leading_path(&root, b"a"));
+        assert!(!has_symlink_leading_path(&root, b"b/d"));
+        assert!(!has_symlink_leading_path(&root, b"b/sub/e"));
+        // Staging the symlink itself is permitted.
+        assert!(!has_symlink_leading_path(&root, b"c"));
+        // Traversing beyond symlink or trailing-slash symlink is rejected.
+        assert!(has_symlink_leading_path(&root, b"c/d"));
+        assert!(has_symlink_leading_path(&root, b"c/sub/e"));
+        assert!(has_symlink_leading_path(&root, b"c/"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonicalize_dir_case_for_index_preserves_basename() {
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-icase-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("dir1/dir2")).unwrap();
+        fs::write(root.join("dir1/dir2/a"), b"a").unwrap();
+        fs::write(root.join("dir1/dir2/b"), b"b").unwrap();
+
+        let mut idx = Index::new();
+        idx.insert(rgit_index_worktree::IndexEntry::new(
+            rgit_index_worktree::StatData::default(),
+            0o100644,
+            ObjectId::from_bytes([0u8; 20]),
+            0,
+            b"dir1/dir2/a".to_vec(),
+            rgit_index_worktree::EntryFlags::new(),
+        ));
+        idx.insert(rgit_index_worktree::IndexEntry::new(
+            rgit_index_worktree::StatData::default(),
+            0o100644,
+            ObjectId::from_bytes([0u8; 20]),
+            0,
+            b"camelcase".to_vec(),
+            rgit_index_worktree::EntryFlags::new(),
+        ));
+
+        // Leading directory components are canonicalized against index entries.
+        assert_eq!(
+            canonicalize_dir_case_for_index(&root, &idx, Path::new("dir1/DIR2/b")),
+            PathBuf::from("dir1/dir2/b")
+        );
+        assert_eq!(
+            canonicalize_dir_case_for_index(&root, &idx, Path::new("DIR1/DIR2/NewFile")),
+            PathBuf::from("dir1/dir2/NewFile")
+        );
+        // Existing directory path canonicalizes all directory components.
+        assert_eq!(
+            canonicalize_dir_case_for_index(&root, &idx, Path::new("DIR1/DIR2")),
+            PathBuf::from("dir1/dir2")
+        );
+        // Top-level file basename is NOT rewritten (preserves t0050.7).
+        assert_eq!(
+            canonicalize_dir_case_for_index(&root, &idx, Path::new("CamelCase")),
+            PathBuf::from("CamelCase")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn odb_permission_denied_classification() {
+        let perm_io = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let not_found_io = io::Error::new(io::ErrorKind::NotFound, "missing");
+        assert!(is_permission_denied_io(&perm_io));
+        assert!(!is_permission_denied_io(&not_found_io));
+
+        assert!(is_odb_permission_denied_odb(&rgit_odb_pack::Error::Io(
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied")
+        )));
+        assert!(is_odb_permission_denied_odb(&rgit_odb_pack::Error::Other(
+            "Permission denied (os error 13)".into()
+        )));
+        assert!(!is_odb_permission_denied_odb(&rgit_odb_pack::Error::NotFound(
+            "deadbeef".into()
+        )));
+
+        assert!(is_odb_permission_denied_idx(
+            &rgit_index_worktree::Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "denied"
+            ))
+        ));
+        assert!(is_odb_permission_denied_idx(
+            &rgit_index_worktree::Error::Other("Permission denied (os error 13)".into())
+        ));
+        assert!(!is_odb_permission_denied_idx(
+            &rgit_index_worktree::Error::PathNotFound("file".into())
+        ));
     }
 }
