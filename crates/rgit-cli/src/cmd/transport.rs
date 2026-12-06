@@ -110,38 +110,170 @@ fn open_server_repo(
     Ok((paths, odb, refs, config))
 }
 
-fn resolve_server_repo_paths(path: &Path, strict: bool) -> Result<RepoPaths, CliError> {
-    if !strict {
-        let dot_git = path.join(".git");
-        if dot_git.is_dir() && is_git_directory(&dot_git) {
-            return Ok(RepoPaths::from_git_dir(dot_git, Some(path.to_path_buf()))?);
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
+fn probe_git_dir_candidate(cand: &Path) -> Option<PathBuf> {
+    if cand.is_file() {
+        let resolved = parse_gitfile(cand).ok()?;
+        if is_git_directory(&resolved) {
+            return Some(resolved);
         }
-        if dot_git.is_file() {
-            if let Ok(resolved) = parse_gitfile(&dot_git) {
-                if is_git_directory(&resolved) {
-                    return Ok(RepoPaths::from_git_dir(resolved, Some(path.to_path_buf()))?);
-                }
-            }
+        return None;
+    }
+    if cand.is_dir() && is_git_directory(cand) {
+        return Some(cand.to_path_buf());
+    }
+    None
+}
+
+/// Resolves a local repository path following upstream Git's `enter_repo` priority,
+/// returning `(git_dir, optional_work_tree)`:
+/// - In strict mode (`strict == true`): probes only `path` itself (resolving a gitfile
+///   if `path` is a file, and verifying `is_git_directory`).
+/// - In non-strict mode (`strict == false`): probes in exact priority order:
+///   `path/.git` > `path` > `path.git/.git` > `path.git` (resolving gitfiles at every
+///   step, ignoring non-git directories, and preferring inner `.git` over outer bare).
+fn resolve_local_repo_with_worktree(
+    path: &Path,
+    strict: bool,
+) -> Result<(PathBuf, Option<PathBuf>), CliError> {
+    let base = strip_trailing_slashes(path);
+
+    if strict {
+        if let Some(gd) = probe_git_dir_candidate(&base) {
+            return Ok((gd, None));
         }
+        return Err(CliError::fatal(format!(
+            "'{}' does not appear to be a git repository",
+            path.display()
+        )));
     }
 
-    if is_git_directory(path) {
-        return open_direct_git_dir(path);
+    // 1. `<path>/.git`
+    let dot_git = base.join(".git");
+    if let Some(gd) = probe_git_dir_candidate(&dot_git) {
+        return Ok((gd, Some(base)));
     }
 
-    if !strict {
-        let mut with_git = OsString::from(path.as_os_str());
-        with_git.push(".git");
-        let suffixed = PathBuf::from(with_git);
-        if is_git_directory(&suffixed) {
-            return open_direct_git_dir(&suffixed);
-        }
+    // 2. `<path>`
+    if let Some(gd) = probe_git_dir_candidate(&base) {
+        return Ok((gd, None));
+    }
+
+    // 3. `<path>.git/.git`
+    let mut with_git = OsString::from(base.as_os_str());
+    with_git.push(".git");
+    let suffixed = PathBuf::from(with_git);
+    let suffixed_dot_git = suffixed.join(".git");
+    if let Some(gd) = probe_git_dir_candidate(&suffixed_dot_git) {
+        return Ok((gd, Some(suffixed)));
+    }
+
+    // 4. `<path>.git`
+    if let Some(gd) = probe_git_dir_candidate(&suffixed) {
+        return Ok((gd, None));
     }
 
     Err(CliError::fatal(format!(
         "'{}' does not appear to be a git repository",
         path.display()
     )))
+}
+
+/// Resolves a local repository path to its Git directory following upstream `enter_repo`
+/// priority (`path/.git` > `path` > `path.git/.git` > `path.git` in non-strict mode, or
+/// only `path` in strict mode, resolving gitfiles at each step).
+pub fn resolve_local_repo_path(path: &Path, strict: bool) -> Result<PathBuf, CliError> {
+    resolve_local_repo_with_worktree(path, strict).map(|(gd, _)| gd)
+}
+
+fn upload_pack_is_strict(upload_pack_cmd: Option<&str>) -> bool {
+    let Some(cmd) = upload_pack_cmd else {
+        return false;
+    };
+    if let Ok(tokens) = split_cmdline(cmd) {
+        tokens.iter().any(|t| t == "--strict")
+    } else {
+        cmd.split_whitespace().any(|t| t == "--strict")
+    }
+}
+
+fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(env::current_dir()?.join(path))
+    }
+}
+
+/// If `url` parses as a local path or `file://` URL, resolves it via
+/// `resolve_local_repo_path` and returns an absolute URL string targeting the resolved
+/// Git directory; non-local URLs are returned unchanged.
+fn resolve_local_url_if_local(url: &str, strict: bool) -> Result<String, CliError> {
+    let parsed = parse_url(url)?;
+    match parsed {
+        Url::Local { path } => {
+            let gd = resolve_local_repo_path(Path::new(&path), strict)?;
+            let abs = absolutize_path(&gd)?;
+            Ok(abs.to_string_lossy().into_owned())
+        }
+        Url::File { path } => {
+            let gd = resolve_local_repo_path(Path::new(&path), strict)?;
+            let abs = absolutize_path(&gd)?;
+            Ok(format!("file://{}", abs.display()))
+        }
+        _ => Ok(url.to_string()),
+    }
+}
+
+fn check_local_clone_safe_directory(
+    opts: &GlobalOpts,
+    abs_git_dir: &Path,
+    abs_work_tree: Option<&Path>,
+) -> Result<(), CliError> {
+    let mut safe_cfg = Config::load_without_repo()?;
+    crate::repo::apply_env_config_parameters(&mut safe_cfg)?;
+    for (k, v) in &opts.config_overrides {
+        safe_cfg.add_command_override(k, v.as_deref());
+    }
+
+    let git_dir_err = match crate::repo::check_safe_directory(&safe_cfg, abs_git_dir) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if abs_git_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        if let Some(parent) = abs_git_dir.parent() {
+            if crate::repo::check_safe_directory(&safe_cfg, parent).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    if let Some(wt) = abs_work_tree {
+        if crate::repo::check_safe_directory(&safe_cfg, wt).is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err(git_dir_err)
+}
+
+fn resolve_server_repo_paths(path: &Path, strict: bool) -> Result<RepoPaths, CliError> {
+    let (git_dir, work_tree) = resolve_local_repo_with_worktree(path, strict)?;
+    if let Some(wt) = work_tree {
+        Ok(RepoPaths::from_git_dir(git_dir, Some(wt))?)
+    } else {
+        open_direct_git_dir(&git_dir)
+    }
 }
 
 fn open_direct_git_dir(git_dir: &Path) -> Result<RepoPaths, CliError> {
@@ -2162,7 +2294,7 @@ fn cmd_ls_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut get_url_only = false;
     let mut exit_code_mode = false;
     let mut sort_key: Option<String> = None;
-    let mut _upload_pack_exec: Option<String> = None;
+    let mut upload_pack_exec: Option<String> = None;
     let mut _quiet = false;
     let mut positional: Vec<String> = Vec::new();
     let mut end_opts = false;
@@ -2226,7 +2358,7 @@ fn cmd_ls_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     let v = args
                         .get(i)
                         .ok_or_else(|| CliError::usage("option '--upload-pack' requires a value"))?;
-                    _upload_pack_exec = Some(v.clone());
+                    upload_pack_exec = Some(v.clone());
                     i += 1;
                     continue;
                 }
@@ -2236,12 +2368,12 @@ fn cmd_ls_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     continue;
                 }
                 other if other.starts_with("--upload-pack=") => {
-                    _upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
+                    upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
                     i += 1;
                     continue;
                 }
                 other if other.starts_with("--exec=") => {
-                    _upload_pack_exec = Some(other["--exec=".len()..].to_string());
+                    upload_pack_exec = Some(other["--exec=".len()..].to_string());
                     i += 1;
                     continue;
                 }
@@ -2291,7 +2423,24 @@ fn cmd_ls_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    let parsed = parse_url(&resolved_url)?;
+    let strict_upload_pack = upload_pack_is_strict(upload_pack_exec.as_deref());
+    let parsed = match parse_url(&resolved_url)? {
+        Url::Local { path } => {
+            let gd = resolve_local_repo_path(Path::new(&path), strict_upload_pack)?;
+            let abs = absolutize_path(&gd)?;
+            Url::Local {
+                path: abs.to_string_lossy().into_owned(),
+            }
+        }
+        Url::File { path } => {
+            let gd = resolve_local_repo_path(Path::new(&path), strict_upload_pack)?;
+            let abs = absolutize_path(&gd)?;
+            Url::File {
+                path: abs.to_string_lossy().into_owned(),
+            }
+        }
+        other => other,
+    };
     let proto = protocol_from_config(&config);
     let mut transport = connect_for_service(&parsed, Service::UploadPack, proto)?;
     let mut refs = transport.refs()?;
@@ -2869,6 +3018,41 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     }
 
+    // Resolve local source repository via upstream `enter_repo` priority and enforce
+    // `safe.directory` ownership checks BEFORE creating the destination directory.
+    let strict_upload_pack = upload_pack_is_strict(upload_pack_exec.as_deref());
+    let (clone_source_url, desired_stored_url, resolved_local_git_dir) = match &parsed_url {
+        Url::Local { path } => {
+            let (gd, wt) = resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
+            let abs_gd = absolutize_path(&gd)?;
+            let abs_wt = wt.as_deref().map(absolutize_path).transpose()?;
+            check_local_clone_safe_directory(opts, &abs_gd, abs_wt.as_deref())?;
+
+            let abs_raw = absolutize_path(Path::new(path))?;
+            let stored = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
+            let source_str = abs_gd.to_string_lossy().into_owned();
+            (
+                source_str.clone(),
+                Some(stored.to_string_lossy().into_owned()),
+                Some(source_str),
+            )
+        }
+        Url::File { path } => {
+            let (gd, wt) = resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
+            let abs_gd = absolutize_path(&gd)?;
+            let abs_wt = wt.as_deref().map(absolutize_path).transpose()?;
+            check_local_clone_safe_directory(opts, &abs_gd, abs_wt.as_deref())?;
+
+            let source_str = format!("file://{}", abs_gd.display());
+            (
+                source_str,
+                Some(raw_url.to_string()),
+                Some(abs_gd.to_string_lossy().into_owned()),
+            )
+        }
+        _ => (raw_url.to_string(), None, None),
+    };
+
     // Resolve `--shared` / `--reference` / `--reference-if-able`.
     let mut effective_reference = reference;
     if effective_reference.is_none() {
@@ -2888,7 +3072,8 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         match &parsed_url {
             Url::Local { path } | Url::File { path } => {
                 if effective_reference.is_none() {
-                    effective_reference = Some(path.clone());
+                    effective_reference =
+                        resolved_local_git_dir.clone().or_else(|| Some(path.clone()));
                 }
             }
             _ => {
@@ -2922,7 +3107,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         protocol: protocol_from_config(&cfg),
     };
 
-    clone(raw_url, &dest_path, &clone_opts)?;
+    clone(&clone_source_url, &dest_path, &clone_opts)?;
 
     // Post-clone steps wrapped in cleanup closure so any failure rolls back cleanly.
     let post_result: Result<(), CliError> = (|| {
@@ -2937,6 +3122,15 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
 
         let cfg_path = initial_git_dir.join("config");
+
+        if let Some(ref stored) = desired_stored_url {
+            Config::set_in_file(
+                &cfg_path,
+                &format!("remote.{}.url", origin_name),
+                stored,
+                true,
+            )?;
+        }
 
         if let Some(ref up) = upload_pack_exec {
             Config::set_in_file(
@@ -3348,15 +3542,37 @@ fn run_single_fetch(
         fopts.tags = false;
     }
 
+    let display_url = Remote::from_config(&eff_config, remote_name)?
+        .and_then(|r| r.effective_fetch_url(&eff_config))
+        .unwrap_or_else(|| remote_name.to_string());
+
+    // Resolve local URLs/paths via upstream `enter_repo` priority (`foo/.git` > `foo` >
+    // `foo.git/.git` > `foo.git`, including gitfiles).
+    let fetch_target = if let Some(rem) = Remote::from_config(&eff_config, remote_name)? {
+        if let Some(url) = rem.effective_fetch_url(&eff_config) {
+            let resolved = resolve_local_url_if_local(&url, false)?;
+            if resolved != url {
+                eff_config.add_command_override(
+                    &format!("remote.{}.url", remote_name),
+                    Some(&resolved),
+                );
+            }
+        }
+        remote_name.to_string()
+    } else {
+        let rewritten = rewrite_url_with_config(remote_name, &eff_config, false);
+        resolve_local_url_if_local(&rewritten, false)?
+    };
+
     // Validate fetch refspec destination conflicts & emit criss-cross warnings (`t5536`).
-    validate_fetch_refspec_conflicts(&eff_config, remote_name, refspecs, fopts.protocol)?;
+    validate_fetch_refspec_conflicts(&eff_config, &fetch_target, refspecs, fopts.protocol)?;
 
     let updated = fetch(
         repo.paths(),
         repo.odb(),
         repo.refs(),
         &eff_config,
-        remote_name,
+        &fetch_target,
         &fopts,
     )?;
 
@@ -3389,9 +3605,9 @@ fn run_single_fetch(
                 )));
     let mut pruned_tags: Vec<String> = Vec::new();
     if effective_prune_tags {
-        let url = Remote::from_config(&eff_config, remote_name)?
+        let url = Remote::from_config(&eff_config, &fetch_target)?
             .and_then(|r| r.effective_fetch_url(&eff_config))
-            .unwrap_or_else(|| rewrite_url_with_config(remote_name, &eff_config, false));
+            .unwrap_or_else(|| rewrite_url_with_config(&fetch_target, &eff_config, false));
         let remote_refs = ls_remote(
             &url,
             &FetchOptions {
@@ -3487,10 +3703,6 @@ fn run_single_fetch(
             .filter(|k| !after_refs.contains_key(*k))
             .cloned()
             .collect();
-
-        let display_url = Remote::from_config(&eff_config, remote_name)?
-            .and_then(|r| r.effective_fetch_url(&eff_config))
-            .unwrap_or_else(|| remote_name.to_string());
 
         if !updated.is_empty() || !pruned_refs.is_empty() || !pruned_tags.is_empty() || verbose {
             let fresh_odb = Odb::open(repo.odb().objects_dir()).ok();
@@ -5979,6 +6191,87 @@ mod tests {
         assert_ne!(run_dashed("git-shell", &s(&["-c", "rm -rf /tmp"])), 0);
         // Unknown dashed service returns non-zero code.
         assert_ne!(run_dashed("git-unknown-service", &s(&[])), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resolve_local_repo_path_priority_and_strict_gitfile() {
+        let root = temp_dir("local_repo_priority");
+
+        let make_bare_skeleton = |dir: &Path| {
+            fs::create_dir_all(dir.join("objects")).unwrap();
+            fs::create_dir_all(dir.join("refs/heads")).unwrap();
+            fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        };
+
+        // 1. `foo.git` bare only -> `foo` resolves to `foo.git`.
+        let case1 = root.join("c1");
+        make_bare_skeleton(&case1.join("foo.git"));
+        assert_eq!(
+            resolve_local_repo_path(&case1.join("foo"), false).unwrap(),
+            case1.join("foo.git")
+        );
+        // Strict mode rejects suffix fallback.
+        assert!(resolve_local_repo_path(&case1.join("foo"), true).is_err());
+
+        // 2. `foo.git` worktree (`foo.git/.git`) -> `foo` resolves to `foo.git/.git`.
+        let case2 = root.join("c2");
+        make_bare_skeleton(&case2.join("foo.git/.git"));
+        assert_eq!(
+            resolve_local_repo_path(&case2.join("foo"), false).unwrap(),
+            case2.join("foo.git/.git")
+        );
+
+        // 3. `foo` (bare) beats `foo.git/.git` and `foo.git`.
+        let case3 = root.join("c3");
+        make_bare_skeleton(&case3.join("foo"));
+        make_bare_skeleton(&case3.join("foo.git/.git"));
+        make_bare_skeleton(&case3.join("foo.git"));
+        assert_eq!(
+            resolve_local_repo_path(&case3.join("foo"), false).unwrap(),
+            case3.join("foo")
+        );
+
+        // 4. `foo/.git` beats `foo` (inner `.git` over outer bare) and `foo.git`.
+        let case4 = root.join("c4");
+        make_bare_skeleton(&case4.join("foo"));
+        make_bare_skeleton(&case4.join("foo/.git"));
+        make_bare_skeleton(&case4.join("foo.git"));
+        assert_eq!(
+            resolve_local_repo_path(&case4.join("foo"), false).unwrap(),
+            case4.join("foo/.git")
+        );
+
+        // 5. Non-git `foo/` directory is ignored in favor of `foo.git`.
+        let case5 = root.join("c5");
+        fs::create_dir_all(case5.join("foo")).unwrap();
+        make_bare_skeleton(&case5.join("foo.git"));
+        assert_eq!(
+            resolve_local_repo_path(&case5.join("foo"), false).unwrap(),
+            case5.join("foo.git")
+        );
+
+        // 6. Strict mode accepts a direct gitfile (`wt/.git` -> real git dir) and rejects `wt`.
+        let case6 = root.join("c6");
+        let real_gd = case6.join("real.git");
+        make_bare_skeleton(&real_gd);
+        let wt = case6.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", real_gd.display())).unwrap();
+        assert_eq!(
+            resolve_local_repo_path(&wt.join(".git"), true).unwrap(),
+            real_gd
+        );
+        assert!(resolve_local_repo_path(&wt, true).is_err());
+        // Non-strict mode resolves `wt` via `wt/.git` gitfile.
+        assert_eq!(resolve_local_repo_path(&wt, false).unwrap(), real_gd);
+
+        // 7. `upload_pack_is_strict` parses `--strict` from `--upload-pack` command strings.
+        assert!(upload_pack_is_strict(Some("git upload-pack --strict")));
+        assert!(upload_pack_is_strict(Some("git-upload-pack --strict")));
+        assert!(!upload_pack_is_strict(Some("git upload-pack")));
+        assert!(!upload_pack_is_strict(None));
 
         let _ = fs::remove_dir_all(&root);
     }

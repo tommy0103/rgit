@@ -534,6 +534,47 @@ pub fn route_builtin(
     }
 }
 
+/// Pretty-quotes a single argument for `GIT_TRACE` `run_command` output matching
+/// upstream Git's `sq_quote_buf_pretty`: empty strings become `''`, plain safe
+/// arguments remain unquoted, and arguments containing whitespace or shell
+/// metacharacters are single-quoted with embedded `'` escaped as `'\''`.
+fn sq_quote_pretty(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    const OK_PUNCT: &[u8] = b"+,-./:=@^_";
+    let needs_quote = !arg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || OK_PUNCT.contains(&b));
+    if !needs_quote {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Formats a `trace: run_command: ...` line for `GIT_TRACE=1` using upstream Git's
+/// pretty single-quoting rules.
+pub fn format_run_command_trace(program: &str, args: &[String]) -> String {
+    let mut out = String::from("trace: run_command: ");
+    out.push_str(&sq_quote_pretty(program));
+    for arg in args {
+        out.push(' ');
+        out.push_str(&sq_quote_pretty(arg));
+    }
+    out.push('\n');
+    out
+}
+
 /// Runs a subcommand (or expands a configured `[alias]`), returning the process exit code.
 pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> i32 {
     // Built-in commands always win over aliases.
@@ -566,6 +607,9 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> i32 {
             if let Some(res) = route_builtin(&effective_opts, &target_cmd, &target_args) {
                 finish_result(res)
             } else {
+                let trace_line =
+                    format_run_command_trace(&format!("git-{}", target_cmd), &target_args);
+                crate::repo::write_git_trace("GIT_TRACE", &trace_line);
                 eprintln!(
                     "git: '{}' is not a git command. See 'git --help'.",
                     target_cmd
@@ -580,6 +624,8 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> i32 {
             code
         }
         Ok(AliasResolution::NotFound(unknown)) => {
+            let trace_line = format_run_command_trace(&format!("git-{}", unknown), args);
+            crate::repo::write_git_trace("GIT_TRACE", &trace_line);
             eprintln!("git: '{}' is not a git command. See 'git --help'.", unknown);
             1
         }
@@ -801,5 +847,29 @@ mod tests {
         );
         assert!(split_cmdline("commit -m 'unclosed").is_err());
         assert!(split_cmdline("commit \\").is_err());
+    }
+
+    #[test]
+    fn format_run_command_trace_quotes_args_like_upstream() {
+        // Exact `t0014.4` invocation: `git frotz a "" b " " c`
+        assert_eq!(
+            format_run_command_trace("git-frotz", &v(&["a", "", "b", " ", "c"])),
+            "trace: run_command: git-frotz a '' b ' ' c\n"
+        );
+        // Embedded single quotes, whitespace, shell metacharacters, and safe plain args.
+        assert_eq!(
+            format_run_command_trace(
+                "git-custom",
+                &v(&[
+                    "plain/path-1.2_ok",
+                    "hello world",
+                    "it's",
+                    "'",
+                    "$HOME",
+                    "+,-./:=@^_",
+                ])
+            ),
+            "trace: run_command: git-custom plain/path-1.2_ok 'hello world' 'it'\\''s' ''\\''' '$HOME' +,-./:=@^_\n"
+        );
     }
 }
