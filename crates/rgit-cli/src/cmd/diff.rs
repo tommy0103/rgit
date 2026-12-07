@@ -266,6 +266,8 @@ pub struct DiffCliOpts {
     pub quote_non_ascii: bool,
     /// Honour executable bit (`core.fileMode`, default `true`).
     pub file_mode: bool,
+    /// Honour inode change time (`core.trustctime`, default `true`).
+    pub trust_ctime: bool,
     /// Plumbing default flag (40-char OIDs, `--raw` default, no default renames).
     pub plumbing: bool,
     /// Suppress leading space on empty context lines (`diff.suppressBlankEmpty`).
@@ -357,6 +359,7 @@ impl Default for DiffCliOpts {
             color: false,
             quote_non_ascii: true,
             file_mode: true,
+            trust_ctime: true,
             plumbing: false,
             suppress_blank_empty: false,
             ignore_submodules: None,
@@ -409,6 +412,10 @@ impl DiffCliOpts {
             .unwrap_or(true);
         self.file_mode = config
             .get_bool("core.filemode")
+            .and_then(|r| r.ok())
+            .unwrap_or(true);
+        self.trust_ctime = config
+            .get_bool("core.trustctime")
             .and_then(|r| r.ok())
             .unwrap_or(true);
         self.suppress_blank_empty = config
@@ -2419,26 +2426,68 @@ fn read_gitlink_head(sub_dir: &Path) -> Option<ObjectId> {
     }
 }
 
-/// Checks whether a worktree file is guaranteed clean relative to its `IndexEntry` using `lstat`
-/// alone (0 bytes read when stat cache matches and entry is not smudged/racy).
-fn worktree_matches_index_stat(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeStatState {
+    /// Stat cache matches disk and is not racy (0 bytes need to be read).
+    Clean,
+    /// Stat cache matches disk except for racy mtime or racily-clean `size == 0` smudging;
+    /// content must be verified, and if content matches, the entry is considered clean even by
+    /// `git diff-files`.
+    RacyClean,
+    /// Stat cache is zeroed, missing on disk, mode differs, or non-smudged stat fields differ;
+    /// plumbing `git diff-files` considers this entry stat-dirty even if content hashes equal.
+    StatDirty,
+}
+
+fn stat_matches_respecting_ctime(
+    cached: &StatData,
+    disk: &StatData,
+    trust_ctime: bool,
+    ignore_size: bool,
+) -> bool {
+    if cached.mtime_secs() != disk.mtime_secs()
+        || cached.mtime_nsecs() != disk.mtime_nsecs()
+        || cached.dev() != disk.dev()
+        || cached.ino() != disk.ino()
+        || cached.uid() != disk.uid()
+        || cached.gid() != disk.gid()
+    {
+        return false;
+    }
+    if trust_ctime
+        && (cached.ctime_secs() != disk.ctime_secs() || cached.ctime_nsecs() != disk.ctime_nsecs())
+    {
+        return false;
+    }
+    if !ignore_size && cached.size() != disk.size() {
+        return false;
+    }
+    true
+}
+
+/// Classifies a worktree file relative to its `IndexEntry` using `lstat` alone (0 bytes read when
+/// stat cache matches and entry is not smudged/racy).
+fn classify_worktree_index_stat(
     wt: &Path,
     entry: &rgit_index_worktree::IndexEntry,
     index_mtime: Option<(i64, u32)>,
     file_mode_enabled: bool,
-) -> Option<bool> {
+    trust_ctime: bool,
+) -> WorktreeStatState {
     if entry.flags().assume_unchanged() || entry.flags().skip_worktree() {
-        return Some(true);
+        return WorktreeStatState::Clean;
     }
     if entry.stat().is_zero() || entry.flags().intent_to_add() {
-        return None;
+        return WorktreeStatState::StatDirty;
     }
     let full = wt.join(String::from_utf8_lossy(entry.path()).as_ref());
     let meta = match fs::symlink_metadata(&full) {
         Ok(m) => m,
-        Err(_) => return Some(false),
+        Err(_) => return WorktreeStatState::StatDirty,
     };
-    let mut disk_mode = canonical_mode_from_metadata(&meta)?;
+    let Some(mut disk_mode) = canonical_mode_from_metadata(&meta) else {
+        return WorktreeStatState::StatDirty;
+    };
     if !file_mode_enabled
         && (disk_mode & 0o170000) == 0o100000
         && (entry.mode() & 0o170000) == 0o100000
@@ -2446,19 +2495,25 @@ fn worktree_matches_index_stat(
         disk_mode = entry.mode();
     }
     if disk_mode != entry.mode() {
-        return Some(false);
+        return WorktreeStatState::StatDirty;
     }
     let disk_stat = StatData::from_metadata(&meta);
-    if !entry.stat().matches(&disk_stat) {
-        return None;
-    }
-    // Racy-Git guard: if file mtime >= index file mtime, re-verify content.
-    if let Some((idx_sec, idx_nsec)) = index_mtime {
-        if (disk_stat.mtime_secs(), disk_stat.mtime_nsecs()) >= (idx_sec, idx_nsec) {
-            return None;
+    let cached = entry.stat();
+    if stat_matches_respecting_ctime(cached, &disk_stat, trust_ctime, false) {
+        // Racy-Git guard: if file mtime >= index file mtime, re-verify content.
+        if let Some((idx_sec, idx_nsec)) = index_mtime {
+            if (disk_stat.mtime_secs(), disk_stat.mtime_nsecs()) >= (idx_sec, idx_nsec) {
+                return WorktreeStatState::RacyClean;
+            }
         }
+        return WorktreeStatState::Clean;
     }
-    Some(true)
+    // Racily-clean smudging written by `do_write_index` sets `size == 0` while preserving other
+    // stat fields. Content must be re-verified, but if it matches it is not stat-dirty.
+    if cached.size() == 0 && stat_matches_respecting_ctime(cached, &disk_stat, trust_ctime, true) {
+        return WorktreeStatState::RacyClean;
+    }
+    WorktreeStatState::StatDirty
 }
 
 fn index_file_mtime(index_path: &Path) -> Option<(i64, u32)> {
@@ -2644,7 +2699,14 @@ fn emit_index_entry_vs_worktree(
     }
 
     // Fast zero-read check via lstat cache.
-    if worktree_matches_index_stat(wt, entry, idx_mtime, cli_opts.file_mode) == Some(true) {
+    let stat_state = classify_worktree_index_stat(
+        wt,
+        entry,
+        idx_mtime,
+        cli_opts.file_mode,
+        cli_opts.trust_ctime,
+    );
+    if stat_state == WorktreeStatState::Clean {
         if let Some(unmod) = unmodified {
             unmod.push(UnmodifiedSource {
                 path: path.to_vec(),
@@ -2682,6 +2744,22 @@ fn emit_index_entry_vs_worktree(
         Some((wt_mode, wt_bytes)) => {
             let wt_id = hash_object(ObjectKind::Blob, &wt_bytes);
             if wt_mode == entry.mode() && wt_id == *entry.id() {
+                if cli_opts.plumbing && stat_state == WorktreeStatState::StatDirty {
+                    extra.dirty_worktree_new.insert(path.to_vec());
+                    files.push(DiffFile {
+                        old_path: Some(path.to_vec()),
+                        new_path: Some(path.to_vec()),
+                        old_mode: Some(entry.mode()),
+                        new_mode: Some(wt_mode),
+                        old_id: Some(*entry.id()),
+                        new_id: Some(wt_id),
+                        status: DiffStatus::Modified,
+                        similarity: None,
+                        hunks: Vec::new(),
+                        binary: false,
+                    });
+                    return Ok(());
+                }
                 if let Some(unmod) = unmodified {
                     unmod.push(UnmodifiedSource {
                         path: path.to_vec(),
@@ -2804,8 +2882,13 @@ fn collect_tree_to_worktree_diff(
                     } else {
                         Some((0o160000, *entry.id(), None, false))
                     }
-                } else if worktree_matches_index_stat(wt, entry, idx_mtime, cli_opts.file_mode)
-                    == Some(true)
+                } else if classify_worktree_index_stat(
+                    wt,
+                    entry,
+                    idx_mtime,
+                    cli_opts.file_mode,
+                    cli_opts.trust_ctime,
+                ) == WorktreeStatState::Clean
                 {
                     Some((entry.mode(), *entry.id(), None, false))
                 } else {

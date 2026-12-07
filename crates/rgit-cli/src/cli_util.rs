@@ -2764,6 +2764,92 @@ pub fn prepare_case_insensitive_tree_switch(
     Ok(())
 }
 
+/// Checks whether any stage-0 `--assume-unchanged` index entry whose path is modified or removed
+/// by `new_tree` has uncommitted local changes on disk, and refuses checkout just like upstream
+/// Git's `verify_uptodate_1` (`t2106`).
+fn check_assume_unchanged_overwrite(
+    repo: &Repo,
+    index: &Index,
+    new_tree: &ObjectId,
+) -> Result<(), CliError> {
+    let candidates: Vec<&rgit_index_worktree::IndexEntry> = index
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.stage() == 0 && e.flags().assume_unchanged() && !e.flags().skip_worktree()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let work_tree = match repo.work_tree() {
+        Ok(wt) => wt,
+        Err(_) => return Ok(()),
+    };
+    let mut new_entries = HashMap::new();
+    flatten_tree_leaves_recursive(repo.odb(), new_tree, b"", &mut new_entries)?;
+    let file_mode = repo
+        .config()
+        .get_bool("core.filemode")
+        .and_then(|r| r.ok())
+        .unwrap_or(true);
+    let mut dirty = Vec::new();
+    for entry in candidates {
+        let rel = entry.path();
+        if let Some(&(new_mode, new_oid)) = new_entries.get(rel) {
+            if new_mode == entry.mode() && new_oid == *entry.id() {
+                continue;
+            }
+        }
+        let fs_path = work_tree.join(OsStr::from_bytes(rel));
+        let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+            continue;
+        };
+        let is_dirty = if meta.file_type().is_symlink() {
+            if entry.mode() != 0o120000 {
+                true
+            } else {
+                fs::read_link(&fs_path)
+                    .map(|t| hash_object(ObjectKind::Blob, t.as_os_str().as_bytes()) != *entry.id())
+                    .unwrap_or(true)
+            }
+        } else if meta.is_file() {
+            let mut disk_mode = if (meta.permissions().mode() & 0o111) != 0 {
+                0o100755u32
+            } else {
+                0o100644u32
+            };
+            if !file_mode && (entry.mode() & 0o170000) == 0o100000 {
+                disk_mode = entry.mode();
+            }
+            if disk_mode != entry.mode() {
+                true
+            } else {
+                fs::read(&fs_path)
+                    .map(|bytes| hash_object(ObjectKind::Blob, &bytes) != *entry.id())
+                    .unwrap_or(true)
+            }
+        } else if meta.is_dir() {
+            !entry.is_gitlink()
+        } else {
+            true
+        };
+        if is_dirty {
+            dirty.push(String::from_utf8_lossy(rel).into_owned());
+        }
+    }
+    if !dirty.is_empty() {
+        eprintln!("error: Your local changes to the following files would be overwritten by checkout:");
+        for p in &dirty {
+            eprintln!("\t{}", p);
+        }
+        eprintln!("Please commit your changes or stash them before you switch branches.");
+        eprintln!("Aborting");
+        return Err(CliError::silent(1));
+    }
+    Ok(())
+}
+
 /// Case-insensitive-aware wrapper around `rgit_index_worktree::checkout_tree`.
 pub fn checkout_tree_case_aware(
     repo: &Repo,
@@ -2772,6 +2858,9 @@ pub fn checkout_tree_case_aware(
     new_tree: &ObjectId,
     opts: &CheckoutTreeOptions,
 ) -> Result<CheckoutTreeReport, CliError> {
+    if !opts.force {
+        check_assume_unchanged_overwrite(repo, index, new_tree)?;
+    }
     prepare_case_insensitive_tree_switch(repo, index, old_tree, new_tree, opts.force)?;
     checkout_tree(repo.paths(), repo.odb(), index, old_tree, new_tree, opts).map_err(CliError::from)
 }

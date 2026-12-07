@@ -600,12 +600,13 @@ fn parse_mktree_line(
         raw_name.to_vec()
     };
 
-    if name_bytes.is_empty()
-        || name_bytes.contains(&b'/')
-        || name_bytes.contains(&0)
-        || name_bytes == b"."
-        || name_bytes == b".."
-    {
+    if name_bytes.contains(&b'/') {
+        return Err(CliError::fatal(format!(
+            "path {} contains slash",
+            String::from_utf8_lossy(&name_bytes)
+        )));
+    }
+    if name_bytes.is_empty() || name_bytes.contains(&0) {
         return Err(CliError::fatal(format!(
             "invalid tree entry name '{}'",
             String::from_utf8_lossy(&name_bytes)
@@ -820,18 +821,20 @@ fn write_tree_with_io<W: Write>(
         return Err(CliError::fatal("git-write-tree: error building trees"));
     }
 
-    if !missing_ok {
-        for entry in index.entries() {
-            if entry.mode() == FileMode::Gitlink.to_octal() {
-                continue;
-            }
-            if !repo.odb().exists(entry.id())? {
-                return Err(CliError::fatal(format!(
-                    "invalid object {} for '{}'",
-                    entry.id(),
-                    String::from_utf8_lossy(entry.path())
-                )));
-            }
+    for entry in index.entries() {
+        if *entry.id() == ObjectId::null() {
+            return Err(CliError::fatal(format!(
+                "invalid object {} for '{}'",
+                entry.id(),
+                String::from_utf8_lossy(entry.path())
+            )));
+        }
+        if !missing_ok && entry.mode() != FileMode::Gitlink.to_octal() && !repo.odb().exists(entry.id())? {
+            return Err(CliError::fatal(format!(
+                "invalid object {} for '{}'",
+                entry.id(),
+                String::from_utf8_lossy(entry.path())
+            )));
         }
     }
 

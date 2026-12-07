@@ -103,14 +103,11 @@ fn has_pathspec_magic_or_glob(s: &str) -> bool {
 }
 
 fn read_or_empty_index(repo: &Repo) -> Result<Index, CliError> {
-    if repo.index_path().exists() {
-        repo.index()
-    } else {
-        Ok(Index::new())
-    }
+    Ok(crate::cmd::index::load_index_at(repo.index_path(), repo.config())?.0)
 }
 
 fn write_index(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
+    crate::cmd::index::normalize_index_version_for_write(index, None);
     index
         .write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())
         .map_err(CliError::from)
@@ -3262,6 +3259,7 @@ fn perform_branch_switch(
                 }
             }
             index = Index::new();
+            let _ = index.set_version(crate::cmd::index::default_fresh_index_version(repo.config()));
             write_index(repo, &mut index)?;
         } else if let Some(sp) = target_arg {
             let sp_resolved = resolve_at_minus_syntax(repo, sp).unwrap_or_else(|| sp.to_string());

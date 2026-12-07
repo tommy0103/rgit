@@ -9,17 +9,14 @@ use crate::cli_util::{
 use crate::global::GlobalOpts;
 use crate::repo::{relative_to_prefix, Repo};
 use rgit_index_worktree::entry::canonical_mode_from_metadata;
-use rgit_index_worktree::{
-    read_tree_into_worktree, EntryFlags, Index, IndexEntry, IndexWriteOptions, ReadTreeOptions,
-    StatData,
-};
+use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
 use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::repo::parse_gitfile;
 use rgit_refs_config::{
     AttributeStack, AttributeValue, Config, IgnoreStack, MatchResult, Pathspec, RefStore, RepoPaths,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -28,7 +25,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const ZERO_OID: ObjectId = ObjectId::from_bytes([0u8; 20]);
+pub(crate) const ZERO_OID: ObjectId = ObjectId::from_bytes([0u8; 20]);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -36,7 +33,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, CliError> {
     match command {
         "update-index" => cmd_update_index(opts, args),
-        "read-tree" => cmd_read_tree(opts, args),
+        "read-tree" => super::read_tree::cmd_read_tree(opts, args),
         "ls-files" => cmd_ls_files(opts, args),
         "checkout-index" => cmd_checkout_index(opts, args),
         _ => Err(CliError::usage(format!(
@@ -50,22 +47,22 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
 // Shared helpers
 // ============================================================================
 
-fn config_bool(config: &Config, key: &str, default: bool) -> bool {
+pub(crate) fn config_bool(config: &Config, key: &str, default: bool) -> bool {
     config
         .get_bool(key)
         .and_then(|r| r.ok())
         .unwrap_or(default)
 }
 
-fn core_symlinks(config: &Config) -> bool {
+pub(crate) fn core_symlinks(config: &Config) -> bool {
     config_bool(config, "core.symlinks", true)
 }
 
-fn core_filemode(config: &Config) -> bool {
+pub(crate) fn core_filemode(config: &Config) -> bool {
     config_bool(config, "core.filemode", true)
 }
 
-fn core_trustctime(config: &Config) -> bool {
+pub(crate) fn core_trustctime(config: &Config) -> bool {
     config_bool(config, "core.trustctime", true)
 }
 
@@ -81,7 +78,7 @@ fn bytes_to_path(b: &[u8]) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(b.to_vec()))
 }
 
-fn join_wt(wt: &Path, rel: &[u8]) -> PathBuf {
+pub(crate) fn join_wt(wt: &Path, rel: &[u8]) -> PathBuf {
     if rel.is_empty() {
         wt.to_path_buf()
     } else {
@@ -140,42 +137,30 @@ fn normalize_cli_path(repo: &Repo, raw: &str, strip_trailing_slash: bool) -> Res
 
 /// Determines the default version for a freshly initialized index, honouring
 /// `GIT_INDEX_VERSION`, `index.version`, and `feature.manyFiles`.
-fn default_fresh_index_version(config: &Config) -> u32 {
+pub(crate) fn default_fresh_index_version(config: &Config) -> u32 {
     if let Ok(env_v) = env::var("GIT_INDEX_VERSION") {
         let t = env_v.trim();
         if let Ok(v) = t.parse::<u32>() {
             if (2..=4).contains(&v) {
                 return if v == 3 { 2 } else { v };
-            } else {
-                eprintln!(
-                    "warning: GIT_INDEX_VERSION set, but the value is invalid.\nUsing version 2"
-                );
-                return 2;
             }
-        } else if !t.is_empty() {
-            eprintln!(
-                "warning: GIT_INDEX_VERSION set, but the value is invalid.\nUsing version 2"
-            );
-            return 2;
         }
+        eprintln!(
+            "warning: GIT_INDEX_VERSION set, but the value is invalid.\nUsing version 2"
+        );
+        return 2;
     }
     if let Some(cfg_v) = config.get("index.version") {
         let t = cfg_v.trim();
         if let Ok(v) = t.parse::<u32>() {
             if (2..=4).contains(&v) {
                 return if v == 3 { 2 } else { v };
-            } else {
-                eprintln!(
-                    "warning: index.version set, but the value is invalid.\nUsing version 2"
-                );
-                return 2;
             }
-        } else if !t.is_empty() {
-            eprintln!(
-                "warning: index.version set, but the value is invalid.\nUsing version 2"
-            );
-            return 2;
         }
+        eprintln!(
+            "warning: index.version set, but the value is invalid.\nUsing version 2"
+        );
+        return 2;
     }
     if config_bool(config, "feature.manyfiles", false) {
         return 4;
@@ -185,7 +170,7 @@ fn default_fresh_index_version(config: &Config) -> u32 {
 
 /// Reads the index from `path` (or returns an empty index with configured default version if the
 /// file does not exist or is 0 bytes). Returns `(index, existed_nonempty)`.
-fn load_index_at(path: &Path, config: &Config) -> Result<(Index, bool), CliError> {
+pub(crate) fn load_index_at(path: &Path, config: &Config) -> Result<(Index, bool), CliError> {
     match fs::metadata(path) {
         Ok(meta) if meta.len() == 0 => {
             let mut idx = Index::new();
@@ -209,7 +194,7 @@ fn load_index_at(path: &Path, config: &Config) -> Result<(Index, bool), CliError
 
 /// Normalizes an index's version before writing: if version is 3 and no entry needs extended
 /// flags, downgrade to 2 so `Index::write` matches Git's auto-version behavior unless v4 is set.
-fn normalize_index_version_for_write(index: &mut Index, forced_version: Option<u32>) {
+pub(crate) fn normalize_index_version_for_write(index: &mut Index, forced_version: Option<u32>) {
     if let Some(v) = forced_version {
         let _ = index.set_version(v);
         return;
@@ -226,7 +211,7 @@ fn normalize_index_version_for_write(index: &mut Index, forced_version: Option<u
 }
 
 /// Writes `index` to `path`, creating parent directories if needed.
-fn save_index(
+pub(crate) fn save_index(
     index: &mut Index,
     path: &Path,
     opts: &IndexWriteOptions,
@@ -331,7 +316,7 @@ fn is_nested_git_repo(dir: &Path) -> bool {
 }
 
 /// Removes directory/file conflicts from `index` before inserting a stage-0 file at `rel`.
-fn clear_df_conflicts_for_file(index: &mut Index, rel: &[u8]) {
+pub(crate) fn clear_df_conflicts_for_file(index: &mut Index, rel: &[u8]) {
     // 1. Remove any ancestor file entries (e.g. `a` or `a/b` when inserting `a/b/c`).
     let mut pos = 0;
     while pos < rel.len() {
@@ -413,14 +398,14 @@ fn hash_worktree_path(
 /// - `Ok(EntryStatus::Modified)` if content/mode/type/gitlink HEAD differs
 /// - `Ok(EntryStatus::Missing)` if file does not exist on disk
 #[derive(Debug, PartialEq, Eq)]
-enum WorktreeCheck {
+pub(crate) enum WorktreeCheck {
     UpToDate,
     StatRefreshed(StatData),
     Modified,
     Missing,
 }
 
-fn check_worktree_entry(
+pub(crate) fn check_worktree_entry(
     entry: &IndexEntry,
     wt: &Path,
     index_mtime: Option<(i64, u32)>,
@@ -1300,6 +1285,18 @@ fn update_single_rel_path(
                     index.insert(entry);
                     return Ok(true);
                 }
+                if st.allow_remove
+                    && index
+                        .entries()
+                        .iter()
+                        .any(|e| e.path() == rel.as_slice() && !e.is_gitlink())
+                {
+                    if st.verbose {
+                        println!("remove '{}'", String::from_utf8_lossy(&rel));
+                    }
+                    index.remove(&rel, None);
+                    return Ok(true);
+                }
                 return Err(CliError::fatal(format!(
                     "error: {}: is a directory - add individual files instead",
                     raw_path
@@ -1523,10 +1520,10 @@ fn refresh_index(
             if seen_unmerged.insert(entry.path().to_vec()) {
                 if !allow_unmerged {
                     needs_update = true;
-                }
-                if !quiet {
-                    let disp = String::from_utf8_lossy(entry.path());
-                    println!("{}: needs merge", disp);
+                    if !quiet {
+                        let disp = String::from_utf8_lossy(entry.path());
+                        println!("{}: needs merge", disp);
+                    }
                 }
             }
             continue;
@@ -1710,7 +1707,7 @@ fn run_update_index_unresolve(
     Ok(changed)
 }
 
-fn flatten_tree(odb: &Odb, tree_id: &ObjectId) -> Result<BTreeMap<Vec<u8>, (u32, ObjectId)>, CliError> {
+pub(crate) fn flatten_tree(odb: &Odb, tree_id: &ObjectId) -> Result<BTreeMap<Vec<u8>, (u32, ObjectId)>, CliError> {
     let mut out = BTreeMap::new();
     flatten_tree_rec(odb, tree_id, b"", &mut out)?;
     Ok(out)
@@ -1743,756 +1740,9 @@ fn flatten_tree_rec(
     Ok(())
 }
 
-fn repo_read_object(odb: &Odb, id: &ObjectId) -> Result<rgit_odb_pack::ObjectData, CliError> {
+pub(crate) fn repo_read_object(odb: &Odb, id: &ObjectId) -> Result<rgit_odb_pack::ObjectData, CliError> {
     odb.read(id)?
         .ok_or_else(|| CliError::fatal(format!("object {} not found", id)))
-}
-
-// ============================================================================
-// 2. `git read-tree`
-// ============================================================================
-
-const READ_TREE_USAGE: &str = "usage: git read-tree [(-m [--trivial] [--aggressive] | --reset | --prefix=<prefix>) [-u | -i]] [--index-output=<file>] [--no-sparse-checkout] (--empty | <tree-ish1> [<tree-ish2> [<tree-ish3>]])";
-
-fn check_no_null_sha1_in_tree(odb: &Odb, tree_id: &ObjectId) -> Result<(), CliError> {
-    if env::var("GIT_ALLOW_NULL_SHA1").ok().as_deref() == Some("1") {
-        return Ok(());
-    }
-    let map = flatten_tree(odb, tree_id)?;
-    for (path, (_, oid)) in map {
-        if oid == ZERO_OID {
-            return Err(CliError::fatal(format!(
-                "corrupt tree: null sha1 for '{}'",
-                String::from_utf8_lossy(&path)
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut merge = false;
-    let mut update_worktree = false;
-    let mut index_only = false;
-    let mut reset = false;
-    let mut empty = false;
-    let mut trivial = false;
-    let mut aggressive = false;
-    let mut dry_run = false;
-    let mut prefix: Option<String> = None;
-    let mut index_output: Option<PathBuf> = None;
-    let mut exclude_per_dir: Option<String> = None;
-    let mut tree_args: Vec<String> = Vec::new();
-    let mut end_of_opts = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !end_of_opts && arg == "--" {
-            end_of_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
-            match arg.as_str() {
-                "-h" | "--help" => return Err(CliError::usage(READ_TREE_USAGE)),
-                "-m" => merge = true,
-                "-u" => update_worktree = true,
-                "-i" => index_only = true,
-                "-n" | "--dry-run" => dry_run = true,
-                "-v" | "--verbose" | "-q" | "--quiet" | "--no-sparse-checkout"
-                | "--debug-unpack" | "--recurse-submodules" | "--no-recurse-submodules" => {}
-                "--reset" => reset = true,
-                "--empty" => empty = true,
-                "--trivial" => trivial = true,
-                "--aggressive" => aggressive = true,
-                "--prefix" => {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or_else(|| CliError::usage("option '--prefix' requires a value"))?;
-                    i += 1;
-                    prefix = Some(val.clone());
-                }
-                "--index-output" => {
-                    let val = args.get(i + 1).ok_or_else(|| {
-                        CliError::usage("option '--index-output' requires a value")
-                    })?;
-                    i += 1;
-                    index_output = Some(PathBuf::from(val));
-                }
-                "--exclude-per-directory" => {
-                    let val = args.get(i + 1).ok_or_else(|| {
-                        CliError::usage("option '--exclude-per-directory' requires a value")
-                    })?;
-                    i += 1;
-                    exclude_per_dir = Some(val.clone());
-                }
-                s if s.starts_with("--prefix=") => {
-                    prefix = Some(s["--prefix=".len()..].to_string());
-                }
-                s if s.starts_with("--index-output=") => {
-                    index_output = Some(PathBuf::from(&s["--index-output=".len()..]));
-                }
-                s if s.starts_with("--exclude-per-directory=") => {
-                    exclude_per_dir = Some(s["--exclude-per-directory=".len()..].to_string());
-                }
-                s if !s.starts_with("--") && s.len() > 2 => {
-                    // Combined short flags like `-mu`, `-um`, `-mi`, `-mun`, `-im`
-                    for ch in s[1..].chars() {
-                        match ch {
-                            'm' => merge = true,
-                            'u' => update_worktree = true,
-                            'i' => index_only = true,
-                            'n' => dry_run = true,
-                            'v' | 'q' => {}
-                            other => {
-                                return Err(CliError::usage(format!(
-                                    "error: unknown switch `{}`\n{}",
-                                    other, READ_TREE_USAGE
-                                )));
-                            }
-                        }
-                    }
-                }
-                other => {
-                    return Err(CliError::usage(format!(
-                        "error: unknown option `{}`\n{}",
-                        other.trim_start_matches('-'),
-                        READ_TREE_USAGE
-                    )));
-                }
-            }
-            i += 1;
-            continue;
-        }
-        tree_args.push(arg.clone());
-        i += 1;
-    }
-
-    // Validate option combinations before opening/reading the index.
-    if merge && reset {
-        return Err(CliError::usage(
-            "which one? -m, --reset, or --prefix?",
-        ));
-    }
-    if prefix.is_some() && (merge || reset) {
-        return Err(CliError::usage(
-            "which one? -m, --reset, or --prefix?",
-        ));
-    }
-    if let Some(ref p) = prefix {
-        if p.starts_with('/') {
-            return Err(CliError::fatal(format!(
-                "invalid prefix '{}' (must not start with '/')",
-                p
-            )));
-        }
-        if !p.is_empty() && !p.ends_with('/') {
-            return Err(CliError::fatal(format!(
-                "invalid prefix '{}' (must end with '/')",
-                p
-            )));
-        }
-        // Validate prefix path components.
-        if !p.is_empty() {
-            for comp in p.trim_end_matches('/').split('/') {
-                if comp.is_empty() || comp == "." || comp == ".." || comp.eq_ignore_ascii_case(".git") {
-                    return Err(CliError::fatal(format!("invalid prefix '{}'", p)));
-                }
-            }
-        }
-    }
-    if update_worktree && index_only {
-        return Err(CliError::usage("-u and -i are incompatible"));
-    }
-    if update_worktree && !merge && !reset && prefix.is_none() {
-        return Err(CliError::usage(
-            "You need to specify -m, --reset, or --prefix with -u",
-        ));
-    }
-    if empty && !tree_args.is_empty() {
-        return Err(CliError::usage(
-            "passing trees as arguments contradicts --empty",
-        ));
-    }
-    if !empty && tree_args.is_empty() && !merge && !reset && prefix.is_none() {
-        // Legacy `git read-tree` with no trees empties the index if no options, or fails?
-        // Upstream Git 2.39.5 requires `--empty` or at least one tree-ish.
-        return Err(CliError::usage(READ_TREE_USAGE));
-    }
-    if (trivial || aggressive) && !merge {
-        return Err(CliError::usage(
-            "--trivial and --aggressive require -m",
-        ));
-    }
-    if exclude_per_dir.is_some() && !update_worktree {
-        return Err(CliError::usage(
-            "--exclude-per-directory requires -u",
-        ));
-    }
-
-    let repo = Repo::open(opts)?;
-    let (mut index, _existed) = load_index_at(repo.index_path(), repo.config())?;
-
-    // Resolve all tree-ishes first.
-    let mut tree_ids = Vec::with_capacity(tree_args.len());
-    for arg in &tree_args {
-        let oid = resolve_rev_with_index(&repo, Some(&index), arg)?;
-        let tid = peel_to_tree(repo.odb(), &oid)?;
-        check_no_null_sha1_in_tree(repo.odb(), &tid)?;
-        tree_ids.push(tid);
-    }
-
-    // Handle `--empty`
-    if empty {
-        let rt_opts = ReadTreeOptions {
-            merge: false,
-            reset: false,
-            aggressive: false,
-            prefix: prefix.clone(),
-            update_worktree: false,
-            trees: Vec::new(),
-        };
-        index.read_tree(repo.odb(), &rt_opts).map_err(CliError::from)?;
-    } else if !merge && !reset && prefix.is_none() && tree_ids.len() > 1 {
-        // Multi-tree overlay without `-m` (`t1008-read-tree-overlay.sh`):
-        // read trees sequentially, later trees overwrite earlier entries with D/F replacement.
-        index.entries_mut().clear();
-        index.set_cache_tree(None);
-        for tid in &tree_ids {
-            let flat = flatten_tree(repo.odb(), tid)?;
-            for (path, (mode, oid)) in flat {
-                clear_df_conflicts_for_file(&mut index, &path);
-                index.remove(&path, None);
-                index.insert(IndexEntry::new(
-                    StatData::default(),
-                    mode,
-                    oid,
-                    0,
-                    path,
-                    EntryFlags::new(),
-                ));
-            }
-        }
-    } else if merge && tree_ids.len() >= 4 {
-        // Multi-base 3-way merge: `read-tree -m <base1> ... <baseK> <A> <B>` (`t1000` test 16).
-        if tree_ids.len() > 8 {
-            return Err(CliError::fatal(format!(
-                "I cannot read more than 8 trees ({} given)",
-                tree_ids.len()
-            )));
-        }
-        let mut candidate = index.clone();
-        read_tree_multi_base(&repo, &mut candidate, &tree_ids, reset)?;
-        if trivial && candidate.has_conflicts() {
-            return Err(CliError::fail("trivial merge failed"));
-        }
-        if !index_only && !reset {
-            if let Some(wt) = repo.paths().work_tree() {
-                check_read_tree_worktree_uptodate(&repo, wt, &index, &candidate)?;
-                if update_worktree {
-                    check_read_tree_worktree_safety(
-                        &repo,
-                        wt,
-                        &index,
-                        &candidate,
-                        reset,
-                        exclude_per_dir.as_deref(),
-                    )?;
-                }
-            }
-        }
-        if dry_run {
-            return Ok(0);
-        }
-        index = candidate;
-    } else {
-        // 1-, 2-, or 3-way read-tree (or --prefix).
-        if (merge || reset) && tree_ids.len() > 3 {
-            return Err(CliError::fatal(format!(
-                "I cannot read more than 3 trees ({} given)",
-                tree_ids.len()
-            )));
-        }
-
-        // If `--exclude-per-directory` is provided with `-u`, remove ignored untracked files that
-        // would obstruct new/updated files before calling `read_tree_into_worktree`.
-        let mut candidate_index = index.clone();
-        let rt_opts = ReadTreeOptions {
-            merge,
-            reset,
-            aggressive,
-            prefix: prefix.clone(),
-            update_worktree: update_worktree && !dry_run,
-            trees: tree_ids.clone(),
-        };
-
-        if dry_run {
-            // Simulate index merge and, if `-u`, verify worktree safety without mutating disk.
-            let dry_opts = ReadTreeOptions {
-                update_worktree: false,
-                ..rt_opts.clone()
-            };
-            candidate_index
-                .read_tree(repo.odb(), &dry_opts)
-                .map_err(CliError::from)?;
-            if trivial && candidate_index.has_conflicts() {
-                return Err(CliError::fail("trivial merge failed"));
-            }
-            if update_worktree {
-                let wt = repo.work_tree()?;
-                check_read_tree_worktree_safety(
-                    &repo,
-                    wt,
-                    &index,
-                    &candidate_index,
-                    reset,
-                    exclude_per_dir.as_deref(),
-                )?;
-            } else if merge && !index_only && !reset && tree_ids.len() >= 2 {
-                if let Some(wt) = repo.paths().work_tree() {
-                    check_read_tree_worktree_uptodate(&repo, wt, &index, &candidate_index)?;
-                }
-            }
-            return Ok(0);
-        }
-
-        if update_worktree && !index_only {
-            // First test index merge & trivial check on candidate so we never touch worktree on failure.
-            let dry_opts = ReadTreeOptions {
-                update_worktree: false,
-                ..rt_opts.clone()
-            };
-            let mut probe_idx = index.clone();
-            probe_idx
-                .read_tree(repo.odb(), &dry_opts)
-                .map_err(CliError::from)?;
-            if trivial && probe_idx.has_conflicts() {
-                return Err(CliError::fail("trivial merge failed"));
-            }
-
-            // If `--exclude-per-directory` is set, remove ignored untracked files that would
-            // otherwise be reported as obstructing untracked files by `read_tree_into_worktree`.
-            if let Some(ref epd) = exclude_per_dir {
-                let wt = repo.work_tree()?;
-                remove_obstructing_ignored_files(wt, &index, &probe_idx, epd)?;
-            }
-
-            read_tree_into_worktree(repo.paths(), repo.odb(), &mut index, &rt_opts)
-                .map_err(CliError::from)?;
-        } else {
-            // Index-only or non-`-u` read-tree.
-            // When `-m` is used WITHOUT `-i` and WITHOUT `--reset` on >= 2 trees in a repo with a
-            // worktree, Git still verifies that modified/deleted/conflicted old stage-0 entries are
-            // up-to-date in the worktree (`verify_uptodate`, tested by `t1000`).
-            let mut probe_idx = index.clone();
-            probe_idx
-                .read_tree(repo.odb(), &rt_opts)
-                .map_err(CliError::from)?;
-            if trivial && probe_idx.has_conflicts() {
-                return Err(CliError::fail("trivial merge failed"));
-            }
-            if merge && !index_only && !reset && tree_ids.len() >= 2 {
-                if let Some(wt) = repo.paths().work_tree() {
-                    check_read_tree_worktree_uptodate(&repo, wt, &index, &probe_idx)?;
-                }
-            }
-            index = probe_idx;
-        }
-    }
-
-    // Write output index.
-    let out_path = match index_output {
-        Some(p) => {
-            if p.is_absolute() {
-                p
-            } else {
-                repo.cwd().join(p)
-            }
-        }
-        None => repo.index_path().to_path_buf(),
-    };
-    let write_opts = IndexWriteOptions {
-        force: true,
-        drop_cache_tree: false,
-        preserve_unknown_extensions: true,
-    };
-    save_index(&mut index, &out_path, &write_opts, None)?;
-    Ok(0)
-}
-
-/// Builds an [`IgnoreStack`] rooted at `wt` loading all `<exclude_file>` files along the
-/// ancestor chain of `rel_path`.
-fn ignore_stack_with_per_dir(wt: &Path, rel_path: &[u8], exclude_file: &str) -> IgnoreStack {
-    let mut stack = IgnoreStack::new();
-    let root_ex = wt.join(exclude_file);
-    if root_ex.is_file() {
-        let _ = stack.add_file(Path::new(""), &root_ex);
-    }
-    let rel_str = String::from_utf8_lossy(rel_path);
-    let mut cur_rel = PathBuf::new();
-    let parts: Vec<&str> = rel_str.split('/').collect();
-    if parts.len() > 1 {
-        for part in &parts[..parts.len() - 1] {
-            cur_rel.push(part);
-            let ex = wt.join(&cur_rel).join(exclude_file);
-            if ex.is_file() {
-                let _ = stack.add_file(&cur_rel, &ex);
-            }
-        }
-    }
-    stack
-}
-
-/// Removes untracked files matched by `exclude_per_dir` that obstruct paths being added or
-/// replaced by `next_index` during `read-tree -u --exclude-per-directory=<file>`.
-fn remove_obstructing_ignored_files(
-    wt: &Path,
-    old_index: &Index,
-    next_index: &Index,
-    exclude_file: &str,
-) -> Result<(), CliError> {
-    let old_set: HashSet<&[u8]> = old_index.entries().iter().map(|e| e.path()).collect();
-    for e in next_index.entries() {
-        if e.stage() != 0 {
-            continue;
-        }
-        let rel = e.path();
-        if old_set.contains(rel) {
-            continue;
-        }
-        let fs_path = join_wt(wt, rel);
-        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-            if !meta.is_dir() {
-                let stack = ignore_stack_with_per_dir(wt, rel, exclude_file);
-                if stack.check_with_parents(rel, false) == MatchResult::Ignored {
-                    let _ = fs::remove_file(&fs_path);
-                }
-            }
-        }
-        // Also check ancestor file obstructing directory creation (e.g. ignored file `a` when
-        // creating `a/b`).
-        let mut pos = 0;
-        while pos < rel.len() {
-            if rel[pos] == b'/' {
-                let anc = &rel[..pos];
-                if !old_set.contains(anc) {
-                    let anc_fs = join_wt(wt, anc);
-                    if let Ok(meta) = fs::symlink_metadata(&anc_fs) {
-                        if !meta.is_dir() {
-                            let stack = ignore_stack_with_per_dir(wt, anc, exclude_file);
-                            if stack.check_with_parents(anc, false) == MatchResult::Ignored {
-                                let _ = fs::remove_file(&anc_fs);
-                            }
-                        }
-                    }
-                }
-            }
-            pos += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Performs a multi-base 3-way index merge `read-tree -m <O1> <O2>... <A> <B>` (`tree_ids.len() >= 4`).
-fn read_tree_multi_base(
-    repo: &Repo,
-    index: &mut Index,
-    tree_ids: &[ObjectId],
-    reset: bool,
-) -> Result<(), CliError> {
-    let n = tree_ids.len();
-    let mut base_maps = Vec::with_capacity(n - 2);
-    for tid in &tree_ids[..n - 2] {
-        base_maps.push(flatten_tree(repo.odb(), tid)?);
-    }
-    let head_map = flatten_tree(repo.odb(), &tree_ids[n - 2])?;
-    let remote_map = flatten_tree(repo.odb(), &tree_ids[n - 1])?;
-
-    let old_stage0: HashMap<Vec<u8>, IndexEntry> = index
-        .entries()
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path().to_vec(), e.clone()))
-        .collect();
-
-    let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for p in old_stage0.keys() {
-        all_paths.insert(p.clone());
-    }
-    for m in &base_maps {
-        for p in m.keys() {
-            all_paths.insert(p.clone());
-        }
-    }
-    for p in head_map.keys() {
-        all_paths.insert(p.clone());
-    }
-    for p in remote_map.keys() {
-        all_paths.insert(p.clone());
-    }
-
-    let mut new_entries: Vec<IndexEntry> = Vec::new();
-    for path in all_paths {
-        let idx = old_stage0.get(&path);
-        let idx_pair = idx.map(|e| (e.mode(), *e.id()));
-        let a = head_map.get(&path).copied();
-        let b = remote_map.get(&path).copied();
-        let any_base_eq_a = base_maps.iter().any(|m| m.get(&path).copied() == a);
-        let any_base_eq_b = base_maps.iter().any(|m| m.get(&path).copied() == b);
-        let any_base_present = base_maps.iter().any(|m| m.contains_key(&path));
-
-        if a == b {
-            if let Some((m, oid)) = a {
-                if let Some(old_e) = idx {
-                    if !reset && (old_e.mode(), *old_e.id()) != (m, oid) {
-                        return Err(CliError::fatal(format!(
-                            "Entry '{}' would be overwritten by merge. Cannot merge.",
-                            String::from_utf8_lossy(&path)
-                        )));
-                    }
-                    if (old_e.mode(), *old_e.id()) == (m, oid) {
-                        new_entries.push(old_e.clone());
-                        continue;
-                    }
-                }
-                new_entries.push(IndexEntry::new(
-                    StatData::default(),
-                    m,
-                    oid,
-                    0,
-                    path,
-                    EntryFlags::new(),
-                ));
-            } else if let Some(old_e) = idx {
-                if !any_base_present {
-                    new_entries.push(old_e.clone());
-                } else if !reset {
-                    return Err(CliError::fatal(format!(
-                        "Entry '{}' would be overwritten by merge. Cannot merge.",
-                        String::from_utf8_lossy(&path)
-                    )));
-                }
-            }
-        } else if any_base_eq_a && !any_base_eq_b {
-            if let Some(old_e) = idx {
-                let pair = (old_e.mode(), *old_e.id());
-                if !reset && Some(pair) != a && Some(pair) != b {
-                    return Err(CliError::fatal(format!(
-                        "Entry '{}' would be overwritten by merge. Cannot merge.",
-                        String::from_utf8_lossy(&path)
-                    )));
-                }
-                if Some(pair) == b {
-                    new_entries.push(old_e.clone());
-                    continue;
-                }
-            }
-            if let Some((m, oid)) = b {
-                new_entries.push(IndexEntry::new(
-                    StatData::default(),
-                    m,
-                    oid,
-                    0,
-                    path,
-                    EntryFlags::new(),
-                ));
-            }
-        } else if !any_base_eq_a && any_base_eq_b {
-            if let Some(old_e) = idx {
-                let pair = (old_e.mode(), *old_e.id());
-                if !reset && Some(pair) != a {
-                    return Err(CliError::fatal(format!(
-                        "Entry '{}' would be overwritten by merge. Cannot merge.",
-                        String::from_utf8_lossy(&path)
-                    )));
-                }
-                if Some(pair) == a {
-                    new_entries.push(old_e.clone());
-                    continue;
-                }
-            }
-            if let Some((m, oid)) = a {
-                new_entries.push(IndexEntry::new(
-                    StatData::default(),
-                    m,
-                    oid,
-                    0,
-                    path,
-                    EntryFlags::new(),
-                ));
-            }
-        } else {
-            // Conflict: either `any_base_eq_a && any_base_eq_b` (no stage 1) or neither matches.
-            if idx.is_some() {
-                if !reset && idx_pair != a {
-                    return Err(CliError::fatal(format!(
-                        "Entry '{}' would be overwritten by merge. Cannot merge.",
-                        String::from_utf8_lossy(&path)
-                    )));
-                }
-            }
-            if !(any_base_eq_a && any_base_eq_b) {
-                if let Some((m, oid)) = base_maps.iter().find_map(|m| m.get(&path).copied()) {
-                    new_entries.push(IndexEntry::new(
-                        StatData::default(),
-                        m,
-                        oid,
-                        1,
-                        path.clone(),
-                        EntryFlags::new(),
-                    ));
-                }
-            }
-            if let Some((m, oid)) = a {
-                new_entries.push(IndexEntry::new(
-                    StatData::default(),
-                    m,
-                    oid,
-                    2,
-                    path.clone(),
-                    EntryFlags::new(),
-                ));
-            }
-            if let Some((m, oid)) = b {
-                new_entries.push(IndexEntry::new(
-                    StatData::default(),
-                    m,
-                    oid,
-                    3,
-                    path,
-                    EntryFlags::new(),
-                ));
-            }
-        }
-    }
-
-    index.entries_mut().clear();
-    index.set_cache_tree(None);
-    for e in new_entries {
-        index.insert(e);
-    }
-    Ok(())
-}
-
-/// Verifies that every old stage-0 entry that is modified, deleted, or turned into unmerged
-/// stages in `next_index` is up-to-date with the worktree (`verify_uptodate` in Git's
-/// `unpack-trees.c`, required even when `-m` is invoked without `-u`).
-fn check_read_tree_worktree_uptodate(
-    repo: &Repo,
-    wt: &Path,
-    old_index: &Index,
-    next_index: &Index,
-) -> Result<(), CliError> {
-    let filemode = core_filemode(repo.config());
-    let trustctime = core_trustctime(repo.config());
-    let symlinks = core_symlinks(repo.config());
-    let index_mtime = old_index
-        .mtime_secs()
-        .map(|s| (s, old_index.mtime_nsecs().unwrap_or(0)));
-
-    let new_map: HashMap<&[u8], &IndexEntry> = next_index
-        .entries()
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path(), e))
-        .collect();
-
-    for old_e in old_index.entries() {
-        if old_e.stage() != 0 {
-            continue;
-        }
-        let path = old_e.path();
-        let unchanged = new_map
-            .get(path)
-            .map_or(false, |ne| ne.id() == old_e.id() && ne.mode() == old_e.mode());
-        if !unchanged {
-            if matches!(
-                check_worktree_entry(old_e, wt, index_mtime, filemode, trustctime, symlinks, false)?,
-                WorktreeCheck::Modified
-            ) {
-                return Err(CliError::fatal(format!(
-                    "Entry '{}' not uptodate. Cannot merge.",
-                    String::from_utf8_lossy(path)
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Verifies worktree safety for `read-tree -u -n` (dry-run) without modifying disk.
-fn check_read_tree_worktree_safety(
-    repo: &Repo,
-    wt: &Path,
-    old_index: &Index,
-    next_index: &Index,
-    reset: bool,
-    exclude_file: Option<&str>,
-) -> Result<(), CliError> {
-    if reset {
-        return Ok(());
-    }
-    let filemode = core_filemode(repo.config());
-    let trustctime = core_trustctime(repo.config());
-    let symlinks = core_symlinks(repo.config());
-    let index_mtime = old_index
-        .mtime_secs()
-        .map(|s| (s, old_index.mtime_nsecs().unwrap_or(0)));
-
-    let old_map: HashMap<&[u8], &IndexEntry> = old_index
-        .entries()
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path(), e))
-        .collect();
-    let new_map: HashMap<&[u8], &IndexEntry> = next_index
-        .entries()
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path(), e))
-        .collect();
-
-    // Check modified tracked files that are being updated or removed.
-    for (&path, &old_e) in &old_map {
-        let unchanged = new_map
-            .get(path)
-            .map_or(false, |ne| ne.id() == old_e.id() && ne.mode() == old_e.mode());
-        if !unchanged {
-            if matches!(
-                check_worktree_entry(old_e, wt, index_mtime, filemode, trustctime, symlinks, false)?,
-                WorktreeCheck::Modified
-            ) {
-                return Err(CliError::fatal(format!(
-                    "Entry '{}' not uptodate. Cannot merge.",
-                    String::from_utf8_lossy(path)
-                )));
-            }
-        }
-    }
-
-    // Check untracked files that would be overwritten.
-    for (&path, _) in &new_map {
-        if old_map.contains_key(path) {
-            continue;
-        }
-        let fs_path = join_wt(wt, path);
-        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-            if !meta.is_dir() {
-                let ignored = exclude_file.map_or(false, |ef| {
-                    ignore_stack_with_per_dir(wt, path, ef).check_with_parents(path, false)
-                        == MatchResult::Ignored
-                });
-                if !ignored {
-                    return Err(CliError::fatal(format!(
-                        "Untracked working tree file '{}' would be overwritten by merge.",
-                        String::from_utf8_lossy(path)
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -4476,6 +3726,7 @@ fn encode_base36_6(mut v: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::read_tree::cmd_read_tree;
     use std::sync::atomic::AtomicU64;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
