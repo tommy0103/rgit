@@ -4,6 +4,7 @@ use crate::cli_util::{
     abbrev_oid, build_pathspec, checkout_tree_case_aware, peel_to_commit, peel_to_tree,
     resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref, CliError,
 };
+use crate::cmd::merge::write_tree_from_leaves;
 use crate::cmd::worktree::{
     commit_subject, config_bool, flatten_tree, is_index_entry_modified_in_wt, join_wt,
     normalize_pathspecs_for_repo, parse_pathspec_flag, read_blob_bytes, read_head_commit_oid,
@@ -15,14 +16,14 @@ use rgit_index_worktree::{
     restore_paths, update_head, CheckoutTreeOptions, ConflictSide, EntryFlags, HeadTarget, Index,
     IndexEntry, RestoreOptions, StatData, WorktreeOps,
 };
-use rgit_merge_rebase::{merge_blobs, BlobMergeOptions, ConflictStyle};
-use rgit_object::{ObjectId, ObjectKind};
+use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, ConflictStyle, MergeOptions};
+use rgit_object::{FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, Pathspec, RefName};
 use rgit_revwalk_diff::{merge_base_all, IndexView, RevWalk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -241,6 +242,137 @@ fn arg_exists_in_index(repo: &Repo, arg: &str) -> bool {
         }
     }
     false
+}
+
+/// Translates `rgit_index_worktree` `ProtectedPath` overwrite errors into upstream Git's
+/// `"Your local changes to the following files would be overwritten by checkout:"` diagnostic.
+fn format_checkout_overwrite_error(err: CliError) -> CliError {
+    if let Some(rest) = err.message.strip_prefix("refusing to touch protected path: ") {
+        if let Some(after) = rest.strip_prefix("local changes to '") {
+            if let Some((path, _)) = after.split_once("' would be overwritten") {
+                return CliError::fail(format!(
+                    "error: Your local changes to the following files would be overwritten by checkout:\n\
+                     \t{}\n\
+                     Please commit your changes or stash them before you switch branches.\n\
+                     Aborting",
+                    path
+                ));
+            }
+        }
+        if !rest.contains("overwritten") {
+            return CliError::fail(format!(
+                "error: Your local changes to the following files would be overwritten by checkout:\n\
+                 \t{}\n\
+                 Please commit your changes or stash them before you switch branches.\n\
+                 Aborting",
+                rest
+            ));
+        }
+    }
+    err
+}
+
+/// Fast stat-cache- and racy-Git-aware check whether an index stage-0 entry is modified in the
+/// working tree, avoiding file reads on clean non-racy entries.
+fn is_index_entry_modified_fast(
+    index: &Index,
+    entry: &IndexEntry,
+    wt: &Path,
+) -> Result<bool, CliError> {
+    if entry.flags().skip_worktree() || entry.flags().assume_unchanged() {
+        return Ok(false);
+    }
+    let fs_path = join_wt(wt, entry.path());
+    let meta = match fs::symlink_metadata(&fs_path) {
+        Ok(m) => m,
+        Err(_) => return Ok(true),
+    };
+    if entry.mode() == 0o160000 {
+        return Ok(!meta.is_dir());
+    }
+    if meta.is_dir() {
+        return Ok(true);
+    }
+    let disk_stat = StatData::from_metadata(&meta);
+    if !entry.stat().is_zero()
+        && !index.is_entry_racy(entry)
+        && entry.stat().matches(&disk_stat)
+    {
+        return Ok(false);
+    }
+    is_index_entry_modified_in_wt(entry, wt)
+}
+
+/// Prints Git's `diff-index --name-status HEAD` summary of local changes carried across a branch
+/// switch (`M\t<path>`, `A\t<path>`, `D\t<path>`, `U\t<path>`).
+fn show_local_changes(
+    repo: &Repo,
+    index: &Index,
+    target_tree_id: &ObjectId,
+    quiet: bool,
+) -> Result<(), CliError> {
+    if quiet {
+        return Ok(());
+    }
+    let wt = repo.work_tree()?;
+    let target_map = flatten_tree(repo.odb(), target_tree_id)?;
+    let mut index_stage0: BTreeMap<Vec<u8>, &IndexEntry> = BTreeMap::new();
+    let mut unmerged: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for e in index.entries() {
+        if e.stage() == 0 {
+            index_stage0.insert(e.path().to_vec(), e);
+        } else {
+            unmerged.insert(e.path().to_vec());
+        }
+    }
+    let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for k in target_map.keys() {
+        all_paths.insert(k.clone());
+    }
+    for k in index_stage0.keys() {
+        all_paths.insert(k.clone());
+    }
+    for k in &unmerged {
+        all_paths.insert(k.clone());
+    }
+    for path in all_paths {
+        let disp = String::from_utf8_lossy(&path);
+        if unmerged.contains(&path) {
+            println!("U\t{}", disp);
+            continue;
+        }
+        match (target_map.get(&path), index_stage0.get(&path)) {
+            (None, Some(ie)) => {
+                // Staged addition (not in HEAD tree).
+                let fs_path = join_wt(wt, &path);
+                if ie.flags().skip_worktree() || fs::symlink_metadata(&fs_path).is_ok() {
+                    println!("A\t{}", disp);
+                }
+            }
+            (Some(_), None) => {
+                // Staged deletion (in HEAD tree, removed from index).
+                println!("D\t{}", disp);
+            }
+            (Some((tm, toid)), Some(ie)) => {
+                if ie.flags().skip_worktree() || ie.flags().assume_unchanged() {
+                    if ie.mode() != *tm || ie.id() != toid {
+                        println!("M\t{}", disp);
+                    }
+                    continue;
+                }
+                let fs_path = join_wt(wt, &path);
+                if fs::symlink_metadata(&fs_path).is_err() {
+                    println!("D\t{}", disp);
+                } else if ie.mode() != *tm || ie.id() != toid {
+                    println!("M\t{}", disp);
+                } else if is_index_entry_modified_fast(index, ie, wt)? {
+                    println!("M\t{}", disp);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` when `short_name` resolves via more than one standard Git ref search prefix
@@ -1089,151 +1221,297 @@ pub(crate) fn setup_branch_tracking(
     setup_branch_tracking_for_kind(repo, new_branch, &start_kind, track, quiet)
 }
 
-/// Performs a 3-way merge checkout (`git checkout -m` / `git switch -m`) when switching trees
-/// with dirty local changes that would otherwise conflict with the target tree.
+/// Performs a rename-aware 3-way merge checkout (`git checkout -m` / `git switch -m`) when
+/// switching trees with dirty local changes that would otherwise conflict with the target tree.
+///
+/// Uses `base = old_head_tree`, `ours = target_tree` (stage 2), and
+/// `theirs = local_worktree_tree` (stage 3) with rename detection enabled so renames like
+/// `one -> uno` cleanly merge or produce conflict stages `1` (base), `2` (target), `3` (local)
+/// and markers labeled `target_label` / `old_head_label` / `"local"`.
+#[allow(clippy::too_many_arguments)]
 fn checkout_tree_with_merge(
     repo: &Repo,
     index: &mut Index,
     old_tree_id: Option<&ObjectId>,
     target_tree_id: &ObjectId,
+    old_head_label: &str,
     target_label: &str,
     conflict_style: ConflictStyle,
 ) -> Result<(), CliError> {
-    let wt = repo.work_tree()?;
-    let old_map = match old_tree_id {
-        Some(tid) => flatten_tree(repo.odb(), tid)?,
-        None => BTreeMap::new(),
-    };
-    let target_map = flatten_tree(repo.odb(), target_tree_id)?;
-
-    let mut dirty_paths: BTreeMap<Vec<u8>, (Vec<u8>, u32)> = BTreeMap::new();
-
-    let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for k in old_map.keys() {
-        all_paths.insert(k.clone());
-    }
-    for k in target_map.keys() {
-        all_paths.insert(k.clone());
-    }
-    for e in index.entries() {
-        all_paths.insert(e.path().to_vec());
+    if index.has_conflicts() {
+        return Err(CliError::fatal(
+            "you need to resolve your current index first",
+        ));
     }
 
-    for rel in &all_paths {
-        let old_e = old_map.get(rel).copied();
-        let tgt_e = target_map.get(rel).copied();
-        if old_e == tgt_e {
-            continue;
-        }
-        let fs_path = join_wt(wt, rel);
-        let idx_e = index.get(rel, 0).cloned();
-        let is_locally_dirty = match (&idx_e, &old_e) {
-            (Some(ie), Some((om, ooid))) => {
-                if ie.mode() != *om || ie.id() != ooid {
-                    true
-                } else {
-                    is_index_entry_dirty_in_wt(ie, wt)?
-                }
-            }
-            (Some(_), None) | (None, Some(_)) => true,
-            (None, None) => fs::symlink_metadata(&fs_path).is_ok(),
-        };
-        if is_locally_dirty {
-            if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-                if meta.is_file() {
-                    let bytes = fs::read(&fs_path)?;
-                    let mode = if (meta.permissions().mode() & 0o111) != 0 {
-                        0o100755
-                    } else {
-                        0o100644
-                    };
-                    dirty_paths.insert(rel.clone(), (bytes, mode));
-                }
-            }
-        }
-    }
-
-    if dirty_paths.is_empty() {
-        checkout_tree_case_aware(
-            repo,
-            index,
-            old_tree_id,
-            target_tree_id,
-            &CheckoutTreeOptions::safe(),
-        )?;
+    // Fast path: if a normal 2-way safe checkout succeeds (e.g., local changes are only on
+    // untouched files), let it preserve stat cache, staged changes, and worktree cleanly.
+    let mut probe_index = index.clone();
+    if checkout_tree_case_aware(
+        repo,
+        &mut probe_index,
+        old_tree_id,
+        target_tree_id,
+        &CheckoutTreeOptions::safe(),
+    )
+    .is_ok()
+    {
+        *index = probe_index;
         return Ok(());
     }
 
-    checkout_tree_case_aware(
-        repo,
-        index,
-        old_tree_id,
-        target_tree_id,
-        &CheckoutTreeOptions::forced(),
-    )?;
+    let wt = repo.work_tree()?;
+    let odb = repo.odb();
+    let old_map = match old_tree_id {
+        Some(tid) => flatten_tree(odb, tid)?,
+        None => BTreeMap::new(),
+    };
+    let target_map = flatten_tree(odb, target_tree_id)?;
 
-    for (rel, (ours_bytes, ours_mode)) in dirty_paths {
-        let base_entry = old_map.get(&rel).copied();
-        let theirs_entry = target_map.get(&rel).copied();
-        let base_bytes = match base_entry {
-            Some((_, oid)) => read_blob_bytes(repo.odb(), &oid)?,
-            None => Vec::new(),
-        };
-        let theirs_bytes = match theirs_entry {
-            Some((_, oid)) => read_blob_bytes(repo.odb(), &oid)?,
-            None => Vec::new(),
-        };
-        let mut m_opts = BlobMergeOptions::default();
-        m_opts.style = conflict_style;
-        m_opts.ours_label = "local".to_string();
-        m_opts.base_label = "base".to_string();
-        m_opts.theirs_label = target_label.to_string();
-
-        let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
-        let dest = join_wt(wt, &rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+    // Snapshot pre-switch tracked paths (for cleanup of removed/renamed paths) and check
+    // whether any staged changes exist relative to `old_tree`.
+    let mut old_stage0: BTreeMap<Vec<u8>, IndexEntry> = BTreeMap::new();
+    for e in index.entries() {
+        if e.stage() == 0 {
+            old_stage0.insert(e.path().to_vec(), e.clone());
         }
-        fs::write(&dest, &merged.content)?;
-        let _ = fs::set_permissions(
-            &dest,
-            fs::Permissions::from_mode(if ours_mode == 0o100755 { 0o755 } else { 0o644 }),
-        );
+    }
 
-        if merged.conflicts > 0 {
-            index.remove(&rel, None);
-            if let Some((bm, boid)) = base_entry {
-                index.insert(IndexEntry::new(
-                    StatData::default(),
-                    bm,
-                    boid,
-                    1,
-                    rel.clone(),
-                    EntryFlags::new(),
-                ));
+    let has_staged_changes = old_stage0.len() != old_map.len()
+        || old_stage0
+            .iter()
+            .any(|(p, e)| old_map.get(p) != Some(&(e.mode(), *e.id())));
+
+    // Build `local_worktree_tree` from current tracked paths as they appear on disk, using the
+    // stat-cache fast path on unmodified non-racy entries to avoid unnecessary reads.
+    let mut wt_leaves: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = BTreeMap::new();
+    for (rel, entry) in &old_stage0 {
+        let fs_path = join_wt(wt, rel);
+        let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+            // Locally deleted from working tree -> omit from local_worktree_tree.
+            continue;
+        };
+        if entry.mode() == 0o160000 {
+            wt_leaves.insert(rel.clone(), (FileMode::Gitlink, *entry.id()));
+            continue;
+        }
+        if !is_index_entry_modified_fast(index, entry, wt)? {
+            let mode = FileMode::from_octal(entry.mode()).unwrap_or(FileMode::Regular);
+            wt_leaves.insert(rel.clone(), (mode, *entry.id()));
+            continue;
+        }
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&fs_path)?;
+            let oid = odb.write(ObjectKind::Blob, target.as_os_str().as_bytes())?;
+            wt_leaves.insert(rel.clone(), (FileMode::Symlink, oid));
+        } else if meta.is_file() {
+            let bytes = fs::read(&fs_path)?;
+            let oid = odb.write(ObjectKind::Blob, &bytes)?;
+            let mode = if (meta.permissions().mode() & 0o111) != 0 {
+                FileMode::Executable
+            } else {
+                FileMode::Regular
+            };
+            wt_leaves.insert(rel.clone(), (mode, oid));
+        }
+    }
+
+    let local_wt_tree = write_tree_from_leaves(odb, &wt_leaves)?;
+
+    let mut merge_opts = MergeOptions::default();
+    merge_opts.detect_renames = true;
+    merge_opts.diff3 = matches!(conflict_style, ConflictStyle::Diff3 | ConflictStyle::ZDiff3);
+    merge_opts.ours_label = target_label.to_string();
+    merge_opts.theirs_label = "local".to_string();
+
+    let wt_merge = merge_trees(odb, old_tree_id, target_tree_id, &local_wt_tree, &merge_opts)?;
+
+    // If there were staged changes, also merge the staged index tree against `target_tree` so
+    // clean staged edits carry across into the new stage-0 index.
+    let staged_merge_leaves: Option<BTreeMap<Vec<u8>, (u32, ObjectId)>> = if has_staged_changes {
+        let idx_leaves: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = old_stage0
+            .iter()
+            .map(|(p, e)| {
+                let m = FileMode::from_octal(e.mode()).unwrap_or(FileMode::Regular);
+                (p.clone(), (m, *e.id()))
+            })
+            .collect();
+        let idx_tree = write_tree_from_leaves(odb, &idx_leaves)?;
+        let idx_res = merge_trees(odb, old_tree_id, target_tree_id, &idx_tree, &merge_opts)?;
+        if idx_res.conflicts.is_empty() {
+            let mut m = BTreeMap::new();
+            for e in idx_res.index.entries() {
+                if e.stage() == 0 {
+                    m.insert(e.path().to_vec(), (e.mode(), *e.id()));
+                }
             }
-            let ours_oid = repo.odb().write(ObjectKind::Blob, &ours_bytes)?;
-            index.insert(IndexEntry::new(
+            Some(m)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut merged_stage0: BTreeMap<Vec<u8>, (u32, ObjectId)> = BTreeMap::new();
+    for e in wt_merge.index.entries() {
+        if e.stage() == 0 {
+            merged_stage0.insert(e.path().to_vec(), (e.mode(), *e.id()));
+        }
+    }
+    let mut conflict_by_path: BTreeMap<Vec<u8>, &rgit_merge_rebase::ConflictPath> = BTreeMap::new();
+    for c in &wt_merge.conflicts {
+        conflict_by_path.insert(c.path.clone(), c);
+    }
+
+    // Remove tracked paths that no longer exist in the merge result (e.g., deleted or renamed
+    // source paths like `one` when renamed to `uno`), deepest first.
+    let mut to_remove: Vec<Vec<u8>> = old_stage0
+        .keys()
+        .chain(old_map.keys())
+        .filter(|p| !merged_stage0.contains_key(*p) && !conflict_by_path.contains_key(*p))
+        .cloned()
+        .collect();
+    to_remove.sort();
+    to_remove.dedup();
+    to_remove.sort_by(|a, b| {
+        let da = a.iter().filter(|&&x| x == b'/').count();
+        let db = b.iter().filter(|&&x| x == b'/').count();
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+    for rel in &to_remove {
+        let fs_path = join_wt(wt, rel);
+        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if !meta.is_dir() {
+                let _ = fs::remove_file(&fs_path);
+                prune_empty_parents(wt, &fs_path);
+            }
+        }
+    }
+
+    // Materialize cleanly merged files and build the updated index.
+    let mut new_index = Index::new();
+    let _ = new_index.set_version(index.version());
+
+    for (rel, (merged_mode, merged_oid)) in &merged_stage0 {
+        // Avoid rewriting files that are already identical on disk.
+        let need_write = match wt_leaves.get(rel) {
+            Some((wm, woid)) => wm.to_octal() != *merged_mode || woid != merged_oid,
+            None => true,
+        };
+        if need_write {
+            materialize_blob_to_wt(odb, wt, rel, *merged_mode, merged_oid)?;
+        }
+
+        // Stage-0 index entry aligns with `target_tree` (or merged staged index when staged
+        // changes exist), so unstaged local edits show up as worktree diffs and `git diff --cached`
+        // remains empty.
+        let desired_index_entry = if let Some(ref sm) = staged_merge_leaves {
+            sm.get(rel).copied()
+        } else {
+            target_map.get(rel).copied()
+        };
+
+        if let Some((idx_mode, idx_oid)) = desired_index_entry {
+            let stat = if idx_mode == *merged_mode && idx_oid == *merged_oid {
+                fs::symlink_metadata(join_wt(wt, rel))
+                    .map(|m| StatData::from_metadata(&m))
+                    .unwrap_or_default()
+            } else {
+                // Deliberately zero stat cache when worktree blob differs from stage-0 index blob
+                // so subsequent `diff`/`status` immediately detects the local modification.
+                StatData::default()
+            };
+            new_index.insert(IndexEntry::new(
+                stat,
+                idx_mode,
+                idx_oid,
+                0,
+                rel.clone(),
+                EntryFlags::new(),
+            ));
+        }
+    }
+
+    // Materialize conflicted files with exact stage 1 (base) / stage 2 (target) / stage 3 (local)
+    // index entries and conflict markers honoring `target_label`, `old_head_label`, `"local"`,
+    // and `conflict_style`.
+    for (rel, conflict) in &conflict_by_path {
+        if let (Some(boid), Some(bm)) = (conflict.base, conflict.base_mode) {
+            new_index.insert(IndexEntry::new(
                 StatData::default(),
-                ours_mode,
-                ours_oid,
+                bm,
+                boid,
+                1,
+                rel.clone(),
+                EntryFlags::new(),
+            ));
+        }
+        if let (Some(ooid), Some(om)) = (conflict.ours, conflict.ours_mode) {
+            new_index.insert(IndexEntry::new(
+                StatData::default(),
+                om,
+                ooid,
                 2,
                 rel.clone(),
                 EntryFlags::new(),
             ));
-            if let Some((tm, toid)) = theirs_entry {
-                index.insert(IndexEntry::new(
-                    StatData::default(),
-                    tm,
-                    toid,
-                    3,
-                    rel.clone(),
-                    EntryFlags::new(),
-                ));
+        }
+        if let (Some(toid), Some(tm)) = (conflict.theirs, conflict.theirs_mode) {
+            new_index.insert(IndexEntry::new(
+                StatData::default(),
+                tm,
+                toid,
+                3,
+                rel.clone(),
+                EntryFlags::new(),
+            ));
+        }
+
+        let dest = join_wt(wt, rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.is_dir() {
+                fs::remove_dir_all(&dest)?;
             }
+        }
+
+        match (conflict.ours, conflict.theirs) {
+            (Some(ooid), Some(toid)) => {
+                let base_bytes = match conflict.base {
+                    Some(boid) => read_blob_bytes(odb, &boid)?,
+                    None => Vec::new(),
+                };
+                let ours_bytes = read_blob_bytes(odb, &ooid)?;
+                let theirs_bytes = read_blob_bytes(odb, &toid)?;
+                let mut m_opts = BlobMergeOptions::default();
+                m_opts.style = conflict_style;
+                m_opts.ours_label = target_label.to_string();
+                m_opts.base_label = old_head_label.to_string();
+                m_opts.theirs_label = "local".to_string();
+                let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
+                fs::write(&dest, &merged.content)?;
+                let mode = conflict.ours_mode.or(conflict.theirs_mode).unwrap_or(0o100644);
+                let _ = fs::set_permissions(
+                    &dest,
+                    fs::Permissions::from_mode(if mode == 0o100755 { 0o755 } else { 0o644 }),
+                );
+            }
+            (Some(ooid), None) => {
+                let mode = conflict.ours_mode.unwrap_or(0o100644);
+                materialize_blob_to_wt(odb, wt, rel, mode, &ooid)?;
+            }
+            (None, Some(toid)) => {
+                let mode = conflict.theirs_mode.unwrap_or(0o100644);
+                materialize_blob_to_wt(odb, wt, rel, mode, &toid)?;
+            }
+            (None, None) => {}
         }
     }
 
+    *index = new_index;
     Ok(())
 }
 
@@ -1277,6 +1555,39 @@ fn recreate_conflicts_from_index(
         }
         fs::write(&dest, &merged.content)?;
         count += 1;
+    }
+    Ok(count)
+}
+
+/// Restores all stage-0 index entries matching `ps` (skipping any path that also has unmerged
+/// stages) into the working tree and refreshes their index stat cache.
+fn restore_matched_stage0_entries(
+    repo: &Repo,
+    index: &mut Index,
+    ps: &Pathspec,
+) -> Result<usize, CliError> {
+    let wt = repo.work_tree()?;
+    let unmerged: BTreeSet<Vec<u8>> = index
+        .entries()
+        .iter()
+        .filter(|e| e.stage() > 0)
+        .map(|e| e.path().to_vec())
+        .collect();
+    let targets: Vec<(Vec<u8>, u32, ObjectId)> = index
+        .entries()
+        .iter()
+        .filter(|e| e.stage() == 0 && !unmerged.contains(e.path()) && ps.matches(e.path(), false))
+        .map(|e| (e.path().to_vec(), e.mode(), *e.id()))
+        .collect();
+    let count = targets.len();
+    for (path, mode, oid) in targets {
+        materialize_blob_to_wt(repo.odb(), wt, &path, mode, &oid)?;
+        if let Ok(meta) = fs::symlink_metadata(join_wt(wt, &path)) {
+            let stat = StatData::from_metadata(&meta);
+            if let Some(ent) = index.get_mut(&path, 0) {
+                ent.set_stat(stat);
+            }
+        }
     }
     Ok(count)
 }
@@ -1418,7 +1729,8 @@ fn perform_branch_switch(
                 effective_old_tree_id.as_ref(),
                 &target_tree,
                 &co_opts,
-            )?;
+            )
+            .map_err(format_checkout_overwrite_error)?;
             write_index(repo, &mut index)?;
         }
         cleanup_unborn_empty_reflog(repo, &old_head, Some(&full_ref));
@@ -1554,6 +1866,7 @@ fn perform_branch_switch(
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
+                &old_head_label,
                 &new_branch,
                 conflict_style,
             )?;
@@ -1569,7 +1882,8 @@ fn perform_branch_switch(
                 effective_old_tree_id.as_ref(),
                 &target_tree,
                 &co_opts,
-            )?;
+            )
+            .map_err(format_checkout_overwrite_error)?;
         }
         write_index(repo, &mut index)?;
 
@@ -1611,6 +1925,9 @@ fn perform_branch_switch(
             report_leaving_detached_head(repo, &old_oid, Some(&start_oid), quiet);
         }
         setup_branch_tracking_for_kind(repo, &new_branch, &start_kind, track, quiet)?;
+        if !quiet && !force {
+            show_local_changes(repo, &index, &target_tree, quiet)?;
+        }
         if !quiet {
             if already_exists && force_create_branch {
                 eprintln!("Switched to and reset branch '{}'", new_branch);
@@ -1680,6 +1997,7 @@ fn perform_branch_switch(
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
+                &old_head_label,
                 &resolved_target,
                 conflict_style,
             )?;
@@ -1695,7 +2013,8 @@ fn perform_branch_switch(
                 effective_old_tree_id.as_ref(),
                 &target_tree,
                 &co_opts,
-            )?;
+            )
+            .map_err(format_checkout_overwrite_error)?;
         }
         write_index(repo, &mut index)?;
 
@@ -1720,6 +2039,9 @@ fn perform_branch_switch(
             }
         }
         if !quiet {
+            if !force {
+                show_local_changes(repo, &index, &target_tree, quiet)?;
+            }
             if already_on {
                 eprintln!("Already on '{}'", resolved_target);
             } else {
@@ -1755,6 +2077,7 @@ fn perform_branch_switch(
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
+                &old_head_label,
                 &resolved_target,
                 conflict_style,
             )?;
@@ -1770,7 +2093,8 @@ fn perform_branch_switch(
                 effective_old_tree_id.as_ref(),
                 &target_tree,
                 &co_opts,
-            )?;
+            )
+            .map_err(format_checkout_overwrite_error)?;
         }
         write_index(repo, &mut index)?;
         let branch_full = format!("refs/heads/{}", resolved_target);
@@ -1811,6 +2135,9 @@ fn perform_branch_switch(
             full_ref: dm.tracking_ref,
         };
         setup_branch_tracking_for_kind(repo, &resolved_target, &dwim_kind, track, quiet)?;
+        if !quiet && !force {
+            show_local_changes(repo, &index, &target_tree, quiet)?;
+        }
         if !quiet {
             eprintln!("Switched to a new branch '{}'", resolved_target);
         }
@@ -1841,6 +2168,7 @@ fn perform_branch_switch(
             &mut index,
             effective_old_tree_id.as_ref(),
             &target_tree,
+            &old_head_label,
             &resolved_target,
             conflict_style,
         )?;
@@ -1856,7 +2184,8 @@ fn perform_branch_switch(
             effective_old_tree_id.as_ref(),
             &target_tree,
             &co_opts,
-        )?;
+        )
+        .map_err(format_checkout_overwrite_error)?;
     }
     write_index(repo, &mut index)?;
 
@@ -1872,6 +2201,9 @@ fn perform_branch_switch(
             .append_reflog("HEAD", &old_head_oid, &target_commit, &who, &log_msg)?;
     }
     if !quiet {
+        if !force {
+            show_local_changes(repo, &index, &target_tree, quiet)?;
+        }
         if let Some(old_oid) = old_detached_oid {
             report_leaving_detached_head(repo, &old_oid, Some(&target_commit), quiet);
         } else if !detach && config_bool(repo.config(), "advice.detachedhead", true) {
@@ -2138,23 +2470,56 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     }
 
     if is_path_mode {
-        let tree_ish = if before_dd.len() == 1 {
-            Some(before_dd[0].as_str())
-        } else if before_dd.len() > 1 {
-            return Err(CliError::fatal(format!(
-                "only one reference expected, {} given.",
-                before_dd.len()
-            )));
+        let (tree_ish, path_args): (Option<&str>, Vec<String>) = if saw_dd {
+            let tree_ish = if before_dd.len() == 1 {
+                Some(before_dd[0].as_str())
+            } else if before_dd.len() > 1 {
+                return Err(CliError::fatal(format!(
+                    "only one reference expected, {} given.",
+                    before_dd.len()
+                )));
+            } else {
+                None
+            };
+            (tree_ish, after_dd_paths)
+        } else if ours || theirs {
+            // `--ours` / `--theirs` always check out from the index; positional args without `--`
+            // are pathspecs (`git checkout --ours .`, `git checkout --theirs file`, `t7201.29`).
+            (None, before_dd)
+        } else if pathspec_from_file.is_some() {
+            let tree_ish = if before_dd.len() == 1 {
+                Some(before_dd[0].as_str())
+            } else if before_dd.len() > 1 {
+                return Err(CliError::fatal(format!(
+                    "only one reference expected, {} given.",
+                    before_dd.len()
+                )));
+            } else {
+                None
+            };
+            (tree_ish, after_dd_paths)
+        } else if before_dd.len() >= 2 {
+            let first = &before_dd[0];
+            let first_is_treeish = resolve_rev(&repo, first)
+                .ok()
+                .and_then(|oid| peel_to_tree(repo.odb(), &oid).ok())
+                .is_some();
+            if first_is_treeish && !arg_exists_in_worktree(&repo, first) {
+                (Some(first.as_str()), before_dd[1..].to_vec())
+            } else {
+                (None, before_dd)
+            }
         } else {
-            None
+            (None, before_dd)
         };
         return run_checkout_paths(
             opts,
             &repo,
             tree_ish,
-            &after_dd_paths,
+            &path_args,
             pathspec_from_file.as_deref(),
             pathspec_file_nul,
+            force,
             ours,
             theirs,
             merge_flag,
@@ -2317,6 +2682,7 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             &before_dd,
             None,
             false,
+            force,
             false,
             false,
             merge_flag,
@@ -2349,6 +2715,7 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             &before_dd[1..],
             None,
             false,
+            force,
             false,
             false,
             merge_flag,
@@ -2366,6 +2733,7 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         &before_dd,
         None,
         false,
+        force,
         false,
         false,
         merge_flag,
@@ -2383,6 +2751,7 @@ fn run_checkout_paths(
     path_args: &[String],
     pathspec_from_file: Option<&Path>,
     pathspec_file_nul: bool,
+    force: bool,
     ours: bool,
     theirs: bool,
     recreate_merge: bool,
@@ -2408,19 +2777,39 @@ fn run_checkout_paths(
         }
     }
 
+    // `git checkout -m -- <paths>` / `--conflict=<style> -- <paths>`: restore all matched stage-0
+    // paths AND recreate conflict markers for all matched unmerged paths (`t7201.30`–`.33`).
     if tree_ish.is_none() && recreate_merge && !ours && !theirs {
-        let n = recreate_conflicts_from_index(repo, &index, &ps, conflict_style)?;
-        if n == 0 {
-            let r_opts = RestoreOptions {
-                staged: false,
-                worktree: true,
-                source: None,
-                conflict_side: None,
-                pathspec: Some(ps),
-            };
-            restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
-            write_index(repo, &mut index)?;
+        let stage0_count = restore_matched_stage0_entries(repo, &mut index, &ps)?;
+        let conflict_count = recreate_conflicts_from_index(repo, &index, &ps, conflict_style)?;
+        if stage0_count == 0 && conflict_count == 0 {
+            return Err(CliError::fatal(
+                "pathspec did not match any file(s) known to git",
+            ));
         }
+        write_index(repo, &mut index)?;
+        return Ok(0);
+    }
+
+    // `git checkout -f <paths>` (from index): warn about unmerged paths and leave their worktree
+    // files untouched while restoring all matched stage-0 paths (`t7201.28`).
+    if tree_ish.is_none() && force && !ours && !theirs {
+        let unmerged: BTreeSet<Vec<u8>> = index
+            .entries()
+            .iter()
+            .filter(|e| e.stage() > 0 && ps.matches(e.path(), false))
+            .map(|e| e.path().to_vec())
+            .collect();
+        let stage0_count = restore_matched_stage0_entries(repo, &mut index, &ps)?;
+        if unmerged.is_empty() && stage0_count == 0 {
+            return Err(CliError::fatal(
+                "pathspec did not match any file(s) known to git",
+            ));
+        }
+        for rel in &unmerged {
+            eprintln!("warning: path '{}' is unmerged", String::from_utf8_lossy(rel));
+        }
+        write_index(repo, &mut index)?;
         return Ok(0);
     }
 
@@ -2869,10 +3258,15 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
     )?;
 
     if merge_flag {
-        let n = recreate_conflicts_from_index(&repo, &index, &ps, conflict_style)?;
-        if n > 0 {
-            return Ok(0);
+        let stage0_count = restore_matched_stage0_entries(&repo, &mut index, &ps)?;
+        let conflict_count = recreate_conflicts_from_index(&repo, &index, &ps, conflict_style)?;
+        if stage0_count == 0 && conflict_count == 0 {
+            return Err(CliError::fatal(
+                "pathspec did not match any file(s) known to git",
+            ));
         }
+        write_index(&repo, &mut index)?;
+        return Ok(0);
     }
 
     let source_oid = match source_arg.as_deref() {
@@ -3339,6 +3733,274 @@ mod tests {
             );
             fs::remove_file(&p).unwrap();
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_merge_rename_conflict_stages_and_styles() {
+        let (root, _) = make_test_repo("merge_rename");
+        let opts = opts_for(&root);
+
+        // Set up `main` matching t7201 fixture: same, one (1..8), two (a..e).
+        fs::write(root.join("same"), b"x\ny\nz\n").unwrap();
+        fs::write(root.join("one"), b"1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+        fs::write(root.join("two"), b"a\nb\nc\nd\ne\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["same", "one", "two"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "base"])).unwrap(),
+            0
+        );
+
+        // Branch `renamer`: rename one -> uno (removing line 2) and modify two.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "renamer"])).unwrap(),
+            0
+        );
+        fs::remove_file(root.join("one")).unwrap();
+        fs::write(root.join("uno"), b"1\n3\n4\n5\n6\n7\n8\n").unwrap();
+        fs::write(root.join("two"), b"a\nb\nc\nd\ne\nf\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["-A"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "renamer"])).unwrap(),
+            0
+        );
+
+        // Branch `simple`: delete one, modify two to `a\nc\ne\n`.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "simple", "main"])).unwrap(),
+            0
+        );
+        fs::remove_file(root.join("one")).unwrap();
+        fs::write(root.join("two"), b"a\nc\ne\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["-A"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "simple"])).unwrap(),
+            0
+        );
+
+        // 1. Clean rename merge: dirty `one` (`1 2 3 4 5 7 8`) merges into `uno` (`1 3 4 5 7 8`).
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "main"])).unwrap(), 0);
+        fs::write(root.join("one"), b"1\n2\n3\n4\n5\n7\n8\n").unwrap();
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-m", "renamer"])).unwrap(), 0);
+        assert!(!root.join("one").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("uno")).unwrap(),
+            "1\n3\n4\n5\n7\n8\n"
+        );
+        // Stage-0 index matches `renamer` (so `git diff --cached` is empty).
+        let repo = Repo::open(&opts).unwrap();
+        let idx = read_or_empty_index(&repo).unwrap();
+        let renamer_tree =
+            peel_to_tree(repo.odb(), &resolve_rev(&repo, "renamer").unwrap()).unwrap();
+        let renamer_map = flatten_tree(repo.odb(), &renamer_tree).unwrap();
+        assert_eq!(
+            idx.get(b"uno", 0).map(|e| *e.id()),
+            renamer_map.get(b"uno".as_slice()).map(|(_, id)| *id)
+        );
+
+        // 2. Conflicting rename merge: verify stages 1 (main:one), 2 (renamer:uno), 3 (local).
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "main"])).unwrap(), 0);
+        let local_one = b"1\nT\n3\n4\n5\n6\nS\n8\n";
+        fs::write(root.join("one"), local_one).unwrap();
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-m", "renamer"])).unwrap(), 0);
+        assert!(!root.join("one").exists());
+        let repo = Repo::open(&opts).unwrap();
+        let idx = read_or_empty_index(&repo).unwrap();
+        let main_tree = peel_to_tree(repo.odb(), &resolve_rev(&repo, "main").unwrap()).unwrap();
+        let main_map = flatten_tree(repo.odb(), &main_tree).unwrap();
+        assert_eq!(
+            idx.get(b"uno", 1).map(|e| *e.id()),
+            main_map.get(b"one".as_slice()).map(|(_, id)| *id)
+        );
+        assert_eq!(
+            idx.get(b"uno", 2).map(|e| *e.id()),
+            renamer_map.get(b"uno".as_slice()).map(|(_, id)| *id)
+        );
+        let stage3_oid = idx.get(b"uno", 3).expect("stage 3 must exist").id();
+        assert_eq!(read_blob_bytes(repo.odb(), stage3_oid).unwrap(), local_one);
+        let uno_wt = fs::read_to_string(root.join("uno")).unwrap();
+        assert!(uno_wt.contains("<<<<<<< renamer\n"));
+        assert!(uno_wt.contains(">>>>>>> local\n"));
+
+        // 3. Conflict marker labels for merge, diff3, and zdiff3 styles.
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "main"])).unwrap(), 0);
+        fs::write(root.join("two"), b"b\nd\n").unwrap();
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-m", "simple"])).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("two")).unwrap(),
+            "<<<<<<< simple\na\nc\ne\n=======\nb\nd\n>>>>>>> local\n"
+        );
+
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "main"])).unwrap(), 0);
+        fs::write(root.join("two"), b"b\nd\n").unwrap();
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--merge", "--conflict=diff3", "simple"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("two")).unwrap(),
+            "<<<<<<< simple\na\nc\ne\n||||||| main\na\nb\nc\nd\ne\n=======\nb\nd\n>>>>>>> local\n"
+        );
+
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "main"])).unwrap(), 0);
+        fs::write(root.join("two"), b"b\nd\n").unwrap();
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--merge", "--conflict=zdiff3", "simple"])).unwrap(),
+            0
+        );
+        let zdiff3_wt = fs::read_to_string(root.join("two")).unwrap();
+        assert!(zdiff3_wt.contains("<<<<<<< simple\n"));
+        assert!(zdiff3_wt.contains("||||||| main\n"));
+        assert!(zdiff3_wt.contains(">>>>>>> local\n"));
+
+        // 4. Staged deletion overwrite diagnostic formats upstream "overwritten by checkout".
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "main"])).unwrap(), 0);
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "rm", &v(&["two"])).unwrap(),
+            0
+        );
+        let err = cmd_checkout(&opts, &v(&["simple"])).unwrap_err();
+        assert!(
+            err.message.contains("would be overwritten by checkout"),
+            "unexpected overwrite message: {}",
+            err.message
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_unmerged_paths_force_ours_theirs_and_merge() {
+        let (root, _) = make_test_repo("unmerged_paths");
+        let opts = opts_for(&root);
+
+        let setup_conflicts = || {
+            let repo = Repo::open(&opts).unwrap();
+            let o = repo.odb().write(ObjectKind::Blob, b"original\n").unwrap();
+            let a = repo.odb().write(ObjectKind::Blob, b"ourside\n").unwrap();
+            let b = repo.odb().write(ObjectKind::Blob, b"theirside\n").unwrap();
+            let mut idx = Index::new();
+            idx.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                a,
+                0,
+                b"fild".to_vec(),
+                EntryFlags::new(),
+            ));
+            idx.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                o,
+                1,
+                b"file".to_vec(),
+                EntryFlags::new(),
+            ));
+            idx.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                a,
+                2,
+                b"file".to_vec(),
+                EntryFlags::new(),
+            ));
+            idx.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                b,
+                3,
+                b"file".to_vec(),
+                EntryFlags::new(),
+            ));
+            idx.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                a,
+                0,
+                b"filf".to_vec(),
+                EntryFlags::new(),
+            ));
+            write_index(&repo, &mut idx).unwrap();
+            fs::write(root.join("fild"), b"none of the above\n").unwrap();
+            fs::write(root.join("file"), b"none of the above\n").unwrap();
+            fs::write(root.join("filf"), b"none of the above\n").unwrap();
+        };
+
+        // 1. Plain checkout fails without touching any files.
+        setup_conflicts();
+        assert!(cmd_checkout(&opts, &v(&["fild", "file", "filf"])).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("fild")).unwrap(),
+            "none of the above\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("file")).unwrap(),
+            "none of the above\n"
+        );
+
+        // 2. `checkout -f` warns/skips unmerged `file` while restoring stage-0 `fild` & `filf`.
+        setup_conflicts();
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-f", "fild", "file", "filf"])).unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(root.join("fild")).unwrap(), "ourside\n");
+        assert_eq!(fs::read_to_string(root.join("filf")).unwrap(), "ourside\n");
+        assert_eq!(
+            fs::read_to_string(root.join("file")).unwrap(),
+            "none of the above\n"
+        );
+
+        // 3. `checkout --ours .` and `checkout --theirs file` without `--`.
+        setup_conflicts();
+        assert_eq!(cmd_checkout(&opts, &v(&["--ours", "."])).unwrap(), 0);
+        assert_eq!(fs::read_to_string(root.join("fild")).unwrap(), "ourside\n");
+        assert_eq!(fs::read_to_string(root.join("filf")).unwrap(), "ourside\n");
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "ourside\n");
+        assert_eq!(cmd_checkout(&opts, &v(&["--theirs", "file"])).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("file")).unwrap(),
+            "theirside\n"
+        );
+
+        // 4. `checkout -m -- fild file filf` & `--conflict=diff3` restore stage-0 + recreate conflicts.
+        setup_conflicts();
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-m", "--", "fild", "file", "filf"])).unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(root.join("fild")).unwrap(), "ourside\n");
+        assert_eq!(fs::read_to_string(root.join("filf")).unwrap(), "ourside\n");
+        assert_eq!(
+            fs::read_to_string(root.join("file")).unwrap(),
+            "<<<<<<< ours\nourside\n=======\ntheirside\n>>>>>>> theirs\n"
+        );
+
+        setup_conflicts();
+        assert_eq!(
+            cmd_checkout(
+                &opts,
+                &v(&["--conflict=diff3", "--", "fild", "file", "filf"])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(root.join("fild")).unwrap(), "ourside\n");
+        assert_eq!(fs::read_to_string(root.join("filf")).unwrap(), "ourside\n");
+        assert_eq!(
+            fs::read_to_string(root.join("file")).unwrap(),
+            "<<<<<<< ours\nourside\n||||||| base\noriginal\n=======\ntheirside\n>>>>>>> theirs\n"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

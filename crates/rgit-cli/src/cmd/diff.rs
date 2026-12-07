@@ -7040,9 +7040,50 @@ struct BlobSpec {
     data: Vec<u8>,
 }
 
-/// Resolves `<rev>:<path>` (retrieving tree entry mode + display path) or raw blob OID.
+/// Resolves `<rev>:<path>` (retrieving tree entry mode + display path), `:stage:path` / `:path`
+/// index entries, or raw blob OID.
 fn resolve_blob_spec(repo: &Repo, expr: &str) -> Result<Option<BlobSpec>, CliError> {
     let odb = repo.odb();
+    // Handle index stage expressions like `:3:uno`, `:2:file`, `:0:foo`, `:foo`.
+    if let Some(rest) = expr.strip_prefix(':') {
+        if !rest.starts_with('(') {
+            if let Ok(index) = repo.index() {
+                let (stage_opt, path_str) = if let Some((st, p)) = rest.split_once(':') {
+                    if st.len() == 1 && matches!(st.as_bytes()[0], b'0'..=b'3') {
+                        (Some(st.as_bytes()[0] - b'0'), p)
+                    } else {
+                        (None, rest)
+                    }
+                } else {
+                    (None, rest)
+                };
+                if !path_str.is_empty() {
+                    let path_bytes = path_str.as_bytes();
+                    let entry = match stage_opt {
+                        Some(st) => index.get(path_bytes, st),
+                        None => index
+                            .get(path_bytes, 0)
+                            .or_else(|| index.get(path_bytes, 2))
+                            .or_else(|| index.get(path_bytes, 3))
+                            .or_else(|| index.get(path_bytes, 1)),
+                    };
+                    if let Some(ent) = entry {
+                        if let Some(obj) = odb.read(ent.id())? {
+                            if obj.kind() == ObjectKind::Blob {
+                                return Ok(Some(BlobSpec {
+                                    display_path: path_bytes.to_vec(),
+                                    mode: ent.mode(),
+                                    id: *ent.id(),
+                                    data: obj.into_data(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Try `<treeish>:<path>` first so we preserve tree entry mode & filename!
     if let Some((tree_expr, path_expr)) = expr.split_once(':') {
         if !tree_expr.is_empty() && !path_expr.is_empty() {
@@ -7324,7 +7365,11 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 path_args.push(arg.clone());
                 continue;
             }
-            if resolve_rev(&repo, arg).is_ok() {
+            if resolve_rev(&repo, arg).is_ok()
+                || (arg.starts_with(':')
+                    && !arg.starts_with(":(")
+                    && resolve_blob_spec(&repo, arg).ok().flatten().is_some())
+            {
                 rev_exprs.push(arg.clone());
             } else {
                 saw_path = true;
@@ -8883,5 +8928,84 @@ mod tests {
         assert_ne!(stat_normal, stat_broken);
         assert!(stat_normal.contains("100 insertions(+), 99 deletions(-)"));
         assert!(stat_broken.contains("101 insertions(+), 100 deletions(-)"));
+    }
+
+    #[test]
+    fn resolve_blob_spec_index_stages_and_diff() {
+        let tr = TestRepo::new("blob_spec_stages");
+        let base_bytes = b"1\n2\n3\n4\n5\n6\n7\n8\n";
+        let ours_bytes = b"1\n3\n4\n5\n6\n7\n8\n";
+        let theirs_bytes = b"1\nT\n3\n4\n5\n6\nS\n8\n";
+        let (_c1, _) = tr.commit_files(
+            &[("one", 0o100644, base_bytes)],
+            vec![],
+            "initial\n",
+            Some("main"),
+        );
+
+        let opts = tr.global_opts();
+        let repo = Repo::open(&opts).unwrap();
+        let b_oid = repo.odb().write(ObjectKind::Blob, base_bytes).unwrap();
+        let o_oid = repo.odb().write(ObjectKind::Blob, ours_bytes).unwrap();
+        let t_oid = repo.odb().write(ObjectKind::Blob, theirs_bytes).unwrap();
+
+        let mut idx = Index::new();
+        idx.insert(rgit_index_worktree::IndexEntry::new(
+            rgit_index_worktree::StatData::default(),
+            0o100644,
+            b_oid,
+            0,
+            b"one".to_vec(),
+            rgit_index_worktree::EntryFlags::new(),
+        ));
+        idx.insert(rgit_index_worktree::IndexEntry::new(
+            rgit_index_worktree::StatData::default(),
+            0o100644,
+            b_oid,
+            1,
+            b"uno".to_vec(),
+            rgit_index_worktree::EntryFlags::new(),
+        ));
+        idx.insert(rgit_index_worktree::IndexEntry::new(
+            rgit_index_worktree::StatData::default(),
+            0o100644,
+            o_oid,
+            2,
+            b"uno".to_vec(),
+            rgit_index_worktree::EntryFlags::new(),
+        ));
+        idx.insert(rgit_index_worktree::IndexEntry::new(
+            rgit_index_worktree::StatData::default(),
+            0o100644,
+            t_oid,
+            3,
+            b"uno".to_vec(),
+            rgit_index_worktree::EntryFlags::new(),
+        ));
+        crate::cmd::worktree::write_index(&repo, &mut idx).unwrap();
+
+        let s0 = resolve_blob_spec(&repo, ":one").unwrap().unwrap();
+        assert_eq!(s0.data, base_bytes);
+        let s1 = resolve_blob_spec(&repo, ":1:uno").unwrap().unwrap();
+        assert_eq!(s1.data, base_bytes);
+        let s2 = resolve_blob_spec(&repo, ":2:uno").unwrap().unwrap();
+        assert_eq!(s2.data, ours_bytes);
+        let s3 = resolve_blob_spec(&repo, ":3:uno").unwrap().unwrap();
+        assert_eq!(s3.data, theirs_bytes);
+
+        let (code_same, diff_same) = tr
+            .run_cmd("diff", &["--exit-code", "main:one", ":1:uno"])
+            .unwrap();
+        assert_eq!(code_same, 0);
+        assert!(diff_same.is_empty());
+
+        let (code_diff, diff_out) = tr
+            .run_cmd("diff", &["--exit-code", "main:one", ":3:uno"])
+            .unwrap();
+        assert_eq!(code_diff, 1);
+        assert!(diff_out.contains("-2\n"));
+        assert!(diff_out.contains("+T\n"));
+        assert!(diff_out.contains("-7\n"));
+        assert!(diff_out.contains("+S\n"));
     }
 }

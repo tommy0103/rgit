@@ -179,6 +179,7 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
     let mut trivial = false;
     let mut aggressive = false;
     let mut dry_run = false;
+    let mut quiet = false;
     let mut prefix: Option<String> = None;
     let mut index_output: Option<PathBuf> = None;
     let mut exclude_per_dir: Option<String> = None;
@@ -200,7 +201,8 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                 "-u" => update_worktree = true,
                 "-i" => index_only = true,
                 "-n" | "--dry-run" => dry_run = true,
-                "-v" | "--verbose" | "-q" | "--quiet" | "--no-sparse-checkout"
+                "-q" | "--quiet" => quiet = true,
+                "-v" | "--verbose" | "--no-sparse-checkout"
                 | "--debug-unpack" | "--recurse-submodules" | "--no-recurse-submodules" => {}
                 "--reset" => reset = true,
                 "--empty" => empty = true,
@@ -244,7 +246,8 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                             'u' => update_worktree = true,
                             'i' => index_only = true,
                             'n' => dry_run = true,
-                            'v' | 'q' => {}
+                            'v' => {}
+                            'q' => quiet = true,
                             other => {
                                 return Err(CliError::usage(format!(
                                     "error: unknown switch `{}`\n{}",
@@ -359,6 +362,14 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
     }
 
     // Handle `--empty`
+    let silence = |e: CliError| {
+        if quiet {
+            CliError::silent(e.code)
+        } else {
+            e
+        }
+    };
+
     if empty {
         let rt_opts = ReadTreeOptions {
             merge: false,
@@ -400,13 +411,14 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             )));
         }
         let mut candidate = index.clone();
-        read_tree_multi_base(&repo, &mut candidate, &tree_ids, reset)?;
+        read_tree_multi_base(&repo, &mut candidate, &tree_ids, reset).map_err(silence)?;
         if trivial && candidate.has_conflicts() {
-            return Err(CliError::fail("trivial merge failed"));
+            return Err(silence(CliError::fail("trivial merge failed")));
         }
         if !index_only && !reset {
             if let Some(wt) = repo.paths().work_tree() {
-                check_read_tree_worktree_uptodate(&repo, wt, &index, &candidate, &super_prefix)?;
+                check_read_tree_worktree_uptodate(&repo, wt, &index, &candidate, &super_prefix)
+                    .map_err(silence)?;
                 if update_worktree {
                     check_read_tree_worktree_safety(
                         &repo,
@@ -416,7 +428,8 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                         reset,
                         exclude_per_dir.as_deref(),
                         &super_prefix,
-                    )?;
+                    )
+                    .map_err(silence)?;
                 }
             }
         }
@@ -461,9 +474,9 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             };
             candidate_index
                 .read_tree(repo.odb(), &dry_opts)
-                .map_err(CliError::from)?;
+                .map_err(|e| silence(CliError::from(e)))?;
             if trivial && candidate_index.has_conflicts() {
-                return Err(CliError::fail("trivial merge failed"));
+                return Err(silence(CliError::fail("trivial merge failed")));
             }
             if update_worktree {
                 let wt = repo.work_tree()?;
@@ -475,7 +488,8 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                     reset,
                     exclude_per_dir.as_deref(),
                     &super_prefix,
-                )?;
+                )
+                .map_err(silence)?;
             } else if merge && !index_only && !reset && tree_ids.len() >= 2 {
                 if let Some(wt) = repo.paths().work_tree() {
                     check_read_tree_worktree_uptodate(
@@ -484,7 +498,8 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                         &index,
                         &candidate_index,
                         &super_prefix,
-                    )?;
+                    )
+                    .map_err(silence)?;
                 }
             }
             return Ok(0);
@@ -512,9 +527,9 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             let mut probe_idx = index.clone();
             probe_idx
                 .read_tree(repo.odb(), &dry_opts)
-                .map_err(CliError::from)?;
+                .map_err(|e| silence(CliError::from(e)))?;
             if trivial && probe_idx.has_conflicts() {
-                return Err(CliError::fail("trivial merge failed"));
+                return Err(silence(CliError::fail("trivial merge failed")));
             }
 
             let wt = repo.work_tree()?.to_path_buf();
@@ -529,16 +544,17 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                 reset,
                 exclude_per_dir.as_deref(),
                 &super_prefix,
-            )?;
+            )
+            .map_err(silence)?;
 
             // If `--exclude-per-directory` is set, remove ignored untracked files that would
             // otherwise be reported as obstructing untracked files by `read_tree_into_worktree`.
             if let Some(ref epd) = exclude_per_dir {
-                remove_obstructing_ignored_files(&wt, &index, &probe_idx, epd)?;
+                remove_obstructing_ignored_files(&wt, &index, &probe_idx, epd).map_err(silence)?;
             }
 
             read_tree_into_worktree(repo.paths(), repo.odb(), &mut index, &rt_opts)
-                .map_err(CliError::from)?;
+                .map_err(|e| silence(CliError::from(e)))?;
 
             if reset && !old_unmerged_paths.is_empty() {
                 remove_reset_conflict_remnants(&wt, &old_unmerged_paths, &index);
@@ -551,9 +567,9 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             let mut probe_idx = index.clone();
             probe_idx
                 .read_tree(repo.odb(), &rt_opts)
-                .map_err(CliError::from)?;
+                .map_err(|e| silence(CliError::from(e)))?;
             if trivial && probe_idx.has_conflicts() {
-                return Err(CliError::fail("trivial merge failed"));
+                return Err(silence(CliError::fail("trivial merge failed")));
             }
             if merge && !index_only && !reset && tree_ids.len() >= 2 {
                 if let Some(wt) = repo.paths().work_tree() {
@@ -563,7 +579,8 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
                         &index,
                         &probe_idx,
                         &super_prefix,
-                    )?;
+                    )
+                    .map_err(silence)?;
                 }
             }
             index = probe_idx;
@@ -1079,12 +1096,11 @@ fn check_read_tree_worktree_safety(
             } else if !new_e.is_gitlink()
                 && dir_has_untracked_obstruction(wt, path, &to_remove, exclude_file)
             {
-                eprintln!(
+                return Err(CliError::fatal(format!(
                     "error: Updating '{}{}' would lose untracked files in it",
                     super_prefix,
                     String::from_utf8_lossy(path)
-                );
-                return Err(CliError::silent(128));
+                )));
             }
         }
 
@@ -1159,5 +1175,74 @@ mod tests {
             true
         ));
         assert!(validate_tree_entry_name(b"foo\\bar", false, true));
+    }
+
+    #[test]
+    fn read_tree_quiet_silences_failure_message() {
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-rt-quiet-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let gd = root.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
+             [user]\n\tname = Test\n\temail = test@example.com\n",
+        )
+        .unwrap();
+
+        let opts = GlobalOpts {
+            git_dir: Some(root.join(".git")),
+            work_tree: Some(root.clone()),
+            ..GlobalOpts::default()
+        };
+        let v = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        fs::write(root.join("same"), b"keep\n").unwrap();
+        fs::write(root.join("two"), b"a\nb\nc\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["same", "two"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "c1"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::checkout::cmd_checkout(&opts, &v(&["-q", "-b", "simple"])).unwrap(),
+            0
+        );
+        fs::write(root.join("two"), b"a\nc\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["two"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "c2"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::checkout::cmd_checkout(&opts, &v(&["-q", "main"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "rm", &v(&["two"])).unwrap(),
+            0
+        );
+
+        let err_loud = cmd_read_tree(&opts, &v(&["-m", "-u", "HEAD", "simple"])).unwrap_err();
+        assert_ne!(err_loud.code, 0);
+        assert!(!err_loud.message.is_empty());
+
+        let err_quiet =
+            cmd_read_tree(&opts, &v(&["--quiet", "-m", "-u", "HEAD", "simple"])).unwrap_err();
+        assert_ne!(err_quiet.code, 0);
+        assert!(err_quiet.message.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

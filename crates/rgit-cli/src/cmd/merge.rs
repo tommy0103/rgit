@@ -3862,7 +3862,7 @@ fn merge_trees_overlay(odb: &Odb, base: &ObjectId, overlay: &ObjectId) -> Result
     write_tree_from_leaves(odb, &leaves)
 }
 
-fn write_tree_from_leaves(
+pub(crate) fn write_tree_from_leaves(
     odb: &Odb,
     leaves: &BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
 ) -> Result<ObjectId, CliError> {
