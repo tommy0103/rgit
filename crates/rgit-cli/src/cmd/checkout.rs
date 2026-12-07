@@ -218,6 +218,31 @@ fn arg_exists_in_worktree(repo: &Repo, arg: &str) -> bool {
     false
 }
 
+/// Returns `true` if `arg` (relative to cwd) matches any entry or directory prefix in the index.
+fn arg_exists_in_index(repo: &Repo, arg: &str) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    let Ok(rel) = repo.rel_path(arg) else {
+        return false;
+    };
+    let rel_bytes = rel.as_bytes();
+    let Ok(index) = read_or_empty_index(repo) else {
+        return false;
+    };
+    for e in index.entries() {
+        let p = e.path();
+        if p == rel_bytes
+            || (p.len() > rel_bytes.len()
+                && p.starts_with(rel_bytes)
+                && p[rel_bytes.len()] == b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `short_name` resolves via more than one standard Git ref search prefix
 /// (e.g., both `refs/heads/<name>` and `refs/tags/<name>`).
 fn is_ambiguous_short_ref(repo: &Repo, short_name: &str) -> bool {
@@ -381,9 +406,19 @@ fn print_branch_tracking_info(
         let short = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
         (full, short)
     } else {
-        let short_merge = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-        let full = format!("refs/remotes/{}/{}", remote, short_merge);
-        let display = format!("{}/{}", remote, short_merge);
+        let full_src = if merge.starts_with("refs/") {
+            merge.clone()
+        } else {
+            format!("refs/heads/{}", merge)
+        };
+        let mapped = map_remote_ref_via_fetch_specs(repo.config(), &remote, &full_src);
+        let short_merge = full_src.strip_prefix("refs/heads/").unwrap_or(&full_src);
+        let full = mapped.unwrap_or_else(|| format!("refs/remotes/{}/{}", remote, short_merge));
+        let display = full
+            .strip_prefix("refs/remotes/")
+            .or_else(|| full.strip_prefix("refs/"))
+            .unwrap_or(&full)
+            .to_string();
         (full, display)
     };
 
@@ -456,30 +491,449 @@ fn cleanup_unborn_empty_reflog(repo: &Repo, old_head: &Head, new_refname: Option
     }
 }
 
-pub(crate) fn find_dwim_remote_branch(repo: &Repo, branch: &str) -> Option<(String, String, ObjectId)> {
-    let refs = repo.refs().list("refs/remotes/").ok()?;
-    let mut matches: Vec<(String, String, ObjectId)> = Vec::new();
-    for entry in refs {
-        let full = entry.name().as_str();
-        let Some(rest) = full.strip_prefix("refs/remotes/") else {
-            continue;
-        };
-        let Some((remote, rem_branch)) = rest.split_once('/') else {
-            continue;
-        };
-        if rem_branch == "HEAD" {
-            continue;
+// ============================================================================
+// Refspec-aware DWIM remote-branch resolver & unified branch tracking engine
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DwimMatch {
+    pub remote: String,
+    pub remote_branch: String,
+    pub tracking_ref: String,
+    pub oid: ObjectId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DwimResolution {
+    None,
+    Unique(DwimMatch),
+    Ambiguous(Vec<DwimMatch>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartPointKind {
+    RemoteTracking {
+        remote: String,
+        remote_branch: String,
+        full_ref: String,
+    },
+    LocalBranch {
+        branch_name: String,
+        full_ref: String,
+    },
+    Ambiguous,
+    NonBranch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoSetupMerge {
+    False,
+    True,
+    Always,
+    Inherit,
+    Simple,
+}
+
+impl AutoSetupMerge {
+    fn from_config(config: &Config) -> Self {
+        let raw = config
+            .get("branch.autosetupmerge")
+            .unwrap_or_else(|| "true".to_string());
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "false" | "no" | "off" | "0" => Self::False,
+            "always" => Self::Always,
+            "inherit" => Self::Inherit,
+            "simple" => Self::Simple,
+            _ => Self::True,
         }
-        if rem_branch == branch {
-            if let Ok(Some(oid)) = repo.refs().resolve(full) {
-                matches.push((remote.to_string(), rem_branch.to_string(), oid));
+    }
+}
+
+/// Checks whether a negative refspec pattern (without leading `^`) matches `refname`.
+fn matches_negative_refspec(pattern: &str, refname: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some((pre, suf)) = pat.split_once('*') {
+        if suf.contains('*') {
+            return false;
+        }
+        refname.len() >= pre.len() + suf.len()
+            && refname.starts_with(pre)
+            && refname.ends_with(suf)
+    } else {
+        refname == pat
+    }
+}
+
+/// Splits a positive `src:dst` fetch refspec (stripping an optional leading `+`).
+/// Returns `None` for negative (`^...`), malformed, or multi-wildcard specs.
+fn split_positive_refspec(spec: &str) -> Option<(&str, &str)> {
+    let s = spec.trim();
+    if s.is_empty() || s.starts_with('^') {
+        return None;
+    }
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let (src, dst) = s.split_once(':')?;
+    if src.is_empty() || dst.is_empty() {
+        return None;
+    }
+    Some((src, dst))
+}
+
+/// Maps a remote-side `src_ref` (e.g. `refs/heads/foo`) to its local tracking ref using a single
+/// fetch refspec (e.g. `+refs/heads/*:refs/remotes/other_b/*` -> `refs/remotes/other_b/foo`).
+pub(crate) fn map_refspec_forward(spec: &str, src_ref: &str) -> Option<String> {
+    let (src, dst) = split_positive_refspec(spec)?;
+    match (src.split_once('*'), dst.split_once('*')) {
+        (Some((sp, ss)), Some((dp, ds))) => {
+            if ss.contains('*') || ds.contains('*') {
+                return None;
+            }
+            if src_ref.len() >= sp.len() + ss.len()
+                && src_ref.starts_with(sp)
+                && src_ref.ends_with(ss)
+            {
+                let mid = &src_ref[sp.len()..src_ref.len() - ss.len()];
+                Some(format!("{}{}{}", dp, mid, ds))
+            } else {
+                None
+            }
+        }
+        (None, None) => {
+            if src_ref == src {
+                Some(dst.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reverse-maps a local tracking ref `dst_ref` (e.g. `refs/remotes/other_b/foo` or
+/// `refs/repo_d/eggs`) back to its remote-side source ref (e.g. `refs/heads/foo`).
+pub(crate) fn map_refspec_reverse(spec: &str, dst_ref: &str) -> Option<String> {
+    let (src, dst) = split_positive_refspec(spec)?;
+    match (src.split_once('*'), dst.split_once('*')) {
+        (Some((sp, ss)), Some((dp, ds))) => {
+            if ss.contains('*') || ds.contains('*') {
+                return None;
+            }
+            if dst_ref.len() >= dp.len() + ds.len()
+                && dst_ref.starts_with(dp)
+                && dst_ref.ends_with(ds)
+            {
+                let mid = &dst_ref[dp.len()..dst_ref.len() - ds.len()];
+                Some(format!("{}{}{}", sp, mid, ss))
+            } else {
+                None
+            }
+        }
+        (None, None) => {
+            if dst_ref == dst {
+                Some(src.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns the effective `remote.<remote>.fetch` refspecs, honoring Git's empty-value reset rule.
+fn effective_fetch_specs(config: &Config, remote: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    for val in config.get_all(&format!("remote.{}.fetch", remote)) {
+        if val.is_empty() {
+            specs.clear();
+        } else {
+            specs.push(val);
+        }
+    }
+    specs
+}
+
+/// Maps `src_ref` through `remote.<remote>.fetch`, honoring negative `^...` exclusions.
+fn map_remote_ref_via_fetch_specs(config: &Config, remote: &str, src_ref: &str) -> Option<String> {
+    let specs = effective_fetch_specs(config, remote);
+    if specs.is_empty() {
+        return None;
+    }
+    for spec in &specs {
+        if let Some(neg) = spec.trim().strip_prefix('^') {
+            if matches_negative_refspec(neg, src_ref) {
+                return None;
             }
         }
     }
-    if matches.len() == 1 {
-        Some(matches.remove(0))
+    for spec in &specs {
+        if let Some(dst) = map_refspec_forward(spec, src_ref) {
+            return Some(dst);
+        }
+    }
+    None
+}
+
+/// Resolves a short branch name `<branch>` against remote-tracking refs using configured
+/// `remote.<name>.fetch` refspecs (plus fallback `refs/remotes/<r>/<branch>` for unconfigured
+/// remotes without double-counting claimed refs) and `checkout.defaultRemote` tie-breaking.
+pub(crate) fn resolve_dwim_remote_branch(repo: &Repo, branch: &str) -> DwimResolution {
+    if branch.is_empty() || branch == "HEAD" {
+        return DwimResolution::None;
+    }
+    let src_ref = format!("refs/heads/{}", branch);
+    let config = repo.config();
+
+    let mut matches: Vec<DwimMatch> = Vec::new();
+    let mut claimed_refs: BTreeSet<String> = BTreeSet::new();
+    let mut configured_with_fetch: BTreeSet<String> = BTreeSet::new();
+
+    for remote in config.subsections("remote") {
+        let specs = effective_fetch_specs(config, &remote);
+        if specs.is_empty() {
+            continue;
+        }
+        configured_with_fetch.insert(remote.clone());
+
+        let excluded = specs.iter().any(|s| {
+            s.trim()
+                .strip_prefix('^')
+                .is_some_and(|neg| matches_negative_refspec(neg, &src_ref))
+        });
+        if excluded {
+            continue;
+        }
+
+        let mut matched_remote = false;
+        for spec in &specs {
+            if let Some(dst_ref) = map_refspec_forward(spec, &src_ref) {
+                claimed_refs.insert(dst_ref.clone());
+                if !matched_remote {
+                    if let Ok(Some(oid)) = repo.refs().resolve(&dst_ref) {
+                        matches.push(DwimMatch {
+                            remote: remote.clone(),
+                            remote_branch: branch.to_string(),
+                            tracking_ref: dst_ref,
+                            oid,
+                        });
+                        matched_remote = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback scan over `refs/remotes/` for remotes without explicit `remote.<name>.fetch`.
+    if let Ok(refs) = repo.refs().list("refs/remotes/") {
+        for entry in refs {
+            let full = entry.name().as_str();
+            if claimed_refs.contains(full) {
+                continue;
+            }
+            let Some(rest) = full.strip_prefix("refs/remotes/") else {
+                continue;
+            };
+            let Some((remote, rem_branch)) = rest.split_once('/') else {
+                continue;
+            };
+            if rem_branch == "HEAD" || rem_branch != branch {
+                continue;
+            }
+            if configured_with_fetch.contains(remote) {
+                continue;
+            }
+            if let Ok(Some(oid)) = repo.refs().resolve(full) {
+                claimed_refs.insert(full.to_string());
+                matches.push(DwimMatch {
+                    remote: remote.to_string(),
+                    remote_branch: rem_branch.to_string(),
+                    tracking_ref: full.to_string(),
+                    oid,
+                });
+            }
+        }
+    }
+
+    match matches.len() {
+        0 => DwimResolution::None,
+        1 => DwimResolution::Unique(matches.remove(0)),
+        _ => {
+            if let Some(default_remote) = config.get("checkout.defaultremote") {
+                if !default_remote.is_empty() {
+                    let mut filtered: Vec<DwimMatch> = matches
+                        .iter()
+                        .filter(|m| m.remote == default_remote)
+                        .cloned()
+                        .collect();
+                    if filtered.len() == 1 {
+                        return DwimResolution::Unique(filtered.remove(0));
+                    }
+                }
+            }
+            DwimResolution::Ambiguous(matches)
+        }
+    }
+}
+
+fn emit_dwim_ambiguous_error(
+    repo: &Repo,
+    arg: &str,
+    count: usize,
+    is_switch_cmd: bool,
+) -> CliError {
+    if config_bool(repo.config(), "advice.checkoutambiguousremotebranchname", true) {
+        let cmd = if is_switch_cmd { "switch" } else { "checkout" };
+        eprintln!(
+            "hint: If you meant to check out a remote tracking branch on, e.g. 'origin',\n\
+             hint: you can do so by fully qualifying the name with the --track option:\n\
+             hint:\n\
+             hint:     git {} --track origin/<name>\n\
+             hint:\n\
+             hint: If you'd like to always have checkouts of an ambiguous <name> prefer\n\
+             hint: one remote, e.g. the 'origin' remote, consider setting\n\
+             hint: checkout.defaultRemote=origin in your config.",
+            cmd
+        );
+    }
+    CliError::fatal(format!(
+        "'{}' matched multiple ({}) remote tracking branches",
+        arg, count
+    ))
+}
+
+/// Resolves a tracking reference specification (`refs/...`, `remotes/<r>/<b>`, `<r>/<b>`, or an
+/// unconventional fetch destination such as `refs/repo_d/eggs`) into
+/// `(remote_name, remote_branch, full_tracking_ref)`.
+pub(crate) fn resolve_tracking_ref_source(
+    repo: &Repo,
+    spec: &str,
+) -> Option<(String, String, String)> {
+    if spec.is_empty() {
+        return None;
+    }
+    let candidates: Vec<String> = if spec.starts_with("refs/") {
+        vec![spec.to_string()]
+    } else {
+        vec![format!("refs/remotes/{}", spec), format!("refs/{}", spec)]
+    };
+
+    let config = repo.config();
+    for full_ref in candidates {
+        if repo.refs().resolve(&full_ref).ok().flatten().is_none() {
+            continue;
+        }
+        // 1. Reverse-lookup through configured `remote.<r>.fetch` refspecs.
+        for remote in config.subsections("remote") {
+            let specs = effective_fetch_specs(config, &remote);
+            for fs in &specs {
+                if let Some(src_ref) = map_refspec_reverse(fs, &full_ref) {
+                    let excluded = specs.iter().any(|s| {
+                        s.trim()
+                            .strip_prefix('^')
+                            .is_some_and(|neg| matches_negative_refspec(neg, &src_ref))
+                    });
+                    if excluded {
+                        continue;
+                    }
+                    if let Some(rem_branch) = src_ref.strip_prefix("refs/heads/") {
+                        if !rem_branch.is_empty() {
+                            return Some((remote, rem_branch.to_string(), full_ref));
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Fallback for standard `refs/remotes/<remote>/<branch>` refs.
+        if let Some(rest) = full_ref.strip_prefix("refs/remotes/") {
+            if let Some((remote, rem_branch)) = rest.split_once('/') {
+                if !remote.is_empty() && !rem_branch.is_empty() && rem_branch != "HEAD" {
+                    return Some((remote.to_string(), rem_branch.to_string(), full_ref));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Classifies a branch-creation start point (or implicit `HEAD` when `None`) for tracking setup
+/// and pre-mutation `--track` validation.
+pub(crate) fn classify_start_point(repo: &Repo, start_point: Option<&str>) -> StartPointKind {
+    let raw = match start_point {
+        None | Some("HEAD") | Some("@") => {
+            return match repo.refs().read_head() {
+                Ok(Head::Attached { refname, .. }) => {
+                    if let Some(br) = refname.strip_prefix("refs/heads/") {
+                        StartPointKind::LocalBranch {
+                            branch_name: br.to_string(),
+                            full_ref: refname,
+                        }
+                    } else {
+                        StartPointKind::NonBranch
+                    }
+                }
+                _ => StartPointKind::NonBranch,
+            };
+        }
+        Some(s) => s,
+    };
+
+    if is_ambiguous_short_ref(repo, raw) {
+        return StartPointKind::Ambiguous;
+    }
+
+    if let Some((remote, remote_branch, full_ref)) = resolve_tracking_ref_source(repo, raw) {
+        return StartPointKind::RemoteTracking {
+            remote,
+            remote_branch,
+            full_ref,
+        };
+    }
+
+    let local_ref = if raw.starts_with("refs/heads/") {
+        Some(raw.to_string())
+    } else if !raw.starts_with("refs/") {
+        Some(format!("refs/heads/{}", raw))
     } else {
         None
+    };
+    if let Some(full_ref) = local_ref {
+        if repo.refs().resolve(&full_ref).ok().flatten().is_some() {
+            let branch_name = full_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&full_ref)
+                .to_string();
+            return StartPointKind::LocalBranch {
+                branch_name,
+                full_ref,
+            };
+        }
+    }
+
+    StartPointKind::NonBranch
+}
+
+/// Validates upfront (before mutating worktree/refs) that explicit `--track` (`Direct` / `Inherit`)
+/// targets a trackable local or remote branch rather than a detached HEAD, tag, or ambiguous ref.
+fn validate_explicit_track(
+    start_kind: &StartPointKind,
+    start_label: &str,
+    track: TrackMode,
+) -> Result<(), CliError> {
+    if !matches!(track, TrackMode::Direct | TrackMode::Inherit) {
+        return Ok(());
+    }
+    match start_kind {
+        StartPointKind::RemoteTracking { .. } | StartPointKind::LocalBranch { .. } => Ok(()),
+        StartPointKind::Ambiguous => Err(CliError::fatal(format!(
+            "not tracking: ambiguous information for ref '{}'",
+            start_label
+        ))),
+        StartPointKind::NonBranch => Err(CliError::fatal(format!(
+            "cannot set up tracking information; starting point '{}' is not a branch",
+            start_label
+        ))),
     }
 }
 
@@ -505,49 +959,36 @@ fn check_branch_checked_out_elsewhere(repo: &Repo, branch: &str) -> Result<(), C
     Ok(())
 }
 
-pub(crate) fn setup_branch_tracking(
+/// Applies Git's `TrackMode` x `branch.autoSetupMerge` matrix for a pre-classified start point.
+pub(crate) fn setup_branch_tracking_for_kind(
     repo: &Repo,
     new_branch: &str,
-    start_point_str: Option<&str>,
+    start_kind: &StartPointKind,
     track: TrackMode,
     quiet: bool,
 ) -> Result<(), CliError> {
     if track == TrackMode::None {
         return Ok(());
     }
-    let Some(sp) = start_point_str else {
-        return Ok(());
-    };
-    let auto_merge = repo
-        .config()
-        .get("branch.autosetupmerge")
-        .unwrap_or_else(|| "true".to_string());
-    let auto_lower = auto_merge.trim().to_ascii_lowercase();
-
-    // Check if start_point is a remote-tracking branch `refs/remotes/<remote>/<branch>` or `<remote>/<branch>`.
-    let remote_ref = if sp.starts_with("refs/remotes/") {
-        if repo.refs().resolve(sp)?.is_some() {
-            Some(sp.to_string())
-        } else {
-            None
-        }
-    } else {
-        let cand = format!("refs/remotes/{}", sp);
-        if repo.refs().resolve(&cand)?.is_some() {
-            Some(cand)
-        } else {
-            None
-        }
-    };
-
+    let auto = AutoSetupMerge::from_config(repo.config());
     let cfg_path = repo.paths().common_dir().join("config");
-    if let Some(ref full_remote) = remote_ref {
-        if track == TrackMode::Auto && matches!(auto_lower.as_str(), "false" | "no" | "off" | "0")
-        {
-            return Ok(());
-        }
-        if let Some(rest) = full_remote.strip_prefix("refs/remotes/") {
-            if let Some((remote, rem_branch)) = rest.split_once('/') {
+
+    match start_kind {
+        StartPointKind::RemoteTracking {
+            remote,
+            remote_branch,
+            full_ref,
+        } => {
+            let should_track = match track {
+                TrackMode::Direct | TrackMode::Inherit => true,
+                TrackMode::None => false,
+                TrackMode::Auto => match auto {
+                    AutoSetupMerge::False => false,
+                    AutoSetupMerge::Simple => new_branch == remote_branch,
+                    AutoSetupMerge::True | AutoSetupMerge::Always | AutoSetupMerge::Inherit => true,
+                },
+            };
+            if should_track {
                 Config::set_in_file(
                     &cfg_path,
                     &format!("branch.{}.remote", new_branch),
@@ -557,35 +998,31 @@ pub(crate) fn setup_branch_tracking(
                 Config::set_in_file(
                     &cfg_path,
                     &format!("branch.{}.merge", new_branch),
-                    &format!("refs/heads/{}", rem_branch),
+                    &format!("refs/heads/{}", remote_branch),
                     true,
                 )?;
                 if !quiet {
-                    println!(
-                        "branch '{}' set up to track '{}/{}'.",
-                        new_branch, remote, rem_branch
-                    );
+                    let display = full_ref
+                        .strip_prefix("refs/remotes/")
+                        .or_else(|| full_ref.strip_prefix("refs/"))
+                        .unwrap_or(full_ref);
+                    println!("branch '{}' set up to track '{}'.", new_branch, display);
                 }
             }
         }
-        return Ok(());
-    }
-
-    // Local branch tracking if explicitly `--track` or `branch.autoSetupMerge = always`.
-    let local_ref = if sp.starts_with("refs/heads/") {
-        sp.to_string()
-    } else {
-        format!("refs/heads/{}", sp)
-    };
-    if repo.refs().resolve(&local_ref)?.is_some() {
-        let should_track = matches!(track, TrackMode::Direct | TrackMode::Inherit)
-            || auto_lower == "always";
-        if should_track {
-            let short_src = local_ref.strip_prefix("refs/heads/").unwrap_or(&local_ref);
-            if track == TrackMode::Inherit {
+        StartPointKind::LocalBranch {
+            branch_name,
+            full_ref,
+        } => {
+            let inherit_mode = match track {
+                TrackMode::Inherit => true,
+                TrackMode::Direct | TrackMode::None => false,
+                TrackMode::Auto => auto == AutoSetupMerge::Inherit,
+            };
+            if inherit_mode {
                 if let (Some(r), Some(m)) = (
-                    repo.config().get(&format!("branch.{}.remote", short_src)),
-                    repo.config().get(&format!("branch.{}.merge", short_src)),
+                    repo.config().get(&format!("branch.{}.remote", branch_name)),
+                    repo.config().get(&format!("branch.{}.merge", branch_name)),
                 ) {
                     Config::set_in_file(
                         &cfg_path,
@@ -600,24 +1037,56 @@ pub(crate) fn setup_branch_tracking(
                         true,
                     )?;
                     if !quiet {
-                        println!("branch '{}' set up to track '{}'.", new_branch, m);
+                        let display = if r == "." {
+                            m.strip_prefix("refs/heads/").unwrap_or(&m).to_string()
+                        } else {
+                            let short = m.strip_prefix("refs/heads/").unwrap_or(&m);
+                            format!("{}/{}", r, short)
+                        };
+                        println!("branch '{}' set up to track '{}'.", new_branch, display);
                     }
-                    return Ok(());
+                }
+                // Never fall back to `.` when inheriting from a local branch with no upstream.
+                return Ok(());
+            }
+
+            let direct_local = match track {
+                TrackMode::Direct => true,
+                TrackMode::Auto => auto == AutoSetupMerge::Always,
+                TrackMode::Inherit | TrackMode::None => false,
+            };
+            if direct_local {
+                Config::set_in_file(
+                    &cfg_path,
+                    &format!("branch.{}.remote", new_branch),
+                    ".",
+                    true,
+                )?;
+                Config::set_in_file(
+                    &cfg_path,
+                    &format!("branch.{}.merge", new_branch),
+                    full_ref,
+                    true,
+                )?;
+                if !quiet {
+                    println!("branch '{}' set up to track '{}'.", new_branch, branch_name);
                 }
             }
-            Config::set_in_file(&cfg_path, &format!("branch.{}.remote", new_branch), ".", true)?;
-            Config::set_in_file(
-                &cfg_path,
-                &format!("branch.{}.merge", new_branch),
-                &local_ref,
-                true,
-            )?;
-            if !quiet {
-                println!("branch '{}' set up to track '{}'.", new_branch, short_src);
-            }
         }
+        StartPointKind::Ambiguous | StartPointKind::NonBranch => {}
     }
     Ok(())
+}
+
+pub(crate) fn setup_branch_tracking(
+    repo: &Repo,
+    new_branch: &str,
+    start_point_str: Option<&str>,
+    track: TrackMode,
+    quiet: bool,
+) -> Result<(), CliError> {
+    let start_kind = classify_start_point(repo, start_point_str);
+    setup_branch_tracking_for_kind(repo, new_branch, &start_kind, track, quiet)
 }
 
 /// Performs a 3-way merge checkout (`git checkout -m` / `git switch -m`) when switching trees
@@ -976,8 +1445,33 @@ fn perform_branch_switch(
         return Ok(0);
     }
 
+    // 1b. Handle `--track <remote-ref>` without `-b`/`-B`/`-c`/`-C`: auto-synthesize branch name.
+    let mut effective_create_branch: Option<String> = create_branch.map(str::to_string);
+    if effective_create_branch.is_none()
+        && orphan_branch.is_none()
+        && !detach
+        && matches!(track, TrackMode::Direct | TrackMode::Inherit)
+    {
+        let flag = if is_switch_cmd { "-c" } else { "-b" };
+        let Some(raw_sp) = target_arg else {
+            return Err(CliError::fatal(format!(
+                "missing branch name; try {}",
+                flag
+            )));
+        };
+        let sp = resolve_at_minus_syntax(repo, raw_sp).unwrap_or_else(|| raw_sp.to_string());
+        if let Some((_remote, remote_branch, _full_ref)) = resolve_tracking_ref_source(repo, &sp) {
+            effective_create_branch = Some(remote_branch);
+        } else {
+            return Err(CliError::fatal(format!(
+                "missing branch name; try {}",
+                flag
+            )));
+        }
+    }
+
     // 2. Handle `-b`/`-B` (or `switch -c`/`-C`)
-    if let Some(new_branch_raw) = create_branch {
+    if let Some(new_branch_raw) = effective_create_branch.as_deref() {
         let new_branch = resolve_at_minus_syntax(repo, new_branch_raw)
             .unwrap_or_else(|| new_branch_raw.to_string());
         if !RefName::is_valid_branch_name(&new_branch) {
@@ -1000,7 +1494,13 @@ fn perform_branch_switch(
 
         let sp_resolved = target_arg
             .map(|s| resolve_at_minus_syntax(repo, s).unwrap_or_else(|| s.to_string()));
+        // Classify start point BEFORE mutating HEAD or worktree so implicit HEAD and upfront
+        // `--track` validation observe the original repository state.
+        let start_kind = classify_start_point(repo, sp_resolved.as_deref());
+        let start_label = target_arg.unwrap_or("HEAD");
+
         if sp_resolved.is_none() && read_head_commit_oid(repo)?.is_none() {
+            validate_explicit_track(&start_kind, start_label, track)?;
             if already_exists {
                 return Err(CliError::fatal("You are on a branch yet to be born"));
             }
@@ -1044,6 +1544,8 @@ fn perform_branch_switch(
             None => read_head_commit_oid(repo)?
                 .ok_or_else(|| CliError::fatal("You are on a branch yet to be born"))?,
         };
+        // Reject explicit `--track` from detached HEAD / tag / ambiguous ref before any mutation.
+        validate_explicit_track(&start_kind, start_label, track)?;
         let target_tree = peel_to_tree(repo.odb(), &start_oid)?;
 
         if merge_local && !force {
@@ -1071,7 +1573,6 @@ fn perform_branch_switch(
         }
         write_index(repo, &mut index)?;
 
-        let start_label = target_arg.unwrap_or("HEAD");
         let branch_log_msg = if already_exists && force_create_branch {
             format!("branch: Reset to {}", start_label)
         } else {
@@ -1109,7 +1610,7 @@ fn perform_branch_switch(
         if let Some(old_oid) = old_detached_oid {
             report_leaving_detached_head(repo, &old_oid, Some(&start_oid), quiet);
         }
-        setup_branch_tracking(repo, &new_branch, sp_resolved.as_deref(), track, quiet)?;
+        setup_branch_tracking_for_kind(repo, &new_branch, &start_kind, track, quiet)?;
         if !quiet {
             if already_exists && force_create_branch {
                 eprintln!("Switched to and reset branch '{}'", new_branch);
@@ -1230,12 +1731,23 @@ fn perform_branch_switch(
     }
 
     // Check DWIM remote tracking branch if not detached and `--guess` enabled.
-    let mut dwim_hit = None;
+    let mut dwim_hit: Option<DwimMatch> = None;
     if !detach && guess && resolve_checkout_target_oid(repo, &resolved_target).is_err() {
-        dwim_hit = find_dwim_remote_branch(repo, &resolved_target);
+        match resolve_dwim_remote_branch(repo, &resolved_target) {
+            DwimResolution::Unique(m) => dwim_hit = Some(m),
+            DwimResolution::Ambiguous(matches) => {
+                return Err(emit_dwim_ambiguous_error(
+                    repo,
+                    &resolved_target,
+                    matches.len(),
+                    is_switch_cmd,
+                ));
+            }
+            DwimResolution::None => {}
+        }
     }
-    if let Some((remote, rem_branch, rem_oid)) = dwim_hit {
-        let target_commit = peel_to_commit(repo.odb(), &rem_oid)?;
+    if let Some(dm) = dwim_hit {
+        let target_commit = peel_to_commit(repo.odb(), &dm.oid)?;
         let target_tree = peel_to_tree(repo.odb(), &target_commit)?;
         if merge_local && !force {
             checkout_tree_with_merge(
@@ -1261,10 +1773,9 @@ fn perform_branch_switch(
             )?;
         }
         write_index(repo, &mut index)?;
-        let remote_spec = format!("refs/remotes/{}/{}", remote, rem_branch);
         let branch_full = format!("refs/heads/{}", resolved_target);
         let branch_ref = RefName::new(&branch_full)?;
-        let branch_log_msg = format!("branch: Created from {}", remote_spec);
+        let branch_log_msg = format!("branch: Created from {}", dm.tracking_ref);
         let head_log_msg = format!(
             "checkout: moving from {} to {}",
             old_head_label, resolved_target
@@ -1294,7 +1805,12 @@ fn perform_branch_switch(
         if let Some(old_oid) = old_detached_oid {
             report_leaving_detached_head(repo, &old_oid, Some(&target_commit), quiet);
         }
-        setup_branch_tracking(repo, &resolved_target, Some(&remote_spec), track, quiet)?;
+        let dwim_kind = StartPointKind::RemoteTracking {
+            remote: dm.remote,
+            remote_branch: dm.remote_branch,
+            full_ref: dm.tracking_ref,
+        };
+        setup_branch_tracking_for_kind(repo, &resolved_target, &dwim_kind, track, quiet)?;
         if !quiet {
             eprintln!("Switched to a new branch '{}'", resolved_target);
         }
@@ -1302,16 +1818,21 @@ fn perform_branch_switch(
     }
 
     // Otherwise resolve as commit-ish for detached HEAD.
-    if is_switch_cmd && !detach {
-        return Err(CliError::fatal(format!(
-            "a branch is expected, got commit '{}'\nhint: If you want to detach HEAD at the named commit, try again with the --detach option.",
-            resolved_target
-        )));
-    }
-
     let raw_oid = resolve_checkout_target_oid(repo, &resolved_target)
         .map_err(|_| CliError::fatal(format!("invalid reference: {}", resolved_target)))?;
     let target_commit = peel_to_commit(repo.odb(), &raw_oid)?;
+    if is_switch_cmd && !detach {
+        if config_bool(repo.config(), "advice.suggestdetachinghead", true) {
+            return Err(CliError::fatal(format!(
+                "a branch is expected, got commit '{}'\nhint: If you want to detach HEAD at the named commit, try again with the --detach option.",
+                resolved_target
+            )));
+        }
+        return Err(CliError::fatal(format!(
+            "a branch is expected, got commit '{}'",
+            resolved_target
+        )));
+    }
     let target_tree = peel_to_tree(repo.odb(), &target_commit)?;
 
     if merge_local && !force {
@@ -1376,6 +1897,7 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     let mut force = false;
     let mut merge_flag = false;
     let mut create_reflog = false;
+    let mut patch = false;
     let mut ours = false;
     let mut theirs = false;
     let mut conflict_style_arg: Option<String> = None;
@@ -1440,6 +1962,7 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             "-f" | "--force" => force = true,
             "-m" | "--merge" => merge_flag = true,
             "-l" => create_reflog = true,
+            "-p" | "--patch" => patch = true,
             "--ours" => ours = true,
             "--theirs" => theirs = true,
             "--conflict" => {
@@ -1494,6 +2017,7 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
                         }
                         'd' => detach = true,
                         'l' => create_reflog = true,
+                        'p' => patch = true,
                         _ => return Err(CliError::usage(format!("unknown switch '{}'", ch))),
                     }
                 }
@@ -1536,6 +2060,13 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
         ));
     }
+    if patch
+        && (create_branch.is_some() || orphan_branch.is_some() || detach || track_explicit)
+    {
+        return Err(CliError::fatal(
+            "--patch is incompatible with all other options",
+        ));
+    }
 
     let repo = Repo::open(opts)?;
     let _ = repo.work_tree()?;
@@ -1552,9 +2083,37 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         )));
     }
 
+    // Handle `-p` / `--patch` directly: skip DWIM and ambiguous-remote advice (`t2024.6`).
+    if patch {
+        let (tree_ish, path_args): (Option<&str>, Vec<String>) = if saw_dd {
+            (before_dd.first().map(String::as_str), after_dd_paths)
+        } else if let Some(first) = before_dd.first() {
+            let is_treeish = resolve_rev(&repo, first)
+                .ok()
+                .and_then(|oid| peel_to_tree(repo.odb(), &oid).ok())
+                .is_some();
+            if is_treeish && !arg_exists_in_worktree(&repo, first) {
+                (Some(first.as_str()), before_dd[1..].to_vec())
+            } else {
+                (None, before_dd.clone())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        return run_checkout_patch(
+            opts,
+            &repo,
+            tree_ish,
+            &path_args,
+            pathspec_from_file.as_deref(),
+            pathspec_file_nul,
+        );
+    }
+
     // Determine whether this is path-checkout mode vs branch-switch mode.
     // Note: `git checkout <ref> --` (with no paths after `--`) is branch switching (`t2010.3`).
-    let explicit_branch_op = create_branch.is_some() || orphan_branch.is_some() || detach;
+    let explicit_branch_op =
+        create_branch.is_some() || orphan_branch.is_some() || detach || track_explicit;
     let is_path_mode = !after_dd_paths.is_empty()
         || ours
         || theirs
@@ -1562,6 +2121,11 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         || overlay_explicit.is_some();
 
     if explicit_branch_op && is_path_mode {
+        if track_explicit {
+            return Err(CliError::fatal(
+                "'--track' cannot be used with updating paths",
+            ));
+        }
         if let Some(branch) = create_branch.as_deref().or(orphan_branch.as_deref()) {
             return Err(CliError::fatal(format!(
                 "Cannot update paths and switch to branch '{}' at the same time.",
@@ -1602,6 +2166,11 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
 
     if explicit_branch_op {
         if before_dd.len() > 1 {
+            if track_explicit {
+                return Err(CliError::fatal(
+                    "'--track' cannot be used with updating paths",
+                ));
+            }
             if let Some(branch) = create_branch.as_deref().or(orphan_branch.as_deref()) {
                 return Err(CliError::fatal(format!(
                     "Cannot update paths and switch to branch '{}' at the same time.",
@@ -1676,16 +2245,15 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
 
     if before_dd.len() == 1 {
         let arg = &before_dd[0];
-        let is_rev_or_branch = arg == "-"
+        let is_direct_rev_or_branch = arg == "-"
             || arg.starts_with("@{-")
             || repo
                 .refs()
                 .resolve(&format!("refs/heads/{}", arg))?
                 .is_some()
-            || resolve_checkout_target_oid(&repo, arg).is_ok()
-            || (guess && find_dwim_remote_branch(&repo, arg).is_some());
+            || resolve_checkout_target_oid(&repo, arg).is_ok();
 
-        if is_rev_or_branch {
+        if is_direct_rev_or_branch {
             return perform_branch_switch(
                 &repo,
                 Some(arg.as_str()),
@@ -1704,7 +2272,44 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
                 false,
             );
         }
-        // Not a branch/rev -> try path checkout from index.
+
+        if guess {
+            match resolve_dwim_remote_branch(&repo, arg) {
+                DwimResolution::Ambiguous(matches) => {
+                    return Err(emit_dwim_ambiguous_error(&repo, arg, matches.len(), false));
+                }
+                DwimResolution::Unique(_) => {
+                    if arg_exists_in_worktree(&repo, arg) || arg_exists_in_index(&repo, arg) {
+                        return Err(CliError::fatal(format!(
+                            "ambiguous argument '{}': both revision and filename\n\
+                             Use '--' to separate paths from revisions, like this:\n\
+                             'git <command> [<revision>...] -- [<file>...]'",
+                            arg
+                        )));
+                    }
+                    return perform_branch_switch(
+                        &repo,
+                        Some(arg.as_str()),
+                        None,
+                        false,
+                        None,
+                        false,
+                        force,
+                        merge_flag,
+                        create_reflog,
+                        track,
+                        guess,
+                        ignore_other_worktrees,
+                        conflict_style,
+                        quiet,
+                        false,
+                    );
+                }
+                DwimResolution::None => {}
+            }
+        }
+
+        // Not a branch/rev/DWIM -> try path checkout from index.
         return run_checkout_paths(
             opts,
             &repo,
@@ -1864,9 +2469,98 @@ fn run_checkout_paths(
     Ok(0)
 }
 
+/// Handles `git checkout -p` / `--patch` without triggering DWIM or ambiguous-remote advice.
+fn run_checkout_patch(
+    opts: &GlobalOpts,
+    repo: &Repo,
+    tree_ish: Option<&str>,
+    path_args: &[String],
+    pathspec_from_file: Option<&Path>,
+    pathspec_file_nul: bool,
+) -> Result<i32, CliError> {
+    let wt = repo.work_tree()?;
+    let index = read_or_empty_index(repo)?;
+    let norm_paths = normalize_pathspecs_for_repo(repo, path_args)?;
+    let ps = build_pathspec(
+        opts,
+        repo.prefix(),
+        &norm_paths,
+        pathspec_from_file,
+        pathspec_file_nul,
+    )?;
+
+    let mut has_diff = false;
+    if let Some(spec) = tree_ish {
+        let oid = resolve_rev_with_index(repo, Some(&index as &dyn IndexView), spec)?;
+        let tid = peel_to_tree(repo.odb(), &oid)?;
+        let tree_map = flatten_tree(repo.odb(), &tid)?;
+        for (path, (mode, blob_oid)) in tree_map {
+            if !ps.matches(&path, false) {
+                continue;
+            }
+            let fs_path = join_wt(wt, &path);
+            let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+                has_diff = true;
+                break;
+            };
+            if meta.is_file() && mode != 0o120000 && mode != 0o160000 {
+                let wt_bytes = fs::read(&fs_path)?;
+                let tree_bytes = read_blob_bytes(repo.odb(), &blob_oid)?;
+                if wt_bytes != tree_bytes {
+                    has_diff = true;
+                    break;
+                }
+            } else {
+                has_diff = true;
+                break;
+            }
+        }
+    } else {
+        for e in index.entries() {
+            if e.stage() != 0 || !ps.matches(e.path(), false) {
+                continue;
+            }
+            if is_index_entry_dirty_in_wt(e, wt)? {
+                has_diff = true;
+                break;
+            }
+        }
+    }
+
+    if !has_diff {
+        println!("No changes.");
+        return Ok(0);
+    }
+
+    Err(CliError::fatal("interactive --patch checkout is not supported"))
+}
+
 // ============================================================================
 // `git switch`
 // ============================================================================
+
+fn check_no_operation_in_progress(repo: &Repo) -> Result<(), CliError> {
+    let gd = repo.paths().git_dir();
+    if gd.join("MERGE_HEAD").exists() {
+        return Err(CliError::fatal("cannot switch branch while merging"));
+    }
+    if gd.join("CHERRY_PICK_HEAD").exists() {
+        return Err(CliError::fatal("cannot switch branch while cherry-picking"));
+    }
+    if gd.join("REVERT_HEAD").exists() {
+        return Err(CliError::fatal("cannot switch branch while reverting"));
+    }
+    if gd.join("REBASE_HEAD").exists()
+        || gd.join("rebase-merge").exists()
+        || gd.join("rebase-apply").exists()
+    {
+        return Err(CliError::fatal("cannot switch branch while rebasing"));
+    }
+    if gd.join("BISECT_LOG").exists() {
+        return Err(CliError::fatal("cannot switch branch while bisecting"));
+    }
+    Ok(())
+}
 
 pub(crate) fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut create_branch: Option<String> = None;
@@ -1877,6 +2571,7 @@ pub(crate) fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut merge_flag = false;
     let mut conflict_style_arg: Option<String> = None;
     let mut track = TrackMode::Auto;
+    let mut track_explicit = false;
     let mut guess_explicit: Option<bool> = None;
     let mut ignore_other_worktrees = false;
     let mut quiet = false;
@@ -1946,8 +2641,14 @@ pub(crate) fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 conflict_style_arg = Some(s["--conflict=".len()..].to_string());
                 merge_flag = true;
             }
-            "-t" | "--track" | "--track=direct" => track = TrackMode::Direct,
-            "--track=inherit" => track = TrackMode::Inherit,
+            "-t" | "--track" | "--track=direct" => {
+                track = TrackMode::Direct;
+                track_explicit = true;
+            }
+            "--track=inherit" => {
+                track = TrackMode::Inherit;
+                track_explicit = true;
+            }
             "--no-track" => track = TrackMode::None,
             "--guess" => guess_explicit = Some(true),
             "--no-guess" => guess_explicit = Some(false),
@@ -1956,13 +2657,24 @@ pub(crate) fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             "--recurse-submodules" | "--no-recurse-submodules" | "--progress" | "--no-progress" => {
             }
             "-" => positionals.push("-".to_string()),
+            s if s.starts_with("-c") && s.len() > 2 => {
+                create_branch = Some(s[2..].to_string());
+                force_create_branch = false;
+            }
+            s if s.starts_with("-C") && s.len() > 2 => {
+                create_branch = Some(s[2..].to_string());
+                force_create_branch = true;
+            }
             s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
                 for ch in s[1..].chars() {
                     match ch {
                         'd' => detach = true,
                         'f' => force = true,
                         'm' => merge_flag = true,
-                        't' => track = TrackMode::Direct,
+                        't' => {
+                            track = TrackMode::Direct;
+                            track_explicit = true;
+                        }
                         'q' => quiet = true,
                         _ => return Err(CliError::usage(format!("unknown switch '{}'", ch))),
                     }
@@ -1981,6 +2693,11 @@ pub(crate) fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             "options '-c/-C' and '--orphan' cannot be used together",
         ));
     }
+    if orphan_branch.is_some() && track_explicit {
+        return Err(CliError::fatal(
+            "options '--orphan' and '--track' cannot be used together",
+        ));
+    }
     if orphan_branch.is_some() && !positionals.is_empty() {
         return Err(CliError::fatal(
             "option '--orphan' does not accept a start-point",
@@ -1995,6 +2712,7 @@ pub(crate) fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
 
     let repo = Repo::open(opts)?;
     let _ = repo.work_tree()?;
+    check_no_operation_in_progress(&repo)?;
     let conflict_style = resolve_conflict_style(repo.config(), conflict_style_arg.as_deref())?;
     let guess =
         guess_explicit.unwrap_or_else(|| config_bool(repo.config(), "checkout.guess", true));
@@ -2194,4 +2912,434 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
     restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
     write_index(&repo, &mut index)?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_test_repo(tag: &str) -> (PathBuf, ObjectId) {
+        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-co-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let gd = root.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
+             [user]\n\tname = Test User\n\temail = test@example.com\n",
+        )
+        .unwrap();
+
+        fs::write(root.join("file.txt"), b"hello\n").unwrap();
+        let opts = opts_for(&root);
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["file.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "initial"])).unwrap(),
+            0
+        );
+        let repo = Repo::open(&opts).unwrap();
+        let commit_id = read_head_commit_oid(&repo).unwrap().unwrap();
+        (root, commit_id)
+    }
+
+    fn opts_for(root: &Path) -> GlobalOpts {
+        GlobalOpts {
+            git_dir: Some(root.join(".git")),
+            work_tree: Some(root.to_path_buf()),
+            ..GlobalOpts::default()
+        }
+    }
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn set_cfg(root: &Path, key: &str, val: &str) {
+        Config::set_in_file(&root.join(".git/config"), key, val, true).unwrap();
+    }
+
+    fn get_cfg(root: &Path, key: &str) -> Option<String> {
+        Config::from_file(&root.join(".git/config")).unwrap().get(key)
+    }
+
+    #[test]
+    fn refspec_forward_and_reverse_mapping() {
+        assert_eq!(
+            map_refspec_forward("+refs/heads/*:refs/remotes/origin/*", "refs/heads/foo/bar"),
+            Some("refs/remotes/origin/foo/bar".to_string())
+        );
+        assert_eq!(
+            map_refspec_reverse("+refs/heads/*:refs/remotes/other_b/*", "refs/remotes/other_b/baz"),
+            Some("refs/heads/baz".to_string())
+        );
+        assert_eq!(
+            map_refspec_forward(
+                "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+                "refs/heads/spam"
+            ),
+            Some("refs/remotes/extra_dir/repo_c/extra_dir/spam".to_string())
+        );
+        assert_eq!(
+            map_refspec_reverse(
+                "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+                "refs/remotes/extra_dir/repo_c/extra_dir/spam"
+            ),
+            Some("refs/heads/spam".to_string())
+        );
+        assert_eq!(
+            map_refspec_forward("+refs/heads/*:refs/repo_d/*", "refs/heads/eggs"),
+            Some("refs/repo_d/eggs".to_string())
+        );
+        assert_eq!(
+            map_refspec_reverse("+refs/heads/*:refs/repo_d/*", "refs/repo_d/eggs"),
+            Some("refs/heads/eggs".to_string())
+        );
+        // Exact match without wildcard and negative refspec rejection.
+        assert_eq!(
+            map_refspec_forward("refs/heads/main:refs/remotes/r/main", "refs/heads/main"),
+            Some("refs/remotes/r/main".to_string())
+        );
+        assert_eq!(
+            map_refspec_forward("^refs/heads/*:refs/remotes/r/*", "refs/heads/main"),
+            None
+        );
+        assert_eq!(
+            map_refspec_reverse("^refs/heads/main", "refs/remotes/r/main"),
+            None
+        );
+    }
+
+    #[test]
+    fn dwim_multi_remote_ambiguity_default_remote_and_unconventional_refspecs() {
+        let (root, oid) = make_test_repo("dwim");
+        set_cfg(&root, "remote.repo_a.fetch", "+refs/heads/*:refs/remotes/repo_a/*");
+        set_cfg(&root, "remote.repo_b.fetch", "+refs/heads/*:refs/remotes/other_b/*");
+        set_cfg(
+            &root,
+            "remote.repo_c.fetch",
+            "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+        );
+        set_cfg(&root, "remote.repo_d.fetch", "+refs/heads/*:refs/repo_d/*");
+
+        let opts = opts_for(&root);
+        let repo = Repo::open(&opts).unwrap();
+        for r in [
+            "refs/remotes/repo_a/shared",
+            "refs/remotes/other_b/shared",
+            "refs/remotes/other_b/only_b",
+            "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+            "refs/repo_d/eggs",
+            "refs/remotes/unconfigured/ghost",
+        ] {
+            repo.refs()
+                .update(&RefName::new(r).unwrap(), &oid, None, None)
+                .unwrap();
+        }
+
+        // Multi-remote ambiguity returns Ambiguous with both matches.
+        match resolve_dwim_remote_branch(&repo, "shared") {
+            DwimResolution::Ambiguous(ms) => assert_eq!(ms.len(), 2),
+            other => panic!("expected Ambiguous, got {:?}", other),
+        }
+
+        // `checkout.defaultRemote` disambiguates to the configured remote.
+        let mut def_opts = opts.clone();
+        def_opts
+            .config_overrides
+            .push(("checkout.defaultRemote".to_string(), Some("repo_b".to_string())));
+        let def_repo = Repo::open(&def_opts).unwrap();
+        match resolve_dwim_remote_branch(&def_repo, "shared") {
+            DwimResolution::Unique(m) => {
+                assert_eq!(m.remote, "repo_b");
+                assert_eq!(m.remote_branch, "shared");
+                assert_eq!(m.tracking_ref, "refs/remotes/other_b/shared");
+            }
+            other => panic!("expected Unique via defaultRemote, got {:?}", other),
+        }
+
+        // Unconventional fetch refspecs resolve uniquely without double-counting `other_b`.
+        match resolve_dwim_remote_branch(&repo, "only_b") {
+            DwimResolution::Unique(m) => {
+                assert_eq!(m.remote, "repo_b");
+                assert_eq!(m.tracking_ref, "refs/remotes/other_b/only_b");
+            }
+            other => panic!("expected Unique for only_b, got {:?}", other),
+        }
+        match resolve_dwim_remote_branch(&repo, "spam") {
+            DwimResolution::Unique(m) => {
+                assert_eq!(m.remote, "repo_c");
+                assert_eq!(m.tracking_ref, "refs/remotes/extra_dir/repo_c/extra_dir/spam");
+            }
+            other => panic!("expected Unique for spam, got {:?}", other),
+        }
+        match resolve_dwim_remote_branch(&repo, "eggs") {
+            DwimResolution::Unique(m) => {
+                assert_eq!(m.remote, "repo_d");
+                assert_eq!(m.tracking_ref, "refs/repo_d/eggs");
+            }
+            other => panic!("expected Unique for eggs, got {:?}", other),
+        }
+
+        // Fallback picks up unconfigured `refs/remotes/<r>/<branch>`.
+        match resolve_dwim_remote_branch(&repo, "ghost") {
+            DwimResolution::Unique(m) => {
+                assert_eq!(m.remote, "unconfigured");
+                assert_eq!(m.tracking_ref, "refs/remotes/unconfigured/ghost");
+            }
+            other => panic!("expected Unique for ghost, got {:?}", other),
+        }
+
+        // Reverse lookup through `resolve_tracking_ref_source`.
+        assert_eq!(
+            resolve_tracking_ref_source(&repo, "refs/repo_d/eggs"),
+            Some(("repo_d".into(), "eggs".into(), "refs/repo_d/eggs".into()))
+        );
+        assert_eq!(
+            resolve_tracking_ref_source(&repo, "remotes/other_b/only_b"),
+            Some((
+                "repo_b".into(),
+                "only_b".into(),
+                "refs/remotes/other_b/only_b".into()
+            ))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn track_modes_and_auto_setup_merge_matrix() {
+        let (root, oid) = make_test_repo("track-matrix");
+        set_cfg(&root, "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        set_cfg(&root, "branch.tracked.remote", "origin");
+        set_cfg(&root, "branch.tracked.merge", "refs/heads/upstream-topic");
+
+        let opts = opts_for(&root);
+        {
+            let repo = Repo::open(&opts).unwrap();
+            repo.refs()
+                .update(&RefName::new("refs/heads/tracked").unwrap(), &oid, None, None)
+                .unwrap();
+            repo.refs()
+                .update(
+                    &RefName::new("refs/remotes/origin/feat").unwrap(),
+                    &oid,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 1. autoSetupMerge = false: Auto does not track remote, but --track=direct overrides.
+        set_cfg(&root, "branch.autoSetupMerge", "false");
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "f_auto", "origin/feat"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.f_auto.remote"), None);
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--track", "-b", "f_dir", "origin/feat"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.f_dir.remote").as_deref(), Some("origin"));
+        assert_eq!(
+            get_cfg(&root, "branch.f_dir.merge").as_deref(),
+            Some("refs/heads/feat")
+        );
+
+        // 2. autoSetupMerge = true: tracks remote, does not track local; --no-track suppresses remote.
+        set_cfg(&root, "branch.autoSetupMerge", "true");
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "t_rem", "origin/feat"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.t_rem.remote").as_deref(), Some("origin"));
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--no-track", "-b", "t_notrack", "origin/feat"]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.t_notrack.remote"), None);
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "t_loc", "tracked"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.t_loc.remote"), None);
+
+        // 3. autoSetupMerge = simple: tracks remote only when branch name matches remote branch.
+        set_cfg(&root, "branch.autoSetupMerge", "simple");
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "different", "origin/feat"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.different.remote"), None);
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "feat", "origin/feat"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.feat.remote").as_deref(), Some("origin"));
+        assert_eq!(
+            get_cfg(&root, "branch.feat.merge").as_deref(),
+            Some("refs/heads/feat")
+        );
+
+        // 4. autoSetupMerge = always: tracks local branch (including implicit HEAD!).
+        set_cfg(&root, "branch.autoSetupMerge", "always");
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "main"])).unwrap(), 0);
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-b", "from_head"])).unwrap(), 0);
+        assert_eq!(get_cfg(&root, "branch.from_head.remote").as_deref(), Some("."));
+        assert_eq!(
+            get_cfg(&root, "branch.from_head.merge").as_deref(),
+            Some("refs/heads/main")
+        );
+
+        // 5. autoSetupMerge = inherit + --track=inherit / --track=direct overrides.
+        set_cfg(&root, "branch.autoSetupMerge", "inherit");
+        // Inherits upstream from `tracked`.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "inh_auto", "tracked"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_cfg(&root, "branch.inh_auto.remote").as_deref(),
+            Some("origin")
+        );
+        assert_eq!(
+            get_cfg(&root, "branch.inh_auto.merge").as_deref(),
+            Some("refs/heads/upstream-topic")
+        );
+        // Leaves tracking unset when source local branch (`main`) has no upstream (never `.`).
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "-b", "inh_empty", "main"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.inh_empty.remote"), None);
+        assert_eq!(get_cfg(&root, "branch.inh_empty.merge"), None);
+        // Explicit --track=inherit on untracked source also leaves tracking unset.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--track=inherit", "-b", "inh_exp_empty", "main"]))
+                .unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.inh_exp_empty.remote"), None);
+        // Explicit --track and --track=direct override autoSetupMerge=inherit to `.`.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--track", "-b", "ovr1", "tracked"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.ovr1.remote").as_deref(), Some("."));
+        assert_eq!(
+            get_cfg(&root, "branch.ovr1.merge").as_deref(),
+            Some("refs/heads/tracked")
+        );
+        assert_eq!(
+            cmd_switch(&opts, &v(&["-q", "--track=direct", "-c", "ovr2", "tracked"])).unwrap(),
+            0
+        );
+        assert_eq!(get_cfg(&root, "branch.ovr2.remote").as_deref(), Some("."));
+        assert_eq!(
+            get_cfg(&root, "branch.ovr2.merge").as_deref(),
+            Some("refs/heads/tracked")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn track_validation_synthesis_and_switch_in_progress_guards() {
+        let (root, oid) = make_test_repo("guards");
+        set_cfg(&root, "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        let opts = opts_for(&root);
+        {
+            let repo = Repo::open(&opts).unwrap();
+            repo.refs()
+                .update(&RefName::new("refs/tags/v1").unwrap(), &oid, None, None)
+                .unwrap();
+            repo.refs()
+                .update(
+                    &RefName::new("refs/remotes/origin/koala/bear").unwrap(),
+                    &oid,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // `--track -b <br> <ref> <path>` fails with `'--track' cannot be used with updating paths`.
+        let err = cmd_checkout(&opts, &v(&["--track", "-b", "b2", "main", "file.txt"])).unwrap_err();
+        assert!(err.message.contains("cannot be used with updating paths"));
+
+        // `--track <local>` without `-b` fails with `missing branch name; try -b`.
+        let err = cmd_checkout(&opts, &v(&["--track", "main"])).unwrap_err();
+        assert!(err.message.contains("missing branch name; try -b"));
+
+        // `--track <remote-ref>` without `-b` auto-synthesizes `-b koala/bear`.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-q", "--track", "remotes/origin/koala/bear"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_cfg(&root, "branch.koala/bear.remote").as_deref(),
+            Some("origin")
+        );
+        assert_eq!(
+            get_cfg(&root, "branch.koala/bear.merge").as_deref(),
+            Some("refs/heads/koala/bear")
+        );
+
+        // Explicit `--track` from detached HEAD or tag fails upfront without creating the branch.
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "--detach", "main"])).unwrap(), 0);
+        assert!(cmd_checkout(&opts, &v(&["--track", "-b", "bad1"])).is_err());
+        assert!(cmd_checkout(&opts, &v(&["--track", "-b", "bad2", "v1"])).is_err());
+        let repo = Repo::open(&opts).unwrap();
+        assert!(repo.refs().resolve("refs/heads/bad1").unwrap().is_none());
+        assert!(repo.refs().resolve("refs/heads/bad2").unwrap().is_none());
+
+        // `git switch` respects `advice.suggestDetachingHead`.
+        let err_with_hint = cmd_switch(&opts, &v(&["main^{commit}"])).unwrap_err();
+        assert!(err_with_hint.message.contains("--detach"));
+        let mut no_hint_opts = opts.clone();
+        no_hint_opts.config_overrides.push((
+            "advice.suggestDetachingHead".to_string(),
+            Some("false".to_string()),
+        ));
+        let err_no_hint = cmd_switch(&no_hint_opts, &v(&["main^{commit}"])).unwrap_err();
+        assert!(!err_no_hint.message.contains("--detach"));
+
+        // `git switch` refuses switching when an operation state file/dir is present.
+        for marker in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "BISECT_LOG",
+        ] {
+            let p = root.join(".git").join(marker);
+            fs::write(&p, b"dummy\n").unwrap();
+            assert!(
+                cmd_switch(&opts, &v(&["-q", "main"])).is_err(),
+                "switch should fail while {} exists",
+                marker
+            );
+            fs::remove_file(&p).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

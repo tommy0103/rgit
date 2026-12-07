@@ -5,7 +5,9 @@ use crate::cli_util::{
     abbrev_oid, build_pathspec, core_ignorecase, parse_git_date_now, peel_to_commit, peel_to_tree,
     quote_path_for_config, resolve_rev, CliError,
 };
-use crate::cmd::checkout::{find_dwim_remote_branch, setup_branch_tracking, TrackMode};
+use crate::cmd::checkout::{
+    resolve_dwim_remote_branch, setup_branch_tracking, DwimResolution, TrackMode,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
@@ -1652,11 +1654,11 @@ fn cmd_worktree_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
             if repo.refs().resolve(&local_ref)?.is_some() {
                 effective_branch = Some(spec.to_string());
             } else if guess_remote && resolve_rev(&repo, spec).is_err() {
-                if let Some((rem, rem_br, rem_oid)) = find_dwim_remote_branch(&repo, spec) {
+                if let DwimResolution::Unique(dm) = resolve_dwim_remote_branch(&repo, spec) {
                     effective_branch = Some(spec.to_string());
                     create_branch = true;
-                    commit_oid = Some(peel_to_commit(repo.odb(), &rem_oid)?);
-                    track_source = Some(format!("refs/remotes/{}/{}", rem, rem_br));
+                    commit_oid = Some(peel_to_commit(repo.odb(), &dm.oid)?);
+                    track_source = Some(dm.tracking_ref);
                 } else {
                     return Err(CliError::fatal(format!("invalid reference: {}", spec)));
                 }
