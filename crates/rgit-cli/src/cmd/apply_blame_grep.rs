@@ -5,6 +5,9 @@ use crate::cli_util::{
     abbrev_oid, build_pathspec, peel_to_commit, peel_to_tree, quote_path, quote_path_for_config,
     resolve_rev, resolve_rev_with_index, CliError,
 };
+use crate::cmd::pathspec::{
+    load_repo_attributes_for_pathspec, CliPathspec, CliPathspecFlags,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
@@ -4327,70 +4330,6 @@ fn grep_is_binary(
     is_binary_blob(data)
 }
 
-fn load_attr_stack_for_worktree(repo: &Repo) -> AttributeStack {
-    let mut stack = AttributeStack::new();
-    let _ = stack.load_global(repo.config());
-    let _ = stack.add_info_attributes(repo.paths());
-    if let Ok(wt) = repo.work_tree() {
-        let root_attr = wt.join(".gitattributes");
-        if root_attr.is_file() {
-            let _ = stack.add_file(Path::new(""), &root_attr);
-        }
-    }
-    stack
-}
-
-fn load_attr_stack_with_index_fallback(repo: &Repo, idx: &Index) -> AttributeStack {
-    let mut stack = AttributeStack::new();
-    let _ = stack.load_global(repo.config());
-    let _ = stack.add_info_attributes(repo.paths());
-    let mut loaded_root = false;
-    if let Ok(wt) = repo.work_tree() {
-        let root_attr = wt.join(".gitattributes");
-        if root_attr.is_file() {
-            let _ = stack.add_file(Path::new(""), &root_attr);
-            loaded_root = true;
-        }
-    }
-    if !loaded_root {
-        if let Some(entry) = idx.find(b".gitattributes", 0) {
-            if let Ok(Some(obj)) = repo.odb().read(&entry.id) {
-                if obj.kind() == ObjectKind::Blob {
-                    let text = String::from_utf8_lossy(obj.data());
-                    stack.add_rules(Path::new(""), &text);
-                }
-            }
-        }
-    }
-    stack
-}
-
-fn load_attr_stack_for_tree(repo: &Repo, tree_id: &ObjectId) -> AttributeStack {
-    let mut stack = AttributeStack::new();
-    let _ = stack.load_global(repo.config());
-    let _ = stack.add_info_attributes(repo.paths());
-    let mut loaded_root = false;
-    if let Ok(wt) = repo.work_tree() {
-        let root_attr = wt.join(".gitattributes");
-        if root_attr.is_file() {
-            let _ = stack.add_file(Path::new(""), &root_attr);
-            loaded_root = true;
-        }
-    }
-    if !loaded_root {
-        if let Ok(Some(blob_id)) = lookup_blob_in_tree_path(repo.odb(), tree_id, b".gitattributes")
-        {
-            if let Ok(Some(obj)) = repo.odb().read(&blob_id) {
-                if obj.kind() == ObjectKind::Blob {
-                    let text = String::from_utf8_lossy(obj.data());
-                    stack.add_rules(Path::new(""), &text);
-                }
-            }
-        }
-    }
-    stack
-}
-
 fn format_display_path_for_prefix(git_path: &str, prefix: &str, full_name: bool) -> String {
     if full_name || prefix.is_empty() {
         return git_path.to_string();
@@ -4652,12 +4591,15 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             revs = cli.before_dd.clone();
             pathspecs = cli.after_dd.clone();
         } else {
+            let literal_ps = opts.effective_pathspec_options(None).literal;
             let mut in_paths = false;
             for arg in &cli.before_dd {
                 if in_paths || cli.cached || cli.untracked {
                     pathspecs.push(arg.clone());
                     continue;
                 }
+                let is_magic_ps = !literal_ps
+                    && (arg.starts_with(":(") || arg.starts_with(":!") || arg.starts_with(":^"));
                 let wt_exists = repo
                     .work_tree()
                     .map(|wt| {
@@ -4669,7 +4611,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                         base.join(arg).exists()
                     })
                     .unwrap_or(false);
-                if !wt_exists && resolve_rev(repo, arg).is_ok() {
+                if !is_magic_ps && !wt_exists && resolve_rev(repo, arg).is_ok() {
                     revs.push(arg.clone());
                 } else {
                     in_paths = true;
@@ -4684,10 +4626,20 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             ));
         }
 
-        let ps = if !pathspecs.is_empty() {
-            Some(build_pathspec(opts, &prefix, &pathspecs, None, false)?)
+        let ps: Option<CliPathspec> = if !pathspecs.is_empty() {
+            Some(CliPathspec::parse(
+                opts,
+                &prefix,
+                &pathspecs,
+                CliPathspecFlags::prefer_cwd(),
+            )?)
         } else if !prefix.is_empty() {
-            Some(build_pathspec(opts, &prefix, &[".".to_string()], None, false)?)
+            Some(CliPathspec::parse(
+                opts,
+                &prefix,
+                &[".".to_string()],
+                CliPathspecFlags::prefer_cwd(),
+            )?)
         } else {
             None
         };
@@ -4704,7 +4656,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     return Err(CliError::fatal(format!("object '{}' not found", rev_str)));
                 };
                 if obj.kind() == ObjectKind::Blob {
-                    let attrs = load_attr_stack_for_worktree(repo);
+                    let attrs = load_repo_attributes_for_pathspec(repo, idx_opt.as_ref(), None)?;
                     // Extract path component after ':' if present (e.g. `HEAD:a` -> `a`).
                     let attr_path = rev_str
                         .split_once(':')
@@ -4720,13 +4672,14 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     ));
                 } else {
                     let tree_id = peel_to_tree(repo.odb(), &oid)?;
-                    let attrs = load_attr_stack_for_tree(repo, &tree_id);
+                    let attrs =
+                        load_repo_attributes_for_pathspec(repo, idx_opt.as_ref(), Some(&tree_id))?;
                     let mut blobs = Vec::new();
                     collect_tree_blobs_recursive(repo.odb(), &tree_id, "", &mut blobs)?;
                     let mut targets = Vec::new();
                     for (git_path, blob_id) in blobs {
                         if let Some(ref pspec) = ps {
-                            if !pspec.matches(git_path.as_bytes(), false) {
+                            if !pspec.matches_with_attrs(git_path.as_bytes(), false, Some(&attrs)) {
                                 continue;
                             }
                         }
@@ -4751,7 +4704,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
         } else if cli.cached {
             let idx = Index::read(repo.index_path())?;
-            let attrs = load_attr_stack_with_index_fallback(repo, &idx);
+            let attrs = load_repo_attributes_for_pathspec(repo, Some(&idx), None)?;
             let mut targets = Vec::new();
             for entry in idx.entries() {
                 if entry.stage() != 0 || entry.mode() == 0o160000 || entry.flags().intent_to_add() {
@@ -4759,7 +4712,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 }
                 let gp = String::from_utf8_lossy(entry.path()).into_owned();
                 if let Some(ref pspec) = ps {
-                    if !pspec.matches(entry.path(), false) {
+                    if !pspec.matches_with_attrs(entry.path(), false, Some(&attrs)) {
                         continue;
                     }
                 }
@@ -4783,7 +4736,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         } else {
             let wt = repo.work_tree()?.to_path_buf();
             let idx = Index::read(repo.index_path())?;
-            let attrs = load_attr_stack_for_worktree(repo);
+            let attrs = load_repo_attributes_for_pathspec(repo, Some(&idx), None)?;
             let mut seen_paths: BTreeSet<String> = BTreeSet::new();
             let mut file_list: BTreeMap<String, PathBuf> = BTreeMap::new();
 
@@ -4794,7 +4747,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 let gp = String::from_utf8_lossy(entry.path()).into_owned();
                 seen_paths.insert(gp.clone());
                 if let Some(ref pspec) = ps {
-                    if !pspec.matches(entry.path(), false) {
+                    if !pspec.matches_with_attrs(entry.path(), false, Some(&attrs)) {
                         continue;
                     }
                 }
@@ -4826,7 +4779,7 @@ fn run_grep(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                         continue;
                     }
                     if let Some(ref pspec) = ps {
-                        if !pspec.matches(gp.as_bytes(), false) {
+                        if !pspec.matches_with_attrs(gp.as_bytes(), false, Some(&attrs)) {
                             continue;
                         }
                     }

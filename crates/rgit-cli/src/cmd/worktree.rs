@@ -1,9 +1,8 @@
 //! Worktree porcelain subcommands:
 //! `add`, `rm`, `mv`, `clean`, `status`, `checkout`, `switch`, `restore`, `worktree`, `commit`.
 
-use crate::cli_util::{
-    build_pathspec, core_ignorecase, peel_to_tree, quote_path_for_config, CliError,
-};
+use crate::cli_util::{core_ignorecase, peel_to_tree, quote_path_for_config, CliError};
+use crate::cmd::pathspec::{CliPathspec, CliPathspecFlags};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
@@ -357,14 +356,28 @@ fn cmd_rm(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut index = read_or_empty_index(&repo)?;
 
     let ps_opt = if let Some(ref pf) = pathspec_from_file {
-        let ps = build_pathspec(opts, repo.prefix(), &[], Some(pf), pathspec_file_nul)?;
+        let cli_ps = CliPathspec::from_file_or_args(
+            opts,
+            repo.prefix(),
+            &[],
+            Some(pf),
+            pathspec_file_nul,
+            CliPathspecFlags::prefer_cwd(),
+        )?;
+        let ps = cli_ps.to_lib_pathspec()?;
         if ps.is_empty() {
             return Err(CliError::usage("No pathspec was given. Which files should I remove?"));
         }
         Some(ps)
     } else if positionals.iter().any(|p| has_pathspec_magic_or_glob(p)) {
         let norm = normalize_pathspecs_for_repo(&repo, &positionals)?;
-        Some(build_pathspec(opts, repo.prefix(), &norm, None, false)?)
+        let cli_ps = CliPathspec::parse(
+            opts,
+            repo.prefix(),
+            &norm,
+            CliPathspecFlags::prefer_cwd(),
+        )?;
+        Some(cli_ps.to_lib_pathspec()?)
     } else {
         None
     };
@@ -1025,18 +1038,25 @@ fn cmd_clean(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         ignore.add_rules(Path::new(""), pat);
     }
 
-    // Default scope when invoked in a subdirectory with no pathspecs is the current subdir.
+    // Default scope when invoked in a subdirectory with no pathspecs is the current subdir,
+    // and all-negative pathspecs also subtract from cwd (`PATHSPEC_PREFER_CWD`).
     let ps_opt = if !positionals.is_empty() {
         let norm = normalize_pathspecs_for_repo(&repo, &positionals)?;
-        Some(build_pathspec(opts, repo.prefix(), &norm, None, false)?)
+        let cli_ps = CliPathspec::parse(
+            opts,
+            repo.prefix(),
+            &norm,
+            CliPathspecFlags::prefer_cwd(),
+        )?;
+        Some(cli_ps.to_lib_pathspec()?)
     } else if !repo.prefix().is_empty() {
-        Some(build_pathspec(
+        let cli_ps = CliPathspec::parse(
             opts,
             repo.prefix(),
             &[".".to_string()],
-            None,
-            false,
-        )?)
+            CliPathspecFlags::prefer_cwd(),
+        )?;
+        Some(cli_ps.to_lib_pathspec()?)
     } else {
         None
     };

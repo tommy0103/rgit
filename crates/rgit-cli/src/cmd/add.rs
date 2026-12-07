@@ -2,7 +2,7 @@
 //! tracked-entry updater (`update_tracked_entries`, reused by `git commit -a`).
 
 use crate::cli_util::{
-    adjust_shared_perm_repo, build_pathspec, canonicalize_dir_case_for_index, core_ignorecase,
+    adjust_shared_perm_repo, canonicalize_dir_case_for_index, core_ignorecase,
     emit_odb_permission_denied, freshen_object, has_symlink_leading_path,
     is_foreign_nested_git_repo, is_odb_permission_denied_odb, load_repo_ignore_defaults,
     unquote_c_style, write_object_and_freshen, CliError,
@@ -11,6 +11,7 @@ use crate::cmd::index::{
     check_worktree_entry, clear_df_conflicts_for_file, core_filemode, core_symlinks,
     core_trustctime, read_submodule_head, record_reuc_before_resolve, WorktreeCheck,
 };
+use crate::cmd::pathspec::{AllNegativeScope, CliPathspec, CliPathspecFlags};
 use crate::cmd::worktree::{
     config_bool, format_display_path, has_pathspec_magic_or_glob, is_missing_err,
     is_strict_descendant, join_wt, normalize_pathspecs_for_repo, parse_pathspec_flag,
@@ -21,12 +22,11 @@ use crate::repo::Repo;
 use rgit_index_worktree::entry::canonical_mode_from_metadata;
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, StatData};
 use rgit_object::{hash_object, ObjectId, ObjectKind};
-use rgit_refs_config::{
-    AttributeStack, AttributeValue, IgnoreStack, MatchResult, Pathspec, PathspecOptions,
-};
+use rgit_refs_config::{AttributeStack, AttributeValue, IgnoreStack, MatchResult, Pathspec};
+use rgit_revwalk_diff::{diff_blobs, is_binary_blob, DiffOptions, Hunk, LineKind};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -201,9 +201,9 @@ pub(crate) fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
             "option '--ignore-missing' can only be used together with '--dry-run'",
         ));
     }
-    if interactive || patch || edit {
+    if interactive || edit {
         return Err(CliError::fatal(
-            "interactive/patch/edit add is not supported in non-interactive mode",
+            "interactive/edit add is not supported in non-interactive mode",
         ));
     }
 
@@ -243,7 +243,7 @@ pub(crate) fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
         positionals
     };
 
-    if !all && !update && !refresh && !renormalize && raw_specs.is_empty() {
+    if !all && !update && !refresh && !renormalize && !patch && raw_specs.is_empty() {
         emit_nothing_specified(&repo);
         return Ok(0);
     }
@@ -253,6 +253,27 @@ pub(crate) fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
     let filemode = core_filemode(repo.config());
     let symlinks = core_symlinks(repo.config());
     let trustctime = core_trustctime(repo.config());
+
+    // -----------------------------------------------------------------------
+    // 0. `-p` / `--patch` (pure-Rust interactive hunk staging)
+    // -----------------------------------------------------------------------
+    if patch {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let stdout = io::stdout();
+        let mut writer = stdout.lock();
+        return run_add_patch(
+            opts,
+            &repo,
+            &work_tree,
+            &mut index,
+            &raw_specs,
+            filemode,
+            symlinks,
+            &mut reader,
+            &mut writer,
+        );
+    }
 
     // -----------------------------------------------------------------------
     // 1. `--refresh`
@@ -1053,7 +1074,8 @@ fn run_add_renormalize(
 ) -> Result<i32, CliError> {
     let filter_ps = if !raw_specs.is_empty() {
         let norm = normalize_pathspecs_for_repo(repo, raw_specs)?;
-        Some(build_pathspec(opts, repo.prefix(), &norm, None, false)?)
+        let cli_ps = CliPathspec::parse(opts, repo.prefix(), &norm, add_pathspec_flags())?;
+        Some(cli_ps.to_lib_pathspec()?)
     } else {
         None
     };
@@ -1670,6 +1692,14 @@ fn read_pathspecs_from_file(
     Ok(patterns)
 }
 
+fn add_pathspec_flags() -> CliPathspecFlags {
+    CliPathspecFlags {
+        all_negative: AllNegativeScope::Full,
+        disallow_attr: true,
+        ..Default::default()
+    }
+}
+
 fn compile_pathspecs_for_add(
     opts: &GlobalOpts,
     repo: &Repo,
@@ -1678,52 +1708,384 @@ fn compile_pathspecs_for_add(
     raw_specs: &[String],
 ) -> Result<(Pathspec, Vec<(String, Pathspec)>), CliError> {
     let ps_opts = opts.effective_pathspec_options(None);
-    let prefix_path = Path::new(repo.prefix());
+    let add_flags = add_pathspec_flags();
     let has_magic = |p: &str| {
         p.starts_with(":(") || p.starts_with(":/") || p.starts_with(":!") || p.starts_with(":^")
     };
 
     let norm = normalize_pathspecs_for_repo(repo, raw_specs)?;
-    let mut all_expanded: Vec<String> = Vec::with_capacity(norm.len());
+    let mut effective_specs: Vec<String> = Vec::with_capacity(norm.len());
     let mut per_arg: Vec<(String, Pathspec)> = Vec::with_capacity(norm.len());
 
     for (raw, n) in raw_specs.iter().zip(norm.iter()) {
-        let mut item_specs: Vec<String> = Vec::with_capacity(2);
         let exists_lit = !has_magic(raw)
             && !ps_opts.glob
+            && !ps_opts.literal
             && repo.rel_path(raw).map_or(false, |rel| {
                 let rel_b = rel.as_bytes();
                 index.entries().iter().any(|e| e.path() == rel_b)
                     || fs::symlink_metadata(join_wt(work_tree, rel_b)).is_ok()
             });
-        if exists_lit && has_pathspec_magic_or_glob(n) {
-            item_specs.push(format!(":(literal){}", n));
+        let eff = if exists_lit && has_pathspec_magic_or_glob(n) {
+            format!(":(literal){}", n)
         } else {
-            expand_default_literal_fallback(n, &ps_opts, &mut item_specs);
-        }
-        let sp = Pathspec::parse(&item_specs, &ps_opts, prefix_path)?;
-        all_expanded.extend(item_specs);
-        per_arg.push((raw.clone(), sp));
+            n.clone()
+        };
+        let cli_item =
+            CliPathspec::parse(opts, repo.prefix(), std::slice::from_ref(&eff), add_flags)?;
+        per_arg.push((raw.clone(), cli_item.to_lib_pathspec()?));
+        effective_specs.push(eff);
     }
 
-    let combined = Pathspec::parse(&all_expanded, &ps_opts, prefix_path)?;
+    let combined_cli = CliPathspec::parse(opts, repo.prefix(), &effective_specs, add_flags)?;
+    let combined = combined_cli.to_lib_pathspec()?;
     Ok((combined, per_arg))
 }
 
-fn expand_default_literal_fallback(spec: &str, ps_opts: &PathspecOptions, out: &mut Vec<String>) {
-    out.push(spec.to_string());
-    if ps_opts.glob || ps_opts.literal || ps_opts.noglob {
-        return;
+/// Splits `data` into raw line slices, each preserving its trailing `b'\n'` when present.
+fn split_raw_lines(data: &[u8]) -> Vec<&[u8]> {
+    if data.is_empty() {
+        return Vec::new();
     }
-    if let Some(rest) = spec.strip_prefix(":/") {
-        if rest.contains('*') || rest.contains('?') || rest.contains('[') {
-            out.push(format!(":(top,literal){}", rest));
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in data.iter().enumerate() {
+        if b == b'\n' {
+            out.push(&data[start..=idx]);
+            start = idx + 1;
         }
-    } else if !spec.starts_with(':')
-        && (spec.contains('*') || spec.contains('?') || spec.contains('['))
-    {
-        out.push(format!(":(literal){}", spec));
     }
+    if start < data.len() {
+        out.push(&data[start..]);
+    }
+    out
+}
+
+/// Applies the selected subset of `hunks` (produced by `diff_blobs(old_data, new_data, ...)`)
+/// onto `old_data`, preserving exact line endings from `old_data` and `new_data`.
+fn apply_selected_hunks(
+    old_data: &[u8],
+    new_data: &[u8],
+    hunks: &[Hunk],
+    selected: &[bool],
+) -> Vec<u8> {
+    if selected.iter().all(|&b| b) {
+        return new_data.to_vec();
+    }
+    if !selected.iter().any(|&b| b) {
+        return old_data.to_vec();
+    }
+
+    let old_lines = split_raw_lines(old_data);
+    let new_lines = split_raw_lines(new_data);
+    let mut out = Vec::with_capacity(old_data.len().max(new_data.len()));
+    let mut old_cursor: usize = 0;
+
+    for (hunk, &take) in hunks.iter().zip(selected.iter()) {
+        if !take {
+            continue;
+        }
+        let hunk_old_start = if hunk.old_count == 0 {
+            hunk.old_start
+        } else {
+            hunk.old_start.saturating_sub(1)
+        };
+        let mut new_cursor = if hunk.new_count == 0 {
+            hunk.new_start
+        } else {
+            hunk.new_start.saturating_sub(1)
+        };
+
+        if hunk_old_start > old_cursor {
+            for line in &old_lines[old_cursor..hunk_old_start.min(old_lines.len())] {
+                out.extend_from_slice(line);
+            }
+            old_cursor = hunk_old_start.min(old_lines.len());
+        }
+
+        for line in &hunk.lines {
+            match line.kind {
+                LineKind::Context => {
+                    if old_cursor < old_lines.len() {
+                        out.extend_from_slice(old_lines[old_cursor]);
+                        old_cursor += 1;
+                    }
+                    new_cursor += 1;
+                }
+                LineKind::Removed => {
+                    if old_cursor < old_lines.len() {
+                        old_cursor += 1;
+                    }
+                }
+                LineKind::Added => {
+                    if new_cursor < new_lines.len() {
+                        out.extend_from_slice(new_lines[new_cursor]);
+                        new_cursor += 1;
+                    } else {
+                        out.extend_from_slice(&line.content);
+                        out.push(b'\n');
+                    }
+                }
+            }
+        }
+    }
+
+    for line in &old_lines[old_cursor.min(old_lines.len())..] {
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatchPromptAnswer {
+    Yes,
+    No,
+    AllFile,
+    DenyFile,
+    Quit,
+}
+
+fn read_patch_prompt<R: BufRead, W: Write>(
+    prompt: &str,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<PatchPromptAnswer, CliError> {
+    let mut buf = String::new();
+    loop {
+        write!(writer, "{}", prompt)?;
+        writer.flush()?;
+        buf.clear();
+        let n = reader.read_line(&mut buf)?;
+        if n == 0 {
+            return Ok(PatchPromptAnswer::Quit);
+        }
+        let ans = buf.trim().to_ascii_lowercase();
+        match ans.chars().next() {
+            Some('y') => return Ok(PatchPromptAnswer::Yes),
+            Some('n') => return Ok(PatchPromptAnswer::No),
+            Some('a') => return Ok(PatchPromptAnswer::AllFile),
+            Some('d') => return Ok(PatchPromptAnswer::DenyFile),
+            Some('q') => return Ok(PatchPromptAnswer::Quit),
+            _ => {
+                writeln!(
+                    writer,
+                    "y - stage this hunk\nn - do not stage this hunk\nq - quit; do not stage this hunk or any of the remaining ones\na - stage this hunk and all later hunks in the file\nd - do not stage this hunk or any of the later hunks in the file"
+                )?;
+            }
+        }
+    }
+}
+
+/// Pure-Rust implementation of `git add -p` / `git add --patch` using
+/// `rgit_revwalk_diff::diff_blobs` and stdin prompt responses (`y`/`n`/`a`/`d`/`q`),
+/// honoring `AllNegativeScope::Full` (`PATHSPEC_PREFER_FULL`) and rejecting `:(attr:...)`.
+#[allow(clippy::too_many_arguments)]
+fn run_add_patch<R: BufRead, W: Write>(
+    opts: &GlobalOpts,
+    repo: &Repo,
+    work_tree: &Path,
+    index: &mut Index,
+    raw_specs: &[String],
+    filemode: bool,
+    symlinks: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<i32, CliError> {
+    let cli_ps = if raw_specs.is_empty() {
+        None
+    } else {
+        let norm = normalize_pathspecs_for_repo(repo, raw_specs)?;
+        Some(CliPathspec::parse(
+            opts,
+            repo.prefix(),
+            &norm,
+            add_pathspec_flags(),
+        )?)
+    };
+
+    // Snapshot candidate stage-0 tracked entries in lexical index order.
+    let candidates: Vec<(Vec<u8>, u32, ObjectId)> = index
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.stage() == 0
+                && !e.flags().skip_worktree()
+                && !e.flags().assume_unchanged()
+                && !e.is_gitlink()
+        })
+        .filter(|e| match cli_ps {
+            Some(ref ps) => ps.matches(e.path(), false),
+            None => true,
+        })
+        .map(|e| (e.path().to_vec(), e.mode(), *e.id()))
+        .collect();
+
+    let mut index_dirty = false;
+    let mut quit = false;
+
+    for (rel, old_mode, old_oid) in candidates {
+        if quit {
+            break;
+        }
+        let fs_path = join_wt(work_tree, &rel);
+        let disp_path = String::from_utf8_lossy(&rel);
+
+        let meta_opt = match fs::symlink_metadata(&fs_path) {
+            Ok(m) => Some(m),
+            Err(e) if is_missing_err(&e) => None,
+            Err(e) => return Err(CliError::from(e)),
+        };
+
+        let Some(meta) = meta_opt else {
+            writeln!(writer, "diff --git a/{0} b/{0}", disp_path)?;
+            writeln!(writer, "deleted file mode {:06o}", old_mode)?;
+            match read_patch_prompt("Stage deletion [y,n,q,a,d,?]? ", reader, writer)? {
+                PatchPromptAnswer::Yes | PatchPromptAnswer::AllFile => {
+                    if index.remove(&rel, None) > 0 {
+                        index_dirty = true;
+                    }
+                }
+                PatchPromptAnswer::No | PatchPromptAnswer::DenyFile => {}
+                PatchPromptAnswer::Quit => {
+                    quit = true;
+                }
+            }
+            continue;
+        };
+
+        if meta.is_dir() {
+            continue;
+        }
+
+        let new_mode = if symlinks && meta.file_type().is_symlink() {
+            0o120000
+        } else if filemode {
+            canonical_mode_from_metadata(&meta).unwrap_or(0o100644)
+        } else if old_mode == 0o100755 {
+            0o100755
+        } else {
+            0o100644
+        };
+        let new_data = if new_mode == 0o120000 {
+            fs::read_link(&fs_path)?.as_os_str().as_bytes().to_vec()
+        } else {
+            fs::read(&fs_path)?
+        };
+        let old_data = repo
+            .odb()
+            .read(&old_oid)?
+            .map(|o| o.into_data())
+            .unwrap_or_default();
+
+        if old_data == new_data && old_mode == new_mode {
+            continue;
+        }
+
+        writeln!(writer, "diff --git a/{0} b/{0}", disp_path)?;
+        if old_mode != new_mode {
+            writeln!(writer, "old mode {:06o}", old_mode)?;
+            writeln!(writer, "new mode {:06o}", new_mode)?;
+        }
+
+        let is_binary = is_binary_blob(&old_data) || is_binary_blob(&new_data);
+        let hunks = if is_binary {
+            Vec::new()
+        } else {
+            diff_blobs(&old_data, &new_data, &DiffOptions::default())
+                .map_err(|e| CliError::fatal(format!("diff failed: {}", e)))?
+        };
+
+        if hunks.is_empty() {
+            // Mode-only change or binary blob change: single file-level prompt.
+            match read_patch_prompt("Stage this hunk [y,n,q,a,d,?]? ", reader, writer)? {
+                PatchPromptAnswer::Yes | PatchPromptAnswer::AllFile => {
+                    let oid = write_object_and_freshen(repo.odb(), ObjectKind::Blob, &new_data)?;
+                    index.insert(IndexEntry::new(
+                        StatData::from_metadata(&meta),
+                        new_mode,
+                        oid,
+                        0,
+                        rel,
+                        EntryFlags::new(),
+                    ));
+                    index_dirty = true;
+                }
+                PatchPromptAnswer::No | PatchPromptAnswer::DenyFile => {}
+                PatchPromptAnswer::Quit => {
+                    quit = true;
+                }
+            }
+            continue;
+        }
+
+        let mut selected = vec![false; hunks.len()];
+        let mut file_auto: Option<bool> = None;
+
+        for (h_idx, hunk) in hunks.iter().enumerate() {
+            if let Some(decision) = file_auto {
+                selected[h_idx] = decision;
+                continue;
+            }
+            writeln!(
+                writer,
+                "@@ -{},{} +{},{} @@",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+            )?;
+            for line in &hunk.lines {
+                let prefix = match line.kind {
+                    LineKind::Context => b' ',
+                    LineKind::Removed => b'-',
+                    LineKind::Added => b'+',
+                };
+                writer.write_all(&[prefix])?;
+                writer.write_all(&line.content)?;
+                writer.write_all(b"\n")?;
+            }
+            match read_patch_prompt("Stage this hunk [y,n,q,a,d,?]? ", reader, writer)? {
+                PatchPromptAnswer::Yes => selected[h_idx] = true,
+                PatchPromptAnswer::No => selected[h_idx] = false,
+                PatchPromptAnswer::AllFile => {
+                    selected[h_idx] = true;
+                    file_auto = Some(true);
+                }
+                PatchPromptAnswer::DenyFile => {
+                    selected[h_idx] = false;
+                    file_auto = Some(false);
+                }
+                PatchPromptAnswer::Quit => {
+                    quit = true;
+                    break;
+                }
+            }
+        }
+
+        if selected.iter().any(|&b| b) {
+            let all_selected = selected.iter().all(|&b| b);
+            let patched = apply_selected_hunks(&old_data, &new_data, &hunks, &selected);
+            let oid = write_object_and_freshen(repo.odb(), ObjectKind::Blob, &patched)?;
+            let stat = if all_selected && patched == new_data {
+                StatData::from_metadata(&meta)
+            } else {
+                StatData::default()
+            };
+            let staged_mode = if all_selected { new_mode } else { old_mode };
+            index.insert(IndexEntry::new(
+                stat,
+                staged_mode,
+                oid,
+                0,
+                rel,
+                EntryFlags::new(),
+            ));
+            index_dirty = true;
+        }
+    }
+
+    if index_dirty {
+        write_index(repo, index)?;
+    }
+
+    Ok(0)
 }
 
 fn is_exclude_spec(s: &str) -> bool {
@@ -1990,5 +2352,139 @@ mod tests {
         assert!(err
             .message
             .contains("the option '--pathspec-file-nul' requires '--pathspec-from-file'"));
+    }
+
+    #[test]
+    fn add_rejects_attr_pathspec_magic() {
+        let (root, opts) = init_temp_repo("attr-magic");
+        fs::write(root.join("file.txt"), b"hello\n").unwrap();
+
+        let err = cmd_add(&opts, &[":(attr:label)file.txt".into()]).unwrap_err();
+        assert!(
+            err.message.contains("magic not supported"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let err_patch = cmd_add(&opts, &["-p".into(), ":(attr:label)".into()]).unwrap_err();
+        assert!(
+            err_patch.message.contains("magic not supported"),
+            "unexpected error: {}",
+            err_patch.message
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_selected_hunks_stages_exact_subset() {
+        let old_data = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n";
+        let new_data = b"1-mod\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12-mod\n";
+        let hunks = diff_blobs(old_data, new_data, &DiffOptions::default()).unwrap();
+        assert_eq!(hunks.len(), 2);
+
+        let only_first = apply_selected_hunks(old_data, new_data, &hunks, &[true, false]);
+        assert_eq!(only_first, b"1-mod\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
+
+        let only_second = apply_selected_hunks(old_data, new_data, &hunks, &[false, true]);
+        assert_eq!(only_second, b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12-mod\n");
+
+        let all = apply_selected_hunks(old_data, new_data, &hunks, &[true, true]);
+        assert_eq!(all, new_data);
+
+        let none = apply_selected_hunks(old_data, new_data, &hunks, &[false, false]);
+        assert_eq!(none, old_data);
+    }
+
+    #[test]
+    fn run_add_patch_honors_all_negative_full_scope_and_prompts() {
+        let (root, opts) = init_temp_repo("patch-all-neg");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("top.txt"), b"a1\na2\n").unwrap();
+        fs::write(root.join("sub/keep.txt"), b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n").unwrap();
+        fs::write(root.join("sub/skip.txt"), b"s1\ns2\n").unwrap();
+
+        assert_eq!(
+            cmd_add(
+                &opts,
+                &[
+                    "top.txt".into(),
+                    "sub/keep.txt".into(),
+                    "sub/skip.txt".into(),
+                ]
+            )
+            .unwrap(),
+            0
+        );
+
+        // Modify all three files.
+        fs::write(root.join("top.txt"), b"a1-mod\na2\n").unwrap();
+        fs::write(
+            root.join("sub/keep.txt"),
+            b"1-mod\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12-mod\n",
+        )
+        .unwrap();
+        fs::write(root.join("sub/skip.txt"), b"s1-mod\ns2\n").unwrap();
+
+        // Invoke from subdirectory `sub/` with all-negative pathspec `:(exclude)skip.txt`.
+        // `AllNegativeScope::Full` must still match `top.txt` and `sub/keep.txt` while excluding `sub/skip.txt`.
+        let sub_opts = GlobalOpts::default();
+        let repo = Repo::open_at(&sub_opts, &root.join("sub")).unwrap();
+        assert_eq!(repo.prefix(), "sub/");
+        let wt = repo.work_tree().unwrap().to_path_buf();
+        let mut idx = read_or_empty_index(&repo).unwrap();
+
+        // Candidate order is lexical: `sub/keep.txt` (2 hunks: y, n), then `top.txt` (1 hunk: a).
+        let mut input = std::io::Cursor::new(b"y\nn\na\n".to_vec());
+        let mut output = Vec::new();
+        let code = run_add_patch(
+            &sub_opts,
+            &repo,
+            &wt,
+            &mut idx,
+            &[":(exclude)skip.txt".into()],
+            true,
+            true,
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let idx_after = read_or_empty_index(&repo).unwrap();
+        let keep_oid = idx_after.get(b"sub/keep.txt", 0).unwrap().id();
+        let keep_blob = repo.odb().read(keep_oid).unwrap().unwrap().into_data();
+        assert_eq!(keep_blob, b"1-mod\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
+
+        let top_oid = idx_after.get(b"top.txt", 0).unwrap().id();
+        let top_blob = repo.odb().read(top_oid).unwrap().unwrap().into_data();
+        assert_eq!(top_blob, b"a1-mod\na2\n");
+
+        let skip_oid = idx_after.get(b"sub/skip.txt", 0).unwrap().id();
+        let skip_blob = repo.odb().read(skip_oid).unwrap().unwrap().into_data();
+        assert_eq!(skip_blob, b"s1\ns2\n");
+
+        // Now verify `d` (deny rest of file) and `q` (quit) do not stage remaining changes.
+        let mut idx2 = read_or_empty_index(&repo).unwrap();
+        let mut input2 = std::io::Cursor::new(b"d\nq\n".to_vec());
+        let mut output2 = Vec::new();
+        let code2 = run_add_patch(
+            &sub_opts,
+            &repo,
+            &wt,
+            &mut idx2,
+            &[],
+            true,
+            true,
+            &mut input2,
+            &mut output2,
+        )
+        .unwrap();
+        assert_eq!(code2, 0);
+        let idx_final = read_or_empty_index(&repo).unwrap();
+        assert_eq!(idx_final.get(b"sub/keep.txt", 0).unwrap().id(), keep_oid);
+        assert_eq!(idx_final.get(b"sub/skip.txt", 0).unwrap().id(), skip_oid);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

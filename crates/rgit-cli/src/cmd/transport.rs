@@ -3,9 +3,12 @@
 //! `upload-pack`, `receive-pack`, `upload-archive`, `archive`, `shell`, plus `run_dashed`
 //! for `git-{upload-pack,receive-pack,upload-archive,shell}` symlinks.
 
-use crate::cli_util::{empty_tree_oid, resolve_rev, CliError};
+use crate::cli_util::{empty_tree_oid, peel_to_tree, resolve_rev, CliError};
 use crate::cmd::merge::{merge_after_fetch, PullMergeOpts};
 use crate::cmd::pack_idx::{self, CliPackIndex};
+use crate::cmd::pathspec::{
+    load_repo_attributes_for_pathspec, CliPathspec, CliPathspecFlags,
+};
 use crate::cmd::sequencer::{rebase_after_fetch, PullRebaseOpts};
 use crate::dispatch::split_cmdline;
 use crate::global::GlobalOpts;
@@ -954,16 +957,56 @@ fn cmd_archive(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         let repo = Repo::open(opts)?;
         // Resolve <tree-ish> locally so full rev-parse syntax (`HEAD~1`, `HEAD:sub`, tags, abbrevs) works.
         let resolved_oid = resolve_rev(&repo, &treeish)?;
-        let rel_paths: Vec<String> = if repo.prefix().is_empty() {
-            paths
-        } else if paths.is_empty() {
-            vec![repo.prefix().trim_end_matches('/').to_string()]
+        let root_tree_id = peel_to_tree(repo.odb(), &resolved_oid)?;
+        let repo_prefix = repo.prefix().trim_matches('/');
+        let (base_tree_id, archive_treeish, strip_prefix) = if repo_prefix.is_empty() {
+            (root_tree_id, resolved_oid.to_hex(), String::new())
         } else {
-            let mut out = Vec::with_capacity(paths.len());
-            for p in &paths {
-                out.push(repo.rel_path(p)?);
+            let sub_tid = lookup_archive_subtree(repo.odb(), &root_tree_id, repo_prefix)?;
+            (sub_tid, sub_tid.to_hex(), format!("{}/", repo_prefix))
+        };
+
+        let rel_paths: Vec<String> = if paths.is_empty() {
+            Vec::new()
+        } else {
+            let cli_ps = CliPathspec::parse(
+                opts,
+                repo.prefix(),
+                &paths,
+                CliPathspecFlags::prefer_cwd(),
+            )?;
+            let attr_stack = if cli_ps.has_attrs() {
+                Some(load_repo_attributes_for_pathspec(
+                    &repo,
+                    None,
+                    Some(&root_tree_id),
+                )?)
+            } else {
+                None
+            };
+            let mut matched = Vec::new();
+            collect_matching_archive_paths(
+                repo.odb(),
+                &base_tree_id,
+                &strip_prefix,
+                "",
+                &cli_ps,
+                attr_stack.as_ref(),
+                &mut matched,
+            )?;
+            if matched.is_empty() {
+                if !cli_ps.is_all_negative() {
+                    return Err(CliError::fatal(format!(
+                        "pathspec '{}' did not match any files",
+                        paths[0]
+                    )));
+                }
+                // Pass a filter that never matches any tree entry so `upload_archive`
+                // produces an empty archive instead of archiving the whole tree.
+                vec![".".to_string()]
+            } else {
+                matched
             }
-            out
         };
         run_local_upload_archive(
             repo.paths(),
@@ -971,7 +1014,7 @@ fn cmd_archive(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             repo.refs(),
             &effective_format,
             &prefix,
-            &resolved_oid.to_hex(),
+            &archive_treeish,
             &rel_paths,
         )?
     };
@@ -990,6 +1033,76 @@ fn cmd_archive(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     Ok(0)
+}
+
+fn lookup_archive_subtree(
+    odb: &Odb,
+    root_tree_id: &ObjectId,
+    rel_dir: &str,
+) -> Result<ObjectId, CliError> {
+    let mut cur = *root_tree_id;
+    for comp in rel_dir.split('/').filter(|c| !c.is_empty()) {
+        let obj = odb
+            .read(&cur)?
+            .ok_or_else(|| CliError::fatal(format!("missing tree {}", cur.to_hex())))?;
+        let tree = Tree::parse(obj.data())?;
+        let Some(entry) = tree.entries().iter().find(|e| e.name() == comp.as_bytes()) else {
+            return Err(CliError::fatal("current working directory is untracked"));
+        };
+        if entry.mode() != FileMode::Tree {
+            return Err(CliError::fatal("current working directory is untracked"));
+        }
+        cur = *entry.id();
+    }
+    Ok(cur)
+}
+
+fn collect_matching_archive_paths(
+    odb: &Odb,
+    tree_id: &ObjectId,
+    strip_prefix: &str,
+    rel_dir: &str,
+    cli_ps: &CliPathspec,
+    attrs: Option<&rgit_refs_config::AttributeStack>,
+    out: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let obj = odb
+        .read(tree_id)?
+        .ok_or_else(|| CliError::fatal(format!("missing tree {}", tree_id.to_hex())))?;
+    let tree = Tree::parse(obj.data())?;
+    for entry in tree.entries() {
+        let name = String::from_utf8_lossy(entry.name());
+        let archive_rel = if rel_dir.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{}/{}", rel_dir, name)
+        };
+        let repo_rel = if strip_prefix.is_empty() {
+            archive_rel.clone()
+        } else {
+            format!("{}{}", strip_prefix, archive_rel)
+        };
+        if entry.mode() == FileMode::Tree {
+            if cli_ps.matches_prefix(repo_rel.as_bytes()) || cli_ps.matches(repo_rel.as_bytes(), true)
+            {
+                collect_matching_archive_paths(
+                    odb,
+                    entry.id(),
+                    strip_prefix,
+                    &archive_rel,
+                    cli_ps,
+                    attrs,
+                    out,
+                )?;
+            }
+        } else {
+            let is_dir = entry.mode() == FileMode::Gitlink;
+            if cli_ps.matches_with_attrs(repo_rel.as_bytes(), is_dir, attrs) {
+                out.push(archive_rel);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_upload_archive_request(

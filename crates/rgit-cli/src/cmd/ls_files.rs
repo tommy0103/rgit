@@ -9,14 +9,15 @@ use crate::cmd::index::{
     format_output_path, is_missing_err, join_wt, load_index_at, os_bytes,
     parse_reuc_extension, WorktreeCheck,
 };
+use crate::cmd::pathspec::{
+    load_repo_attributes_for_pathspec, CliPathspec, CliPathspecFlags,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, StatData};
 use rgit_object::ObjectId;
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{
-    AttributeStack, AttributeValue, IgnoreStack, MatchResult, Pathspec, PathspecOptions,
-};
+use rgit_refs_config::{AttributeStack, AttributeValue, IgnoreStack, MatchResult, Pathspec};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -307,9 +308,11 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     // Handle `--with-tree=<tree-ish>`: overlay stage-0 entries from `<tree-ish>` for any path
     // that does not already have a stage-0 entry in the index (preserving unmerged stages 1..3
     // during conflicts, matching Git's `overlay_tree_on_index` in `t3060`).
+    let mut with_tree_oid: Option<ObjectId> = None;
     if let Some(ref tree_spec) = ls.with_tree {
         let oid = resolve_rev_with_index(&repo, Some(&index), tree_spec)?;
         let tid = peel_to_tree(repo.odb(), &oid)?;
+        with_tree_oid = Some(tid);
         let flat = flatten_tree(repo.odb(), &tid)?;
         let existing_stage0: HashSet<Vec<u8>> = index
             .entries()
@@ -331,36 +334,51 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         }
     }
 
-    // Build pathspecs: one combined pathspec plus individual pathspecs for `--error-unmatch`.
+    // Build pathspecs using unified `CliPathspec` (`PATHSPEC_PREFER_CWD`, `:(attr:...)`,
+    // literal+glob bracket parity, and per-item magic precedence).
     let ps_opts = opts.effective_pathspec_options(None);
-    let prefix_path = Path::new(repo.prefix());
     let preprocessed_specs: Vec<String> = ls
         .pathspecs
         .iter()
-        .map(|raw| preprocess_ls_pathspec(&repo, raw))
+        .map(|raw| {
+            if ps_opts.literal {
+                Ok(raw.clone())
+            } else {
+                preprocess_ls_pathspec(&repo, raw)
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let pathspec: Option<Pathspec> = if preprocessed_specs.is_empty() {
+    let cli_ps: Option<CliPathspec> = if preprocessed_specs.is_empty() {
         // When invoked inside a subdirectory with no explicit pathspecs, upstream `git ls-files`
         // scopes output to files under `repo.prefix()`!
         if !repo.prefix().is_empty() {
-            Some(Pathspec::parse(&[".".to_string()], &ps_opts, prefix_path)?)
+            Some(CliPathspec::parse(
+                opts,
+                repo.prefix(),
+                &[".".to_string()],
+                CliPathspecFlags::prefer_cwd(),
+            )?)
         } else {
             None
         }
     } else {
-        let mut expanded = Vec::with_capacity(preprocessed_specs.len());
-        for spec in &preprocessed_specs {
-            expand_default_literal_fallback(spec, &ps_opts, &mut expanded);
-        }
-        Some(Pathspec::parse(&expanded, &ps_opts, prefix_path)?)
+        Some(CliPathspec::parse(
+            opts,
+            repo.prefix(),
+            &preprocessed_specs,
+            CliPathspecFlags::prefer_cwd(),
+        )?)
     };
 
-    let mut per_arg_specs: Vec<(String, Pathspec, bool)> = Vec::new();
+    let mut per_arg_specs: Vec<(String, CliPathspec, bool)> = Vec::new();
     if ls.error_unmatch {
         for (raw, pre) in ls.pathspecs.iter().zip(preprocessed_specs.iter()) {
-            let mut expanded = Vec::with_capacity(2);
-            expand_default_literal_fallback(pre, &ps_opts, &mut expanded);
-            let sp = Pathspec::parse(&expanded, &ps_opts, prefix_path)?;
+            let sp = CliPathspec::parse(
+                opts,
+                repo.prefix(),
+                std::slice::from_ref(pre),
+                CliPathspecFlags::prefer_cwd(),
+            )?;
             per_arg_specs.push((raw.clone(), sp, false));
         }
     }
@@ -404,14 +422,19 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         base_ignore.add_file(Path::new(""), &resolved)?;
     }
 
-    // Load AttributeStack if `--eol` or `--format` uses `%(eolattr)`.
+    // Load AttributeStack if `--eol`, `--format` with `%(eolattr)`, or `:(attr:...)` pathspecs are used.
     let need_attrs = ls.eol
         || ls
             .format
             .as_deref()
-            .map_or(false, |f| f.contains("%(eolattr)"));
+            .map_or(false, |f| f.contains("%(eolattr)"))
+        || cli_ps.as_ref().map_or(false, |p| p.has_attrs());
     let attr_stack = if need_attrs {
-        Some(load_repo_attributes(&repo)?)
+        Some(load_repo_attributes_for_pathspec(
+            &repo,
+            Some(&index),
+            with_tree_oid.as_ref(),
+        )?)
     } else {
         None
     };
@@ -430,10 +453,11 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     let effective_dedup =
         ls.deduplicate && !ls.show_stage && !ls.show_unmerged && ls.tag_mode.is_none();
     let mut dedup_seen: HashSet<Vec<u8>> = HashSet::new();
+    let attr_ref = attr_stack.as_ref();
 
     let mut mark_matched = |rel: &[u8], is_dir: bool| {
         for (_, sp, matched) in &mut per_arg_specs {
-            if !*matched && sp.matches(rel, is_dir) {
+            if !*matched && sp.matches_with_attrs(rel, is_dir, attr_ref) {
                 *matched = true;
             }
         }
@@ -445,7 +469,7 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     if ls.show_resolve_undo {
         let reuc = parse_reuc_extension(&index);
         for r in reuc {
-            if !matches_opt_ps(&pathspec, &r.path, false) {
+            if !matches_cli_ps(&cli_ps, &r.path, false, attr_ref) {
                 continue;
             }
             mark_matched(&r.path, false);
@@ -471,7 +495,7 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         let wt_ref = wt_opt.as_deref();
         for entry in index.entries() {
             let rel = entry.path();
-            if !matches_opt_ps(&pathspec, rel, false) {
+            if !matches_cli_ps(&cli_ps, rel, false, attr_ref) {
                 continue;
             }
             if ls.show_unmerged && entry.stage() == 0 {
@@ -577,7 +601,7 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     // -----------------------------------------------------------------------
     if ls.show_killed {
         let wt = repo.work_tree()?;
-        let killed = collect_killed_paths(wt, repo.paths().git_dir(), &index, &pathspec)?;
+        let killed = collect_killed_paths(wt, repo.paths().git_dir(), &index, &cli_ps, attr_ref)?;
         for rel in killed {
             mark_matched(&rel, false);
             if effective_dedup && !dedup_seen.insert(rel.clone()) {
@@ -625,7 +649,8 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             &cmdl_ignore,
             &mut stack,
             &per_dir_files,
-            &pathspec,
+            &cli_ps,
+            attr_ref,
             &ls,
             false,
             &mut others,
@@ -686,6 +711,18 @@ pub(crate) fn matches_opt_ps(ps: &Option<Pathspec>, rel: &[u8], is_dir: bool) ->
     match ps {
         None => true,
         Some(p) => p.matches(rel, is_dir),
+    }
+}
+
+fn matches_cli_ps(
+    ps: &Option<CliPathspec>,
+    rel: &[u8],
+    is_dir: bool,
+    attrs: Option<&AttributeStack>,
+) -> bool {
+    match ps {
+        None => true,
+        Some(p) => p.matches_with_attrs(rel, is_dir, attrs),
     }
 }
 
@@ -1097,27 +1134,12 @@ fn collect_tracked_dirs(index: &Index) -> HashSet<Vec<u8>> {
 /// 1. If index has `a/b`, and on disk `a` is a regular file or symlink -> `a` is killed.
 /// 2. If index has file `a`, and on disk `a` is a directory -> every file inside `a/` on disk
 ///    is killed.
-fn expand_default_literal_fallback(spec: &str, ps_opts: &PathspecOptions, out: &mut Vec<String>) {
-    out.push(spec.to_string());
-    if ps_opts.glob || ps_opts.literal || ps_opts.noglob {
-        return;
-    }
-    if let Some(rest) = spec.strip_prefix(":(top)") {
-        if rest.contains('*') || rest.contains('?') || rest.contains('[') {
-            out.push(format!(":(top,literal){}", rest));
-        }
-    } else if !spec.starts_with(':')
-        && (spec.contains('*') || spec.contains('?') || spec.contains('['))
-    {
-        out.push(format!(":(literal){}", spec));
-    }
-}
-
 fn collect_killed_paths(
     wt: &Path,
     our_git_dir: &Path,
     index: &Index,
-    pathspec: &Option<Pathspec>,
+    pathspec: &Option<CliPathspec>,
+    attrs: Option<&AttributeStack>,
 ) -> Result<Vec<Vec<u8>>, CliError> {
     let mut killed: BTreeSet<Vec<u8>> = BTreeSet::new();
     let tracked_dirs = collect_tracked_dirs(index);
@@ -1126,7 +1148,7 @@ fn collect_killed_paths(
     for dir in &tracked_dirs {
         let fs_path = join_wt(wt, dir);
         if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-            if !meta.is_dir() && matches_opt_ps(pathspec, dir, false) {
+            if !meta.is_dir() && matches_cli_ps(pathspec, dir, false, attrs) {
                 killed.insert(dir.clone());
             }
         }
@@ -1141,7 +1163,7 @@ fn collect_killed_paths(
         let fs_path = join_wt(wt, rel);
         if let Ok(meta) = fs::symlink_metadata(&fs_path) {
             if meta.is_dir() {
-                collect_all_files_under_dir(&fs_path, rel, our_git_dir, pathspec, &mut killed)?;
+                collect_all_files_under_dir(&fs_path, rel, our_git_dir, pathspec, attrs, &mut killed)?;
             }
         }
     }
@@ -1153,7 +1175,8 @@ fn collect_all_files_under_dir(
     dir_fs: &Path,
     rel_dir: &[u8],
     our_git_dir: &Path,
-    pathspec: &Option<Pathspec>,
+    pathspec: &Option<CliPathspec>,
+    attrs: Option<&AttributeStack>,
     out: &mut BTreeSet<Vec<u8>>,
 ) -> Result<(), CliError> {
     let rd = match fs::read_dir(dir_fs) {
@@ -1182,24 +1205,24 @@ fn collect_all_files_under_dir(
             if is_foreign_nested_git_repo(&child_fs, our_git_dir) {
                 let mut with_slash = child_rel.clone();
                 with_slash.push(b'/');
-                if matches_opt_ps(pathspec, &child_rel, true) {
+                if matches_cli_ps(pathspec, &child_rel, true, attrs) {
                     out.insert(with_slash);
                 }
             } else {
-                collect_all_files_under_dir(&child_fs, &child_rel, our_git_dir, pathspec, out)?;
+                collect_all_files_under_dir(&child_fs, &child_rel, our_git_dir, pathspec, attrs, out)?;
             }
-        } else if matches_opt_ps(pathspec, &child_rel, false) {
+        } else if matches_cli_ps(pathspec, &child_rel, false, attrs) {
             out.insert(child_rel);
         }
     }
     Ok(())
 }
 
-fn pathspec_could_match_under(ps: &Option<Pathspec>, rel_dir: &[u8]) -> bool {
+fn cli_pathspec_could_match_under(ps: &Option<CliPathspec>, rel_dir: &[u8]) -> bool {
     let Some(p) = ps else {
         return true;
     };
-    p.matches(rel_dir, true) || p.matches_prefix(rel_dir)
+    p.matches_prefix(rel_dir) || p.matches(rel_dir, true)
 }
 
 fn dir_has_any_non_empty_file(dir_fs: &Path) -> bool {
@@ -1237,7 +1260,8 @@ fn collect_other_paths(
     cmdl_ignore: &IgnoreStack,
     ignore: &mut IgnoreStack,
     per_dir_files: &[String],
-    pathspec: &Option<Pathspec>,
+    pathspec: &Option<CliPathspec>,
+    attrs: Option<&AttributeStack>,
     ls: &LsFilesOpts,
     parent_ignored: bool,
     out: &mut Vec<(Vec<u8>, bool)>,
@@ -1306,7 +1330,7 @@ fn collect_other_paths(
                 if gitlink_dirs.contains(child_rel.as_slice()) {
                     continue;
                 }
-                if !pathspec_could_match_under(pathspec, &child_rel) {
+                if !cli_pathspec_could_match_under(pathspec, &child_rel) {
                     continue;
                 }
 
@@ -1322,7 +1346,7 @@ fn collect_other_paths(
                     } else {
                         !is_ignored
                     };
-                    if want && matches_opt_ps(pathspec, &child_rel, true) {
+                    if want && matches_cli_ps(pathspec, &child_rel, true, attrs) {
                         let mut with_slash = child_rel.clone();
                         with_slash.push(b'/');
                         out.push((with_slash, true));
@@ -1340,7 +1364,7 @@ fn collect_other_paths(
                     } else {
                         !is_ignored
                     };
-                    if want_dir && matches_opt_ps(pathspec, &child_rel, true) {
+                    if want_dir && matches_cli_ps(pathspec, &child_rel, true, attrs) {
                         if !ls.no_empty_directory || dir_has_any_non_empty_file(&child_fs) {
                             let mut with_slash = child_rel.clone();
                             with_slash.push(b'/');
@@ -1366,6 +1390,7 @@ fn collect_other_paths(
                     ignore,
                     per_dir_files,
                     pathspec,
+                    attrs,
                     ls,
                     is_ignored,
                     out,
@@ -1374,7 +1399,7 @@ fn collect_other_paths(
                 if tracked_files.contains(child_rel.as_slice()) {
                     continue;
                 }
-                if !matches_opt_ps(pathspec, &child_rel, false) {
+                if !matches_cli_ps(pathspec, &child_rel, false, attrs) {
                     continue;
                 }
                 let is_ignored = parent_ignored
