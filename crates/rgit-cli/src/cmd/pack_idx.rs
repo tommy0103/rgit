@@ -1903,13 +1903,16 @@ pub fn verify_pack_and_index_detailed(
     })
 }
 
-/// Output of [`index_pack_file_to_entries`].
+/// Output of [`index_pack_file_to_entries`] and [`index_pack_file_to_entries_checked`].
 #[derive(Clone, Debug)]
 pub struct IndexPackResult {
     pub entries: Vec<IdxEntry>,
     pub pack_checksum: [u8; 20],
     pub delta_count: u32,
     pub warnings: Vec<String>,
+    /// Referenced OIDs `(source_oid, source_kind, target_oid)` that are not present in the pack
+    /// itself (populated when `strict` or `check_self_contained` is enabled).
+    pub missing_in_pack_refs: Vec<(ObjectId, ObjectKind, ObjectId)>,
 }
 
 /// Computes the canonical 20-byte pack name hash (SHA-1 of sorted OIDs).
@@ -1934,6 +1937,30 @@ pub fn index_pack_file_to_entries(
     strict: bool,
     check_self_contained: bool,
 ) -> Result<IndexPackResult, CliError> {
+    index_pack_file_to_entries_checked::<fn(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>>(
+        pack_path,
+        allow_duplicates,
+        strict,
+        check_self_contained,
+        None,
+    )
+}
+
+/// Validates and indexes a `.pack` v2 file with optional local-repository SHA-1 collision checking.
+///
+/// When `existing_reader` is `Some(f)`, every resolved object `(oid, kind, payload)` is compared
+/// against any pre-existing local copy returned by `f(&oid)`; if the type or bytes differ,
+/// indexing fails with `SHA1 COLLISION FOUND WITH <oid> !`.
+pub fn index_pack_file_to_entries_checked<F>(
+    pack_path: &Path,
+    allow_duplicates: bool,
+    strict: bool,
+    check_self_contained: bool,
+    mut existing_reader: Option<F>,
+) -> Result<IndexPackResult, CliError>
+where
+    F: FnMut(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>,
+{
     let pack_file = File::open(pack_path).map_err(|e| {
         CliError::fatal(format!("cannot open packfile '{}': {}", pack_path.display(), e))
     })?;
@@ -2003,7 +2030,29 @@ pub fn index_pack_file_to_entries(
     let mut warnings: Vec<String> = Vec::new();
     let mut refs_to_check: Vec<(ObjectId, ObjectKind, Vec<ObjectId>)> = Vec::new();
 
-    let mut check_object = |oid: ObjectId, kind: ObjectKind, payload: &[u8]| -> Result<(), CliError> {
+    let mut check_object = |oid: ObjectId,
+                            kind: ObjectKind,
+                            payload: &[u8],
+                            prev: Option<&(ObjectKind, Vec<u8>, usize)>|
+     -> Result<(), CliError> {
+        if let Some((prev_kind, prev_data, _)) = prev {
+            if *prev_kind != kind || prev_data.as_slice() != payload {
+                return Err(CliError::fatal(format!(
+                    "SHA1 COLLISION FOUND WITH {} !",
+                    oid
+                )));
+            }
+        }
+        if let Some(ref mut read_existing) = existing_reader {
+            if let Some((local_kind, local_data)) = read_existing(&oid) {
+                if local_kind != kind || local_data.as_slice() != payload {
+                    return Err(CliError::fatal(format!(
+                        "SHA1 COLLISION FOUND WITH {} !",
+                        oid
+                    )));
+                }
+            }
+        }
         if !strict && !check_self_contained {
             return Ok(());
         }
@@ -2013,12 +2062,10 @@ pub fn index_pack_file_to_entries(
                 let commit = Commit::parse(payload).map_err(|e| {
                     CliError::fatal(format!("fsck error in commit {}: {}", oid, e))
                 })?;
-                if check_self_contained {
-                    let mut refs = Vec::with_capacity(1 + commit.parents().len());
-                    refs.push(*commit.tree());
-                    refs.extend_from_slice(commit.parents());
-                    refs_to_check.push((oid, ObjectKind::Commit, refs));
-                }
+                let mut refs = Vec::with_capacity(1 + commit.parents().len());
+                refs.push(*commit.tree());
+                refs.extend_from_slice(commit.parents());
+                refs_to_check.push((oid, ObjectKind::Commit, refs));
             }
             ObjectKind::Tree => {
                 let tree = Tree::parse(payload)
@@ -2033,15 +2080,13 @@ pub fn index_pack_file_to_entries(
                         }
                     }
                 }
-                if check_self_contained {
-                    let refs: Vec<ObjectId> = tree
-                        .entries()
-                        .iter()
-                        .filter(|e| e.mode() != FileMode::Gitlink)
-                        .map(|e| *e.id())
-                        .collect();
-                    refs_to_check.push((oid, ObjectKind::Tree, refs));
-                }
+                let refs: Vec<ObjectId> = tree
+                    .entries()
+                    .iter()
+                    .filter(|e| e.mode() != FileMode::Gitlink)
+                    .map(|e| *e.id())
+                    .collect();
+                refs_to_check.push((oid, ObjectKind::Tree, refs));
             }
             ObjectKind::Tag => {
                 let tag = Tag::parse(payload)
@@ -2052,9 +2097,7 @@ pub fn index_pack_file_to_entries(
                         oid
                     ));
                 }
-                if check_self_contained {
-                    refs_to_check.push((oid, ObjectKind::Tag, vec![*tag.object()]));
-                }
+                refs_to_check.push((oid, ObjectKind::Tag, vec![*tag.object()]));
             }
         }
         Ok(())
@@ -2079,7 +2122,7 @@ pub fn index_pack_file_to_entries(
                         oid
                     )));
                 }
-                check_object(oid, kind, &inflated)?;
+                check_object(oid, kind, &inflated, resolved_by_oid.get(&oid))?;
                 entries.push(IdxEntry {
                     oid,
                     offset: cur_off,
@@ -2144,7 +2187,7 @@ pub fn index_pack_file_to_entries(
                                 oid
                             )));
                         }
-                        check_object(oid, kind, &resolved)?;
+                        check_object(oid, kind, &resolved, resolved_by_oid.get(&oid))?;
                         entries.push(IdxEntry { oid, offset, crc });
                         resolved_by_off.insert(offset, (kind, resolved.clone(), depth));
                         resolved_by_oid.entry(oid).or_insert((kind, resolved, depth));
@@ -2179,7 +2222,7 @@ pub fn index_pack_file_to_entries(
                                 oid
                             )));
                         }
-                        check_object(oid, kind, &resolved)?;
+                        check_object(oid, kind, &resolved, resolved_by_oid.get(&oid))?;
                         entries.push(IdxEntry { oid, offset, crc });
                         resolved_by_off.insert(offset, (kind, resolved.clone(), depth));
                         resolved_by_oid.entry(oid).or_insert((kind, resolved, depth));
@@ -2203,10 +2246,11 @@ pub fn index_pack_file_to_entries(
         pending = next_pending;
     }
 
-    if check_self_contained {
-        for (oid, kind, refs) in &refs_to_check {
-            for target in refs {
-                if !seen_oids.contains(target) {
+    let mut missing_in_pack_refs: Vec<(ObjectId, ObjectKind, ObjectId)> = Vec::new();
+    for (oid, kind, refs) in &refs_to_check {
+        for &target in refs {
+            if !seen_oids.contains(&target) {
+                if check_self_contained {
                     return Err(CliError::fatal(format!(
                         "pack is not self-contained: {} {} references missing object {}",
                         kind.as_str(),
@@ -2214,6 +2258,7 @@ pub fn index_pack_file_to_entries(
                         target
                     )));
                 }
+                missing_in_pack_refs.push((*oid, *kind, target));
             }
         }
     }
@@ -2224,6 +2269,7 @@ pub fn index_pack_file_to_entries(
         pack_checksum,
         delta_count,
         warnings,
+        missing_in_pack_refs,
     })
 }
 

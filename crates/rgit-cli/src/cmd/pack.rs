@@ -468,6 +468,10 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
     let mut to_stdout = false;
     let mut revs_mode = false;
     let mut all_refs = false;
+    let mut stdin_packs = false;
+    let mut unpacked = false;
+    let mut has_filter = false;
+    let mut max_pack_size_cli: Option<u64> = None;
     let mut delta_base_offset = false;
     let mut saw_dbo_flag = false;
     let mut window: Option<usize> = None;
@@ -495,6 +499,15 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
         match arg {
             "--stdout" => {
                 to_stdout = true;
+                i += 1;
+            }
+            "--stdin" => {
+                return Err(CliError::fatal(
+                    "disallowed abbreviated or ambiguous option 'stdin'",
+                ));
+            }
+            "--stdin-packs" => {
+                stdin_packs = true;
                 i += 1;
             }
             "--revs" => {
@@ -593,10 +606,28 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
                 reuse_object = true;
                 i += 1;
             }
+            "--unpacked" => {
+                unpacked = true;
+                i += 1;
+            }
             "--delta-islands"
             | "--use-bitmap-index" | "--no-use-bitmap-index" | "--write-bitmap-index"
-            | "--no-write-bitmap-index" | "--reflog" | "--indexed-objects" | "--unpacked" => {
+            | "--no-write-bitmap-index" | "--reflog" | "--indexed-objects" => {
                 i += 1;
+            }
+            "--filter" => {
+                let _ = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `--filter' requires a value"))?;
+                has_filter = true;
+                i += 2;
+            }
+            "--max-pack-size" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `--max-pack-size' requires a value"))?;
+                max_pack_size_cli = Some(parse_size_arg(v)?);
+                i += 2;
             }
             "--keep-unreachable" => {
                 keep_unreachable = true;
@@ -648,12 +679,18 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
                 index_version = IndexVersionSpec::parse(&other["--index-version=".len()..])?;
                 i += 1;
             }
+            other if other.starts_with("--max-pack-size=") => {
+                max_pack_size_cli = Some(parse_size_arg(&other["--max-pack-size=".len()..])?);
+                i += 1;
+            }
+            other if other.starts_with("--filter=") => {
+                has_filter = true;
+                i += 1;
+            }
             other
                 if other.starts_with("--window-memory=")
-                    || other.starts_with("--max-pack-size=")
                     || other.starts_with("--threads=")
                     || other.starts_with("--unpack-unreachable=")
-                    || other.starts_with("--filter=")
                     || other.starts_with("--missing=") =>
             {
                 i += 1;
@@ -666,6 +703,17 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
                 i += 1;
             }
         }
+    }
+
+    if stdin_packs && has_filter {
+        return Err(CliError::fatal(
+            "cannot use --filter with --stdin-packs",
+        ));
+    }
+    if stdin_packs && revs_mode {
+        return Err(CliError::fatal(
+            "cannot use internal rev list with --stdin-packs",
+        ));
     }
 
     if to_stdout && !positional.is_empty() {
@@ -681,13 +729,101 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
 
     let source = PackObjectSource::open(opts)?;
     let _ = quiet;
+    let local_packs = source.local_packs();
 
     // Collect candidate OIDs, optional path hints, and optional preferred bases (`-<oid>`).
     let mut oids: Vec<ObjectId> = Vec::new();
     let mut hints: HashMap<ObjectId, Vec<u8>> = HashMap::new();
     let mut preferred_base_roots: Vec<(ObjectId, Option<Vec<u8>>)> = Vec::new();
 
-    if revs_mode || all_refs {
+    if stdin_packs {
+        let mut include_names: BTreeSet<String> = BTreeSet::new();
+        let mut exclude_names: BTreeSet<String> = BTreeSet::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stdin.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ex) = trimmed.strip_prefix('^') {
+                exclude_names.insert(ex.to_string());
+            } else {
+                include_names.insert(trimmed.to_string());
+            }
+        }
+
+        let mut packs_by_name: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
+        for (pp, ip) in &local_packs {
+            if let Some(fname) = pp.file_name().and_then(|s| s.to_str()) {
+                packs_by_name.insert(fname.to_string(), (pp.clone(), ip.clone()));
+            }
+            if let Some(iname) = ip.file_name().and_then(|s| s.to_str()) {
+                packs_by_name.insert(iname.to_string(), (pp.clone(), ip.clone()));
+            }
+        }
+
+        let mut resolved_includes: Vec<PathBuf> = Vec::with_capacity(include_names.len());
+        for name in &include_names {
+            let Some((_, idx_path)) = packs_by_name.get(name) else {
+                return Err(CliError::fatal(format!(
+                    "could not find pack '{}'",
+                    name
+                )));
+            };
+            resolved_includes.push(idx_path.clone());
+        }
+        let mut resolved_excludes: Vec<PathBuf> = Vec::with_capacity(exclude_names.len());
+        for name in &exclude_names {
+            let Some((_, idx_path)) = packs_by_name.get(name) else {
+                return Err(CliError::fatal(format!(
+                    "could not find pack '{}'",
+                    name
+                )));
+            };
+            resolved_excludes.push(idx_path.clone());
+        }
+
+        let mut excluded_pack_oids: HashSet<ObjectId> = HashSet::new();
+        for idx_path in &resolved_excludes {
+            let idx = CliPackIndex::open(idx_path)?;
+            for n in 0..idx.object_count() {
+                excluded_pack_oids.insert(idx.id_at(n)?);
+            }
+        }
+
+        let mut seen: HashSet<ObjectId> = HashSet::new();
+        for idx_path in &resolved_includes {
+            let idx = CliPackIndex::open(idx_path)?;
+            for n in 0..idx.object_count() {
+                let id = idx.id_at(n)?;
+                if !excluded_pack_oids.contains(&id) && seen.insert(id) {
+                    oids.push(id);
+                }
+            }
+        }
+
+        if unpacked {
+            let mut all_packed_oids: HashSet<ObjectId> = HashSet::new();
+            for (_, idx_path) in &local_packs {
+                if let Ok(idx) = CliPackIndex::open(idx_path) {
+                    for n in 0..idx.object_count() {
+                        if let Ok(id) = idx.id_at(n) {
+                            all_packed_oids.insert(id);
+                        }
+                    }
+                }
+            }
+            source.loose_for_each_id(&mut |id| {
+                if !all_packed_oids.contains(&id) && seen.insert(id) {
+                    oids.push(id);
+                }
+            })?;
+        }
+    } else if revs_mode || all_refs {
         let mut positive: Vec<ObjectId> = Vec::new();
         let mut negative: Vec<ObjectId> = Vec::new();
         if all_refs {
@@ -701,9 +837,13 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
                 if stdin.read_line(&mut line)? == 0 {
                     break;
                 }
-                let trimmed = line.trim();
+                let raw_line = line.trim_end_matches(['\r', '\n']);
+                if raw_line.is_empty() {
+                    break;
+                }
+                let trimmed = raw_line.trim();
                 if trimmed.is_empty() {
-                    continue;
+                    return Err(CliError::fatal(format!("bad revision '{}'", raw_line)));
                 }
                 if trimmed == "--not" {
                     negated = !negated;
@@ -722,14 +862,45 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
                     continue;
                 }
                 if let Some(neg_spec) = trimmed.strip_prefix('^') {
-                    let oid = source.resolve_rev_spec(neg_spec)?;
+                    let oid = source
+                        .resolve_rev_spec(neg_spec)
+                        .map_err(|_| CliError::fatal(format!("bad revision '{}'", trimmed)))?;
                     if negated {
                         positive.push(oid);
                     } else {
                         negative.push(oid);
                     }
+                } else if let Some((left, right)) = trimmed.split_once("..") {
+                    if !right.starts_with('.') {
+                        let left_spec = if left.is_empty() { "HEAD" } else { left };
+                        let right_spec = if right.is_empty() { "HEAD" } else { right };
+                        let left_oid = source
+                            .resolve_rev_spec(left_spec)
+                            .map_err(|_| CliError::fatal(format!("bad revision '{}'", trimmed)))?;
+                        let right_oid = source
+                            .resolve_rev_spec(right_spec)
+                            .map_err(|_| CliError::fatal(format!("bad revision '{}'", trimmed)))?;
+                        if negated {
+                            positive.push(left_oid);
+                            negative.push(right_oid);
+                        } else {
+                            negative.push(left_oid);
+                            positive.push(right_oid);
+                        }
+                    } else {
+                        let oid = source
+                            .resolve_rev_spec(trimmed)
+                            .map_err(|_| CliError::fatal(format!("bad revision '{}'", trimmed)))?;
+                        if negated {
+                            negative.push(oid);
+                        } else {
+                            positive.push(oid);
+                        }
+                    }
                 } else {
-                    let oid = source.resolve_rev_spec(trimmed)?;
+                    let oid = source
+                        .resolve_rev_spec(trimmed)
+                        .map_err(|_| CliError::fatal(format!("bad revision '{}'", trimmed)))?;
                     if negated {
                         negative.push(oid);
                     } else {
@@ -752,31 +923,44 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
                 break;
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                continue;
-            }
             if let Some(rest_after_dash) = trimmed.strip_prefix('-') {
-                let (hex, path_opt) = match rest_after_dash.find(' ') {
-                    Some(pos) => (
-                        &rest_after_dash[..pos],
-                        Some(rest_after_dash[pos + 1..].as_bytes().to_vec()),
-                    ),
-                    None => (rest_after_dash, None),
-                };
-                if hex.len() == 40 {
-                    if let Ok(base_oid) = ObjectId::from_hex(hex) {
+                if rest_after_dash.len() >= 40
+                    && (rest_after_dash.len() == 40 || rest_after_dash.as_bytes()[40] == b' ')
+                {
+                    if let Ok(base_oid) = ObjectId::from_hex(&rest_after_dash[..40]) {
+                        let path_opt = if rest_after_dash.len() > 41 {
+                            Some(rest_after_dash[41..].as_bytes().to_vec())
+                        } else {
+                            None
+                        };
                         preferred_base_roots.push((base_oid, path_opt));
+                        continue;
                     }
                 }
-                continue;
+                return Err(CliError::fatal(format!(
+                    "expected object ID, got garbage:\n {}\n",
+                    trimmed
+                )));
             }
-            let (hex, rest) = match trimmed.find(' ') {
-                Some(pos) => (&trimmed[..pos], Some(trimmed[pos + 1..].as_bytes().to_vec())),
-                None => (trimmed, None),
-            };
-            let oid = ObjectId::from_hex(hex).map_err(|_| {
-                CliError::fatal(format!("expected object id on stdin, got '{}'", hex))
+            if trimmed.len() < 40
+                || (trimmed.len() > 40 && trimmed.as_bytes()[40] != b' ')
+            {
+                return Err(CliError::fatal(format!(
+                    "expected object ID, got garbage:\n {}\n",
+                    trimmed
+                )));
+            }
+            let oid = ObjectId::from_hex(&trimmed[..40]).map_err(|_| {
+                CliError::fatal(format!(
+                    "expected object ID, got garbage:\n {}\n",
+                    trimmed
+                ))
             })?;
+            let rest = if trimmed.len() > 41 {
+                Some(trimmed[41..].as_bytes().to_vec())
+            } else {
+                None
+            };
             if seen.insert(oid) {
                 oids.push(oid);
                 if let Some(h) = rest {
@@ -807,8 +991,6 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
             }
         }
     }
-
-    let local_packs = source.local_packs();
 
     if keep_unreachable || pack_loose_unreachable {
         let mut seen: HashSet<ObjectId> = oids.iter().copied().collect();
@@ -922,6 +1104,29 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
         false
     };
 
+    const MIN_PACK_SIZE_LIMIT: u64 = 1024 * 1024;
+    let pack_size_limit: Option<u64> = if to_stdout {
+        if max_pack_size_cli.is_some_and(|v| v > 0) {
+            return Err(CliError::fatal(
+                "--max-pack-size cannot be used to build a pack for transfer",
+            ));
+        }
+        None
+    } else {
+        let raw_limit = if let Some(cli_val) = max_pack_size_cli {
+            cli_val
+        } else if let Some(cfg_val) = source.config().get("pack.packsizelimit") {
+            parse_size_arg(cfg_val.trim())?
+        } else {
+            0
+        };
+        if raw_limit == 0 {
+            None
+        } else {
+            Some(raw_limit.max(MIN_PACK_SIZE_LIMIT))
+        }
+    };
+
     let tmp_base = if to_stdout {
         std::env::temp_dir()
     } else {
@@ -933,30 +1138,33 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
     };
     let tmp_dir = make_temp_dir(&tmp_base, ".tmp_pack_objects")?;
 
-    let (pack_path, idx_path, obj_count, pack_name_hex): (PathBuf, PathBuf, usize, String) =
-        match write_pack_objects(
-            &source,
-            &local_packs,
-            &tmp_dir,
-            &final_oids,
-            &hints,
-            &preferred_base_roots,
-            &writer_opts,
-            reuse_object,
-            reuse_delta,
-            explicit_compression,
-            index_version,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
-            }
-        };
+    let written_packs: Vec<WrittenPack> = match write_pack_objects(
+        &source,
+        &local_packs,
+        &tmp_dir,
+        &final_oids,
+        &hints,
+        &preferred_base_roots,
+        &writer_opts,
+        reuse_object,
+        reuse_delta,
+        explicit_compression,
+        index_version,
+        pack_size_limit,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+    };
 
     if progress && !quiet {
-        let total = obj_count;
-        let deltas = count_pack_deltas(&pack_path, &idx_path).unwrap_or(0);
+        let total: usize = written_packs.iter().map(|p| p.obj_count).sum();
+        let deltas: usize = written_packs
+            .iter()
+            .map(|p| count_pack_deltas(&p.pack_path, &p.idx_path).unwrap_or(0))
+            .sum();
         eprintln!("Enumerating objects: {}, done.", total);
         eprintln!("Counting objects: 100% ({0}/{0}), done.", total);
         eprintln!("Compressing objects: 100% ({0}/{0}), done.", total);
@@ -968,30 +1176,34 @@ fn pack_objects_with_io<R: BufRead, W: Write>(
     }
 
     if to_stdout {
-        let mut f = File::open(&pack_path)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
+        if let Some(first) = written_packs.first() {
+            let mut f = File::open(&first.pack_path)?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
             }
-            out.write_all(&buf[..n])?;
         }
         let _ = fs::remove_dir_all(&tmp_dir);
     } else {
         let base_str = &positional[0];
-        let dest_pack = PathBuf::from(format!("{}-{}.pack", base_str, pack_name_hex));
-        let dest_idx = PathBuf::from(format!("{}-{}.idx", base_str, pack_name_hex));
+        for wp in &written_packs {
+            let dest_pack = PathBuf::from(format!("{}-{}.pack", base_str, wp.pack_name_hex));
+            let dest_idx = PathBuf::from(format!("{}-{}.idx", base_str, wp.pack_name_hex));
 
-        if let Some(parent) = dest_pack.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+            if let Some(parent) = dest_pack.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
             }
+            move_file(&wp.pack_path, &dest_pack)?;
+            move_file(&wp.idx_path, &dest_idx)?;
+            writeln!(out, "{}", wp.pack_name_hex)?;
         }
-        move_file(&pack_path, &dest_pack)?;
-        move_file(&idx_path, &dest_idx)?;
         let _ = fs::remove_dir_all(&tmp_dir);
-        writeln!(out, "{}", pack_name_hex)?;
     }
 
     Ok(())
@@ -1268,6 +1480,13 @@ struct WindowCandidate<'a> {
     index: Option<DeltaIndex<'a>>,
 }
 
+struct WrittenPack {
+    pack_path: PathBuf,
+    idx_path: PathBuf,
+    obj_count: usize,
+    pack_name_hex: String,
+}
+
 /// Unified deterministic pack writer for `git pack-objects`:
 /// - Supports v1/v2 raw object & delta reuse (with v2 CRC32 validation and v1 blind raw reuse).
 /// - Verifies reconstructed SHA-1 on every non-reused object read (`--no-reuse-object` / fallback).
@@ -1275,6 +1494,7 @@ struct WindowCandidate<'a> {
 ///   during sliding-window delta compression so adjacent equal-length blobs (e.g. `file_100` ->
 ///   `file_101` in `t5302`) compress cleanly in `< 16` bytes.
 /// - Emits thin `REF_DELTA`s against preferred bases (`-<oid>`) when requested.
+/// - Honors optional `pack_size_limit` by splitting output into multiple self-contained packs.
 /// - Serializes `.idx` v1 or v2 (including custom `off64_limit`) atomically via `pack_idx`.
 #[allow(clippy::too_many_arguments)]
 fn write_pack_objects(
@@ -1289,13 +1509,9 @@ fn write_pack_objects(
     reuse_delta: bool,
     explicit_compression: bool,
     index_version: IndexVersionSpec,
-) -> Result<(PathBuf, PathBuf, usize, String), CliError> {
+    pack_size_limit: Option<u64>,
+) -> Result<Vec<WrittenPack>, CliError> {
     let final_set: HashSet<ObjectId> = final_oids.iter().copied().collect();
-    let input_order: HashMap<ObjectId, usize> = final_oids
-        .iter()
-        .enumerate()
-        .map(|(idx, &oid)| (oid, idx))
-        .collect();
 
     // 1. Scan local packs for reusable raw deltas & bases (checking v2 CRCs).
     let scan = if reuse_object {
@@ -1544,7 +1760,6 @@ fn write_pack_objects(
 
     // 5. Build deterministic base-before-delta pre-order emission sequence.
     let mut parent_of: HashMap<ObjectId, ObjectId> = HashMap::new();
-    let mut children_of: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
 
     // Register in-pack delta edges in deterministic `final_oids` order.
     for &oid in final_oids {
@@ -1555,7 +1770,6 @@ fn write_pack_objects(
         if let Some(base_oid) = base_opt {
             if final_set.contains(&base_oid) {
                 parent_of.insert(oid, base_oid);
-                children_of.entry(base_oid).or_default().push(oid);
             }
         }
     }
@@ -1565,62 +1779,36 @@ fn write_pack_objects(
         staged_by_oid.insert(obj.oid, idx);
     }
 
-    let mut root_oids: Vec<ObjectId> = Vec::new();
-    let mut seen_root: HashSet<ObjectId> = HashSet::new();
-    for obj in &staged {
-        if !parent_of.contains_key(&obj.oid) && seen_root.insert(obj.oid) {
-            root_oids.push(obj.oid);
-        }
-    }
-    for &oid in final_oids {
-        if !parent_of.contains_key(&oid) && seen_root.insert(oid) {
-            root_oids.push(oid);
-        }
-    }
-
+    // Emit objects in input order (`final_oids`) with base-before-delta hoisting so every in-pack
+    // delta is preceded by its base while preserving upstream pack-split boundaries.
     let mut ordered_oids: Vec<ObjectId> = Vec::with_capacity(final_oids.len());
     let mut emitted: HashSet<ObjectId> = HashSet::with_capacity(final_oids.len());
-    let mut dfs: Vec<ObjectId> = Vec::new();
-    for &root in &root_oids {
-        dfs.push(root);
-        while let Some(cur) = dfs.pop() {
-            if !emitted.insert(cur) {
-                continue;
-            }
-            ordered_oids.push(cur);
-            if let Some(children) = children_of.get(&cur) {
-                for &child in children.iter().rev() {
-                    dfs.push(child);
-                }
-            }
-        }
-    }
-    // Safety net: append any unvisited OID in input order.
     for &oid in final_oids {
-        if emitted.insert(oid) {
-            ordered_oids.push(oid);
+        if emitted.contains(&oid) {
+            continue;
+        }
+        let mut chain: Vec<ObjectId> = Vec::new();
+        let mut cur = oid;
+        let mut chain_seen: HashSet<ObjectId> = HashSet::new();
+        while !emitted.contains(&cur) && chain_seen.insert(cur) {
+            chain.push(cur);
+            if let Some(&base) = parent_of.get(&cur) {
+                cur = base;
+            } else {
+                break;
+            }
+        }
+        for item in chain.into_iter().rev() {
+            if emitted.insert(item) {
+                ordered_oids.push(item);
+            }
         }
     }
-    let _ = input_order;
 
-    // 6. Stream packfile v2 entries while recording exact offsets & CRC32s.
-    let tmp_pack_path = tmp_dir.join("tmp.pack");
-    let mut pack_file = BufWriter::new(File::create(&tmp_pack_path)?);
-    let mut pack_sha = Sha1::new();
-
-    let mut hdr = [0u8; 12];
-    hdr[0..4].copy_from_slice(b"PACK");
-    hdr[4..8].copy_from_slice(&2u32.to_be_bytes());
-    hdr[8..12].copy_from_slice(&(ordered_oids.len() as u32).to_be_bytes());
-    pack_file.write_all(&hdr)?;
-    pack_sha.update(&hdr);
-
-    let mut offset: u64 = 12;
-    let mut written_offsets: HashMap<ObjectId, u64> = HashMap::with_capacity(ordered_oids.len());
-    let mut idx_entries: Vec<IdxEntry> = Vec::with_capacity(ordered_oids.len());
-
-    for &oid in &ordered_oids {
-        let entry_start = offset;
+    let encode_entry = |oid: ObjectId,
+                        entry_start: u64,
+                        written_offsets: &HashMap<ObjectId, u64>|
+     -> Result<Vec<u8>, CliError> {
         let mut entry_bytes: Vec<u8> = Vec::new();
 
         if let Some(reused) = reused_deltas.get(&oid) {
@@ -1660,29 +1848,39 @@ fn write_pack_objects(
             entry_bytes.extend_from_slice(&z);
         }
 
-        if entry_bytes.is_empty() {
-            if !explicit_compression
-                && (direct_raw_bases.contains(&oid) || reused_bases.contains_key(&oid))
-            {
-                if let Some(raw_base) = reused_bases.get(&oid) {
-                    let raw_zlib = pack_idx::read_raw_slice(
-                        &raw_base.pack_path,
-                        raw_base.data_offset,
-                        raw_base.data_len,
-                    )?;
-                    encode_pack_entry_hdr(
-                        raw_base.obj_type,
-                        raw_base.uncompressed_size,
-                        &mut entry_bytes,
-                    );
-                    entry_bytes.extend_from_slice(&raw_zlib);
-                }
+        if entry_bytes.is_empty()
+            && !explicit_compression
+            && (direct_raw_bases.contains(&oid) || reused_bases.contains_key(&oid))
+        {
+            if let Some(raw_base) = reused_bases.get(&oid) {
+                let raw_zlib = pack_idx::read_raw_slice(
+                    &raw_base.pack_path,
+                    raw_base.data_offset,
+                    raw_base.data_len,
+                )?;
+                encode_pack_entry_hdr(
+                    raw_base.obj_type,
+                    raw_base.uncompressed_size,
+                    &mut entry_bytes,
+                );
+                entry_bytes.extend_from_slice(&raw_zlib);
             }
         }
 
         if entry_bytes.is_empty() {
-            let (kind, data): (ObjectKind, &[u8]) = if let Some(&sidx) = staged_by_oid.get(&oid) {
-                (staged[sidx].kind, staged[sidx].payload.as_slice())
+            if let Some(&sidx) = staged_by_oid.get(&oid) {
+                let kind = staged[sidx].kind;
+                let data = staged[sidx].payload.as_slice();
+                let ty: u8 = match kind {
+                    ObjectKind::Commit => 1,
+                    ObjectKind::Tree => 2,
+                    ObjectKind::Blob => 3,
+                    ObjectKind::Tag => 4,
+                };
+                encode_pack_entry_hdr(ty, data.len() as u64, &mut entry_bytes);
+                let z = deflate_zlib(data, writer_opts.compression_level)
+                    .map_err(|e| CliError::fatal(format!("deflate error: {}", e)))?;
+                entry_bytes.extend_from_slice(&z);
             } else {
                 let (k, d) = source
                     .read_object(&oid)?
@@ -1704,25 +1902,153 @@ fn write_pack_objects(
                 let z = deflate_zlib(&d, writer_opts.compression_level)
                     .map_err(|e| CliError::fatal(format!("deflate error: {}", e)))?;
                 entry_bytes.extend_from_slice(&z);
-                (k, &[])
-            };
-            if entry_bytes.is_empty() {
-                let ty: u8 = match kind {
-                    ObjectKind::Commit => 1,
-                    ObjectKind::Tree => 2,
-                    ObjectKind::Blob => 3,
-                    ObjectKind::Tag => 4,
-                };
-                encode_pack_entry_hdr(ty, data.len() as u64, &mut entry_bytes);
-                let z = deflate_zlib(data, writer_opts.compression_level)
-                    .map_err(|e| CliError::fatal(format!("deflate error: {}", e)))?;
-                entry_bytes.extend_from_slice(&z);
             }
         }
 
+        Ok(entry_bytes)
+    };
+
+    // 6. Stream packfile v2 entries (single pack fast path, or multi-pack split under pack_size_limit).
+    if pack_size_limit.is_none() || ordered_oids.is_empty() {
+        let tmp_pack_path = tmp_dir.join("tmp.pack");
+        let mut pack_file = BufWriter::new(File::create(&tmp_pack_path)?);
+        let mut pack_sha = Sha1::new();
+
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(b"PACK");
+        hdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&(ordered_oids.len() as u32).to_be_bytes());
+        pack_file.write_all(&hdr)?;
+        pack_sha.update(&hdr);
+
+        let mut offset: u64 = 12;
+        let mut written_offsets: HashMap<ObjectId, u64> =
+            HashMap::with_capacity(ordered_oids.len());
+        let mut idx_entries: Vec<IdxEntry> = Vec::with_capacity(ordered_oids.len());
+
+        for &oid in &ordered_oids {
+            let entry_start = offset;
+            let entry_bytes = encode_entry(oid, entry_start, &written_offsets)?;
+            let crc = crc32(&entry_bytes);
+            pack_file.write_all(&entry_bytes)?;
+            pack_sha.update(&entry_bytes);
+            written_offsets.insert(oid, entry_start);
+            idx_entries.push(IdxEntry {
+                oid,
+                offset: entry_start,
+                crc,
+            });
+            offset += entry_bytes.len() as u64;
+        }
+
+        let pack_checksum = pack_sha.finish();
+        pack_file.write_all(&pack_checksum)?;
+        pack_file.flush()?;
+        drop(pack_file);
+
+        let pack_name_hex = pack_idx::pack_name_hash_from_entries(&idx_entries).to_hex();
+        let final_pack = tmp_dir.join(format!("pack-{}.pack", pack_name_hex));
+        let final_idx = tmp_dir.join(format!("pack-{}.idx", pack_name_hex));
+        move_file(&tmp_pack_path, &final_pack)?;
+        let idx_bytes = pack_idx::write_idx_for_spec(index_version, &idx_entries, pack_checksum)?;
+        atomic_write(&final_idx, &idx_bytes)?;
+
+        return Ok(vec![WrittenPack {
+            pack_path: final_pack,
+            idx_path: final_idx,
+            obj_count: ordered_oids.len(),
+            pack_name_hex,
+        }]);
+    }
+
+    let limit = pack_size_limit.unwrap();
+    let mut written_packs: Vec<WrittenPack> = Vec::new();
+    let mut chunk_idx: usize = 0;
+
+    let open_chunk = |idx: usize| -> Result<(PathBuf, BufWriter<File>), CliError> {
+        let p = tmp_dir.join(format!("tmp_{}.pack", idx));
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)?;
+        let mut w = BufWriter::new(f);
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(b"PACK");
+        hdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&0u32.to_be_bytes());
+        w.write_all(&hdr)?;
+        Ok((p, w))
+    };
+
+    let finalize_chunk = |tmp_pack_path: PathBuf,
+                          writer: BufWriter<File>,
+                          idx_entries: &[IdxEntry]|
+     -> Result<WrittenPack, CliError> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&(idx_entries.len() as u32).to_be_bytes())?;
+        file.seek(SeekFrom::Start(0))?;
+
+        let mut sha = Sha1::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
+        }
+        let pack_checksum = sha.finish();
+        file.write_all(&pack_checksum)?;
+        file.flush()?;
+        drop(file);
+
+        let pack_name_hex = pack_idx::pack_name_hash_from_entries(idx_entries).to_hex();
+        let final_pack = tmp_dir.join(format!("pack-{}.pack", pack_name_hex));
+        let final_idx = tmp_dir.join(format!("pack-{}.idx", pack_name_hex));
+        move_file(&tmp_pack_path, &final_pack)?;
+        let idx_bytes = pack_idx::write_idx_for_spec(index_version, idx_entries, pack_checksum)?;
+        atomic_write(&final_idx, &idx_bytes)?;
+
+        Ok(WrittenPack {
+            pack_path: final_pack,
+            idx_path: final_idx,
+            obj_count: idx_entries.len(),
+            pack_name_hex,
+        })
+    };
+
+    let (mut cur_tmp_pack, mut cur_writer) = open_chunk(chunk_idx)?;
+    let mut offset: u64 = 12;
+    let mut written_offsets: HashMap<ObjectId, u64> = HashMap::new();
+    let mut idx_entries: Vec<IdxEntry> = Vec::new();
+
+    for &oid in &ordered_oids {
+        let mut entry_bytes = encode_entry(oid, offset, &written_offsets)?;
+        if !idx_entries.is_empty()
+            && offset
+                .saturating_add(entry_bytes.len() as u64)
+                .saturating_add(20)
+                > limit
+        {
+            written_packs.push(finalize_chunk(cur_tmp_pack, cur_writer, &idx_entries)?);
+            chunk_idx += 1;
+            let (next_path, next_writer) = open_chunk(chunk_idx)?;
+            cur_tmp_pack = next_path;
+            cur_writer = next_writer;
+            offset = 12;
+            written_offsets.clear();
+            idx_entries.clear();
+            // Re-encode against empty `written_offsets` so this new pack is self-contained.
+            entry_bytes = encode_entry(oid, offset, &written_offsets)?;
+        }
+
+        let entry_start = offset;
         let crc = crc32(&entry_bytes);
-        pack_file.write_all(&entry_bytes)?;
-        pack_sha.update(&entry_bytes);
+        cur_writer.write_all(&entry_bytes)?;
         written_offsets.insert(oid, entry_start);
         idx_entries.push(IdxEntry {
             oid,
@@ -1732,19 +2058,11 @@ fn write_pack_objects(
         offset += entry_bytes.len() as u64;
     }
 
-    let pack_checksum = pack_sha.finish();
-    pack_file.write_all(&pack_checksum)?;
-    pack_file.flush()?;
-    drop(pack_file);
+    if !idx_entries.is_empty() {
+        written_packs.push(finalize_chunk(cur_tmp_pack, cur_writer, &idx_entries)?);
+    }
 
-    let pack_name_hex = pack_idx::pack_name_hash_from_entries(&idx_entries).to_hex();
-    let final_pack = tmp_dir.join(format!("pack-{}.pack", pack_name_hex));
-    let final_idx = tmp_dir.join(format!("pack-{}.idx", pack_name_hex));
-    move_file(&tmp_pack_path, &final_pack)?;
-    let idx_bytes = pack_idx::write_idx_for_spec(index_version, &idx_entries, pack_checksum)?;
-    atomic_write(&final_idx, &idx_bytes)?;
-
-    Ok((final_pack, final_idx, ordered_oids.len(), pack_name_hex))
+    Ok(written_packs)
 }
 
 fn count_pack_deltas(pack_path: &Path, idx_path: &Path) -> Result<usize, CliError> {
@@ -1892,9 +2210,20 @@ fn index_pack_with_io<R: Read, W: Write>(
 fn index_pack_with_streams<R: Read, W: Write, E: Write>(
     opts: &GlobalOpts,
     args: &[String],
+    stdin: R,
+    out: &mut W,
+    err: &mut E,
+) -> Result<(), CliError> {
+    index_pack_with_streams_inner(opts, args, stdin, out, err, true)
+}
+
+fn index_pack_with_streams_inner<R: Read, W: Write, E: Write>(
+    opts: &GlobalOpts,
+    args: &[String],
     mut stdin: R,
     out: &mut W,
     err: &mut E,
+    discover_repo: bool,
 ) -> Result<(), CliError> {
     let mut from_stdin = false;
     let mut verbose = false;
@@ -1906,6 +2235,7 @@ fn index_pack_with_streams<R: Read, W: Write, E: Write>(
     let mut verify_stat_only = false;
     let mut check_self_contained = false;
     let mut keep_msg: Option<String> = None;
+    let mut promisor_msg: Option<String> = None;
     let mut max_input_size: Option<u64> = None;
     let mut pack_header_override: Option<(u32, u32)> = None;
     let mut index_version = IndexVersionSpec::default();
@@ -1960,7 +2290,23 @@ fn index_pack_with_streams<R: Read, W: Write, E: Write>(
                 keep_msg = Some(String::new());
                 i += 1;
             }
-            "--rev-index" | "--no-rev-index" | "--promisor" => {
+            "--promisor" => {
+                promisor_msg = Some(String::new());
+                i += 1;
+            }
+            "--object-format" => {
+                let fmt = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `--object-format' requires a value"))?;
+                if fmt != "sha1" {
+                    return Err(CliError::fatal(format!(
+                        "unknown hash algorithm '{}'",
+                        fmt
+                    )));
+                }
+                i += 2;
+            }
+            "--rev-index" | "--no-rev-index" => {
                 i += 1;
             }
             "-h" | "--help" => {
@@ -2009,7 +2355,21 @@ fn index_pack_with_streams<R: Read, W: Write, E: Write>(
                 pack_header_override = Some((ver, cnt));
                 i += 1;
             }
-            other if other.starts_with("--threads=") || other.starts_with("--promisor=") => {
+            other if other.starts_with("--promisor=") => {
+                promisor_msg = Some(other["--promisor=".len()..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("--object-format=") => {
+                let fmt = &other["--object-format=".len()..];
+                if fmt != "sha1" {
+                    return Err(CliError::fatal(format!(
+                        "unknown hash algorithm '{}'",
+                        fmt
+                    )));
+                }
+                i += 1;
+            }
+            other if other.starts_with("--threads=") => {
                 i += 1;
             }
             other if other.starts_with('-') && other.len() > 1 => {
@@ -2022,25 +2382,30 @@ fn index_pack_with_streams<R: Read, W: Write, E: Write>(
         }
     }
 
-    let repo_opt = match Repo::discover_optional(opts) {
-        Ok(r) => r,
-        Err(e) => {
-            // Tolerate repos whose existing packs contain v1 or corrupt `.idx` files.
-            if Repo::open_paths_for_inspection(&opts_without_chdirs(opts)).is_ok() {
-                None
-            } else {
-                return Err(e);
+    let (repo_opt, object_dir_opt): (Option<Repo>, Option<PathBuf>) = if discover_repo {
+        let repo_opt = match Repo::discover_optional(opts) {
+            Ok(r) => r,
+            Err(e) => {
+                // Tolerate repos whose existing packs contain v1 or corrupt `.idx` files.
+                if Repo::open_paths_for_inspection(&opts_without_chdirs(opts)).is_ok() {
+                    None
+                } else {
+                    return Err(e);
+                }
             }
-        }
+        };
+        let object_dir_opt: Option<PathBuf> = repo_opt
+            .as_ref()
+            .map(|r| r.object_dir().to_path_buf())
+            .or_else(|| {
+                Repo::open_paths_for_inspection(&opts_without_chdirs(opts))
+                    .ok()
+                    .map(|(_, _, obj_dir)| obj_dir)
+            });
+        (repo_opt, object_dir_opt)
+    } else {
+        (None, None)
     };
-    let object_dir_opt: Option<PathBuf> = repo_opt
-        .as_ref()
-        .map(|r| r.object_dir().to_path_buf())
-        .or_else(|| {
-            Repo::open_paths_for_inspection(&opts_without_chdirs(opts))
-                .ok()
-                .map(|(_, _, obj_dir)| obj_dir)
-        });
 
     if fix_thin && !from_stdin {
         return Err(CliError::fatal("--fix-thin cannot be used without --stdin"));
@@ -2126,21 +2491,93 @@ fn index_pack_with_streams<R: Read, W: Write, E: Write>(
     }
 
     // Index the packfile without touching any sibling `.idx` on disk so `-o <idx>` never
-    // clobbers `<pack>.idx`.
-    let idx_res = match pack_idx::index_pack_file_to_entries(
-        &pack_path,
-        !strict && !fix_thin,
-        strict,
-        check_self_contained,
-    ) {
-        Ok(res) => res,
-        Err(e) => {
-            if install_into_repo {
-                let _ = fs::remove_file(&pack_path);
+    // clobbers `<pack>.idx`. When running inside a repository, also check every resolved object
+    // against existing local objects to catch SHA-1 collisions (regardless of `core.bigfilethreshold`).
+    let tolerant_store: Option<TolerantPackStore> = if repo_opt.is_none() {
+        object_dir_opt
+            .as_ref()
+            .and_then(|d| TolerantPackStore::open(d).ok())
+    } else {
+        None
+    };
+
+    let idx_res = {
+        let existing_checker = |oid: &ObjectId| -> Option<(ObjectKind, Vec<u8>)> {
+            if let Some(ref repo) = repo_opt {
+                if !repo.odb().exists(oid).unwrap_or(false) {
+                    return None;
+                }
+                repo.odb()
+                    .read(oid)
+                    .ok()
+                    .flatten()
+                    .map(|o| (o.kind(), o.into_data()))
+            } else if let Some(ref store) = tolerant_store {
+                store.read(oid).ok().flatten()
+            } else {
+                None
             }
-            return Err(e);
+        };
+        let has_repo = repo_opt.is_some() || tolerant_store.is_some();
+        let res = if has_repo {
+            pack_idx::index_pack_file_to_entries_checked(
+                &pack_path,
+                !strict && !fix_thin,
+                strict,
+                check_self_contained,
+                Some(existing_checker),
+            )
+        } else {
+            pack_idx::index_pack_file_to_entries(
+                &pack_path,
+                !strict && !fix_thin,
+                strict,
+                check_self_contained,
+            )
+        };
+        match res {
+            Ok(r) => r,
+            Err(e) => {
+                if install_into_repo {
+                    let _ = fs::remove_file(&pack_path);
+                }
+                return Err(e);
+            }
         }
     };
+
+    // Enforce `--strict` object reachability against the target repository's existing ODB.
+    if strict && !idx_res.missing_in_pack_refs.is_empty() {
+        if let Some(ref repo) = repo_opt {
+            for (src_oid, src_kind, target_oid) in &idx_res.missing_in_pack_refs {
+                if !repo.odb().exists(target_oid).unwrap_or(false) {
+                    if install_into_repo {
+                        let _ = fs::remove_file(&pack_path);
+                    }
+                    return Err(CliError::fatal(format!(
+                        "fsck error in {} {}: missing referenced object {}",
+                        src_kind.as_str(),
+                        src_oid,
+                        target_oid
+                    )));
+                }
+            }
+        } else if let Some(ref store) = tolerant_store {
+            for (src_oid, src_kind, target_oid) in &idx_res.missing_in_pack_refs {
+                if store.read(target_oid).ok().flatten().is_none() {
+                    if install_into_repo {
+                        let _ = fs::remove_file(&pack_path);
+                    }
+                    return Err(CliError::fatal(format!(
+                        "fsck error in {} {}: missing referenced object {}",
+                        src_kind.as_str(),
+                        src_oid,
+                        target_oid
+                    )));
+                }
+            }
+        }
+    }
 
     for warning in &idx_res.warnings {
         writeln!(err, "{}", warning)?;
@@ -2188,6 +2625,19 @@ fn index_pack_with_streams<R: Read, W: Write, E: Write>(
             format!("{}\n", msg)
         };
         fs::write(&keep_path, content)?;
+    }
+
+    // Write `.promisor` file if requested.
+    if let Some(ref msg) = promisor_msg {
+        let promisor_path = final_pack.with_extension("promisor");
+        let content = if msg.is_empty() {
+            String::new()
+        } else if msg.ends_with('\n') {
+            msg.clone()
+        } else {
+            format!("{}\n", msg)
+        };
+        fs::write(&promisor_path, content)?;
     }
 
     // Output format matches upstream `git index-pack`.
@@ -2452,13 +2902,29 @@ fn unpack_objects_with_io<R: Read>(
     }
 
     if strict {
-        // Validate every object strictly before writing loose objects.
-        if let Err(e) = pack_idx::index_pack_file_to_entries(&tmp_pack, false, true, false) {
-            // Thin packs whose bases exist in `repo.odb()` fail with unresolved delta;
-            // fall through to `unpack_objects` for those, but propagate real fsck/corrupt errors.
-            if !e.message.contains("unresolved delta") {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
+        // Validate every object strictly and enforce connectivity against pack + local ODB
+        // before writing any loose objects.
+        match pack_idx::index_pack_file_to_entries(&tmp_pack, false, true, false) {
+            Ok(idx_res) => {
+                for (src_oid, src_kind, target_oid) in &idx_res.missing_in_pack_refs {
+                    if !repo.odb().exists(target_oid).unwrap_or(false) {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return Err(CliError::fatal(format!(
+                            "fsck error in {} {}: missing referenced object {}",
+                            src_kind.as_str(),
+                            src_oid,
+                            target_oid
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                // Thin packs whose bases exist in `repo.odb()` fail with unresolved delta;
+                // fall through to `unpack_objects` for those, but propagate real fsck/corrupt errors.
+                if !e.message.contains("unresolved delta") {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
             }
         }
     }
@@ -4721,6 +5187,392 @@ mod tests {
                 err_str
             );
         }
+    }
+
+    #[test]
+    fn pack_objects_stdin_parsing_revs_and_stdin_rejection() {
+        let tr = TempRepo::new("stdin_parsing");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+        let b1 = repo.odb().write(ObjectKind::Blob, b"one\n").unwrap();
+        let b2 = repo.odb().write(ObjectKind::Blob, b"two\n").unwrap();
+        let mut t1_tree = Tree::new();
+        t1_tree.insert(TreeEntry::new(FileMode::Regular, b"one.t".to_vec(), b1));
+        let t1 = repo.odb().write(ObjectKind::Tree, &t1_tree.serialize()).unwrap();
+        let mut t2_tree = Tree::new();
+        t2_tree.insert(TreeEntry::new(FileMode::Regular, b"two.t".to_vec(), b2));
+        let t2 = repo.odb().write(ObjectKind::Tree, &t2_tree.serialize()).unwrap();
+        let c1_body = format!(
+            "tree {}\nauthor A <a@b.c> 1000 +0000\ncommitter A <a@b.c> 1000 +0000\n\none\n",
+            t1
+        );
+        let c1 = repo.odb().write(ObjectKind::Commit, c1_body.as_bytes()).unwrap();
+        let c2_body = format!(
+            "tree {}\nparent {}\nauthor A <a@b.c> 1001 +0000\ncommitter A <a@b.c> 1001 +0000\n\ntwo\n",
+            t2, c1
+        );
+        let c2 = repo.odb().write(ObjectKind::Commit, c2_body.as_bytes()).unwrap();
+        drop(repo);
+
+        // 1. `--stdin` is rejected as ambiguous/disallowed.
+        let mut out = Vec::new();
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--stdin", "--stdout"]),
+            Cursor::new(b"".as_slice()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .contains("disallowed abbreviated or ambiguous option 'stdin'"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // 2. Non-`--revs` bad line & empty line format.
+        let bad_in = format!("{}\ngarbage\n{}\n", c1, c2);
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--stdout"]),
+            Cursor::new(bad_in.as_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "expected object ID, got garbage:\n garbage\n");
+
+        let empty_in = format!("{}\n\n{}\n", c1, c2);
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--stdout"]),
+            Cursor::new(empty_in.as_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "expected object ID, got garbage:\n \n");
+
+        // 3. `--revs` bad revision message.
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--revs", "--stdout"]),
+            Cursor::new(bad_in.as_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "bad revision 'garbage'");
+
+        // 4. `--revs` stops reading at the first empty line (only c1 + t1 + b1 = 3 objects).
+        let base = tr.root.join("revs-empty");
+        out.clear();
+        pack_objects_with_io(
+            &opts,
+            &s(&["--revs", base.to_str().unwrap()]),
+            Cursor::new(empty_in.as_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        let hash = String::from_utf8(out).unwrap().trim().to_string();
+        let idx = CliPackIndex::open(&tr.root.join(format!("revs-empty-{}.idx", hash))).unwrap();
+        assert_eq!(idx.object_count(), 3);
+        assert!(idx.lookup(&c1).unwrap().is_some());
+        assert!(idx.lookup(&c2).unwrap().is_none());
+    }
+
+    #[test]
+    fn pack_objects_stdin_packs_excludes_missing_and_unpacked() {
+        let tr = TempRepo::new("stdin_packs");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+        let b_a = repo.odb().write(ObjectKind::Blob, b"pack-a-data\n").unwrap();
+        let b_b = repo.odb().write(ObjectKind::Blob, b"pack-b-data\n").unwrap();
+        let b_c = repo.odb().write(ObjectKind::Blob, b"pack-c-data\n").unwrap();
+        let pack_dir = tr.root.join(".git/objects/pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+        drop(repo);
+
+        // Incompatible option checks.
+        let mut out = Vec::new();
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--stdin-packs", "--stdout", "--filter=blob:none"]),
+            Cursor::new(b"".as_slice()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("cannot use --filter with --stdin-packs"));
+
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--stdin-packs", "--revs", "--stdout"]),
+            Cursor::new(b"".as_slice()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err
+            .message
+            .contains("cannot use internal rev list with --stdin-packs"));
+
+        // Missing pack names are reported in lexicographical order.
+        let err = pack_objects_with_io(
+            &opts,
+            &s(&["--stdin-packs", "--stdout"]),
+            Cursor::new(b"zzz.pack\naaa.pack\n".as_slice()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "could not find pack 'aaa.pack'");
+
+        // Create packs A, B, C inside objects/pack.
+        let make_pack = |label: &str, oid: ObjectId| -> String {
+            let mut o = Vec::new();
+            let base = pack_dir.join(format!("pack-{}", label));
+            pack_objects_with_io(
+                &opts,
+                &s(&[base.to_str().unwrap()]),
+                Cursor::new(format!("{}\n", oid).into_bytes()),
+                &mut o,
+            )
+            .unwrap();
+            let h = String::from_utf8(o).unwrap().trim().to_string();
+            format!("pack-{}-{}.pack", label, h)
+        };
+        let pack_a = make_pack("A", b_a);
+        let pack_b = make_pack("B", b_b);
+        let pack_c = make_pack("C", b_c);
+
+        // Add a loose commit referencing a missing/broken tree so `--unpacked` tests dangling links too.
+        let repo = Repo::open(&opts).unwrap();
+        let dangling_commit = repo
+            .odb()
+            .write(
+                ObjectKind::Commit,
+                b"tree 1111111111111111111111111111111111111111\nauthor A <a@b.c> 1 +0000\ncommitter A <a@b.c> 1 +0000\n\nbroken\n",
+            )
+            .unwrap();
+        drop(repo);
+
+        // Pack A + C - B + --unpacked loose objects.
+        let base_out = tr.root.join("combined");
+        out.clear();
+        let stdin_list = format!("{}\n^{}\n{}\n", pack_a, pack_b, pack_c);
+        pack_objects_with_io(
+            &opts,
+            &s(&["--stdin-packs", "--unpacked", base_out.to_str().unwrap()]),
+            Cursor::new(stdin_list.as_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        let hash = String::from_utf8(out).unwrap().trim().to_string();
+        let idx = CliPackIndex::open(&tr.root.join(format!("combined-{}.idx", hash))).unwrap();
+        assert!(idx.lookup(&b_a).unwrap().is_some());
+        assert!(idx.lookup(&b_b).unwrap().is_none());
+        assert!(idx.lookup(&b_c).unwrap().is_some());
+        assert!(idx.lookup(&dangling_commit).unwrap().is_some());
+    }
+
+    #[test]
+    fn pack_objects_pack_size_limit_splits_and_clamps_to_1mib() {
+        let tr = TempRepo::new("pack_size_limit");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+
+        // Generate two incompressible ~1.2 MiB blobs using a deterministic xorshift PRNG.
+        let make_random_blob = |mut seed: u64, len: usize| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                buf.push((seed & 0xff) as u8);
+            }
+            buf
+        };
+        let big1 = repo
+            .odb()
+            .write(ObjectKind::Blob, &make_random_blob(0x1234_5678, 1_200_000))
+            .unwrap();
+        let big2 = repo
+            .odb()
+            .write(ObjectKind::Blob, &make_random_blob(0x9abc_def0, 1_200_000))
+            .unwrap();
+        let small = repo.odb().write(ObjectKind::Blob, b"small object\n").unwrap();
+        drop(repo);
+
+        // With --max-pack-size=1 (clamped to 1 MiB), each ~1.2 MiB blob gets its own pack and
+        // `small` gets a third pack (3 packs total), all self-contained and passing verify-pack.
+        let base = tr.root.join("split");
+        let mut out = Vec::new();
+        let list = format!("{}\n{}\n{}\n", big1, big2, small);
+        pack_objects_with_io(
+            &opts,
+            &s(&["--max-pack-size=1", base.to_str().unwrap()]),
+            Cursor::new(list.as_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        let hashes: Vec<String> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(hashes.len(), 3, "expected 3 split packs, got {:?}", hashes);
+
+        let mut total_objs = 0u32;
+        for h in &hashes {
+            let p = tr.root.join(format!("split-{}.pack", h));
+            let i = tr.root.join(format!("split-{}.idx", h));
+            let idx = CliPackIndex::open(&i).unwrap();
+            total_objs += idx.object_count();
+            let mut vp_out = Vec::new();
+            verify_pack_with_io(&opts, &s(&[p.to_str().unwrap()]), &mut vp_out).unwrap();
+        }
+        assert_eq!(total_objs, 3);
+    }
+
+    #[test]
+    fn strict_reachability_and_non_repo_index_pack() {
+        let tr_src = TempRepo::new("strict_src");
+        let src_opts = tr_src.opts();
+        let repo = Repo::open(&src_opts).unwrap();
+        let blob = repo.odb().write(ObjectKind::Blob, b"leaf\n").unwrap();
+        let mut tree_obj = Tree::new();
+        tree_obj.insert(TreeEntry::new(FileMode::Regular, b"f".to_vec(), blob));
+        let tree = repo
+            .odb()
+            .write(ObjectKind::Tree, &tree_obj.serialize())
+            .unwrap();
+        let commit_body = format!(
+            "tree {}\nauthor A <a@b.c> 100 +0000\ncommitter A <a@b.c> 100 +0000\n\nmsg\n",
+            tree
+        );
+        let commit = repo
+            .odb()
+            .write(ObjectKind::Commit, commit_body.as_bytes())
+            .unwrap();
+        drop(repo);
+
+        // Pack ONLY commit + tree (omitting `blob` so strict reachability must fail in an empty repo).
+        let mut incomplete_pack = Vec::new();
+        pack_objects_with_io(
+            &src_opts,
+            &s(&["--stdout"]),
+            Cursor::new(format!("{}\n{}\n", commit, tree).into_bytes()),
+            &mut incomplete_pack,
+        )
+        .unwrap();
+
+        let tr_dst = TempRepo::new("strict_dst");
+        let dst_opts = tr_dst.opts();
+
+        // 1. unpack-objects --strict rejects missing referenced blob.
+        let err = unpack_objects_with_io(
+            &dst_opts,
+            &s(&["--strict"]),
+            Cursor::new(incomplete_pack.as_slice()),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("missing referenced object"),
+            "unexpected unpack-objects --strict error: {}",
+            err.message
+        );
+
+        // 2. index-pack --strict --stdin rejects missing referenced blob.
+        let mut ip_out = Vec::new();
+        let mut ip_err = Vec::new();
+        let err = index_pack_with_streams(
+            &dst_opts,
+            &s(&["--strict", "--stdin"]),
+            Cursor::new(incomplete_pack.as_slice()),
+            &mut ip_out,
+            &mut ip_err,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("missing referenced object"),
+            "unexpected index-pack --strict error: {}",
+            err.message
+        );
+
+        // 3. index-pack --strict --object-format=sha1 --promisor=promised <pack> works outside any repo.
+        let non_repo_dir = make_temp_dir(&std::env::temp_dir(), "rgit_non_repo_strict").unwrap();
+        let pack_file = non_repo_dir.join("standalone.pack");
+        fs::write(&pack_file, &incomplete_pack).unwrap();
+        let non_repo_opts = GlobalOpts::default();
+        ip_out.clear();
+        ip_err.clear();
+        index_pack_with_streams_inner(
+            &non_repo_opts,
+            &s(&[
+                "--strict",
+                "--object-format=sha1",
+                "--promisor=promised",
+                pack_file.to_str().unwrap(),
+            ]),
+            Cursor::new(b"".as_slice()),
+            &mut ip_out,
+            &mut ip_err,
+            false,
+        )
+        .unwrap();
+        assert!(non_repo_dir.join("standalone.idx").exists());
+        assert_eq!(
+            fs::read_to_string(non_repo_dir.join("standalone.promisor")).unwrap(),
+            "promised\n"
+        );
+        let _ = fs::remove_dir_all(&non_repo_dir);
+    }
+
+    #[test]
+    fn index_pack_detects_sha1_collision_with_local_repo() {
+        let tr = TempRepo::new("sha1_collision");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+        let blob_oid = repo
+            .odb()
+            .write(ObjectKind::Blob, b"original blob content\n")
+            .unwrap();
+        let git_dir = tr.root.join(".git");
+        drop(repo);
+
+        // Build a valid pack containing `blob_oid`.
+        let pack_path = tr.root.join("valid.pack");
+        let mut pack_bytes = Vec::new();
+        pack_objects_with_io(
+            &opts,
+            &s(&["--stdout"]),
+            Cursor::new(format!("{}\n", blob_oid).into_bytes()),
+            &mut pack_bytes,
+        )
+        .unwrap();
+        fs::write(&pack_path, &pack_bytes).unwrap();
+
+        // Replace the loose object at `blob_oid`'s path with different bytes (fake SHA-1 collision).
+        let hex = blob_oid.to_hex();
+        let loose_path = git_dir.join("objects").join(&hex[..2]).join(&hex[2..]);
+        let fake_raw = b"blob 22\0tampered blob content\n";
+        let fake_z = deflate_zlib(fake_raw, CompressionLevel::Default).unwrap();
+        let mut perms = fs::metadata(&loose_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&loose_path, perms).unwrap();
+        fs::write(&loose_path, &fake_z).unwrap();
+
+        let idx_out = tr.root.join("collision.idx");
+        let mut out = Vec::new();
+        let mut err_buf = Vec::new();
+        let err = index_pack_with_streams(
+            &opts,
+            &s(&["-o", idx_out.to_str().unwrap(), pack_path.to_str().unwrap()]),
+            Cursor::new(b"".as_slice()),
+            &mut out,
+            &mut err_buf,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("SHA1 COLLISION FOUND WITH {} !", blob_oid)
+        );
     }
 }
 
