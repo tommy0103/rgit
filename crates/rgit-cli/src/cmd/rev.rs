@@ -6634,17 +6634,13 @@ fn emit_log_commit(
     if !*first {
         if w.nul_sep {
             out.write_all(&[0u8])?;
-        } else if !is_oneline && !is_tformat && !is_format_not_tformat {
+        } else if !is_oneline && !is_tformat {
             writeln!(out)?;
         }
     }
 
     write!(out, "{}", formatted)?;
     if !is_format_not_tformat || !diff_buf.is_empty() {
-        writeln!(out)?;
-    } else if is_format_not_tformat {
-        // `format:` uses newline as separator between commits (no trailing newline after last?
-        // Actually git adds a newline after each commit for non-empty `format:` when stdout).
         writeln!(out)?;
     }
 

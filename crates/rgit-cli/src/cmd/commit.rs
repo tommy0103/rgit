@@ -10,6 +10,7 @@ use crate::cmd::status::{
     apply_staged_renames_and_copies, parse_untracked_mode, resolve_status_rename_config,
     write_status_long, write_status_short, StatusFormat,
 };
+use crate::cmd::trailer::{append_signoff_bytes, apply_trailers_bytes, TrailerConfig};
 use crate::cmd::worktree::{
     commit_subject, flatten_tree, is_missing_err, join_wt, normalize_pathspecs_for_repo,
     parse_pathspec_flag, read_head_commit_oid, read_or_empty_index, resolve_worktree_arg_path,
@@ -18,13 +19,15 @@ use crate::cmd::worktree::{
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
-    status, EntryFlags, Index, IndexEntry, StatData, StatusOptions, StatusState,
+    status, EntryFlags, Index, IndexEntry, StatData, StatusEntry, StatusOptions, StatusReport,
+    StatusState,
 };
 use rgit_object::{hash_object, sanitize_ident_field, Commit, ObjectId, ObjectKind, Signature};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName};
+use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{diff_trees, format_rename_path, format_shortstat, DiffOptions, DiffStatus};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -40,6 +43,37 @@ enum CleanupMode {
     Scissors,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FixupMode {
+    Fixup(String),
+    Amend(String),
+    Reword(String),
+}
+
+impl FixupMode {
+    fn parse(raw: &str) -> Self {
+        if let Some(rest) = raw.strip_prefix("amend:") {
+            FixupMode::Amend(rest.to_string())
+        } else if let Some(rest) = raw.strip_prefix("reword:") {
+            FixupMode::Reword(rest.to_string())
+        } else {
+            FixupMode::Fixup(raw.to_string())
+        }
+    }
+
+    fn is_reword(&self) -> bool {
+        matches!(self, FixupMode::Reword(_))
+    }
+
+    fn is_amend(&self) -> bool {
+        matches!(self, FixupMode::Amend(_))
+    }
+
+    fn is_amend_or_reword(&self) -> bool {
+        matches!(self, FixupMode::Amend(_) | FixupMode::Reword(_))
+    }
+}
+
 /// Entry point for `git commit`.
 pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut messages: Vec<String> = Vec::new();
@@ -53,7 +87,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut signoff = false;
     let mut allow_empty = false;
     let mut allow_empty_message = false;
-    let mut _no_edit = false;
+    let mut edit_flag: Option<bool> = None;
     let mut author_override: Option<String> = None;
     let mut date_override: Option<String> = None;
     let mut reset_author = false;
@@ -68,9 +102,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut show_branch = false;
     let mut template_arg: Option<String> = None;
     let mut quiet = false;
-    let mut _verbose = false;
-    let mut _status_opt: Option<bool> = None;
-    let mut _untracked_opt: Option<Option<u8>> = None;
+    let mut _verbose_count: usize = 0;
+    let mut status_opt: Option<bool> = None;
+    let mut untracked_opt: Option<Option<u8>> = None;
     let mut trailers: Vec<String> = Vec::new();
     let mut pathspec_from_file: Option<PathBuf> = None;
     let mut pathspec_file_nul = false;
@@ -143,6 +177,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             s if s.starts_with("--reedit-message=") => {
                 reedit_commit = Some(s["--reedit-message=".len()..].to_string());
             }
+            s if s.starts_with("-c") && s.len() > 2 => {
+                reedit_commit = Some(s[2..].to_string());
+            }
             "--amend" => amend = true,
             "-a" | "--all" => all_tracked = true,
             "--interactive" => interactive = true,
@@ -151,8 +188,8 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             "--no-signoff" => signoff = false,
             "--allow-empty" => allow_empty = true,
             "--allow-empty-message" => allow_empty_message = true,
-            "--no-edit" => _no_edit = true,
-            "-e" | "--edit" => _no_edit = false,
+            "--no-edit" => edit_flag = Some(false),
+            "-e" | "--edit" => edit_flag = Some(true),
             "--author" => {
                 let a = args
                     .get(i + 1)
@@ -221,8 +258,8 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             }
             "-z" | "--null" => nul_terminated = true,
             "--branch" => show_branch = true,
-            "--status" => _status_opt = Some(true),
-            "--no-status" => _status_opt = Some(false),
+            "--status" => status_opt = Some(true),
+            "--no-status" => status_opt = Some(false),
             "-t" | "--template" => {
                 let t = args
                     .get(i + 1)
@@ -233,15 +270,18 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             s if s.starts_with("--template=") => {
                 template_arg = Some(s["--template=".len()..].to_string());
             }
+            s if s.starts_with("-t") && s.len() > 2 => {
+                template_arg = Some(s[2..].to_string());
+            }
             "-q" | "--quiet" => quiet = true,
-            "-v" | "--verbose" => _verbose = true,
+            "-v" | "--verbose" => _verbose_count += 1,
             "-n" | "--no-verify" | "--verify" | "--no-post-rewrite" | "--no-gpg-sign" => {}
-            "-u" | "--untracked-files" => _untracked_opt = Some(Some(1)),
+            "-u" | "--untracked-files" => untracked_opt = Some(Some(1)),
             s if s.starts_with("--untracked-files=") => {
-                _untracked_opt = Some(parse_untracked_mode(&s["--untracked-files=".len()..])?);
+                untracked_opt = Some(parse_untracked_mode(&s["--untracked-files=".len()..])?);
             }
             s if s.starts_with("-u") && s.len() > 2 => {
-                _untracked_opt = Some(parse_untracked_mode(&s[2..])?);
+                untracked_opt = Some(parse_untracked_mode(&s[2..])?);
             }
             "--trailer" => {
                 let tr = args
@@ -262,8 +302,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                         'p' => patch = true,
                         's' => signoff = true,
                         'q' => quiet = true,
-                        'v' => _verbose = true,
-                        'n' | 'e' => {}
+                        'v' => _verbose_count += 1,
+                        'n' => {}
+                        'e' => edit_flag = Some(true),
                         'o' => only_paths = true,
                         'i' => include_paths = true,
                         'z' => nul_terminated = true,
@@ -293,6 +334,45 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                             }
                             break;
                         }
+                        'C' => {
+                            let rest: String = chars[j + 1..].iter().collect();
+                            if !rest.is_empty() {
+                                reuse_commit = Some(rest);
+                            } else {
+                                let c = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("switch 'C' requires a value")
+                                })?;
+                                reuse_commit = Some(c.clone());
+                                i += 1;
+                            }
+                            break;
+                        }
+                        'c' => {
+                            let rest: String = chars[j + 1..].iter().collect();
+                            if !rest.is_empty() {
+                                reedit_commit = Some(rest);
+                            } else {
+                                let c = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("switch 'c' requires a value")
+                                })?;
+                                reedit_commit = Some(c.clone());
+                                i += 1;
+                            }
+                            break;
+                        }
+                        't' => {
+                            let rest: String = chars[j + 1..].iter().collect();
+                            if !rest.is_empty() {
+                                template_arg = Some(rest);
+                            } else {
+                                let t = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("switch 't' requires a value")
+                                })?;
+                                template_arg = Some(t.clone());
+                                i += 1;
+                            }
+                            break;
+                        }
                         other => {
                             return Err(CliError::usage(format!("unknown switch '{}'", other)));
                         }
@@ -308,6 +388,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         i += 1;
     }
 
+    let fixup_mode = fixup_arg.as_deref().map(FixupMode::parse);
+
+    // Validate option combinations (matching Git 2.39.5 `parse_and_validate_options`).
     if only_paths && include_paths {
         return Err(CliError::fatal("Only one of --include/--only can be used."));
     }
@@ -343,9 +426,87 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         ));
     }
 
+    // `--fixup` option incompatibilities (`t7500` #31, #32, #36..#42, #50).
+    if let Some(ref fm) = fixup_mode {
+        if file_arg.is_some() {
+            return Err(CliError::fatal(
+                "options '-F' and '--fixup' cannot be used together",
+            ));
+        }
+        if reuse_commit.is_some() {
+            return Err(CliError::fatal(
+                "options '-C' and '--fixup' cannot be used together",
+            ));
+        }
+        if reedit_commit.is_some() {
+            return Err(CliError::fatal(
+                "options '-c' and '--fixup' cannot be used together",
+            ));
+        }
+        if squash_arg.is_some() {
+            return Err(CliError::fatal(
+                "options '--squash' and '--fixup' cannot be used together",
+            ));
+        }
+        if fm.is_reword() {
+            if !messages.is_empty() {
+                return Err(CliError::fatal(
+                    "options '-m' and '--fixup:reword' cannot be used together",
+                ));
+            }
+            if all_tracked || include_paths || only_paths || interactive || patch {
+                return Err(CliError::fatal(
+                    "reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together",
+                ));
+            }
+            if !positionals.is_empty() {
+                return Err(CliError::fatal(format!(
+                    "reword option of '--fixup' and path '{}' cannot be used together",
+                    positionals[0]
+                )));
+            }
+        } else if fm.is_amend() && !messages.is_empty() {
+            return Err(CliError::fatal(
+                "options '-m' and '--fixup:amend' cannot be used together",
+            ));
+        }
+    }
+
+    // Mutual exclusion among `-m`, `-F`, `-C`, `-c` (`t7501` #4, #5, #35).
+    {
+        let msg_sources = usize::from(!messages.is_empty())
+            + usize::from(file_arg.is_some())
+            + usize::from(reuse_commit.is_some())
+            + usize::from(reedit_commit.is_some());
+        if msg_sources > 1 {
+            if !messages.is_empty() && file_arg.is_some() {
+                return Err(CliError::fatal(
+                    "options '-m' and '-F' cannot be used together",
+                ));
+            }
+            if !messages.is_empty() && reuse_commit.is_some() {
+                return Err(CliError::fatal(
+                    "options '-m' and '-C' cannot be used together",
+                ));
+            }
+            if !messages.is_empty() && reedit_commit.is_some() {
+                return Err(CliError::fatal(
+                    "options '-m' and '-c' cannot be used together",
+                ));
+            }
+            return Err(CliError::fatal(
+                "Only one of -c/-C/-F/--fixup can be used.",
+            ));
+        }
+    }
+
     let repo = Repo::open(opts)?;
     let wt = repo.work_tree()?.to_path_buf();
     let gd = repo.paths().git_dir().to_path_buf();
+
+    // Validate cleanup mode early (matches `t7502.38, .39`).
+    let cleanup_mode = resolve_cleanup_mode(repo.config(), cleanup_arg.as_deref())?;
+
     let mut real_index = read_or_empty_index(&repo)?;
 
     // Check unmerged index entries (allow `--dry-run` to print conflict status and exit 1).
@@ -419,7 +580,24 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             "cannot do a partial commit during a merge.",
         ));
     }
-    if (only_paths || include_paths) && !has_pathspecs {
+
+    let fixup_is_reword = fixup_mode.as_ref().map_or(false, FixupMode::is_reword);
+    let fixup_is_amend = fixup_mode.as_ref().map_or(false, FixupMode::is_amend);
+    if fixup_is_reword && has_pathspecs {
+        return Err(CliError::fatal(
+            "reword option of '--fixup' and '--pathspec-from-file' cannot be used together",
+        ));
+    }
+
+    // `--only` without pathspecs is allowed with `--amend`, `--allow-empty`, or `--fixup=amend:`
+    // (`t7501` #26, #27; `t7500` #29). `--include` without pathspecs is always rejected.
+    let only_without_paths_allowed = amend || allow_empty || fixup_is_amend;
+    if include_paths && !has_pathspecs {
+        return Err(CliError::fatal(
+            "No paths with --include/--only does not make sense.",
+        ));
+    }
+    if only_paths && !has_pathspecs && !only_without_paths_allowed {
         return Err(CliError::fatal(
             "No paths with --include/--only does not make sense.",
         ));
@@ -443,8 +621,14 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
 
     let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
 
-    // Determine commit index (either real_index or temporary index for `-o` partial commit).
-    let mut commit_index = if all_tracked {
+    // Whether we ignore all staged changes and commit strictly HEAD's tree:
+    // `--amend --only`, `--allow-empty --only`, `--fixup=amend: --only` (no paths), or `--fixup=reword:`.
+    let ignore_staged_only = (only_paths && !has_pathspecs) || fixup_is_reword;
+
+    // Determine commit index (real_index, HEAD-tree-only index, or temporary index for `-o` partial commit).
+    let mut commit_index = if ignore_staged_only {
+        build_index_from_head_tree(repo.odb(), head_commit.as_ref())?
+    } else if all_tracked {
         let mut idx = real_index.clone();
         let upd = crate::cmd::add::update_tracked_entries(
             &repo,
@@ -464,11 +648,22 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         }
         idx
     } else if let Some(ref ps) = parsed_pathspec {
-        // Collect matching tracked paths (or files on disk for `-i` / `-o`).
+        // Match pathspecs against BOTH real_index entries AND HEAD tree entries
+        // so already-removed paths (`git rm` / `git rm --cached`) are found (`t7501.8,44,45`, `t7502.8`).
         let mut matched_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
         for e in real_index.entries() {
             if e.stage() == 0 && ps.matches(e.path(), false) {
                 matched_paths.insert(e.path().to_vec());
+            }
+        }
+        let head_flat = if let Some(ref hc) = head_commit {
+            flatten_tree(repo.odb(), hc.tree())?
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        for path in head_flat.keys() {
+            if ps.matches(path, false) {
+                matched_paths.insert(path.clone());
             }
         }
         if matched_paths.is_empty() {
@@ -496,18 +691,15 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         } else {
             // `--only` (default for `git commit <paths>...`): start temp index from HEAD tree.
             let mut temp_idx = Index::new();
-            if let Some(ref hc) = head_commit {
-                let flat = flatten_tree(repo.odb(), hc.tree())?;
-                for (path, (mode, oid)) in flat {
-                    temp_idx.insert(IndexEntry::new(
-                        StatData::default(),
-                        mode,
-                        oid,
-                        0,
-                        path,
-                        EntryFlags::new(),
-                    ));
-                }
+            for (path, (mode, oid)) in head_flat {
+                temp_idx.insert(IndexEntry::new(
+                    StatData::default(),
+                    mode,
+                    oid,
+                    0,
+                    path,
+                    EntryFlags::new(),
+                ));
             }
             for rel in &matched_paths {
                 if real_index
@@ -527,8 +719,8 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         real_index.clone()
     };
 
-    // Determine parents.
-    let parents: Vec<ObjectId> = if amend {
+    // Determine parents, deduplicating redundant merge parents (`t7502.55`).
+    let mut parents: Vec<ObjectId> = if amend {
         head_commit
             .as_ref()
             .map(|c| c.parents().to_vec())
@@ -540,6 +732,10 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     } else {
         Vec::new()
     };
+    {
+        let mut seen = BTreeSet::new();
+        parents.retain(|p| seen.insert(*p));
+    }
 
     // Baseline tree for empty-commit detection.
     let compare_tree_oid: Option<ObjectId> = if amend {
@@ -550,11 +746,17 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         head_commit.as_ref().map(|c| *c.tree())
     };
 
+    let allow_empty_tree = allow_empty
+        || in_merge
+        || parents.len() > 1
+        || fixup_is_reword
+        || (fixup_is_amend && only_paths && !has_pathspecs);
+
     // Dry-run mode: show status of what would be committed and exit 0 if committable, 1 otherwise.
     if dry_run {
         let (detect_renames, detect_copies, rename_threshold) =
             resolve_status_rename_config(repo.config());
-        let dry_untracked = _untracked_opt.unwrap_or(Some(0));
+        let dry_untracked = untracked_opt.unwrap_or(Some(0));
         let st_opts = StatusOptions {
             untracked: dry_untracked,
             show_ignored: false,
@@ -597,7 +799,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 && e.index_state != StatusState::Untracked
                 && e.index_state != StatusState::Ignored
         });
-        let committable = !has_conflicts && (has_staged || allow_empty || in_merge);
+        let committable = !has_conflicts && (has_staged || allow_empty_tree);
         return Ok(if committable { 0 } else { 1 });
     }
 
@@ -621,7 +823,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             .iter()
             .any(|e| !e.flags().intent_to_add()),
     };
-    if is_empty_change && !allow_empty && !in_merge {
+    if is_empty_change && !allow_empty_tree {
         let mut st_idx = real_index.clone();
         let (detect_renames, detect_copies, rename_threshold) =
             resolve_status_rename_config(repo.config());
@@ -659,9 +861,10 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     // Resolve committer & author signatures.
     let resolver = IdentResolver::new(repo.config());
     let committer = resolve_commit_ident(&repo, &resolver, false, None, None)?;
+    let committer_is_automatic = is_committer_automatic(repo.config());
 
     let reuse_ref = reuse_commit.as_deref().or(reedit_commit.as_deref());
-    let reused_commit_obj: Option<Commit> = match reuse_ref {
+    let reused_commit_pair: Option<(ObjectId, Commit)> = match reuse_ref {
         Some(spec) => {
             let oid = resolve_rev(&repo, spec)?;
             let cid = peel_to_commit(repo.odb(), &oid)?;
@@ -669,7 +872,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 .odb()
                 .read(&cid)?
                 .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
-            Some(Commit::parse(obj.data())?)
+            Some((cid, Commit::parse(obj.data())?))
         }
         None => None,
     };
@@ -684,6 +887,16 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         None
     };
 
+    let base_reused_author: Option<Signature> = if reset_author {
+        None
+    } else if let Some((_, ref rc)) = reused_commit_pair {
+        Some(rc.author().clone())
+    } else if amend {
+        head_commit.as_ref().map(|hc| hc.author().clone())
+    } else {
+        cherry_pick_commit.as_ref().map(|cpc| cpc.author().clone())
+    };
+
     let author: Signature = if let Some(ref auth_str) = author_override {
         let resolved_auth = if auth_str.contains('<') && auth_str.contains('>') {
             auth_str.clone()
@@ -693,53 +906,60 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 CliError::fatal(format!("No existing author found with '{}'", auth_str))
             })?
         };
-        resolve_commit_ident(
+        let parsed = resolve_commit_ident(
             &repo,
             &resolver,
             true,
             Some(&resolved_auth),
             date_override.as_deref(),
-        )?
+        )?;
+        // When amending / reusing a commit with `--author` and NO `--date` / `--reset-author`,
+        // preserve the reused commit's author timestamp (`t7501` #46, #58).
+        if date_override.is_none() {
+            if let Some(ref base) = base_reused_author {
+                Signature::new(
+                    parsed.name().to_string(),
+                    parsed.email().to_string(),
+                    base.when().clone(),
+                )
+            } else {
+                parsed
+            }
+        } else {
+            parsed
+        }
     } else if reset_author {
         resolve_commit_ident(&repo, &resolver, true, None, date_override.as_deref())?
-    } else if let Some(ref rc) = reused_commit_obj {
-        let base = rc.author().clone();
-        validate_reused_author(&base)?;
+    } else if let Some(ref base) = base_reused_author {
+        validate_reused_author(base)?;
         if let Some(ref d) = date_override {
             let when = parse_git_date_now(d)?;
             Signature::new(base.name().to_string(), base.email().to_string(), when)
         } else {
-            base
-        }
-    } else if amend {
-        let base = head_commit.as_ref().unwrap().author().clone();
-        validate_reused_author(&base)?;
-        if let Some(ref d) = date_override {
-            let when = parse_git_date_now(d)?;
-            Signature::new(base.name().to_string(), base.email().to_string(), when)
-        } else {
-            base
-        }
-    } else if let Some(ref cpc) = cherry_pick_commit {
-        let base = cpc.author().clone();
-        validate_reused_author(&base)?;
-        if let Some(ref d) = date_override {
-            let when = parse_git_date_now(d)?;
-            Signature::new(base.name().to_string(), base.email().to_string(), when)
-        } else {
-            base
+            base.clone()
         }
     } else {
         resolve_commit_ident(&repo, &resolver, true, None, date_override.as_deref())?
     };
 
-    // Assemble commit message.
-    let (raw_message, from_explicit_non_editor) = assemble_commit_message(
+    // Determine whether we are entering the editor path (for cleanup default, COMMIT_EDITMSG hints, etc.).
+    let has_non_editor_source = !messages.is_empty()
+        || file_arg.is_some()
+        || reuse_commit.is_some()
+        || matches!(fixup_mode, Some(FixupMode::Fixup(_)));
+    let use_editor = match edit_flag {
+        Some(true) => true,
+        Some(false) => false,
+        None => !has_non_editor_source,
+    };
+
+    // Assemble raw commit message bytes (preserving non-UTF-8 bytes verbatim).
+    let assembled = assemble_commit_message(
         &repo,
         &messages,
         file_arg.as_deref(),
-        reused_commit_obj.as_ref(),
-        fixup_arg.as_deref(),
+        reused_commit_pair.as_ref(),
+        fixup_mode.as_ref(),
         squash_arg.as_deref(),
         template_arg.as_deref(),
         amend,
@@ -749,99 +969,137 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         cherry_pick_commit.as_ref(),
     )?;
 
-    let cleanup_mode = resolve_cleanup_mode(repo.config(), cleanup_arg.as_deref())?;
-    let comment_char = repo
-        .config()
-        .get("core.commentchar")
-        .and_then(|s| s.chars().next())
-        .unwrap_or('#');
-    let mut final_msg = clean_commit_message(
-        &raw_message,
-        cleanup_mode,
-        from_explicit_non_editor,
-        comment_char,
-    );
-
-    // Append `--trailer` entries.
-    for tr in &trailers {
-        if !final_msg.ends_with('\n') && !final_msg.is_empty() {
-            final_msg.push('\n');
-        }
-        if !final_msg.ends_with("\n\n") && !final_msg.is_empty() {
-            // Check if last paragraph already looks like trailers.
-            let last_para = final_msg
-                .trim_end_matches('\n')
-                .rsplit("\n\n")
-                .next()
-                .unwrap_or("");
-            let is_trailer_para = last_para
-                .lines()
-                .all(|l| l.contains(": ") || l.contains("= "));
-            if !is_trailer_para {
-                final_msg.push('\n');
+    let effective_cleanup = match cleanup_mode {
+        CleanupMode::Default => {
+            if use_editor {
+                CleanupMode::Strip
+            } else {
+                CleanupMode::Whitespace
             }
         }
-        let formatted = if let Some((k, v)) = tr.split_once('=') {
-            format!("{}: {}", k.trim(), v.trim())
-        } else if let Some((k, v)) = tr.split_once(':') {
-            format!("{}: {}", k.trim(), v.trim())
-        } else {
-            tr.clone()
-        };
-        final_msg.push_str(&formatted);
-        final_msg.push('\n');
+        other => other,
+    };
+
+    let comment_char = resolve_comment_char(
+        repo.config(),
+        &assembled.raw_bytes,
+        use_editor || matches!(effective_cleanup, CleanupMode::Strip | CleanupMode::Scissors),
+    )?;
+
+    let trailer_cfg = TrailerConfig::from_config(repo.config());
+
+    let mut msg_bytes = assembled.raw_bytes;
+    let initial_was_empty = msg_bytes
+        .iter()
+        .all(|b| b.is_ascii_whitespace());
+
+    // Trim leading/trailing blank lines on initial `-F`/`-m` buffer when entering editor mode
+    // (non-verbatim), matching `t7502.36/.37` (`COMMIT_EDITMSG` starts with `sample\n\n# Please...`).
+    if use_editor && effective_cleanup != CleanupMode::Verbatim && !initial_was_empty && assembled.template_bytes.is_none() {
+        if effective_cleanup == CleanupMode::Scissors {
+            // Preserve content before scissors verbatim for editor; scissors cleanup runs after.
+        } else if file_arg.is_some() || !messages.is_empty() {
+            msg_bytes = trim_surrounding_blank_lines(&msg_bytes);
+        }
     }
 
-    // Append `Signed-off-by:` if `-s` / `--signoff`.
+    // 1. Apply `-s` / `--signoff` BEFORE `--trailer` (matching Git's `builtin/commit.c` and `t7502.10`).
+    let signoff_on_empty_editor = signoff && use_editor && initial_was_empty;
     if signoff {
         let sob = format!("Signed-off-by: {} <{}>", committer.name(), committer.email());
-        let already_present = final_msg.lines().any(|l| l.trim() == sob);
-        if !already_present {
-            if !final_msg.is_empty() && !final_msg.ends_with('\n') {
-                final_msg.push('\n');
+        msg_bytes = append_signoff_bytes(&msg_bytes, &sob, &trailer_cfg, signoff_on_empty_editor);
+    }
+
+    // 2. Apply `--trailer` entries in order (`t7502` #10..#23).
+    if !trailers.is_empty() {
+        msg_bytes = apply_trailers_bytes(&msg_bytes, &trailers, &trailer_cfg);
+    }
+
+    // 3. Prepare and write `.git/COMMIT_EDITMSG`.
+    let editmsg_bytes = if use_editor && effective_cleanup != CleanupMode::Verbatim {
+        let show_status = status_opt.unwrap_or_else(|| {
+            repo.config()
+                .get_bool("commit.status")
+                .and_then(|r| r.ok())
+                .unwrap_or(true)
+        });
+        build_commit_editmsg(
+            &repo,
+            &mut commit_index,
+            &ignore,
+            &msg_bytes,
+            comment_char,
+            effective_cleanup,
+            allow_empty_message,
+            &author,
+            &committer,
+            date_override.is_some(),
+            committer_is_automatic,
+            show_status,
+            untracked_opt,
+            amend,
+            compare_tree_oid,
+        )
+    } else {
+        msg_bytes.clone()
+    };
+    let _ = fs::write(gd.join("COMMIT_EDITMSG"), &editmsg_bytes);
+
+    // 4. Clean commit message (using the `COMMIT_EDITMSG` buffer, which for our no-op editor
+    //    strips comments/scissors back down to the final commit message).
+    let final_msg_bytes = clean_commit_message_bytes(&editmsg_bytes, effective_cleanup, comment_char);
+
+    // 5. Reject unedited template (`t7500.4`, `t7500.5`, `t7501.23`) unless `--allow-empty-message`
+    //    or `--cleanup=verbatim` (`t7502.29`).
+    if let Some(ref tmpl_bytes) = assembled.template_bytes {
+        if !allow_empty_message && effective_cleanup != CleanupMode::Verbatim {
+            let cleaned_tmpl = clean_commit_message_bytes(tmpl_bytes, effective_cleanup, comment_char);
+            if template_is_untouched(&final_msg_bytes, &cleaned_tmpl) {
+                return Err(CliError::fail(
+                    "Aborting commit; you did not edit the message.",
+                ));
             }
-            if !final_msg.is_empty() {
-                let last_para = final_msg
-                    .trim_end_matches('\n')
-                    .rsplit("\n\n")
-                    .next()
-                    .unwrap_or("");
-                let is_trailer_para = !last_para.is_empty()
-                    && last_para.lines().all(|l| {
-                        l.split_once(": ")
-                            .map(|(k, _)| {
-                                !k.is_empty()
-                                    && k.bytes()
-                                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                            })
-                            .unwrap_or(false)
-                    });
-                if !is_trailer_para {
-                    final_msg.push('\n');
-                }
-            }
-            final_msg.push_str(&sob);
-            final_msg.push('\n');
         }
     }
 
-    if final_msg.trim().is_empty() && !allow_empty_message {
-        return Err(CliError::fail("Aborting commit due to empty commit message."));
+    // 6. Reject empty commit message (`t7500.6,22`, `t7501.21`) or empty `amend!` body (`t7500.34`).
+    if !allow_empty_message {
+        if message_is_empty_bytes(&final_msg_bytes) {
+            return Err(CliError::fail(
+                "Aborting commit due to empty commit message.",
+            ));
+        }
+        if fixup_mode.as_ref().map_or(false, FixupMode::is_amend_or_reword)
+            && !has_non_empty_body_after_subject(&final_msg_bytes)
+        {
+            return Err(CliError::fail(
+                "Aborting commit due to empty commit message body.",
+            ));
+        }
     }
 
-    // Write COMMIT_EDITMSG.
-    let _ = fs::write(gd.join("COMMIT_EDITMSG"), final_msg.as_bytes());
+    // 7. Build optional `encoding` header from `i18n.commitEncoding`.
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if let Some(enc) = repo.config().get("i18n.commitencoding") {
+        let enc_trimmed = enc.trim();
+        if !enc_trimmed.is_empty()
+            && !enc_trimmed.eq_ignore_ascii_case("utf-8")
+            && !enc_trimmed.eq_ignore_ascii_case("utf8")
+        {
+            extra_headers.push(("encoding".to_string(), enc_trimmed.to_string()));
+        }
+    }
 
-    // Create & write commit object.
-    let commit = Commit::new(
-        new_tree_oid,
-        parents.clone(),
-        author,
-        committer,
-        Vec::new(),
-        final_msg.clone(),
+    // 8. Serialize & write commit object (preserving raw non-UTF-8 message bytes verbatim).
+    let raw_commit_payload = serialize_commit_raw(
+        &new_tree_oid,
+        &parents,
+        &author,
+        &committer,
+        &extra_headers,
+        &final_msg_bytes,
     );
-    let new_commit_oid = match repo.odb().write(ObjectKind::Commit, &commit.serialize()) {
+    let new_commit_oid = match repo.odb().write(ObjectKind::Commit, &raw_commit_payload) {
         Ok(oid) => {
             freshen_object(repo.odb(), &oid);
             oid
@@ -853,15 +1111,18 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         Err(e) => return Err(CliError::from(e)),
     };
 
-    // Save index (with updated CACHE_TREE when committing full real index).
-    if !has_pathspecs || include_paths {
-        write_index(&repo, &mut commit_index)?;
-    } else {
-        write_index(&repo, &mut real_index)?;
+    // Save index (with updated CACHE_TREE when committing full real index; leave real_index untouched
+    // for `ignore_staged_only` commits like `--amend --only` / `--allow-empty --only` / `--fixup=reword:`).
+    if !ignore_staged_only {
+        if !has_pathspecs || include_paths {
+            write_index(&repo, &mut commit_index)?;
+        } else {
+            write_index(&repo, &mut real_index)?;
+        }
     }
 
     // Update HEAD (following symref if attached, or direct if detached) + reflog.
-    let subject = commit.subject().to_string();
+    let subject = subject_from_bytes(&final_msg_bytes);
     let reflog_prefix = if head_commit.is_none() {
         "commit (initial)"
     } else if amend {
@@ -891,7 +1152,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             "HEAD",
             &old_oid,
             &new_commit_oid,
-            commit.committer(),
+            &committer,
             &reflog_msg,
         )?;
     }
@@ -900,9 +1161,16 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             &target_ref_name,
             &old_oid,
             &new_commit_oid,
-            commit.committer(),
+            &committer,
             &reflog_msg,
         )?;
+    }
+
+    // Copy notes when amending if `notes.rewrite.amend` / `notes.rewriteRef` are configured (`t7501.65`).
+    if amend {
+        if let Some(prev_oid) = head_commit_oid {
+            crate::cmd::odb::copy_notes_on_rewrite(&repo, "amend", &prev_oid, &new_commit_oid)?;
+        }
     }
 
     // Clear in-progress merge / cherry-pick / revert / squash state files.
@@ -943,10 +1211,417 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         } else {
             println!("[{} {}] {}", branch_display, short, subject);
         }
+        if author.name() != committer.name() || author.email() != committer.email() {
+            println!(" Author: {} <{}>", author.name(), author.email());
+        }
+        if date_override.is_some() {
+            if let Ok(date_str) = format_timestamp(author.when(), "default", None) {
+                println!(" Date: {}", date_str);
+            }
+        }
         print_commit_summary_changes(&repo, compare_tree_oid.as_ref(), &new_tree_oid)?;
     }
 
     Ok(0)
+}
+
+fn build_index_from_head_tree(odb: &Odb, head_commit: Option<&Commit>) -> Result<Index, CliError> {
+    let mut temp_idx = Index::new();
+    if let Some(hc) = head_commit {
+        let flat = flatten_tree(odb, hc.tree())?;
+        for (path, (mode, oid)) in flat {
+            temp_idx.insert(IndexEntry::new(
+                StatData::default(),
+                mode,
+                oid,
+                0,
+                path,
+                EntryFlags::new(),
+            ));
+        }
+    }
+    Ok(temp_idx)
+}
+
+fn is_committer_automatic(config: &Config) -> bool {
+    let explicit_name = std::env::var("GIT_COMMITTER_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || config.get("committer.name").is_some()
+        || config.get("user.name").is_some();
+    let explicit_email = std::env::var("GIT_COMMITTER_EMAIL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || config.get("committer.email").is_some()
+        || config.get("user.email").is_some()
+        || std::env::var("EMAIL").ok().filter(|s| !s.is_empty()).is_some();
+    !explicit_name || !explicit_email
+}
+
+fn resolve_comment_char(
+    config: &Config,
+    msg_bytes: &[u8],
+    need_selection: bool,
+) -> Result<u8, CliError> {
+    let raw = config.get("core.commentchar").unwrap_or_else(|| "#".into());
+    if raw.eq_ignore_ascii_case("auto") {
+        if !need_selection {
+            return Ok(b'#');
+        }
+        const CANDIDATES: &[u8] = b"#;@!$%^&|:";
+        for &cand in CANDIDATES {
+            let used = msg_bytes.split(|&b| b == b'\n').any(|line| {
+                line.first().copied() == Some(cand)
+            });
+            if !used {
+                return Ok(cand);
+            }
+        }
+        return Err(CliError::fatal(
+            "unable to select a comment character that is not used in the current commit message",
+        ));
+    }
+    Ok(raw.bytes().next().unwrap_or(b'#'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_commit_editmsg(
+    repo: &Repo,
+    commit_index: &mut Index,
+    ignore: &IgnoreStack,
+    msg_bytes: &[u8],
+    comment_char: u8,
+    effective_cleanup: CleanupMode,
+    allow_empty_message: bool,
+    author: &Signature,
+    committer: &Signature,
+    explicit_date: bool,
+    committer_is_automatic: bool,
+    show_status: bool,
+    untracked_opt: Option<Option<u8>>,
+    amend: bool,
+    compare_tree_oid: Option<ObjectId>,
+) -> Vec<u8> {
+    let c = comment_char as char;
+    let mut out = msg_bytes.to_vec();
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+
+    if effective_cleanup == CleanupMode::Scissors {
+        let _ = writeln!(out, "{} ------------------------ >8 ------------------------", c);
+        let _ = writeln!(out, "{} Do not modify or remove the line above.", c);
+        let _ = writeln!(out, "{} Everything below it will be ignored.", c);
+    } else {
+        let _ = writeln!(
+            out,
+            "{} Please enter the commit message for your changes. Lines starting",
+            c
+        );
+        if allow_empty_message {
+            let _ = writeln!(out, "{} with '{}' will be ignored.", c, c);
+        } else {
+            let _ = writeln!(
+                out,
+                "{} with '{}' will be ignored, and an empty message aborts the commit.",
+                c, c
+            );
+        }
+    }
+
+    let show_author = author.name() != committer.name() || author.email() != committer.email();
+    if show_author || explicit_date || committer_is_automatic {
+        let _ = writeln!(out, "{}", c);
+        if show_author {
+            let _ = writeln!(out, "{} Author:    {} <{}>", c, author.name(), author.email());
+        }
+        if explicit_date {
+            if let Ok(date_str) = format_timestamp(author.when(), "default", None) {
+                let _ = writeln!(out, "{} Date:      {}", c, date_str);
+            }
+        }
+        if committer_is_automatic {
+            let _ = writeln!(
+                out,
+                "{} Committer: {} <{}>",
+                c,
+                committer.name(),
+                committer.email()
+            );
+        }
+    }
+
+    if show_status {
+        let _ = writeln!(out, "{}", c);
+        let (detect_renames, detect_copies, rename_threshold) =
+            resolve_status_rename_config(repo.config());
+        let st_untracked = untracked_opt.unwrap_or(Some(0));
+        let st_opts = StatusOptions {
+            untracked: st_untracked,
+            show_ignored: false,
+            detect_renames: detect_renames && !detect_copies,
+            rename_threshold,
+            pathspec: None,
+            may_write_index: false,
+            show_branch: true,
+            submodule_summary: false,
+        };
+        if let Ok(mut report) = status(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            commit_index,
+            ignore,
+            &st_opts,
+        ) {
+            if amend {
+                override_staged_status_against_tree(repo, commit_index, compare_tree_oid, &mut report);
+            }
+            if detect_copies {
+                let _ = apply_staged_renames_and_copies(
+                    repo,
+                    commit_index,
+                    &mut report,
+                    rename_threshold,
+                );
+            }
+            let mut status_buf = Vec::new();
+            if write_status_long(&mut status_buf, repo, &report, false, true, st_untracked).is_ok() {
+                for line in status_buf.split(|&b| b == b'\n') {
+                    // Skip trailing empty element after final newline.
+                    if line.is_empty() {
+                        out.push(comment_char);
+                        out.push(b'\n');
+                    } else if line.starts_with(b"\t") {
+                        out.push(comment_char);
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    } else {
+                        out.push(comment_char);
+                        out.push(b' ');
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    }
+                }
+                // Remove extra bare comment line produced by trailing `\n` split.
+                if status_buf.ends_with(b"\n") && out.len() >= 2 {
+                    out.truncate(out.len() - 2);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Replaces the staged (`index_state`) column of `report` with a comparison against
+/// `compare_tree_oid` (`HEAD^` or empty tree) when rendering `--amend` status comments.
+fn override_staged_status_against_tree(
+    repo: &Repo,
+    commit_index: &Index,
+    compare_tree_oid: Option<ObjectId>,
+    report: &mut StatusReport,
+) {
+    let base_map: BTreeMap<Vec<u8>, (u32, ObjectId)> = match compare_tree_oid {
+        Some(tid) => flatten_tree(repo.odb(), &tid).unwrap_or_default(),
+        None => BTreeMap::new(),
+    };
+    let mut idx_map: BTreeMap<Vec<u8>, (u32, ObjectId)> = BTreeMap::new();
+    for entry in commit_index.entries() {
+        if entry.stage() == 0 && !entry.flags().intent_to_add() {
+            idx_map.insert(entry.path().to_vec(), (entry.mode(), *entry.id()));
+        }
+    }
+
+    let mut staged_states: BTreeMap<Vec<u8>, StatusState> = BTreeMap::new();
+    for (path, &(idx_mode, idx_oid)) in &idx_map {
+        match base_map.get(path) {
+            None => {
+                staged_states.insert(path.clone(), StatusState::Added);
+            }
+            Some(&(base_mode, base_oid)) => {
+                if base_mode != idx_mode || base_oid != idx_oid {
+                    let base_kind = base_mode & 0o170000;
+                    let idx_kind = idx_mode & 0o170000;
+                    let st = if base_kind != idx_kind {
+                        StatusState::TypeChanged
+                    } else {
+                        StatusState::Modified
+                    };
+                    staged_states.insert(path.clone(), st);
+                }
+            }
+        }
+    }
+    for path in base_map.keys() {
+        if !idx_map.contains_key(path) {
+            staged_states.insert(path.clone(), StatusState::Deleted);
+        }
+    }
+
+    // Clear old staged states (from HEAD comparison) and apply new staged states (from HEAD^).
+    let mut existing_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for e in &mut report.entries {
+        if e.is_unmerged() {
+            existing_paths.insert(e.path.clone());
+            continue;
+        }
+        e.orig_path = None;
+        if let Some(new_st) = staged_states.remove(&e.path) {
+            e.index_state = new_st;
+        } else if e.index_state != StatusState::Untracked && e.index_state != StatusState::Ignored {
+            e.index_state = StatusState::Unmodified;
+        }
+        existing_paths.insert(e.path.clone());
+    }
+    report.entries.retain(|e| {
+        e.index_state != StatusState::Unmodified || e.worktree_state != StatusState::Unmodified
+    });
+    for (path, st) in staged_states {
+        if !existing_paths.contains(&path) {
+            report.entries.push(StatusEntry {
+                path,
+                orig_path: None,
+                index_state: st,
+                worktree_state: StatusState::Unmodified,
+                is_dir: false,
+            });
+        }
+    }
+    report.entries.sort_by(|a, b| a.path.cmp(&b.path));
+}
+
+fn serialize_commit_raw(
+    tree: &ObjectId,
+    parents: &[ObjectId],
+    author: &Signature,
+    committer: &Signature,
+    extra_headers: &[(String, String)],
+    message_bytes: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"tree ");
+    out.extend_from_slice(tree.to_hex().as_bytes());
+    out.push(b'\n');
+    for p in parents {
+        out.extend_from_slice(b"parent ");
+        out.extend_from_slice(p.to_hex().as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"author ");
+    out.extend_from_slice(&author.to_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(b"committer ");
+    out.extend_from_slice(&committer.to_bytes());
+    out.push(b'\n');
+    for (k, v) in extra_headers {
+        out.extend_from_slice(k.as_bytes());
+        if !v.is_empty() {
+            out.push(b' ');
+            for (idx, line) in v.split('\n').enumerate() {
+                if idx > 0 {
+                    out.push(b'\n');
+                    out.push(b' ');
+                }
+                out.extend_from_slice(line.as_bytes());
+            }
+        }
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    out.extend_from_slice(message_bytes);
+    out
+}
+
+fn subject_from_bytes(msg: &[u8]) -> String {
+    let first_line = msg
+        .split(|&b| b == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    String::from_utf8_lossy(first_line).into_owned()
+}
+
+fn trim_surrounding_blank_lines(raw: &[u8]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = raw
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .collect();
+    let mut start = 0usize;
+    while start < lines.len() && lines[start].iter().all(|b| b.is_ascii_whitespace()) {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start && lines[end - 1].iter().all(|b| b.is_ascii_whitespace()) {
+        end -= 1;
+    }
+    if start >= end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in &lines[start..end] {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn strip_leading_amend_subject(msg: &[u8]) -> Vec<u8> {
+    if !msg.starts_with(b"amend! ") {
+        return msg.to_vec();
+    }
+    let Some(nl) = msg.iter().position(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let mut rest = &msg[nl + 1..];
+    while let Some(next_nl) = rest.iter().position(|&b| b == b'\n') {
+        let line = rest[..next_nl].strip_suffix(b"\r").unwrap_or(&rest[..next_nl]);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            rest = &rest[next_nl + 1..];
+        } else {
+            break;
+        }
+    }
+    rest.to_vec()
+}
+
+/// Checks if a commit message is empty (all lines are blank/whitespace or `Signed-off-by:` lines,
+/// matching Git's `builtin/commit.c` `rest_is_empty` / `t7501.21` / `t7500.6`).
+fn message_is_empty_bytes(msg: &[u8]) -> bool {
+    for line in msg.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if line.starts_with(b"Signed-off-by:") {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Returns whether a `--fixup=amend:` / `--fixup=reword:` commit message has non-empty content
+/// after its `amend! ...` subject line (`t7500.34`, `t7500.35`).
+fn has_non_empty_body_after_subject(msg: &[u8]) -> bool {
+    let Some(nl) = msg.iter().position(|&b| b == b'\n') else {
+        return false;
+    };
+    !message_is_empty_bytes(&msg[nl + 1..])
+}
+
+/// Returns true if the cleaned message matches the cleaned template without any added content.
+fn template_is_untouched(cleaned_msg: &[u8], cleaned_tmpl: &[u8]) -> bool {
+    if cleaned_tmpl.is_empty() {
+        return message_is_empty_bytes(cleaned_msg);
+    }
+    if let Some(rest) = cleaned_msg.strip_prefix(cleaned_tmpl) {
+        return message_is_empty_bytes(rest);
+    }
+    false
 }
 
 fn validate_reused_author(sig: &Signature) -> Result<(), CliError> {
@@ -1066,13 +1741,18 @@ fn resolve_commit_ident(
     }
 }
 
+struct AssembledMessage {
+    raw_bytes: Vec<u8>,
+    template_bytes: Option<Vec<u8>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_commit_message(
     repo: &Repo,
     messages: &[String],
     file_arg: Option<&str>,
-    reused_commit: Option<&Commit>,
-    fixup_arg: Option<&str>,
+    reused_commit: Option<&(ObjectId, Commit)>,
+    fixup_mode: Option<&FixupMode>,
     squash_arg: Option<&str>,
     template_arg: Option<&str>,
     amend: bool,
@@ -1080,82 +1760,116 @@ fn assemble_commit_message(
     merge_msg_path: &Path,
     squash_msg_path: &Path,
     cherry_pick_commit: Option<&Commit>,
-) -> Result<(String, bool), CliError> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut explicit_non_editor = false;
+) -> Result<AssembledMessage, CliError> {
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut template_bytes: Option<Vec<u8>> = None;
 
-    if let Some(fix) = fixup_arg {
-        let (prefix, target_spec) = if let Some(rest) = fix.strip_prefix("amend:") {
-            ("amend! ", rest)
-        } else if let Some(rest) = fix.strip_prefix("reword:") {
-            ("amend! ", rest)
-        } else {
-            ("fixup! ", fix)
-        };
-        let oid = resolve_rev(repo, target_spec)?;
-        let cid = peel_to_commit(repo.odb(), &oid)?;
-        let subj = commit_subject(repo.odb(), &cid);
-        parts.push(format!("{}{}", prefix, subj));
-        explicit_non_editor = true;
+    if let Some(fm) = fixup_mode {
+        match fm {
+            FixupMode::Fixup(spec) => {
+                let oid = resolve_rev(repo, spec)?;
+                let cid = peel_to_commit(repo.odb(), &oid)?;
+                let subj = commit_subject(repo.odb(), &cid);
+                parts.push(format!("fixup! {}", subj).into_bytes());
+            }
+            FixupMode::Amend(spec) | FixupMode::Reword(spec) => {
+                let oid = resolve_rev(repo, spec)?;
+                let cid = peel_to_commit(repo.odb(), &oid)?;
+                let obj = repo
+                    .odb()
+                    .read(&cid)?
+                    .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
+                let target = Commit::parse(obj.data())?;
+                parts.push(format!("amend! {}", target.subject()).into_bytes());
+                let body = strip_leading_amend_subject(target.message_bytes());
+                if !body.is_empty() {
+                    parts.push(body);
+                }
+            }
+        }
     }
 
+    let mut squash_consumed_reuse = false;
     if let Some(sq) = squash_arg {
         let oid = resolve_rev(repo, sq)?;
-        let cid = peel_to_commit(repo.odb(), &oid)?;
-        let subj = commit_subject(repo.odb(), &cid);
-        parts.push(format!("squash! {}", subj));
-        explicit_non_editor = true;
+        let sq_cid = peel_to_commit(repo.odb(), &oid)?;
+        // When `--squash <X>` and `-C`/`-c <Y>` point to the exact same commit, prepend
+        // `"squash! "` to the commit's message directly without duplicating the subject (`t7500.47`).
+        if let Some((rc_cid, rc)) = reused_commit {
+            if *rc_cid == sq_cid {
+                let mut combined = b"squash! ".to_vec();
+                combined.extend_from_slice(rc.message_bytes());
+                parts.push(combined);
+                squash_consumed_reuse = true;
+            }
+        }
+        if !squash_consumed_reuse {
+            let subj = commit_subject(repo.odb(), &sq_cid);
+            parts.push(format!("squash! {}", subj).into_bytes());
+        }
     }
 
     if !messages.is_empty() {
         for m in messages {
-            parts.push(m.clone());
+            parts.push(m.as_bytes().to_vec());
         }
-        explicit_non_editor = true;
     } else if let Some(f) = file_arg {
         let content = if f == "-" {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
+            let mut buf = Vec::new();
+            io::stdin().read_to_end(&mut buf)?;
             buf
         } else {
             let p = resolve_worktree_arg_path(repo, f);
-            fs::read_to_string(&p)
+            fs::read(&p)
                 .map_err(|e| CliError::fatal(format!("could not read log file '{}': {}", f, e)))?
         };
         parts.push(content);
-        explicit_non_editor = true;
-    } else if let Some(rc) = reused_commit {
-        parts.push(rc.message().to_string());
-        explicit_non_editor = true;
+    } else if let Some((_, rc)) = reused_commit {
+        if !squash_consumed_reuse {
+            parts.push(rc.message_bytes().to_vec());
+        }
     } else if parts.is_empty() {
         if merge_msg_path.exists() {
-            parts.push(fs::read_to_string(merge_msg_path)?);
+            parts.push(fs::read(merge_msg_path)?);
         } else if squash_msg_path.exists() {
-            parts.push(fs::read_to_string(squash_msg_path)?);
+            parts.push(fs::read(squash_msg_path)?);
         } else if let Some(cpc) = cherry_pick_commit {
-            parts.push(cpc.message().to_string());
+            parts.push(cpc.message_bytes().to_vec());
         } else if amend {
             if let Some(hc) = head_commit {
-                parts.push(hc.message().to_string());
-                explicit_non_editor = true;
+                parts.push(hc.message_bytes().to_vec());
             }
         } else if let Some(tpl) = template_arg
             .map(str::to_string)
             .or_else(|| repo.config().get("commit.template"))
         {
             let p = resolve_worktree_arg_path(repo, &tpl);
-            parts.push(
-                fs::read_to_string(&p)
-                    .map_err(|e| CliError::fatal(format!("could not read '{}': {}", tpl, e)))?,
-            );
-        } else {
-            return Err(CliError::fail(
-                "Aborting commit due to empty commit message.",
-            ));
+            let bytes = fs::read(&p)
+                .map_err(|e| CliError::fatal(format!("could not read '{}': {}", tpl, e)))?;
+            template_bytes = Some(bytes.clone());
+            parts.push(bytes);
         }
+        // Otherwise leave `parts` empty so `--allow-empty-message` succeeds (`t7500.21`) and
+        // non-empty enforcement happens cleanly after editor/signoff processing.
     }
 
-    Ok((parts.join("\n\n"), explicit_non_editor))
+    let mut raw_bytes = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            if !raw_bytes.ends_with(b"\n") {
+                raw_bytes.push(b'\n');
+            }
+            if !raw_bytes.ends_with(b"\n\n") {
+                raw_bytes.push(b'\n');
+            }
+        }
+        raw_bytes.extend_from_slice(part);
+    }
+
+    Ok(AssembledMessage {
+        raw_bytes,
+        template_bytes,
+    })
 }
 
 fn resolve_cleanup_mode(config: &Config, explicit: Option<&str>) -> Result<CleanupMode, CliError> {
@@ -1173,66 +1887,64 @@ fn resolve_cleanup_mode(config: &Config, explicit: Option<&str>) -> Result<Clean
     }
 }
 
-fn clean_commit_message(
-    raw: &str,
-    mode: CleanupMode,
-    from_explicit_non_editor: bool,
-    comment_char: char,
-) -> String {
-    let effective = match mode {
-        CleanupMode::Default => {
-            if from_explicit_non_editor {
-                CleanupMode::Whitespace
-            } else {
-                CleanupMode::Strip
-            }
-        }
-        other => other,
-    };
-
+fn clean_commit_message_bytes(
+    raw: &[u8],
+    effective: CleanupMode,
+    comment_char: u8,
+) -> Vec<u8> {
     if effective == CleanupMode::Verbatim {
-        return raw.to_string();
+        return raw.to_vec();
     }
 
-    let mut text = raw.replace("\r\n", "\n");
-    if effective == CleanupMode::Scissors {
-        let scissor_marker = format!(
-            "{} ------------------------ >8 ------------------------",
-            comment_char
-        );
-        if let Some(idx) = text.find(&scissor_marker) {
-            text.truncate(idx);
-        }
-    }
+    let mut scissor_prefix = Vec::with_capacity(56);
+    scissor_prefix.push(comment_char);
+    scissor_prefix.extend_from_slice(b" ------------------------ >8 ------------------------");
 
-    let strip_comments = matches!(effective, CleanupMode::Strip | CleanupMode::Scissors);
-    let mut lines: Vec<&str> = Vec::new();
+    let strip_comments = effective == CleanupMode::Strip;
+    let check_scissors = effective == CleanupMode::Scissors;
+
+    let mut lines: Vec<&[u8]> = Vec::new();
     let mut prev_blank = true;
-    for line in text.lines() {
-        if strip_comments && line.starts_with(comment_char) {
+
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        // Scissors must match at column 0 (`t7502.33`); lines before scissors keep `#` comments!
+        if check_scissors && line.starts_with(&scissor_prefix) {
+            break;
+        }
+        if strip_comments && line.first().copied() == Some(comment_char) {
             continue;
         }
-        let trimmed_end = line.trim_end_matches(|c: char| c == ' ' || c == '\t');
-        if trimmed_end.is_empty() {
+        let mut end = line.len();
+        while end > 0 && (line[end - 1] == b' ' || line[end - 1] == b'\t') {
+            end -= 1;
+        }
+        let trimmed = &line[..end];
+        if trimmed.is_empty() {
             if !prev_blank {
-                lines.push("");
+                lines.push(&[]);
                 prev_blank = true;
             }
         } else {
-            lines.push(trimmed_end);
+            lines.push(trimmed);
             prev_blank = false;
         }
     }
-    while lines.last() == Some(&"") {
+
+    while lines.last() == Some(&&[][..]) {
         lines.pop();
     }
+
     if lines.is_empty() {
-        String::new()
-    } else {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        out
+        return Vec::new();
     }
+
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
 }
 
 fn find_author_in_history(repo: &Repo, pattern: &str) -> Result<Option<String>, CliError> {
@@ -1369,33 +2081,114 @@ mod tests {
     #[test]
     fn clean_commit_message_modes() {
         assert_eq!(
-            clean_commit_message("# comment\nhello  \n\n\nworld\n", CleanupMode::Strip, false, '#'),
-            "hello\n\nworld\n"
+            clean_commit_message_bytes(b"# comment\nhello  \n\n\nworld\n", CleanupMode::Strip, b'#'),
+            b"hello\n\nworld\n"
         );
         assert_eq!(
-            clean_commit_message("# keep\nhello\n", CleanupMode::Whitespace, true, '#'),
-            "# keep\nhello\n"
+            clean_commit_message_bytes(b"# keep\nhello\n", CleanupMode::Whitespace, b'#'),
+            b"# keep\nhello\n"
         );
+        // Scissors keeps `#` lines before the column-0 scissor marker and ignores indented markers.
         assert_eq!(
-            clean_commit_message(
-                "title\n# ------------------------ >8 ------------------------\nignored\n",
+            clean_commit_message_bytes(
+                b"\n# kept\n\n  # ------------------------ >8 ------------------------\n# kept2\n# ------------------------ >8 ------------------------\nignored\n",
                 CleanupMode::Scissors,
-                false,
-                '#'
+                b'#'
             ),
-            "title\n"
+            b"# kept\n\n  # ------------------------ >8 ------------------------\n# kept2\n"
         );
+    }
+
+    #[test]
+    fn raw_non_utf8_commit_file_and_i18n_commit_encoding() {
+        let root = make_commit_test_repo("non-utf8");
+        let mut opts = opts_for(&root);
+        opts.config_overrides
+            .push(("i18n.commitEncoding".into(), Some("ISO-8859-1".into())));
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        // Latin-1 "café\n" (0xe9 is invalid UTF-8).
+        let latin1_msg = b"caf\xe9\n";
+        fs::write(root.join("msg.bin"), latin1_msg).unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["a.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            cmd_commit(&opts, &v(&["-F", &root.join("msg.bin").to_string_lossy()])).unwrap(),
+            0
+        );
+
+        let repo = Repo::open(&opts).unwrap();
+        let head_oid = read_head_commit_oid(&repo).unwrap().unwrap();
+        let obj = repo.odb().read(&head_oid).unwrap().unwrap();
+        let commit = Commit::parse(obj.data()).unwrap();
+        assert_eq!(commit.encoding(), Some("ISO-8859-1"));
+        assert_eq!(commit.message_bytes(), latin1_msg);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fixup_amend_reword_validation_and_body_stripping() {
+        assert_eq!(
+            strip_leading_amend_subject(b"amend! old subj\n\nreal subject\n\nbody\n"),
+            b"real subject\n\nbody\n"
+        );
+        assert!(!has_non_empty_body_after_subject(b"amend! subj\n"));
+        assert!(!has_non_empty_body_after_subject(b"amend! subj\n\n  \n"));
+        assert!(has_non_empty_body_after_subject(b"amend! subj\n\nbody\n"));
+
+        let root = make_commit_test_repo("fixup-validation");
+        let opts = opts_for(&root);
+        fs::write(root.join("f.txt"), "one\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["f.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_commit(&opts, &v(&["-m", "first"])).unwrap(), 0);
+
+        let err = cmd_commit(&opts, &v(&["--fixup=reword:HEAD", "-m", "x"])).unwrap_err();
+        assert_eq!(
+            err.message,
+            "options '-m' and '--fixup:reword' cannot be used together"
+        );
+        let err = cmd_commit(&opts, &v(&["--fixup=amend:HEAD", "-m", "x"])).unwrap_err();
+        assert_eq!(
+            err.message,
+            "options '-m' and '--fixup:amend' cannot be used together"
+        );
+        let err = cmd_commit(&opts, &v(&["--fixup=reword:HEAD", "--all"])).unwrap_err();
+        assert_eq!(
+            err.message,
+            "reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together"
+        );
+        let err = cmd_commit(&opts, &v(&["--fixup=reword:HEAD", "--", "f.txt"])).unwrap_err();
+        assert_eq!(
+            err.message,
+            "reword option of '--fixup' and path 'f.txt' cannot be used together"
+        );
+        let err = cmd_commit(&opts, &v(&["--fixup=reword:HEAD", "-F", "msg"])).unwrap_err();
+        assert_eq!(
+            err.message,
+            "options '-F' and '--fixup' cannot be used together"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn validate_reused_author_rejects_empty_and_whitespace_names() {
         let empty = Signature::new("", "a@b.c", Timestamp::new(100, 0));
         let err = validate_reused_author(&empty).unwrap_err();
-        assert!(err.message.contains("empty ident name (for <a@b.c>) not allowed"));
+        assert!(err
+            .message
+            .contains("empty ident name (for <a@b.c>) not allowed"));
 
         let ws = Signature::new("   \t ", "a@b.c", Timestamp::new(100, 0));
         let err = validate_reused_author(&ws).unwrap_err();
-        assert!(err.message.contains("empty ident name (for <a@b.c>) not allowed"));
+        assert!(err
+            .message
+            .contains("empty ident name (for <a@b.c>) not allowed"));
 
         let ok = Signature::new("Alice", "a@b.c", Timestamp::new(100, 0));
         assert!(validate_reused_author(&ok).is_ok());
@@ -1411,7 +2204,6 @@ mod tests {
             0
         );
 
-        // Mutually exclusive with --author.
         let err = cmd_commit(
             &opts,
             &v(&["--reset-author", "--author=A <a@b.c>", "-m", "x"]),
@@ -1421,7 +2213,6 @@ mod tests {
             .message
             .contains("options '--author' and '--reset-author' cannot be used together"));
 
-        // Rejected without -c / -C / --amend / CHERRY_PICK_HEAD.
         let err = cmd_commit(&opts, &v(&["--reset-author", "-m", "x"])).unwrap_err();
         assert!(err
             .message
@@ -1446,14 +2237,14 @@ mod tests {
         let empty_arg = format!("--pathspec-from-file={}", root.join("empty").display());
 
         let err = cmd_commit(&opts, &v(&[&list_arg, "--interactive", "-m", "x"])).unwrap_err();
-        assert!(err
-            .message
-            .contains("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"));
+        assert!(err.message.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ));
 
         let err = cmd_commit(&opts, &v(&[&list_arg, "--patch", "-m", "x"])).unwrap_err();
-        assert!(err
-            .message
-            .contains("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"));
+        assert!(err.message.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ));
 
         let err = cmd_commit(&opts, &v(&[&list_arg, "--all", "-m", "x"])).unwrap_err();
         assert!(err
@@ -1479,6 +2270,70 @@ mod tests {
         assert!(err
             .message
             .contains("No paths with --include/--only does not make sense."));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn amend_comment_char_auto_approxidate_and_notes_rewrite() {
+        let root = make_commit_test_repo("amend-auto-notes");
+        let opts = opts_for(&root);
+        fs::write(root.join("foo"), "foo\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["foo"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_commit(&opts, &v(&["-m", "#foo"])).unwrap(), 0);
+
+        // Attach a note and configure notes.rewrite.amend + notes.rewriteRef.
+        assert_eq!(
+            crate::cmd::odb::run(&opts, "notes", &v(&["add", "-m", "my note"])).unwrap(),
+            0
+        );
+        let mut opts_auto = opts_for(&root);
+        opts_auto
+            .config_overrides
+            .push(("core.commentChar".into(), Some("auto".into())));
+        opts_auto
+            .config_overrides
+            .push(("notes.rewrite.amend".into(), Some("true".into())));
+        opts_auto
+            .config_overrides
+            .push(("notes.rewriteRef".into(), Some("refs/notes/commits".into())));
+        assert_eq!(
+            cmd_commit(
+                &opts_auto,
+                &v(&[
+                    "--amend",
+                    "--date=midnight the 12th of october, anno domini 1979"
+                ])
+            )
+            .unwrap(),
+            0
+        );
+
+        // Verify `.git/COMMIT_EDITMSG` switched to `;` and shows staged `new file: foo` against parent.
+        let editmsg = fs::read_to_string(root.join(".git/COMMIT_EDITMSG")).unwrap();
+        assert!(editmsg.contains("; Changes to be committed:"));
+        assert!(editmsg.contains(";\tnew file:   foo"));
+
+        // Verify approxidate timestamp (`Fri Oct 12 00:00:00 1979` in local TZ).
+        let repo = Repo::open(&opts).unwrap();
+        let head_oid = read_head_commit_oid(&repo).unwrap().unwrap();
+        let commit_obj = repo.odb().read(&head_oid).unwrap().unwrap();
+        let commit = Commit::parse(commit_obj.data()).unwrap();
+        let formatted_date = format_timestamp(commit.author().when(), "default", None).unwrap();
+        assert!(
+            formatted_date.starts_with("Fri Oct 12 00:00:00 1979 "),
+            "unexpected approxidate output: {}",
+            formatted_date
+        );
+
+        // Verify note was copied to the amended commit.
+        let notes_ref = repo.refs().resolve("refs/notes/commits").unwrap().unwrap();
+        let notes_tree = peel_to_tree(repo.odb(), &notes_ref).unwrap();
+        let entries = flatten_tree(repo.odb(), &notes_tree).unwrap();
+        assert!(entries.contains_key(head_oid.to_hex().as_bytes()));
 
         let _ = fs::remove_dir_all(&root);
     }

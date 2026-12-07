@@ -50,7 +50,7 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut show_stash_explicit: Option<bool> = None;
     let mut ignore_submodules: Option<String> = None;
     let mut _column: Option<String> = None;
-    let mut _verbose_count: usize = 0;
+    let mut verbose_count: usize = 0;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -129,7 +129,7 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             s if s.starts_with("--ignore-submodules=") => {
                 ignore_submodules = Some(s["--ignore-submodules=".len()..].to_string());
             }
-            "-v" | "--verbose" => _verbose_count += 1,
+            "-v" | "--verbose" => verbose_count += 1,
             "--no-lock-index" => {}
             s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
                 let chars: Vec<char> = s[1..].chars().collect();
@@ -139,7 +139,7 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                         's' => format_explicit = Some(StatusFormat::Short),
                         'b' => show_branch_explicit = Some(true),
                         'z' => nul_terminated = true,
-                        'v' => _verbose_count += 1,
+                        'v' => verbose_count += 1,
                         'u' => {
                             let rest: String = chars[j + 1..].iter().collect();
                             if rest.is_empty() {
@@ -318,6 +318,40 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         }
     }
     out.flush()?;
+    drop(out);
+
+    if format == StatusFormat::Long && verbose_count > 0 {
+        let has_staged = report.entries.iter().any(|e| {
+            !e.is_unmerged()
+                && e.index_state != StatusState::Unmodified
+                && e.index_state != StatusState::Untracked
+                && e.index_state != StatusState::Ignored
+        });
+        if has_staged {
+            let mut diff_args = vec!["--cached".to_string()];
+            if !positionals.is_empty() {
+                diff_args.push("--".to_string());
+                diff_args.extend(positionals.iter().cloned());
+            }
+            let _ = crate::cmd::diff::run(opts, "diff", &diff_args)?;
+        }
+        if verbose_count >= 2 {
+            let has_wt = report.entries.iter().any(|e| {
+                !e.is_unmerged()
+                    && e.worktree_state != StatusState::Unmodified
+                    && e.worktree_state != StatusState::Untracked
+                    && e.worktree_state != StatusState::Ignored
+            });
+            if has_wt {
+                let mut diff_args = Vec::new();
+                if !positionals.is_empty() {
+                    diff_args.push("--".to_string());
+                    diff_args.extend(positionals.iter().cloned());
+                }
+                let _ = crate::cmd::diff::run(opts, "diff", &diff_args)?;
+            }
+        }
+    }
     Ok(0)
 }
 

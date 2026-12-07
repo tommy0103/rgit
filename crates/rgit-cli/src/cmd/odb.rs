@@ -2418,6 +2418,132 @@ fn expand_notes_ref(raw: &str) -> String {
     }
 }
 
+/// Copies git notes from `old_oid` to `new_oid` across configured `notes.rewriteRef`
+/// refs when `notes.rewrite.<rewrite_cmd>` is enabled (default `true`).
+pub(crate) fn copy_notes_on_rewrite(
+    repo: &Repo,
+    rewrite_cmd: &str,
+    old_oid: &ObjectId,
+    new_oid: &ObjectId,
+) -> Result<(), CliError> {
+    if old_oid == new_oid {
+        return Ok(());
+    }
+    let enabled = repo
+        .config()
+        .get_bool(&format!("notes.rewrite.{}", rewrite_cmd))
+        .and_then(|r| r.ok())
+        .unwrap_or(true);
+    if !enabled {
+        return Ok(());
+    }
+
+    let mut patterns: Vec<String> = repo.config().get_all("notes.rewriteref");
+    if let Ok(env_refs) = std::env::var("GIT_NOTES_REWRITE_REF") {
+        for part in env_refs.split(':') {
+            if !part.is_empty() {
+                patterns.push(part.to_string());
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return Ok(());
+    }
+
+    let mode = std::env::var("GIT_NOTES_REWRITE_MODE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| repo.config().get("notes.rewritemode"))
+        .unwrap_or_else(|| "concatenate".to_string())
+        .to_ascii_lowercase();
+    if mode == "ignore" {
+        return Ok(());
+    }
+
+    let all_notes_refs = repo.refs().list("refs/notes/")?;
+    let mut target_refs: Vec<String> = Vec::new();
+    for entry in all_notes_refs {
+        let name = entry.name().as_str();
+        let matched = patterns.iter().any(|pat| {
+            let expanded = expand_notes_ref(pat);
+            if expanded.contains('*') || expanded.contains('?') || expanded.contains('[') {
+                notes_ref_glob_match(expanded.as_bytes(), name.as_bytes())
+            } else {
+                expanded == name
+            }
+        });
+        if matched && !target_refs.iter().any(|r| r == name) {
+            target_refs.push(name.to_string());
+        }
+    }
+
+    for notes_ref in target_refs {
+        let mut notes_map = load_notes_map(repo, &notes_ref)?;
+        let Some(&old_note_oid) = notes_map.get(old_oid) else {
+            continue;
+        };
+        let new_note_oid = match notes_map.get(new_oid).copied() {
+            None => old_note_oid,
+            Some(_) if mode == "overwrite" => old_note_oid,
+            Some(existing_oid) => {
+                if existing_oid == old_note_oid {
+                    continue;
+                }
+                let old_bytes = repo
+                    .odb()
+                    .read(&old_note_oid)?
+                    .map(|o| o.into_data())
+                    .unwrap_or_default();
+                let mut combined = repo
+                    .odb()
+                    .read(&existing_oid)?
+                    .map(|o| o.into_data())
+                    .unwrap_or_default();
+                if !combined.is_empty() && !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                combined.push(b'\n');
+                combined.extend_from_slice(&old_bytes);
+                write_object_and_freshen(repo.odb(), ObjectKind::Blob, &combined)?
+            }
+        };
+        notes_map.insert(*new_oid, new_note_oid);
+        save_notes_map(
+            repo,
+            &notes_ref,
+            &notes_map,
+            &format!("Notes added by 'git notes copy' ({})", rewrite_cmd),
+        )?;
+    }
+    Ok(())
+}
+
+fn notes_ref_glob_match(pat: &[u8], txt: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    while t < txt.len() {
+        if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            p += 1;
+            star_t = t;
+        } else if p < pat.len() && (pat[p] == b'?' || pat[p] == txt[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
 fn load_notes_map(repo: &Repo, notes_ref: &str) -> Result<BTreeMap<ObjectId, ObjectId>, CliError> {
     let mut map = BTreeMap::new();
     let Some(commit_oid) = repo.refs().resolve(notes_ref)? else {

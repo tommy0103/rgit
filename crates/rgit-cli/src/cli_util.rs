@@ -654,6 +654,11 @@ pub fn parse_git_date(input: &str, now: i64, default_tz_minutes: i16) -> Result<
         return Ok(ts);
     }
 
+    // 7. Natural-language approxidate fallback (e.g. "midnight the 12th of october, anno domini 1979")
+    if let Some(ts) = try_parse_approxidate_tokens(s, now, default_tz_minutes) {
+        return Ok(ts);
+    }
+
     Err(CliError::fatal(format!("invalid date format: '{}'", input)))
 }
 
@@ -1153,6 +1158,107 @@ fn try_parse_relative_date(s: &str, now: i64, default_tz: i16) -> Option<Timesta
     }
 
     None
+}
+
+fn try_parse_approxidate_tokens(s: &str, now: i64, default_tz: i16) -> Option<Timestamp> {
+    let lower = s.to_ascii_lowercase();
+    let norm = lower.replace([',', ';'], " ");
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+
+    let mut year: Option<i64> = None;
+    let mut month: Option<u32> = None;
+    let mut day: Option<u32> = None;
+    let mut time: Option<(u32, u32, u32)> = None;
+    let mut tz: Option<i16> = None;
+    let mut saw_date_part = false;
+
+    for tok in &tokens {
+        match *tok {
+            "the" | "of" | "on" | "at" | "in" | "anno" | "domini" | "ad" | "a.d." => continue,
+            "midnight" => {
+                time = Some((0, 0, 0));
+                continue;
+            }
+            "noon" => {
+                time = Some((12, 0, 0));
+                continue;
+            }
+            "tea" => {
+                time = Some((17, 0, 0));
+                continue;
+            }
+            _ => {}
+        }
+        if parse_weekday(tok).is_some() {
+            continue;
+        }
+        if month.is_none() {
+            if let Some(m) = parse_month(tok) {
+                month = Some(m);
+                saw_date_part = true;
+                continue;
+            }
+        }
+        if time.is_none() {
+            if let Some(hms) = parse_ampm_time(tok) {
+                time = Some(hms);
+                continue;
+            }
+            if tok.contains(':') {
+                if let Some((h, m, sec, rem)) = parse_hms_prefix(tok) {
+                    if rem.is_empty() && h < 24 && m < 60 && sec < 60 {
+                        time = Some((h, m, sec));
+                        continue;
+                    }
+                }
+            }
+        }
+        if tz.is_none() {
+            if let Some(parsed_tz) = parse_any_tz(tok) {
+                tz = Some(parsed_tz);
+                continue;
+            }
+        }
+        if year.is_none() && tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(y) = tok.parse::<i64>() {
+                if (1900..=9999).contains(&y) {
+                    year = Some(y);
+                    saw_date_part = true;
+                    continue;
+                }
+            }
+        }
+        if day.is_none() {
+            if let Some(d) = parse_ordinal_day(tok) {
+                if (1..=31).contains(&d) {
+                    day = Some(d);
+                    saw_date_part = true;
+                    continue;
+                }
+            }
+        }
+        // Unrecognized token: reject bogus strings.
+        return None;
+    }
+
+    if !saw_date_part || month.is_none() {
+        return None;
+    }
+    let eff_tz = tz.unwrap_or(default_tz);
+    let local_now = now + (eff_tz as i64) * 60;
+    let (cur_y, _cur_m, cur_d, cur_h, cur_min, cur_s) = unix_to_civil_utc(local_now);
+    let eff_y = year.unwrap_or(cur_y);
+    let eff_m = month?;
+    let eff_d = day.unwrap_or(cur_d);
+    let (hh, mm, ss) = time.unwrap_or((cur_h, cur_min, cur_s));
+    if eff_d == 0 || eff_d > days_in_month(eff_y, eff_m) {
+        return None;
+    }
+    let secs = civil_to_unix(eff_y, eff_m, eff_d, hh, mm, ss, eff_tz);
+    Some(Timestamp::new(secs, eff_tz))
 }
 
 fn subtract_relative_unit(ts: i64, tz: i16, count: i64, unit: &str) -> Option<i64> {

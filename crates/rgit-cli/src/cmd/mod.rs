@@ -21,5 +21,6 @@ pub mod rev;
 pub mod sequencer;
 pub mod setup;
 pub mod status;
+pub mod trailer;
 pub mod transport;
 pub mod worktree;
