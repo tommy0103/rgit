@@ -2764,6 +2764,65 @@ fn execute_rebase_start(
     execute_rebase_start_with_prestash(repo, rebase_opts, ctx, None)
 }
 
+fn is_linear_descendant_commit(odb: &Odb, ancestor: &ObjectId, descendant: &ObjectId) -> bool {
+    let mut cur = *descendant;
+    let mut steps = 0usize;
+    while cur != *ancestor {
+        steps += 1;
+        if steps > 100_000 {
+            return false;
+        }
+        let Ok(Some(obj)) = odb.read(&cur) else {
+            return false;
+        };
+        let Ok(commit) = Commit::parse(obj.data()) else {
+            return false;
+        };
+        if commit.parents().len() != 1 {
+            return false;
+        }
+        cur = commit.parents()[0];
+    }
+    true
+}
+
+fn rebase_will_write_commits(
+    repo: &Repo,
+    orig_head: Option<ObjectId>,
+    rebase_opts: &RebaseOptions,
+    ctx: &RebaseRunContext,
+) -> bool {
+    let Some(orig_head) = orig_head else {
+        return false;
+    };
+    if rebase_opts.root {
+        return true;
+    }
+    let upstream = rebase_opts
+        .upstream
+        .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id));
+    let onto = rebase_opts.onto.or(upstream);
+    let Some(onto_oid) = onto else {
+        return false;
+    };
+    let can_skip_commits =
+        !rebase_opts.force && !rebase_opts.rebase_merges && ctx.exec_cmds.is_empty();
+    if can_skip_commits {
+        let same_base = upstream.is_some_and(|u| u == onto_oid);
+        if same_base && is_linear_descendant_commit(repo.odb(), &onto_oid, &orig_head) {
+            return false;
+        }
+        let no_local_commits = match upstream {
+            Some(u) => is_ancestor(repo.odb(), &orig_head, &u).unwrap_or(false),
+            None => false,
+        };
+        if no_local_commits && is_ancestor(repo.odb(), &orig_head, &onto_oid).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
 fn execute_rebase_start_with_prestash(
     repo: &mut Repo,
     rebase_opts: &RebaseOptions,
@@ -2771,6 +2830,14 @@ fn execute_rebase_start_with_prestash(
     pre_stash: Option<ObjectId>,
 ) -> Result<i32, CliError> {
     let orig_head_before = repo.refs().read_head()?.id();
+    if rebase_will_write_commits(repo, orig_head_before, rebase_opts, ctx) {
+        if let Err(err) = IdentResolver::new(repo.config()).resolve_committer(None) {
+            if let Some(st) = pre_stash {
+                let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+            }
+            return Err(err);
+        }
+    }
     let autostash_oid = if let Some(st) = pre_stash {
         Some(st)
     } else if ctx.autostash {
@@ -6801,6 +6868,76 @@ mod tests {
             "LINE1-HEAD\nline2\nline3\nline4-patched\n"
         );
         assert_eq!(head_commit(&opts).subject(), "touch line4");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rebase_will_write_commits_respects_ff_linear_noop_and_diverged() {
+        let root = make_test_repo("rebase-ident-check");
+        let opts = opts_for(&root);
+
+        let base = commit_file(&opts, &root, "a.txt", "base\n", "base");
+        let main_tip = commit_file(&opts, &root, "b.txt", "main\n", "main");
+        checkout(&opts, &["-b", "side-without", &base.to_hex()]);
+        checkout(&opts, &["-b", "side-with", &base.to_hex()]);
+        let side_tip = commit_file(&opts, &root, "c.txt", "side\n", "side");
+
+        let ctx = RebaseRunContext {
+            autostash: false,
+            quiet: true,
+            verbose: false,
+            show_stat: false,
+            committer_date_is_author_date: false,
+            reset_author_date: false,
+            exec_cmds: Vec::new(),
+            empty_mode: RebaseEmptyMode::Drop,
+            reapply_cherry_picks: false,
+            drop_orig_empty: false,
+            ask_empty: false,
+            explicit_interactive: false,
+        };
+        let repo = Repo::open(&opts).unwrap();
+
+        // Fast-forward (`side-without` -> `main`): does not write commits.
+        let ff_opts = RebaseOptions {
+            upstream: Some(main_tip),
+            onto: Some(main_tip),
+            ..RebaseOptions::default()
+        };
+        assert!(!rebase_will_write_commits(&repo, Some(base), &ff_opts, &ctx));
+
+        // Linear up-to-date / noop (`side-with` onto `base`): does not write commits.
+        let noop_opts = RebaseOptions {
+            interactive: true,
+            upstream: Some(base),
+            onto: Some(base),
+            ..RebaseOptions::default()
+        };
+        assert!(!rebase_will_write_commits(
+            &repo,
+            Some(side_tip),
+            &noop_opts,
+            &ctx
+        ));
+
+        // Diverged (`side-with` onto `main`): will write commits (non-interactive & interactive).
+        assert!(rebase_will_write_commits(
+            &repo,
+            Some(side_tip),
+            &ff_opts,
+            &ctx
+        ));
+        let diverged_interactive = RebaseOptions {
+            interactive: true,
+            ..ff_opts
+        };
+        assert!(rebase_will_write_commits(
+            &repo,
+            Some(side_tip),
+            &diverged_interactive,
+            &ctx
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

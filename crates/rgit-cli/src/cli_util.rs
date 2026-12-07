@@ -290,7 +290,13 @@ impl<'a> IdentResolver<'a> {
                 .non_empty_env(email_env)
                 .or_else(|| self.config.get(&format!("{}.email", role_section)))
                 .or_else(|| self.config.get("user.email"))
-                .or_else(|| self.non_empty_env("EMAIL"))
+                .or_else(|| {
+                    if use_config_only {
+                        None
+                    } else {
+                        self.non_empty_env("EMAIL")
+                    }
+                })
                 .or_else(|| {
                     if use_config_only {
                         None
@@ -3269,6 +3275,24 @@ mod tests {
         let r_strict = IdentResolver::with_env(&strict, env2, 100, 0);
         let err = r_strict.resolve_author(None, None).expect_err("must fail");
         assert_eq!(err.code, 128);
+
+        // `EMAIL` must NOT satisfy `user.useConfigOnly = true` (t7517.3).
+        let strict_named =
+            Config::parse("[user]\n\tname = Test\n\tuseConfigOnly = true\n").expect("strict_named");
+        let mut env_email = BTreeMap::new();
+        env_email.insert("EMAIL".into(), "test@fail.com".into());
+        let r_email = IdentResolver::with_env(&strict_named, env_email, 100, 0);
+        assert_eq!(r_email.resolve_author(None, None).unwrap_err().code, 128);
+        assert_eq!(r_email.resolve_committer(None).unwrap_err().code, 128);
+
+        // Explicit `GIT_AUTHOR_EMAIL` still overrides even under `user.useConfigOnly = true`.
+        let mut env_explicit = BTreeMap::new();
+        env_explicit.insert("GIT_AUTHOR_EMAIL".into(), "ok@example.com".into());
+        let r_explicit = IdentResolver::with_env(&strict_named, env_explicit, 100, 0);
+        assert_eq!(
+            r_explicit.resolve_author(None, None).unwrap().email(),
+            "ok@example.com"
+        );
     }
 
     #[test]

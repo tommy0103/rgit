@@ -3235,7 +3235,7 @@ fn transform_diff_files(
     // 3. Recombine broken pairs that were NOT paired by rename detection.
     if let Some(br) = cli_opts.break_rewrites {
         if !broken_originals.is_empty() {
-            recombine_broken_pairs(files, extra, br, &broken_originals);
+            recombine_broken_pairs(files, odb, extra, br, &broken_originals);
         }
     }
 
@@ -3328,6 +3328,7 @@ fn apply_break_rewrites(
 
 fn recombine_broken_pairs(
     files: &mut Vec<DiffFile>,
+    odb: Option<&Odb>,
     extra: &mut DiffExtra,
     br: BreakRewriteOpts,
     broken_originals: &HashMap<Vec<u8>, (DiffFile, u8)>,
@@ -3372,6 +3373,41 @@ fn recombine_broken_pairs(
                 extra.broken_rewrites.insert(path.clone(), *dissim);
                 let mut rewritten = orig.clone();
                 rewritten.similarity = Some(*dissim);
+                if !rewritten.binary {
+                    let old_b = extra
+                        .read_payload(odb, rewritten.old_mode, rewritten.old_id.as_ref())
+                        .unwrap_or_default();
+                    let new_b = extra
+                        .read_payload(odb, rewritten.new_mode, rewritten.new_id.as_ref())
+                        .unwrap_or_default();
+                    let old_ls = split_raw_lines(&old_b);
+                    let new_ls = split_raw_lines(&new_b);
+                    let mut lines = Vec::with_capacity(old_ls.len() + new_ls.len());
+                    for (l, _) in &old_ls {
+                        lines.push(Line {
+                            kind: LineKind::Removed,
+                            content: l.to_vec(),
+                        });
+                    }
+                    for (l, _) in &new_ls {
+                        lines.push(Line {
+                            kind: LineKind::Added,
+                            content: l.to_vec(),
+                        });
+                    }
+                    rewritten.hunks = if lines.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Hunk {
+                            old_start: if old_ls.is_empty() { 0 } else { 1 },
+                            old_count: old_ls.len(),
+                            new_start: if new_ls.is_empty() { 0 } else { 1 },
+                            new_count: new_ls.len(),
+                            funcname: None,
+                            lines,
+                        }]
+                    };
+                }
                 replace_with.insert(di, rewritten);
             }
         }
@@ -8806,5 +8842,46 @@ mod tests {
         .expect("foreign nested repo must report gitlink mode");
         assert_eq!(entry.0, 0o160000);
         assert_eq!(entry.2, Some(sub_head));
+    }
+
+    #[test]
+    fn break_rewrites_stat_uses_full_delete_and_add_hunk() {
+        let repo = TestRepo::new("break_rewrites_stat");
+        let mut old_content = String::new();
+        for n in 101..=200 {
+            old_content.push_str(&format!("{}\n", n));
+        }
+        let mut new_content = String::new();
+        for n in 200..=300 {
+            new_content.push_str(&format!("{}\n", n));
+        }
+
+        let (c1, _) = repo.commit_files(
+            &[("file", 0o100644, old_content.as_bytes())],
+            vec![],
+            "initial\n",
+            Some("main"),
+        );
+        let (c2, _) = repo.commit_files(
+            &[("file", 0o100644, new_content.as_bytes())],
+            vec![c1],
+            "rewrite\n",
+            Some("main"),
+        );
+
+        let (code1, stat_normal) = repo
+            .run_cmd("diff", &["--stat", &c1.to_hex(), &c2.to_hex()])
+            .unwrap();
+        let (code2, stat_broken) = repo
+            .run_cmd(
+                "diff",
+                &["--stat", "--break-rewrites", &c1.to_hex(), &c2.to_hex()],
+            )
+            .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(code2, 0);
+        assert_ne!(stat_normal, stat_broken);
+        assert!(stat_normal.contains("100 insertions(+), 99 deletions(-)"));
+        assert!(stat_broken.contains("101 insertions(+), 100 deletions(-)"));
     }
 }
