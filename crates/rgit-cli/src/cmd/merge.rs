@@ -914,6 +914,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
             target_commit.tree(),
             &CheckoutTreeOptions::safe(),
         )?;
+        crate::cmd::index::clear_reuc_extension(&mut idx);
         idx.write_and_update_mtime(&repo.paths().index_path(), &IndexWriteOptions::default())?;
         if !req.squash {
             update_head_to_commit(
@@ -993,6 +994,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                     remote_commit.tree(),
                     &CheckoutTreeOptions::safe(),
                 )?;
+                crate::cmd::index::clear_reuc_extension(&mut idx);
                 idx.write_and_update_mtime(&repo.paths().index_path(), &IndexWriteOptions::default())?;
                 let old_short = abbrev_oid(repo.odb(), repo.config(), &head_oid, None);
                 let new_short = abbrev_oid(repo.odb(), repo.config(), &remote_oid, None);
@@ -1040,6 +1042,18 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         return Err(CliError::fatal(
             "Not possible to fast-forward, aborting.",
         ));
+    }
+
+    // Clear any stale `REUC` resolve-undo info upfront when starting a merge (`t2030.3`).
+    {
+        if let Ok(mut cur_idx) = repo.index() {
+            if crate::cmd::index::clear_reuc_extension(&mut cur_idx) {
+                let _ = cur_idx.write_and_update_mtime(
+                    &repo.paths().index_path(),
+                    &IndexWriteOptions::default(),
+                );
+            }
+        }
     }
 
     // Strategy: `ours` — keep HEAD's exact tree and record all remote heads as parents.
@@ -4171,26 +4185,125 @@ fn rerere_clear(repo: &Repo) -> Result<i32, CliError> {
     Ok(0)
 }
 
+fn read_blob_bytes_for_rerere(odb: &Odb, oid: &ObjectId) -> Option<Vec<u8>> {
+    odb.read(oid)
+        .ok()
+        .flatten()
+        .filter(|o| o.kind() == ObjectKind::Blob)
+        .map(|o| o.data().to_vec())
+}
+
 fn rerere_forget(opts: &GlobalOpts, repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let ps = if args.is_empty() {
+    let path_args: &[String] = match args.first().map(String::as_str) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    let ps = if path_args.is_empty() {
         None
     } else {
-        Some(build_pathspec(opts, repo.prefix(), args, None, false)?)
+        Some(build_pathspec(opts, repo.prefix(), path_args, None, false)?)
     };
     let rr_cache = repo.paths().git_dir().join("rr-cache");
     let mut merge_rr = read_merge_rr(repo);
-    let keys: Vec<String> = merge_rr.keys().cloned().collect();
-    for rel_path in keys {
+    let index = repo.index()?;
+    let reuc_entries = crate::cmd::index::parse_reuc_extension(&index);
+
+    // Map repo-relative paths to their conflict stage OIDs from either unmerged index entries
+    // or the `REUC` resolve-undo extension (`t2030.7`–`.10`).
+    let mut stage_oids: BTreeMap<String, [Option<ObjectId>; 3]> = BTreeMap::new();
+    for entry in &reuc_entries {
+        let rel = String::from_utf8_lossy(&entry.path).into_owned();
+        let mut arr = [None, None, None];
+        for idx in 0..3 {
+            if entry.modes[idx] != 0 {
+                arr[idx] = entry.oids[idx];
+            }
+        }
+        stage_oids.insert(rel, arr);
+    }
+    for entry in index.entries() {
+        let st = entry.stage();
+        if (1..=3).contains(&st) {
+            let rel = String::from_utf8_lossy(entry.path()).into_owned();
+            let slot = stage_oids.entry(rel).or_insert([None, None, None]);
+            slot[(st - 1) as usize] = Some(*entry.id());
+        }
+    }
+
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for k in stage_oids.keys() {
+        candidates.insert(k.clone());
+    }
+    for k in merge_rr.keys() {
+        candidates.insert(k.clone());
+    }
+
+    for rel_path in candidates {
         if let Some(ref p) = ps {
             if !p.matches(rel_path.as_bytes(), false) {
                 continue;
             }
         }
-        if let Some(id) = merge_rr.remove(&rel_path) {
-            let _ = remove_if_exists(&rr_cache.join(&id).join("postimage"));
-            println!("Forgot resolution for {}", rel_path);
+
+        let mut conflict_id: Option<(String, Option<Vec<u8>>)> = None;
+        if let Some(oids) = stage_oids.get(&rel_path) {
+            if let (Some(ours_oid), Some(theirs_oid)) = (oids[1], oids[2]) {
+                let base_bytes = match oids[0] {
+                    Some(boid) => match read_blob_bytes_for_rerere(repo.odb(), &boid) {
+                        Some(b) => b,
+                        None => continue,
+                    },
+                    None => Vec::new(),
+                };
+                let Some(ours_bytes) = read_blob_bytes_for_rerere(repo.odb(), &ours_oid) else {
+                    continue;
+                };
+                let Some(theirs_bytes) = read_blob_bytes_for_rerere(repo.odb(), &theirs_oid) else {
+                    continue;
+                };
+                // Skip binary files cleanly (`t2030.9`).
+                if base_bytes.contains(&0) || ours_bytes.contains(&0) || theirs_bytes.contains(&0) {
+                    continue;
+                }
+                let merged = merge_blobs(
+                    &base_bytes,
+                    &ours_bytes,
+                    &theirs_bytes,
+                    &BlobMergeOptions::default(),
+                )?;
+                if let Some((id, preimage)) = compute_rerere_conflict_id(&merged.content) {
+                    conflict_id = Some((id, Some(preimage)));
+                }
+            }
+        }
+        if conflict_id.is_none() {
+            if let Some(id) = merge_rr.get(&rel_path) {
+                conflict_id = Some((id.clone(), None));
+            }
+        }
+
+        if let Some((id, preimage_opt)) = conflict_id {
+            let entry_dir = rr_cache.join(&id);
+            let post_path = entry_dir.join("postimage");
+            if post_path.is_file() {
+                remove_if_exists(&post_path)?;
+                if let Some(preimage) = preimage_opt {
+                    let pre_path = entry_dir.join("preimage");
+                    if !pre_path.is_file() {
+                        fs::create_dir_all(&entry_dir)?;
+                        fs::write(&pre_path, &preimage)?;
+                    }
+                }
+                merge_rr.insert(rel_path.clone(), id);
+                eprintln!("Forgot resolution for {}", rel_path);
+            } else {
+                eprintln!("error: no remembered resolution for '{}'", rel_path);
+            }
+        } else {
+            eprintln!("error: no remembered resolution for '{}'", rel_path);
         }
     }
+
     write_merge_rr(repo, &merge_rr)?;
     Ok(0)
 }
@@ -4549,6 +4662,24 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         (br.clone(), logs_root, log_path, pre_bytes, pre_len)
     });
 
+    // Refuse `reset --merge` / `reset --keep` before mutating disk if materializing the target
+    // tree would overwrite untracked files or directories (`t2500.2`–`.3`).
+    if !is_pathspec_mode && matches!(effective_kind, ResetKind::Merge | ResetKind::Keep) {
+        let resolved_commit = match target_oid {
+            Some(oid) => Some(oid),
+            None => repo.refs().resolve("HEAD")?,
+        };
+        if let Some(cid) = resolved_commit {
+            let target_tree = peel_to_tree(repo.odb(), &cid)?;
+            crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                &repo,
+                &index,
+                &target_tree,
+                crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+            )?;
+        }
+    }
+
     let label = rev_spec.as_deref().unwrap_or("HEAD");
     reset_with_reflog_label(
         repo.paths(),
@@ -4558,6 +4689,13 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         &reset_opts,
         Some(label),
     )?;
+
+    // Full non-soft resets clear any recorded `REUC` resolve-undo entries (`t2030.3`).
+    if !is_pathspec_mode && effective_kind != ResetKind::Soft {
+        if crate::cmd::index::clear_reuc_extension(&mut index) {
+            index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+        }
+    }
 
     let reflog_sig = crate::cli_util::resolve_reflog_signature(&repo);
     if !should_log_head {
@@ -7555,6 +7693,75 @@ mod tests {
             1
         );
         assert!(root.join(".git/HEAD").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_merge_and_keep_preserve_untracked_while_hard_overwrites() {
+        let root = make_test_repo("reset-untracked");
+        let opts = opts_for(&root);
+
+        let c1 = commit_file(&opts, &root, "u.txt", "tracked\n", "add u");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "rm", &v(&["u.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "remove u"])).unwrap(),
+            0
+        );
+
+        // Place an untracked file at `u.txt`.
+        fs::write(root.join("u.txt"), b"precious untracked\n").unwrap();
+
+        // `reset --merge` must refuse and preserve the untracked file.
+        let err = run(&opts, "reset", &v(&["--merge", &c1.to_hex()])).unwrap_err();
+        assert!(
+            err.message.contains("Untracked working tree file 'u.txt' would be overwritten"),
+            "unexpected reset --merge error: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("u.txt")).unwrap(),
+            "precious untracked\n"
+        );
+
+        // `reset --keep` must also refuse and preserve the untracked file.
+        let err = run(&opts, "reset", &v(&["--keep", &c1.to_hex()])).unwrap_err();
+        assert!(
+            err.message.contains("Untracked working tree file 'u.txt' would be overwritten"),
+            "unexpected reset --keep error: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("u.txt")).unwrap(),
+            "precious untracked\n"
+        );
+
+        // Untracked directory at `u.txt` is also protected on `reset --merge`.
+        fs::remove_file(root.join("u.txt")).unwrap();
+        fs::create_dir_all(root.join("u.txt")).unwrap();
+        fs::write(root.join("u.txt/child"), b"keep me\n").unwrap();
+        let err = run(&opts, "reset", &v(&["--merge", &c1.to_hex()])).unwrap_err();
+        assert!(
+            err.message.contains("Updating 'u.txt' would lose untracked files"),
+            "unexpected dir error: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("u.txt/child")).unwrap(),
+            "keep me\n"
+        );
+        fs::remove_dir_all(root.join("u.txt")).unwrap();
+
+        // Put back untracked file and verify `reset --hard` overwrites it cleanly.
+        fs::write(root.join("u.txt"), b"overwrite me\n").unwrap();
+        assert_eq!(
+            run(&opts, "reset", &v(&["--hard", &c1.to_hex()])).unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(root.join("u.txt")).unwrap(), "tracked\n");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -3073,6 +3073,15 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             });
 
             let mut index = repo.index()?;
+            if let Some(oh) = orig_head {
+                let target_tree = crate::cli_util::peel_to_tree(repo.odb(), &oh)?;
+                crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                    repo,
+                    &index,
+                    &target_tree,
+                    crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+                )?;
+            }
             let res = rebase_abort(repo.paths(), repo.odb(), repo.refs(), &mut index)
                 .map_err(|e| map_sequencer_error(e, "rebase"))?;
 
@@ -3947,6 +3956,13 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
         RebaseControl::Abort => {
             let mut index = repo.index()?;
             if let Some(oh) = orig_head {
+                let target_tree = crate::cli_util::peel_to_tree(repo.odb(), &oh)?;
+                crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                    repo,
+                    &index,
+                    &target_tree,
+                    crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+                )?;
                 reset(
                     repo.paths(),
                     repo.odb(),

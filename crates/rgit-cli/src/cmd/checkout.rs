@@ -4,6 +4,7 @@ use crate::cli_util::{
     abbrev_oid, build_pathspec, checkout_tree_case_aware, peel_to_commit, peel_to_tree,
     resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref, CliError,
 };
+use crate::cmd::index::{clear_reuc_extension, unresolve_paths_from_reuc};
 use crate::cmd::merge::write_tree_from_leaves;
 use crate::cmd::worktree::{
     commit_subject, config_bool, flatten_tree, is_index_entry_modified_in_wt, join_wt,
@@ -19,7 +20,7 @@ use rgit_index_worktree::{
 use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, ConflictStyle, MergeOptions};
 use rgit_object::{FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, Pathspec, RefName};
+use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName};
 use rgit_revwalk_diff::{merge_base_all, IndexView, RevWalk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1229,6 +1230,145 @@ pub(crate) fn setup_branch_tracking(
 /// `one -> uno` cleanly merge or produce conflict stages `1` (base), `2` (target), `3` (local)
 /// and markers labeled `target_label` / `old_head_label` / `"local"`.
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UntrackedOverwriteOp {
+    Checkout,
+    Merge,
+}
+
+fn dir_has_untracked_files(
+    wt: &Path,
+    dir_rel: &[u8],
+    tracked: &BTreeSet<Vec<u8>>,
+    ignore: &IgnoreStack,
+) -> bool {
+    let dir_fs = join_wt(wt, dir_rel);
+    let mut stack: Vec<(PathBuf, Vec<u8>)> = vec![(dir_fs, dir_rel.to_vec())];
+    while let Some((fs_dir, rel_dir)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&fs_dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let name_bytes = name.as_os_str().as_bytes();
+            if name_bytes == b".git" {
+                continue;
+            }
+            let mut child_rel = rel_dir.clone();
+            if !child_rel.is_empty() {
+                child_rel.push(b'/');
+            }
+            child_rel.extend_from_slice(name_bytes);
+            let child_fs = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&child_fs) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push((child_fs, child_rel));
+            } else if !tracked.contains(&child_rel) && !ignore.is_ignored(&child_rel, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether materializing `target_paths` into the worktree would overwrite any non-ignored
+/// untracked file or directory not tracked in `index`.
+pub(crate) fn check_untracked_overwrite_for_paths<'a, I>(
+    repo: &Repo,
+    index: &Index,
+    target_paths: I,
+    op: UntrackedOverwriteOp,
+) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = (&'a [u8], u32)>,
+{
+    let wt = repo.work_tree()?;
+    let tracked: BTreeSet<Vec<u8>> = index.entries().iter().map(|e| e.path().to_vec()).collect();
+    let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+
+    let mut overwritten_files: BTreeSet<String> = BTreeSet::new();
+    for (rel, mode) in target_paths {
+        if mode == 0o160000 {
+            continue;
+        }
+        let fs_path = join_wt(wt, rel);
+        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if meta.is_dir() {
+                if dir_has_untracked_files(wt, rel, &tracked, &ignore) {
+                    return Err(CliError::fatal(format!(
+                        "Updating '{}' would lose untracked files in it",
+                        String::from_utf8_lossy(rel)
+                    )));
+                }
+            } else if !tracked.contains(rel) && !ignore.is_ignored(rel, false) {
+                overwritten_files.insert(String::from_utf8_lossy(rel).into_owned());
+            }
+        }
+
+        // Check whether any parent directory component is currently an untracked file/symlink.
+        for (idx, &b) in rel.iter().enumerate() {
+            if b != b'/' {
+                continue;
+            }
+            let parent = &rel[..idx];
+            if tracked.contains(parent) {
+                continue;
+            }
+            let parent_fs = join_wt(wt, parent);
+            if let Ok(meta) = fs::symlink_metadata(&parent_fs) {
+                if !meta.is_dir() && !ignore.is_ignored(parent, false) {
+                    overwritten_files.insert(String::from_utf8_lossy(parent).into_owned());
+                }
+            }
+        }
+    }
+
+    if !overwritten_files.is_empty() {
+        match op {
+            UntrackedOverwriteOp::Checkout => {
+                let mut msg = String::from(
+                    "The following untracked working tree files would be overwritten by checkout:\n",
+                );
+                for f in &overwritten_files {
+                    msg.push('\t');
+                    msg.push_str(f);
+                    msg.push('\n');
+                }
+                msg.push_str("Please move or remove them before you switch branches.\nAborting");
+                return Err(CliError::fatal(msg));
+            }
+            UntrackedOverwriteOp::Merge => {
+                let first = overwritten_files.iter().next().unwrap();
+                return Err(CliError::fatal(format!(
+                    "Untracked working tree file '{}' would be overwritten by merge.",
+                    first
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Checks whether materializing `target_tree` into the worktree would overwrite any non-ignored
+/// untracked file or directory not tracked in `index`.
+pub(crate) fn check_untracked_overwrite_for_tree(
+    repo: &Repo,
+    index: &Index,
+    target_tree: &ObjectId,
+    op: UntrackedOverwriteOp,
+) -> Result<(), CliError> {
+    let target_map = flatten_tree(repo.odb(), target_tree)?;
+    check_untracked_overwrite_for_paths(
+        repo,
+        index,
+        target_map.iter().map(|(p, (m, _))| (p.as_slice(), *m)),
+        op,
+    )
+}
+
 fn checkout_tree_with_merge(
     repo: &Repo,
     index: &mut Index,
@@ -1363,6 +1503,23 @@ fn checkout_tree_with_merge(
     for c in &wt_merge.conflicts {
         conflict_by_path.insert(c.path.clone(), c);
     }
+
+    // Refuse before mutating disk if any path being materialized would overwrite an untracked
+    // working tree file or directory (`t2500.4`).
+    check_untracked_overwrite_for_paths(
+        repo,
+        index,
+        merged_stage0
+            .iter()
+            .map(|(p, (m, _))| (p.as_slice(), *m))
+            .chain(conflict_by_path.iter().map(|(p, c)| {
+                (
+                    p.as_slice(),
+                    c.ours_mode.or(c.theirs_mode).unwrap_or(0o100644),
+                )
+            })),
+        UntrackedOverwriteOp::Checkout,
+    )?;
 
     // Remove tracked paths that no longer exist in the merge result (e.g., deleted or renamed
     // source paths like `one` when renamed to `uno`), deepest first.
@@ -1601,6 +1758,7 @@ fn restore_paths_overlay(
     filter: &Pathspec,
     staged: bool,
     worktree: bool,
+    force: bool,
 ) -> Result<usize, CliError> {
     let wt = repo.work_tree()?;
     let tree_map = flatten_tree(repo.odb(), source_tree)?;
@@ -1616,6 +1774,22 @@ fn restore_paths_overlay(
         ));
     }
     for (path, mode, oid) in &matched {
+        // Do not touch worktree files whose index entry and on-disk content are already
+        // up-to-date with the target tree (`t2022.4` mtime preservation).
+        if worktree && !force {
+            let has_unmerged = (1u8..=3).any(|s| index.get(path, s).is_some());
+            if !has_unmerged {
+                if let Some(existing) = index.get(path, 0) {
+                    if existing.mode() == *mode
+                        && existing.id() == oid
+                        && !existing.flags().intent_to_add()
+                        && !is_index_entry_modified_fast(index, existing, wt)?
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
         if worktree {
             materialize_blob_to_wt(repo.odb(), wt, path, *mode, oid)?;
         }
@@ -1731,7 +1905,9 @@ fn perform_branch_switch(
                 &co_opts,
             )
             .map_err(format_checkout_overwrite_error)?;
+            clear_reuc_extension(&mut index);
             write_index(repo, &mut index)?;
+            let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
         }
         cleanup_unborn_empty_reflog(repo, &old_head, Some(&full_ref));
         update_head(
@@ -1885,7 +2061,9 @@ fn perform_branch_switch(
             )
             .map_err(format_checkout_overwrite_error)?;
         }
+        clear_reuc_extension(&mut index);
         write_index(repo, &mut index)?;
+        let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
 
         let branch_log_msg = if already_exists && force_create_branch {
             format!("branch: Reset to {}", start_label)
@@ -1955,7 +2133,9 @@ fn perform_branch_switch(
                     &target_tree,
                     &CheckoutTreeOptions::forced(),
                 )?;
+                clear_reuc_extension(&mut index);
                 write_index(repo, &mut index)?;
+                let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
                 return Ok(0);
             } else {
                 // Bare `git checkout`: fails if HEAD is unborn (`t2015.6`), otherwise succeeds.
@@ -2016,7 +2196,9 @@ fn perform_branch_switch(
             )
             .map_err(format_checkout_overwrite_error)?;
         }
+        clear_reuc_extension(&mut index);
         write_index(repo, &mut index)?;
+        let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
 
         if !already_on {
             cleanup_unborn_empty_reflog(repo, &old_head, Some(&local_branch_ref));
@@ -2096,7 +2278,9 @@ fn perform_branch_switch(
             )
             .map_err(format_checkout_overwrite_error)?;
         }
+        clear_reuc_extension(&mut index);
         write_index(repo, &mut index)?;
+        let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
         let branch_full = format!("refs/heads/{}", resolved_target);
         let branch_ref = RefName::new(&branch_full)?;
         let branch_log_msg = format!("branch: Created from {}", dm.tracking_ref);
@@ -2187,7 +2371,9 @@ fn perform_branch_switch(
         )
         .map_err(format_checkout_overwrite_error)?;
     }
+    clear_reuc_extension(&mut index);
     write_index(repo, &mut index)?;
+    let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
 
     cleanup_unborn_empty_reflog(repo, &old_head, None);
     let log_msg = format!(
@@ -2392,12 +2578,36 @@ pub(crate) fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
         ));
     }
-    if patch
-        && (create_branch.is_some() || orphan_branch.is_some() || detach || track_explicit)
-    {
-        return Err(CliError::fatal(
-            "--patch is incompatible with all other options",
-        ));
+    if pathspec_from_file.is_some() {
+        if detach {
+            return Err(CliError::fatal(
+                "options '--pathspec-from-file' and '--detach' cannot be used together",
+            ));
+        }
+        if patch {
+            return Err(CliError::fatal(
+                "options '--pathspec-from-file' and '--patch' cannot be used together",
+            ));
+        }
+        if !after_dd_paths.is_empty() || before_dd.len() > 1 {
+            return Err(CliError::fatal(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
+        }
+    }
+    if patch {
+        if let Some(ov) = overlay_explicit {
+            let flag = if ov { "--overlay" } else { "--no-overlay" };
+            return Err(CliError::fatal(format!(
+                "options '-p' and '{}' cannot be used together",
+                flag
+            )));
+        }
+        if create_branch.is_some() || orphan_branch.is_some() || detach || track_explicit {
+            return Err(CliError::fatal(
+                "--patch is incompatible with all other options",
+            ));
+        }
     }
 
     let repo = Repo::open(opts)?;
@@ -2777,9 +2987,11 @@ fn run_checkout_paths(
         }
     }
 
-    // `git checkout -m -- <paths>` / `--conflict=<style> -- <paths>`: restore all matched stage-0
-    // paths AND recreate conflict markers for all matched unmerged paths (`t7201.30`–`.33`).
+    // `git checkout -m -- <paths>` / `--conflict=<style> -- <paths>`: first unresolve any matched
+    // entries recorded in the `REUC` index extension (`t2023.3`–`.4`, `t2030.5`), then restore
+    // matched stage-0 paths and recreate conflict markers for matched unmerged paths (`t7201.30`–`.33`).
     if tree_ish.is_none() && recreate_merge && !ours && !theirs {
+        let _ = unresolve_paths_from_reuc(&mut index, |p| ps.matches(p, false));
         let stage0_count = restore_matched_stage0_entries(repo, &mut index, &ps)?;
         let conflict_count = recreate_conflicts_from_index(repo, &index, &ps, conflict_style)?;
         if stage0_count == 0 && conflict_count == 0 {
@@ -2823,7 +3035,7 @@ fn run_checkout_paths(
 
     if let Some(ref tid) = source_tree {
         if overlay {
-            restore_paths_overlay(repo, &mut index, tid, &ps, true, true)?;
+            restore_paths_overlay(repo, &mut index, tid, &ps, true, true, force)?;
         } else {
             let r_opts = RestoreOptions {
                 staged: true,
@@ -3136,10 +3348,11 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
     let mut ours = false;
     let mut theirs = false;
     let mut merge_flag = false;
+    let mut patch = false;
     let mut conflict_style_arg: Option<String> = None;
     let mut overlay = false;
-    let mut _quiet = false;
-    let mut _ignore_unmerged = false;
+    let mut quiet = false;
+    let mut ignore_unmerged = false;
     let mut pathspec_from_file: Option<PathBuf> = None;
     let mut pathspec_file_nul = false;
     let mut positionals: Vec<String> = Vec::new();
@@ -3177,6 +3390,7 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
             "--ours" => ours = true,
             "--theirs" => theirs = true,
             "-m" | "--merge" => merge_flag = true,
+            "-p" | "--patch" => patch = true,
             "--conflict" => {
                 let v = args
                     .get(i + 1)
@@ -3191,8 +3405,8 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
             }
             "--overlay" => overlay = true,
             "--no-overlay" => overlay = false,
-            "-q" | "--quiet" => _quiet = true,
-            "--ignore-unmerged" => _ignore_unmerged = true,
+            "-q" | "--quiet" => quiet = true,
+            "--ignore-unmerged" => ignore_unmerged = true,
             "--recurse-submodules" | "--no-recurse-submodules" | "--progress" | "--no-progress" => {
             }
             s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
@@ -3201,7 +3415,8 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
                         'S' => staged = true,
                         'W' => worktree = true,
                         'm' => merge_flag = true,
-                        'q' => _quiet = true,
+                        'p' => patch = true,
+                        'q' => quiet = true,
                         _ => return Err(CliError::usage(format!("unknown switch '{}'", ch))),
                     }
                 }
@@ -3223,6 +3438,18 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
         return Err(CliError::usage(
             "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
         ));
+    }
+    if pathspec_from_file.is_some() {
+        if patch {
+            return Err(CliError::fatal(
+                "options '--pathspec-from-file' and '--patch' cannot be used together",
+            ));
+        }
+        if !positionals.is_empty() {
+            return Err(CliError::fatal(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
+        }
     }
     if positionals.is_empty() && pathspec_from_file.is_none() {
         return Err(CliError::fatal("you must specify path(s) to restore"));
@@ -3256,8 +3483,16 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
         pathspec_from_file.as_deref(),
         pathspec_file_nul,
     )?;
+    if ps.is_empty() {
+        return Err(CliError::fatal("you must specify path(s) to restore"));
+    }
+
+    if patch {
+        return Err(CliError::fatal("interactive --patch restore is not supported"));
+    }
 
     if merge_flag {
+        let _ = unresolve_paths_from_reuc(&mut index, |p| ps.matches(p, false));
         let stage0_count = restore_matched_stage0_entries(&repo, &mut index, &ps)?;
         let conflict_count = recreate_conflicts_from_index(&repo, &index, &ps, conflict_style)?;
         if stage0_count == 0 && conflict_count == 0 {
@@ -3277,13 +3512,35 @@ pub(crate) fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cli
         None => None,
     };
 
+    if ignore_unmerged && source_oid.is_none() && !staged && !ours && !theirs {
+        let unmerged: BTreeSet<Vec<u8>> = index
+            .entries()
+            .iter()
+            .filter(|e| e.stage() > 0 && ps.matches(e.path(), false))
+            .map(|e| e.path().to_vec())
+            .collect();
+        let stage0_count = restore_matched_stage0_entries(&repo, &mut index, &ps)?;
+        if unmerged.is_empty() && stage0_count == 0 {
+            return Err(CliError::fatal(
+                "pathspec did not match any file(s) known to git",
+            ));
+        }
+        if !quiet {
+            for rel in &unmerged {
+                eprintln!("warning: path '{}' is unmerged", String::from_utf8_lossy(rel));
+            }
+        }
+        write_index(&repo, &mut index)?;
+        return Ok(0);
+    }
+
     if overlay {
         let tree_id = match source_oid {
             Some(t) => t,
             None => read_head_tree_oid(&repo)?
                 .ok_or_else(|| CliError::fatal("could not resolve HEAD"))?,
         };
-        restore_paths_overlay(&repo, &mut index, &tree_id, &ps, staged, worktree)?;
+        restore_paths_overlay(&repo, &mut index, &tree_id, &ps, staged, worktree, false)?;
         write_index(&repo, &mut index)?;
         return Ok(0);
     }
@@ -4001,6 +4258,164 @@ mod tests {
             fs::read_to_string(root.join("file")).unwrap(),
             "<<<<<<< ours\nourside\n||||||| base\noriginal\n=======\ntheirside\n>>>>>>> theirs\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_tree_paths_preserves_up_to_date_mtime() {
+        let (root, _c1) = make_test_repo("mtime");
+        let opts = opts_for(&root);
+
+        // Commit 1 already has `file.txt` = "hello\n". Add `other.txt` in commit 1b, then modify
+        // only `other.txt` in commit 2 while leaving `file.txt` identical.
+        fs::write(root.join("other.txt"), b"v1\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["other.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "add other"])).unwrap(),
+            0
+        );
+        fs::write(root.join("other.txt"), b"v2\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["other.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "update other"])).unwrap(),
+            0
+        );
+
+        // Backdate `file.txt` mtime by 120s and refresh the index stat cache so `file.txt` is clean.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::File::options()
+            .write(true)
+            .open(root.join("file.txt"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        assert_eq!(
+            crate::cmd::index::run(&opts, "update-index", &v(&["--refresh"])).unwrap(),
+            0
+        );
+        let before_mtime = fs::metadata(root.join("file.txt")).unwrap().modified().unwrap();
+
+        // Checking out HEAD~1 for both paths must update `other.txt` but NOT rewrite `file.txt`.
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["HEAD~1", "--", "file.txt", "other.txt"])).unwrap(),
+            0
+        );
+        let after_mtime = fs::metadata(root.join("file.txt")).unwrap().modified().unwrap();
+        assert_eq!(
+            before_mtime, after_mtime,
+            "up-to-date path mtime must be preserved"
+        );
+        assert_eq!(fs::read_to_string(root.join("other.txt")).unwrap(), "v1\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_m_unresolves_from_reuc_and_preserves_untracked() {
+        let (root, _c1) = make_test_repo("reuc-untracked");
+        let opts = opts_for(&root);
+
+        // Create diverged branch `side` that modifies `file.txt` AND adds `untracked.txt`.
+        assert_eq!(cmd_checkout(&opts, &v(&["-b", "side"])).unwrap(), 0);
+        fs::write(root.join("file.txt"), b"theirs\n").unwrap();
+        fs::write(root.join("untracked.txt"), b"from side\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["file.txt", "untracked.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "side"])).unwrap(),
+            0
+        );
+
+        // On `main`, modify `file.txt` differently.
+        assert_eq!(cmd_checkout(&opts, &v(&["main"])).unwrap(), 0);
+        fs::write(root.join("file.txt"), b"ours\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["file.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "ours"])).unwrap(),
+            0
+        );
+
+        // 1. Untracked file preservation on `checkout -m side`.
+        fs::write(root.join("untracked.txt"), b"precious\n").unwrap();
+        let err = cmd_checkout(&opts, &v(&["-m", "side"])).unwrap_err();
+        assert!(
+            err.message.contains("untracked working tree files would be overwritten"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("untracked.txt")).unwrap(),
+            "precious\n"
+        );
+
+        // Also verify untracked directory preservation when target has a file at that path.
+        fs::remove_file(root.join("untracked.txt")).unwrap();
+        fs::create_dir_all(root.join("untracked.txt")).unwrap();
+        fs::write(root.join("untracked.txt/nested"), b"nested\n").unwrap();
+        let err = cmd_checkout(&opts, &v(&["-m", "side"])).unwrap_err();
+        assert!(
+            err.message.contains("would lose untracked files"),
+            "unexpected dir error: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("untracked.txt/nested")).unwrap(),
+            "nested\n"
+        );
+        fs::remove_dir_all(root.join("untracked.txt")).unwrap();
+
+        // 2. Merge `side` -> conflict on `file.txt`, resolve via `add` (writes REUC),
+        // then `checkout -m -- file.txt` unresolves back to stages 1/2/3 + conflict markers.
+        assert_eq!(
+            crate::cmd::merge::run(&opts, "merge", &v(&["side"])).unwrap(),
+            1
+        );
+        fs::write(root.join("file.txt"), b"resolved\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["file.txt"])).unwrap(),
+            0
+        );
+        let idx = Index::read(&root.join(".git/index")).unwrap();
+        assert!(!idx.has_conflicts());
+        assert!(!crate::cmd::index::collect_reuc_oids(&idx).is_empty());
+
+        assert_eq!(
+            cmd_checkout(&opts, &v(&["-m", "--", "file.txt"])).unwrap(),
+            0
+        );
+        let idx = Index::read(&root.join(".git/index")).unwrap();
+        assert!(idx.get(b"file.txt", 1).is_some());
+        assert!(idx.get(b"file.txt", 2).is_some());
+        assert!(idx.get(b"file.txt", 3).is_some());
+        assert!(crate::cmd::index::collect_reuc_oids(&idx).is_empty());
+        let wt_body = fs::read_to_string(root.join("file.txt")).unwrap();
+        assert!(wt_body.contains("<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n"));
+
+        // 3. Re-resolve, then verify switching branches clears REUC.
+        fs::write(root.join("file.txt"), b"resolved again\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["file.txt"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "merge"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_checkout(&opts, &v(&["side"])).unwrap(), 0);
+        let idx = Index::read(&root.join(".git/index")).unwrap();
+        assert!(crate::cmd::index::collect_reuc_oids(&idx).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

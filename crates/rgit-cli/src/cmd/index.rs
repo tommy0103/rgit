@@ -639,6 +639,45 @@ fn set_reuc_extension(index: &mut Index, entries: &[ReucEntry]) {
     }
 }
 
+/// Removes the `REUC` extension from `index`, returning `true` if one was present.
+pub(crate) fn clear_reuc_extension(index: &mut Index) -> bool {
+    let had = index
+        .extensions()
+        .iter()
+        .any(|(sig, _)| sig.as_slice() == b"REUC");
+    if had {
+        index
+            .extensions_mut()
+            .retain(|(sig, _)| sig.as_slice() != b"REUC");
+    }
+    had
+}
+
+/// Records any unmerged stages for `path` from `snapshot` into `index`'s `REUC` extension.
+pub(crate) fn record_reuc_from_snapshot(index: &mut Index, snapshot: &Index, path: &[u8]) {
+    let mut modes = [0u32; 3];
+    let mut oids = [None, None, None];
+    let mut any = false;
+    for stage in 1u8..=3 {
+        if let Some(e) = snapshot.get(path, stage) {
+            modes[(stage - 1) as usize] = e.mode();
+            oids[(stage - 1) as usize] = Some(*e.id());
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut reuc = parse_reuc_extension(index);
+    reuc.retain(|r| r.path != path);
+    reuc.push(ReucEntry {
+        path: path.to_vec(),
+        modes,
+        oids,
+    });
+    set_reuc_extension(index, &reuc);
+}
+
 /// Records any unmerged stages for `path` into the index's `REUC` extension before resolving.
 pub(crate) fn record_reuc_before_resolve(index: &mut Index, path: &[u8]) {
     let mut modes = [0u32; 3];
@@ -662,6 +701,63 @@ pub(crate) fn record_reuc_before_resolve(index: &mut Index, path: &[u8]) {
         oids,
     });
     set_reuc_extension(index, &reuc);
+}
+
+/// Restores conflict stages `1..=3` from the `REUC` extension for every entry matching `pred`,
+/// removing the consumed entries from `REUC` and returning the unresolved repo-relative paths.
+pub(crate) fn unresolve_paths_from_reuc<F>(index: &mut Index, mut pred: F) -> Vec<Vec<u8>>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    let mut reuc = parse_reuc_extension(index);
+    if reuc.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining = Vec::new();
+    let mut unresolved = Vec::new();
+    for r in reuc.drain(..) {
+        if pred(&r.path) {
+            index.remove(&r.path, None);
+            for stage_idx in 0..3 {
+                if r.modes[stage_idx] != 0 {
+                    if let Some(oid) = r.oids[stage_idx] {
+                        index.insert(IndexEntry::new(
+                            StatData::default(),
+                            r.modes[stage_idx],
+                            oid,
+                            (stage_idx + 1) as u8,
+                            r.path.clone(),
+                            EntryFlags::new(),
+                        ));
+                    }
+                }
+            }
+            unresolved.push(r.path);
+        } else {
+            remaining.push(r);
+        }
+    }
+    if !unresolved.is_empty() {
+        set_reuc_extension(index, &remaining);
+    }
+    unresolved
+}
+
+/// Returns all non-null, non-gitlink object IDs referenced by `REUC` entries in `index`.
+pub(crate) fn collect_reuc_oids(index: &Index) -> Vec<ObjectId> {
+    let mut oids = Vec::new();
+    for entry in parse_reuc_extension(index) {
+        for (stage_idx, oid_opt) in entry.oids.iter().enumerate() {
+            if entry.modes[stage_idx] != 0 && entry.modes[stage_idx] != 0o160000 {
+                if let Some(oid) = oid_opt {
+                    if !oid.is_null() {
+                        oids.push(*oid);
+                    }
+                }
+            }
+        }
+    }
+    oids
 }
 
 // ============================================================================
@@ -1022,14 +1118,7 @@ fn cmd_update_index(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
                 }
             }
             UpdateIndexAction::ClearResolveUndo => {
-                let had = index
-                    .extensions()
-                    .iter()
-                    .any(|(s, _)| s.as_slice() == b"REUC");
-                if had {
-                    index
-                        .extensions_mut()
-                        .retain(|(s, _)| s.as_slice() != b"REUC");
+                if clear_reuc_extension(&mut index) {
                     dirty = true;
                 }
             }
@@ -1727,11 +1816,6 @@ fn run_update_index_unresolve(
     index: &mut Index,
     paths: &[String],
 ) -> Result<bool, CliError> {
-    let mut reuc = parse_reuc_extension(index);
-    if reuc.is_empty() {
-        return Ok(false);
-    }
-
     let filter: Option<HashSet<Vec<u8>>> = if paths.is_empty() {
         None
     } else {
@@ -1742,39 +1826,11 @@ fn run_update_index_unresolve(
         Some(set)
     };
 
-    let mut remaining = Vec::new();
-    let mut changed = false;
-    for r in reuc.drain(..) {
-        let matched = match &filter {
-            None => true,
-            Some(set) => set.contains(&r.path),
-        };
-        if matched {
-            index.remove(&r.path, None);
-            for stage_idx in 0..3 {
-                if r.modes[stage_idx] != 0 {
-                    if let Some(oid) = r.oids[stage_idx] {
-                        index.insert(IndexEntry::new(
-                            StatData::default(),
-                            r.modes[stage_idx],
-                            oid,
-                            (stage_idx + 1) as u8,
-                            r.path.clone(),
-                            EntryFlags::new(),
-                        ));
-                    }
-                }
-            }
-            changed = true;
-        } else {
-            remaining.push(r);
-        }
-    }
-
-    if changed {
-        set_reuc_extension(index, &remaining);
-    }
-    Ok(changed)
+    let unresolved = unresolve_paths_from_reuc(index, |path| match &filter {
+        None => true,
+        Some(set) => set.contains(path),
+    });
+    Ok(!unresolved.is_empty())
 }
 
 pub(crate) fn flatten_tree(odb: &Odb, tree_id: &ObjectId) -> Result<BTreeMap<Vec<u8>, (u32, ObjectId)>, CliError> {
@@ -2872,6 +2928,104 @@ mod tests {
         assert!(ct.valid_id(b"").is_none());
         assert!(ct.valid_id(b"dir").is_none());
         assert!(ct.valid_id(b"other").is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reuc_lifecycle_clear_unresolve_and_reachability_roots() {
+        let root = make_temp_repo("reuc-lifecycle");
+        let opts = opts_for(&root);
+        let repo = Repo::open_at(&opts, &root).unwrap();
+
+        let b_base = repo.odb().write(ObjectKind::Blob, b"base-reuc\n").unwrap();
+        let b_ours = repo.odb().write(ObjectKind::Blob, b"ours-reuc\n").unwrap();
+        let b_theirs = repo.odb().write(ObjectKind::Blob, b"theirs-reuc\n").unwrap();
+        let b_resolved = repo.odb().write(ObjectKind::Blob, b"resolved-reuc\n").unwrap();
+        let b_dangling = repo.odb().write(ObjectKind::Blob, b"dangling-blob\n").unwrap();
+        let fake_gitlink = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+
+        let mut index = Index::new();
+        // Stage 1/2/3 conflict on `a.txt`.
+        for (stage, oid) in [(1u8, b_base), (2, b_ours), (3, b_theirs)] {
+            index.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                oid,
+                stage,
+                b"a.txt".to_vec(),
+                EntryFlags::new(),
+            ));
+        }
+        // Stage 2/3 conflict on `b.txt`, plus a gitlink entry on `sub`.
+        index.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_ours,
+            2,
+            b"b.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        index.insert(IndexEntry::new(
+            StatData::default(),
+            0o160000,
+            fake_gitlink,
+            2,
+            b"sub".to_vec(),
+            EntryFlags::new(),
+        ));
+
+        let snap = index.clone();
+        record_reuc_before_resolve(&mut index, b"a.txt");
+        index.remove(b"a.txt", None);
+        index.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            b_resolved,
+            0,
+            b"a.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        index.remove(b"b.txt", None);
+        index.remove(b"sub", None);
+        record_reuc_from_snapshot(&mut index, &snap, b"b.txt");
+        record_reuc_from_snapshot(&mut index, &snap, b"sub");
+
+        // `collect_reuc_oids` returns all non-gitlink REUC blob OIDs and excludes 160000 gitlinks.
+        let reuc_oids = collect_reuc_oids(&index);
+        assert!(reuc_oids.contains(&b_base));
+        assert!(reuc_oids.contains(&b_ours));
+        assert!(reuc_oids.contains(&b_theirs));
+        assert!(!reuc_oids.contains(&fake_gitlink));
+
+        // Write index to disk and run `prune --expire=now`: REUC + stage-0 blobs must survive,
+        // while `b_dangling` is pruned.
+        crate::cmd::worktree::write_index(&repo, &mut index).unwrap();
+        assert_eq!(
+            crate::cmd::prune_repack::run(&opts, "prune", &["--expire=now".to_string()]).unwrap(),
+            0
+        );
+        assert!(repo.odb().exists(&b_base).unwrap());
+        assert!(repo.odb().exists(&b_ours).unwrap());
+        assert!(repo.odb().exists(&b_theirs).unwrap());
+        assert!(repo.odb().exists(&b_resolved).unwrap());
+        assert!(!repo.odb().exists(&b_dangling).unwrap());
+
+        // Selective unresolve restores `a.txt` stages 1/2/3 while keeping `b.txt` in REUC.
+        let unresolved = unresolve_paths_from_reuc(&mut index, |p| p == b"a.txt");
+        assert_eq!(unresolved, vec![b"a.txt".to_vec()]);
+        assert!(index.get(b"a.txt", 0).is_none());
+        assert_eq!(index.get(b"a.txt", 1).unwrap().id(), &b_base);
+        assert_eq!(index.get(b"a.txt", 2).unwrap().id(), &b_ours);
+        assert_eq!(index.get(b"a.txt", 3).unwrap().id(), &b_theirs);
+        let remaining_reuc = parse_reuc_extension(&index);
+        assert!(remaining_reuc.iter().any(|e| e.path == b"b.txt"));
+        assert!(!remaining_reuc.iter().any(|e| e.path == b"a.txt"));
+
+        // `clear_reuc_extension` removes REUC and reports idempotently.
+        assert!(clear_reuc_extension(&mut index));
+        assert!(parse_reuc_extension(&index).is_empty());
+        assert!(!clear_reuc_extension(&mut index));
 
         let _ = fs::remove_dir_all(&root);
     }

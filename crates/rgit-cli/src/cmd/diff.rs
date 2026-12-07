@@ -1490,6 +1490,8 @@ struct DiffExtra {
     /// Optional `.gitattributes` stack (loaded ONLY for worktree/index diffs when `--check` or
     /// `--color` needs attribute-driven whitespace rules; NEVER loaded for tree-to-tree diffs).
     attrs: Option<AttributeStack>,
+    /// Pre-rendered combined `--cc`/`--combined` patches for unmerged index entries in `git diff`.
+    unmerged_combined: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 /// Loads `.gitattributes` for a worktree repository (global + root `.gitattributes` +
@@ -5314,9 +5316,13 @@ fn emit_patch(
                     .as_deref()
                     .or(f.new_path.as_deref())
                     .unwrap_or(b"");
-                buf.extend_from_slice(b"* Unmerged path ");
-                buf.extend_from_slice(quote_path(p, opts.quote_non_ascii).as_bytes());
-                buf.push(b'\n');
+                if let Some(combined) = extra.unmerged_combined.get(p) {
+                    buf.extend_from_slice(combined);
+                } else {
+                    buf.extend_from_slice(b"* Unmerged path ");
+                    buf.extend_from_slice(quote_path(p, opts.quote_non_ascii).as_bytes());
+                    buf.push(b'\n');
+                }
             }
             DiffStatus::TypeChanged => {
                 let old_p = f
@@ -7544,8 +7550,67 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         || opts.dirstat.is_some()
         || opts.check
         || opts.pickaxe_g.is_some();
-    let (files, extra) =
+    let (files, mut extra) =
         collect_index_to_worktree_diff(&repo, &index, ps.as_ref(), &opts, need_hunks)?;
+    // Porcelain `git diff` renders combined `--cc` diffs for unmerged index entries that have
+    // both stage 2 (ours) and stage 3 (theirs) plus a working tree file (`t2030.5`).
+    if show_patch && opts.stage_filter.is_none() {
+        if let Ok(wt) = repo.work_tree() {
+            let dense = opts.first_parent_or_combined.as_deref() != Some("c");
+            let header_tag = if dense { "diff --cc" } else { "diff --combined" };
+            let default_diff_opts = opts.to_diff_options(None);
+            for f in &files {
+                if f.status != DiffStatus::Unmerged {
+                    continue;
+                }
+                let p = f
+                    .old_path
+                    .as_deref()
+                    .or(f.new_path.as_deref())
+                    .unwrap_or(b"");
+                let (Some(e2), Some(e3)) = (index.get(p, 2), index.get(p, 3)) else {
+                    continue;
+                };
+                let wt_path = wt.join(String::from_utf8_lossy(p).as_ref());
+                let Ok(wt_bytes) = fs::read(&wt_path) else {
+                    continue;
+                };
+                let Ok(Some(o2)) = repo.odb().read(e2.id()) else {
+                    continue;
+                };
+                let Ok(Some(o3)) = repo.odb().read(e3.id()) else {
+                    continue;
+                };
+                let b2 = o2.data().to_vec();
+                let b3 = o3.data().to_vec();
+                let disp = quote_path(p, opts.quote_non_ascii);
+                let mut cc_buf = Vec::new();
+                cc_buf.extend_from_slice(format!("{} {}\n", header_tag, disp).as_bytes());
+                let h2 = format_oid_for_diff(Some(e2.id()), Some(repo.odb()), Some(repo.config()), &opts, false);
+                let h3 = format_oid_for_diff(Some(e3.id()), Some(repo.odb()), Some(repo.config()), &opts, false);
+                let hz = format_oid_for_diff(None, Some(repo.odb()), Some(repo.config()), &opts, false);
+                cc_buf.extend_from_slice(format!("index {},{}..{}\n", h2, h3, hz).as_bytes());
+                if is_binary_blob(&b2) || is_binary_blob(&b3) || is_binary_blob(&wt_bytes) {
+                    cc_buf.extend_from_slice(b"Binary files differ\n");
+                } else {
+                    let left_hdr = fmt_header_prefixed_path(&opts.src_prefix, p, &opts);
+                    let right_hdr = fmt_header_prefixed_path(&opts.dst_prefix, p, &opts);
+                    cc_buf.extend_from_slice(
+                        format!("--- {}\n+++ {}\n", left_hdr, right_hdr).as_bytes(),
+                    );
+                    emit_combined_file_hunks(
+                        &mut cc_buf,
+                        &[b2, b3],
+                        &wt_bytes,
+                        &opts,
+                        &default_diff_opts,
+                        dense,
+                    )?;
+                }
+                extra.unmerged_combined.insert(p.to_vec(), cc_buf);
+            }
+        }
+    }
     let has_diff = with_output_sink(&opts, |out| {
         render_diff_files_internal(
             &files,

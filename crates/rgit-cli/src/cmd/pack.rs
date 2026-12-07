@@ -3282,7 +3282,7 @@ fn fsck_with_streams<W: Write, E: Write>(
     let mut show_unreachable = false;
     let mut show_root = false;
     let mut show_tags = false;
-    let mut include_cache = false;
+    let mut explicit_cache: Option<bool> = None;
     let mut explicit_reflogs: Option<bool> = None;
     let mut verbose = false;
     let mut quiet = false;
@@ -3338,7 +3338,11 @@ fn fsck_with_streams<W: Write, E: Write>(
                 i += 1;
             }
             "--cache" => {
-                include_cache = true;
+                explicit_cache = Some(true);
+                i += 1;
+            }
+            "--no-cache" => {
+                explicit_cache = Some(false);
                 i += 1;
             }
             "--no-reflogs" => {
@@ -3377,6 +3381,7 @@ fn fsck_with_streams<W: Write, E: Write>(
         }
     }
 
+    let include_cache = explicit_cache.unwrap_or(extra_head_specs.is_empty());
     let _ = verbose;
     let repo = match Repo::open(opts) {
         Ok(r) => r,
@@ -3459,6 +3464,9 @@ fn fsck_with_streams<W: Write, E: Write>(
                 if entry.mode() != FileMode::Gitlink.to_octal() && !entry.id().is_null() {
                     roots.insert(*entry.id());
                 }
+            }
+            for oid in crate::cmd::index::collect_reuc_oids(&index) {
+                roots.insert(oid);
             }
         }
     }
@@ -3803,6 +3811,9 @@ fn fsck_with_tolerant_store<W: Write, E: Write>(
                     if entry.mode() != FileMode::Gitlink.to_octal() && !entry.id().is_null() {
                         roots.insert(*entry.id());
                     }
+                }
+                for oid in crate::cmd::index::collect_reuc_oids(&index) {
+                    roots.insert(oid);
                 }
             }
         }

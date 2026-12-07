@@ -422,6 +422,12 @@ fn cmd_rm(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         pathspec: ps_opt,
     };
 
+    let pre_rm_snapshot = if index.has_conflicts() {
+        Some(index.clone())
+    } else {
+        None
+    };
+
     let removed = map_rm_result(remove_paths(
         repo.paths(),
         &mut index,
@@ -430,6 +436,11 @@ fn cmd_rm(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     ))?;
 
     if !removed.is_empty() {
+        if let Some(ref snap) = pre_rm_snapshot {
+            for p in &removed {
+                crate::cmd::index::record_reuc_from_snapshot(&mut index, snap, p);
+            }
+        }
         write_index(&repo, &mut index)?;
         if !quiet {
             for p in &removed {

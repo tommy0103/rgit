@@ -419,6 +419,9 @@ fn collect_maintenance_roots(
                                         .or_insert_with(|| entry.path().to_vec());
                                 }
                             }
+                            for oid in crate::cmd::index::collect_reuc_oids(&idx) {
+                                primary.insert(oid);
+                            }
                         }
                     }
                 }
@@ -436,6 +439,9 @@ fn collect_maintenance_roots(
                     .entry(id)
                     .or_insert_with(|| entry.path().to_vec());
             }
+        }
+        for oid in crate::cmd::index::collect_reuc_oids(&index) {
+            primary.insert(oid);
         }
     }
     for &id in extra_heads {
