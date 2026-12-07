@@ -19,5 +19,6 @@ pub mod refs_tx;
 pub mod rev;
 pub mod sequencer;
 pub mod setup;
+pub mod status;
 pub mod transport;
 pub mod worktree;

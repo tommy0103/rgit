@@ -3188,14 +3188,46 @@ fn transform_diff_files(
     let want_renames = !cli_opts.no_renames
         && (cli_opts.detect_renames.is_some() || cli_opts.detect_copies.is_some());
     if want_renames && !already_did_renames {
-        let ro = cli_opts.to_rename_options();
+        let mut ro = cli_opts.to_rename_options();
         let detect_copies = cli_opts.detect_copies.is_some();
-        if extra.blobs.is_empty() {
-            if let Some(odb) = odb {
-                detect_renames_with_odb(odb, files, unmodified, &ro, detect_copies, diff_opts)?;
+        // When `-C` (`detect_copies`) is enabled, unmerged entries that exist in the old tree
+        // (`old_path`/`old_mode`/`old_id`) are eligible copy sources (`t7060.10`), without
+        // scanning unmodified tree entries unless `--find-copies-harder` was requested.
+        let mut unmod_with_unmerged: Vec<UnmodifiedSource> = Vec::new();
+        let effective_unmod: &[UnmodifiedSource] = if detect_copies {
+            let mut has_unmerged_src = false;
+            for f in files.iter() {
+                if f.status == DiffStatus::Unmerged {
+                    if let (Some(p), Some(m), Some(id)) =
+                        (f.old_path.as_ref(), f.old_mode, f.old_id)
+                    {
+                        if !has_unmerged_src {
+                            unmod_with_unmerged.extend_from_slice(unmodified);
+                            has_unmerged_src = true;
+                        }
+                        unmod_with_unmerged.push(UnmodifiedSource {
+                            path: p.clone(),
+                            mode: m,
+                            id,
+                        });
+                    }
+                }
+            }
+            if has_unmerged_src {
+                ro.find_copies_harder = true;
+                &unmod_with_unmerged
+            } else {
+                unmodified
             }
         } else {
-            detect_renames_with_extra(odb, extra, files, unmodified, &ro, detect_copies, cli_opts, diff_opts, need_hunks)?;
+            unmodified
+        };
+        if extra.blobs.is_empty() {
+            if let Some(odb) = odb {
+                detect_renames_with_odb(odb, files, effective_unmod, &ro, detect_copies, diff_opts)?;
+            }
+        } else {
+            detect_renames_with_extra(odb, extra, files, effective_unmod, &ro, detect_copies, cli_opts, diff_opts, need_hunks)?;
         }
         normalize_shared_rename_copy_sources(files);
     }
