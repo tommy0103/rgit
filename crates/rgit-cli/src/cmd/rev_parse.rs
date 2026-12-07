@@ -978,18 +978,7 @@ pub(crate) fn parse_describe_name(name: &str) -> Option<&str> {
 /// Returns `true` if `arg` contains an unescaped glob wildcard (`*`, `?`, `[`).
 /// Backslash-escaped characters (e.g. `\*`, `\\`) do NOT trigger the wildcard rule.
 pub(crate) fn has_unescaped_glob_wildcard(arg: &str) -> bool {
-    let bytes = arg.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                i += 2;
-            }
-            b'*' | b'?' | b'[' => return true,
-            _ => i += 1,
-        }
-    }
-    false
+    crate::cmd::pathspec::has_unescaped_glob_wildcard(arg)
 }
 
 fn warn_ambiguous_refs(repo: &Repo) -> bool {

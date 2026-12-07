@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -1919,35 +1919,7 @@ pub fn build_pathspec(
     from_file: Option<&Path>,
     file_nul: bool,
 ) -> Result<Pathspec, CliError> {
-    if file_nul && from_file.is_none() {
-        return Err(CliError::usage(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
-    }
-    if let Some(file_path) = from_file {
-        if !positional.is_empty() {
-            return Err(CliError::fatal(
-                "pathspec arguments cannot be used with --pathspec-from-file",
-            ));
-        }
-        let raw = if file_path == Path::new("-") {
-            let mut buf = Vec::new();
-            io::stdin().read_to_end(&mut buf)?;
-            buf
-        } else {
-            fs::read(file_path).map_err(|e| {
-                CliError::fatal(format!(
-                    "could not open '{}' for reading: {}",
-                    file_path.display(),
-                    e
-                ))
-            })?
-        };
-        return build_pathspec_from_bytes(opts, prefix, &raw, file_nul);
-    }
-
-    let ps_opts = opts.effective_pathspec_options(None);
-    Pathspec::parse(positional, &ps_opts, Path::new(prefix)).map_err(CliError::from)
+    crate::cmd::pathspec::build_lib_pathspec(opts, prefix, positional, from_file, file_nul)
 }
 
 /// Pure testable helper that parses `--pathspec-from-file` bytes into a [`Pathspec`].
@@ -1957,32 +1929,7 @@ pub fn build_pathspec_from_bytes(
     raw: &[u8],
     file_nul: bool,
 ) -> Result<Pathspec, CliError> {
-    let mut patterns: Vec<String> = Vec::new();
-    if file_nul {
-        for chunk in raw.split(|&b| b == 0) {
-            if chunk.is_empty() {
-                continue;
-            }
-            patterns.push(String::from_utf8_lossy(chunk).into_owned());
-        }
-    } else {
-        for line in raw.split(|&b| b == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.is_empty() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(line);
-            if text.starts_with('"') {
-                let unquoted = unquote_c_style(&text)?;
-                patterns.push(String::from_utf8_lossy(&unquoted).into_owned());
-            } else {
-                patterns.push(text.into_owned());
-            }
-        }
-    }
-
-    let ps_opts = opts.effective_pathspec_options(None);
-    Pathspec::parse(&patterns, &ps_opts, Path::new(prefix)).map_err(CliError::from)
+    crate::cmd::pathspec::build_lib_pathspec_from_bytes(opts, prefix, raw, file_nul)
 }
 
 /// Validates and normalizes pathspec arguments against `repo`, rejecting absolute filesystem

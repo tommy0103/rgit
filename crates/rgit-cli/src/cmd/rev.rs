@@ -1764,6 +1764,7 @@ fn push_rev_spec_into_walk_opts(
 
 fn parse_walk_args(
     repo: &Repo,
+    opts: &GlobalOpts,
     args: &[String],
     allow_diff_opts: bool,
 ) -> Result<WalkOpts, CliError> {
@@ -1802,12 +1803,7 @@ fn parse_walk_args(
                 }
                 Err(err) => {
                     if !w.ignore_missing {
-                        let path_exists = repo
-                            .paths()
-                            .work_tree()
-                            .map(|wt| wt.join(repo.prefix()).join(arg).exists())
-                            .unwrap_or(false);
-                        if path_exists {
+                        if crate::cmd::pathspec::is_dwim_pathspec(repo, opts, arg) {
                             w.pathspec_args.push(arg.to_string());
                             seen_dashdash = true;
                         } else {
@@ -2431,14 +2427,9 @@ fn parse_walk_args(
                     i += 1;
                     continue;
                 }
-                // If it exists as a path in the worktree (or looks like a file path in log),
-                // treat this and subsequent positional args as pathspecs when allow_diff_opts.
-                let path_exists = repo
-                    .paths()
-                    .work_tree()
-                    .map(|wt| wt.join(repo.prefix()).join(arg).exists())
-                    .unwrap_or(false);
-                if path_exists {
+                // If it matches an existing worktree path or DWIM pathspec wildcard/magic,
+                // treat this and subsequent positional args as pathspecs.
+                if crate::cmd::pathspec::is_dwim_pathspec(repo, opts, arg) {
                     w.pathspec_args.push(arg.to_string());
                     seen_dashdash = true;
                 } else {
@@ -2829,7 +2820,7 @@ fn filter_ancestry_path(
 
 fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
-    let w = parse_walk_args(&repo, args, false)?;
+    let w = parse_walk_args(&repo, opts, args, false)?;
 
     if w.graph && w.no_walk.is_some() {
         return Err(CliError::fatal("cannot combine --no-walk with --graph"));
@@ -4017,7 +4008,7 @@ impl CommitGraph {
 
 pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
-    let mut w = parse_walk_args(&repo, args, true)?;
+    let mut w = parse_walk_args(&repo, opts, args, true)?;
 
     // Apply diff config (porcelain mode for `log`, plumbing-ish raw for `whatchanged`)
     w.diff_opts.apply_config(repo.config(), !whatchanged)?;
@@ -5014,7 +5005,21 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
             return Err(CliError::usage(format!("unrecognized argument: {}", arg)));
         }
-        rev_args.push(arg.to_string());
+        let is_rev = if split_range_expr(arg).is_some() {
+            parse_rev_spec_extended(&repo, None, arg).is_ok()
+        } else {
+            let idx_view = load_index_view_if_needed(&repo, arg);
+            let idx_ref = idx_view.as_ref().map(|v| v as &dyn IndexView);
+            resolve_rev_extended(&repo, idx_ref, arg).is_ok()
+        };
+        if is_rev {
+            rev_args.push(arg.to_string());
+        } else if crate::cmd::pathspec::is_dwim_pathspec(&repo, opts, arg) {
+            pathspec_args.push(arg.to_string());
+            seen_dashdash = true;
+        } else {
+            rev_args.push(arg.to_string());
+        }
         i += 1;
     }
 
@@ -7906,7 +7911,7 @@ mod tests {
             &v(&["--exclude-hidden=receive", "--branches"]),
         )
         .is_err());
-        assert!(parse_walk_args(&repo, &v(&["--end-of-options", "HEAD"]), false).is_ok());
+        assert!(parse_walk_args(&repo, &fx.opts, &v(&["--end-of-options", "HEAD"]), false).is_ok());
         assert_eq!(estimate_bisect_steps(1), 0);
         assert_eq!(estimate_bisect_steps(2), 0);
         assert_eq!(estimate_bisect_steps(5), 1);
