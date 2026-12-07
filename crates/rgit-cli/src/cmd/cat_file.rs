@@ -1265,14 +1265,39 @@ fn emit_batch_spec<W: Write>(
         }
     }
 
-    // Check for ambiguous hex prefix explicitly when short hex string given.
-    if (4..40).contains(&obj_spec.len()) && obj_spec.bytes().all(|b| b.is_ascii_hexdigit()) {
-        if let Ok(matches) = repo.odb().resolve_prefix(obj_spec) {
-            if matches.len() > 1 {
+    // Check for ambiguous hex prefix explicitly when short hex string given (and not a ref).
+    if (4..40).contains(&obj_spec.len())
+        && obj_spec.bytes().all(|b| b.is_ascii_hexdigit())
+        && crate::cmd::rev_parse::resolve_full_refname(repo, obj_spec)
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        match crate::cmd::rev_parse::disambiguate_prefix(
+            repo,
+            obj_spec,
+            crate::cmd::rev_parse::DisambiguateHint::None,
+            true,
+        ) {
+            Ok(crate::cmd::rev_parse::DisambiguateResult::Ambiguous) => {
                 write!(out, "{} ambiguous", obj_spec)?;
                 out.write_all(&[delim])?;
                 return Ok(());
             }
+            Ok(crate::cmd::rev_parse::DisambiguateResult::Unique(oid)) => {
+                return emit_batch_object(
+                    repo,
+                    replace_map,
+                    fmt,
+                    &oid,
+                    rest,
+                    include_contents,
+                    allow_unknown_type,
+                    delim,
+                    out,
+                );
+            }
+            _ => {}
         }
     }
 
