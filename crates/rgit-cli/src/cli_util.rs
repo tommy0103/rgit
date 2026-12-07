@@ -3143,6 +3143,47 @@ pub fn freshen_tree_objects(odb: &Odb, root_tree_oid: &ObjectId) {
     }
 }
 
+/// Loads the repository's default ignore stack (`core.excludesfile` / XDG global ignore +
+/// `<common_dir>/info/exclude`), resolving relative `core.excludesfile` paths against the
+/// worktree root (or `repo.cwd()` in bare repos) so `-C` and subdirectory invocations
+/// always find relative exclude files.
+pub fn load_repo_ignore_defaults(repo: &Repo) -> Result<IgnoreStack, CliError> {
+    let config = repo.config();
+    let mut stack = IgnoreStack::new();
+    if let Some(Ok(ic)) = config.get_bool("core.ignorecase") {
+        stack.set_ignore_case(ic);
+    }
+
+    let global_excludes = if let Some(p) = config.get_path("core.excludesfile") {
+        if p.as_os_str().is_empty() {
+            None
+        } else if p.is_relative() {
+            let base = repo.paths().work_tree().unwrap_or_else(|| repo.cwd());
+            Some(base.join(p))
+        } else {
+            Some(p)
+        }
+    } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(PathBuf::from(xdg).join("git/ignore"))
+    } else {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".config/git/ignore"))
+    };
+    if let Some(p) = global_excludes {
+        if p.is_file() {
+            stack.add_file(Path::new(""), &p)?;
+        }
+    }
+
+    let info_exclude = repo.paths().common_dir().join("info/exclude");
+    if info_exclude.is_file() {
+        stack.add_file(Path::new(""), &info_exclude)?;
+    }
+
+    Ok(stack)
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------

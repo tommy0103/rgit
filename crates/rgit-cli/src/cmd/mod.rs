@@ -4,6 +4,7 @@ pub mod apply_blame_grep;
 pub mod cat_file;
 pub mod diff;
 pub mod index;
+pub mod ls_files;
 pub mod merge;
 pub mod odb;
 pub mod pack;

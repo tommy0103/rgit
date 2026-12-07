@@ -39,6 +39,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Empty tree canonical SHA-1 (`tree 0\0`).
@@ -939,12 +940,6 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
             .unwrap_or(true)
     });
 
-    let effective_strategy = req.strategy.as_deref().unwrap_or(if req.heads.len() > 1 {
-        "octopus"
-    } else {
-        "ort"
-    });
-
     // Check up-to-date across all heads.
     let mut all_up_to_date = true;
     for (h_oid, _, _) in &req.heads {
@@ -970,6 +965,12 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
     } else {
         &reduced_heads
     };
+
+    let effective_strategy = req.strategy.as_deref().unwrap_or(if heads_for_merge.len() > 1 {
+        "octopus"
+    } else {
+        "ort"
+    });
 
     // Single-head fast-forward check.
     if heads_for_merge.len() == 1 && effective_strategy != "ours" {
@@ -1091,7 +1092,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
     }
 
     // Strategy: `octopus` (or multiple remote heads).
-    if req.heads.len() > 1 || effective_strategy == "octopus" {
+    if heads_for_merge.len() > 1 || effective_strategy == "octopus" {
         return execute_octopus_merge(repo, &head_oid, &head_tree, req, show_stat, use_autostash);
     }
 
@@ -3328,6 +3329,9 @@ fn cmd_stash_apply_or_pop(repo: &Repo, args: &[String], pop: bool) -> Result<i32
                 idx_num
             ))
         })?;
+        if let Some(code) = check_stash_skip_worktree_overwrites(repo, &index, &target_entry.id)? {
+            return Ok(code);
+        }
         if pop {
             match stash_pop(repo.paths(), repo.odb(), repo.refs(), &mut index, Some(idx_num), restore_index) {
                 Ok(()) => {
@@ -3376,6 +3380,9 @@ fn cmd_stash_apply_or_pop(repo: &Repo, args: &[String], pop: bool) -> Result<i32
             )));
         }
         let oid = resolve_stash_arg_oid(repo, stash_spec.as_deref())?;
+        if let Some(code) = check_stash_skip_worktree_overwrites(repo, &index, &oid)? {
+            return Ok(code);
+        }
         match apply_stash_commit_direct(repo, &mut index, &oid, restore_index) {
             Ok(()) => {
                 if !quiet {
@@ -3387,6 +3394,73 @@ fn cmd_stash_apply_or_pop(repo: &Repo, args: &[String], pop: bool) -> Result<i32
             Err(e) => Err(e),
         }
     }
+}
+
+fn check_stash_skip_worktree_overwrites(
+    repo: &Repo,
+    index: &Index,
+    stash_oid: &ObjectId,
+) -> Result<Option<i32>, CliError> {
+    let skip_entries: Vec<&rgit_index_worktree::IndexEntry> = index
+        .entries()
+        .iter()
+        .filter(|e| e.stage() == 0 && e.flags().skip_worktree())
+        .collect();
+    if skip_entries.is_empty() {
+        return Ok(None);
+    }
+    let wt = repo.work_tree()?;
+    let w_commit = read_commit(repo.odb(), stash_oid)?;
+    let Some(&base_cid) = w_commit.parents().first() else {
+        return Ok(None);
+    };
+    let b_commit = read_commit(repo.odb(), &base_cid)?;
+    let b_flat = super::index::flatten_tree(repo.odb(), b_commit.tree())?;
+    let w_flat = super::index::flatten_tree(repo.odb(), w_commit.tree())?;
+
+    let mut overwritten: Vec<String> = Vec::new();
+    for entry in skip_entries {
+        let rel = entry.path();
+        if b_flat.get(rel) == w_flat.get(rel) {
+            continue;
+        }
+        let fs_path = super::index::join_wt(wt, rel);
+        match fs::symlink_metadata(&fs_path) {
+            Ok(meta) => {
+                let dirty = if meta.is_dir() {
+                    true
+                } else if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&fs_path)?;
+                    let oid = rgit_object::hash_object(
+                        rgit_object::ObjectKind::Blob,
+                        target.as_os_str().as_bytes(),
+                    );
+                    !entry.is_symlink() || oid != *entry.id()
+                } else {
+                    let data = fs::read(&fs_path)?;
+                    let oid = rgit_object::hash_object(rgit_object::ObjectKind::Blob, &data);
+                    oid != *entry.id()
+                };
+                if dirty {
+                    overwritten.push(String::from_utf8_lossy(rel).into_owned());
+                }
+            }
+            Err(e) if super::index::is_missing_err(&e) => {}
+            Err(e) => return Err(CliError::from(e)),
+        }
+    }
+
+    if !overwritten.is_empty() {
+        eprintln!("error: Your local changes to the following files would be overwritten by merge:");
+        for p in &overwritten {
+            eprintln!("\t{}", p);
+        }
+        eprintln!("Please commit your changes or stash them before you merge.");
+        eprintln!("Aborting");
+        return Ok(Some(1));
+    }
+
+    Ok(None)
 }
 
 fn cmd_stash_drop(repo: &Repo, args: &[String]) -> Result<i32, CliError> {

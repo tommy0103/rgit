@@ -99,6 +99,7 @@ pub const COMMANDS: &[&str] = &[
     "show-branch",
     "show-index",
     "show-ref",
+    "sparse-checkout",
     "stash",
     "status",
     "stripspace",
@@ -497,7 +498,7 @@ pub fn route_builtin(
 
         // Worktree porcelain
         "add" | "rm" | "mv" | "clean" | "status" | "checkout" | "switch" | "restore"
-        | "worktree" | "commit" => Some(cmd::worktree::run(opts, command, args)),
+        | "sparse-checkout" | "worktree" | "commit" => Some(cmd::worktree::run(opts, command, args)),
 
         // Diff family
         "diff" | "diff-tree" | "diff-index" | "diff-files" => {

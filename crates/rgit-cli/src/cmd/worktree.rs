@@ -5,9 +5,9 @@ use crate::cli_util::{
     abbrev_oid, adjust_shared_perm_repo, build_pathspec, canonicalize_dir_case_for_index,
     checkout_tree_case_aware, core_ignorecase, emit_odb_permission_denied, freshen_object,
     freshen_tree_objects, has_symlink_leading_path, is_odb_permission_denied_idx,
-    is_odb_permission_denied_odb, parse_git_date_now, peel_to_commit, peel_to_tree,
-    quote_path_for_config, resolve_reflog_signature, resolve_rev, resolve_rev_with_index,
-    should_log_ref, write_object_and_freshen, CliError, IdentResolver,
+    is_odb_permission_denied_odb, load_repo_ignore_defaults, parse_git_date_now, peel_to_commit,
+    peel_to_tree, quote_path_for_config, resolve_reflog_signature, resolve_rev,
+    resolve_rev_with_index, should_log_ref, write_object_and_freshen, CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -49,6 +49,7 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
         "checkout" => cmd_checkout(opts, args),
         "switch" => cmd_switch(opts, args),
         "restore" => cmd_restore(opts, args),
+        "sparse-checkout" => cmd_sparse_checkout(opts, args),
         "worktree" => cmd_worktree(opts, args),
         "commit" => cmd_commit(opts, args),
         _ => Err(CliError::usage(format!(
@@ -2044,7 +2045,7 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let submodule_summary = !matches!(ignore_submodules.as_deref(), Some("all" | "dirty"));
 
     let mut index = read_or_empty_index(&repo)?;
-    let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+    let ignore = load_repo_ignore_defaults(&repo)?;
 
     let status_opts = StatusOptions {
         untracked,
@@ -2607,6 +2608,56 @@ fn write_status_long<W: Write>(
     show_stash: bool,
     relative_paths: bool,
 ) -> Result<(), CliError> {
+    let display_comment_prefix = config_bool(repo.config(), "status.displaycommentprefix", false);
+    if display_comment_prefix {
+        let comment_char = repo
+            .config()
+            .get("core.commentchar")
+            .and_then(|s| {
+                if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    s.chars().next()
+                }
+            })
+            .unwrap_or('#');
+        let mut body: Vec<u8> = Vec::new();
+        let mut trailer: Vec<u8> = Vec::new();
+        write_status_long_inner(
+            &mut body,
+            &mut trailer,
+            repo,
+            report,
+            show_stash,
+            relative_paths,
+        )?;
+        let text = String::from_utf8_lossy(&body);
+        for line in text.split('\n') {
+            if line.is_empty() {
+                writeln!(out, "{}", comment_char)?;
+            } else if line.starts_with('\t') {
+                writeln!(out, "{}{}", comment_char, line)?;
+            } else {
+                writeln!(out, "{} {}", comment_char, line)?;
+            }
+        }
+        out.write_all(&trailer)?;
+        return Ok(());
+    }
+    let mut trailer: Vec<u8> = Vec::new();
+    write_status_long_inner(out, &mut trailer, repo, report, show_stash, relative_paths)?;
+    out.write_all(&trailer)?;
+    Ok(())
+}
+
+fn write_status_long_inner<W: Write>(
+    out: &mut W,
+    trailer: &mut Vec<u8>,
+    repo: &Repo,
+    report: &StatusReport,
+    show_stash: bool,
+    relative_paths: bool,
+) -> Result<(), CliError> {
     match &report.branch {
         Some(branch) => writeln!(out, "On branch {}", branch)?,
         None => {
@@ -2796,21 +2847,21 @@ fn write_status_long<W: Write>(
     if staged.is_empty() && unmerged.is_empty() {
         if !unstaged.is_empty() {
             writeln!(
-                out,
+                trailer,
                 "\nno changes added to commit (use \"git add\" and/or \"git commit -a\")"
             )?;
         } else if !untracked.is_empty() {
             writeln!(
-                out,
+                trailer,
                 "\nnothing added to commit but untracked files present (use \"git add\" to track)"
             )?;
         } else if report.head.is_none() {
             writeln!(
-                out,
+                trailer,
                 "nothing to commit (create/copy files and use \"git add\" to track)"
             )?;
         } else {
-            writeln!(out, "nothing to commit, working tree clean")?;
+            writeln!(trailer, "nothing to commit, working tree clean")?;
         }
     }
 
@@ -3648,6 +3699,7 @@ fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut guess_explicit: Option<bool> = None;
     let mut overlay_explicit: Option<bool> = None;
     let mut ignore_other_worktrees = false;
+    let mut ignore_skip_worktree_bits = false;
     let mut quiet = false;
     let mut pathspec_from_file: Option<PathBuf> = None;
     let mut pathspec_file_nul = false;
@@ -3724,6 +3776,8 @@ fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             "--overlay" => overlay_explicit = Some(true),
             "--no-overlay" => overlay_explicit = Some(false),
             "--ignore-other-worktrees" => ignore_other_worktrees = true,
+            "--ignore-skip-worktree-bits" => ignore_skip_worktree_bits = true,
+            "--no-ignore-skip-worktree-bits" => ignore_skip_worktree_bits = false,
             "-q" | "--quiet" => quiet = true,
             "-l" | "--recurse-submodules" | "--no-recurse-submodules" | "--progress" | "--no-progress" => {}
             "-" => before_dd.push("-".to_string()),
@@ -3805,6 +3859,7 @@ fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             merge_flag,
             conflict_style,
             overlay,
+            ignore_skip_worktree_bits,
         );
     }
 
@@ -3889,6 +3944,7 @@ fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             merge_flag,
             conflict_style,
             overlay,
+            ignore_skip_worktree_bits,
         );
     }
 
@@ -3911,6 +3967,7 @@ fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             merge_flag,
             conflict_style,
             overlay,
+            ignore_skip_worktree_bits,
         );
     }
 
@@ -3927,6 +3984,7 @@ fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         merge_flag,
         conflict_style,
         overlay,
+        ignore_skip_worktree_bits,
     )
 }
 
@@ -3943,6 +4001,7 @@ fn run_checkout_paths(
     recreate_merge: bool,
     conflict_style: ConflictStyle,
     overlay: bool,
+    ignore_skip_worktree_bits: bool,
 ) -> Result<i32, CliError> {
     let mut index = read_or_empty_index(repo)?;
     let norm_paths = normalize_pathspecs_for_repo(repo, path_args)?;
@@ -3953,6 +4012,14 @@ fn run_checkout_paths(
         pathspec_from_file,
         pathspec_file_nul,
     )?;
+
+    if ignore_skip_worktree_bits {
+        for e in index.entries_mut() {
+            if ps.matches(e.path(), false) && e.flags().skip_worktree() {
+                e.flags_mut().set_skip_worktree(false);
+            }
+        }
+    }
 
     if tree_ish.is_none() && recreate_merge && !ours && !theirs {
         let n = recreate_conflicts_from_index(repo, &index, &ps, conflict_style)?;
@@ -4335,6 +4402,311 @@ fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
     write_index(&repo, &mut index)?;
     Ok(0)
+}
+
+// ============================================================================
+// 8b. `git sparse-checkout`
+// ============================================================================
+
+fn sparse_path_included(stack: &IgnoreStack, rel: &[u8]) -> bool {
+    let mut included = false;
+    for (idx, &b) in rel.iter().enumerate() {
+        if b == b'/' {
+            match stack.check(&rel[..idx], true) {
+                MatchResult::Ignored => included = true,
+                MatchResult::NotIgnored => included = false,
+                MatchResult::Undecided => {}
+            }
+        }
+    }
+    match stack.check(rel, false) {
+        MatchResult::Ignored => true,
+        MatchResult::NotIgnored => false,
+        MatchResult::Undecided => included,
+    }
+}
+
+fn build_cone_patterns(dirs: &[String]) -> Vec<String> {
+    let mut patterns = vec!["/*".to_string(), "!/*/".to_string()];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for raw in dirs {
+        let trimmed = raw.trim_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        let mut prefix = String::new();
+        for (idx, part) in parts.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if idx + 1 < parts.len() {
+                let inc = format!("/{}/", prefix);
+                let exc = format!("!/{}/*/", prefix);
+                if seen.insert(inc.clone()) {
+                    patterns.push(inc);
+                }
+                if seen.insert(exc.clone()) {
+                    patterns.push(exc);
+                }
+            } else {
+                let inc = format!("/{}/", prefix);
+                if seen.insert(inc.clone()) {
+                    patterns.push(inc);
+                }
+            }
+        }
+    }
+    patterns
+}
+
+fn apply_sparse_checkout_to_worktree(
+    repo: &Repo,
+    patterns_text: Option<&str>,
+) -> Result<(), CliError> {
+    let wt = repo.work_tree()?;
+    let mut index = read_or_empty_index(repo)?;
+    let filemode = super::index::core_filemode(repo.config());
+    let trustctime = super::index::core_trustctime(repo.config());
+    let symlinks = super::index::core_symlinks(repo.config());
+    let index_mtime = index
+        .mtime_secs()
+        .map(|s| (s, index.mtime_nsecs().unwrap_or(0)));
+
+    let stack_opt = patterns_text.map(|text| {
+        let mut s = IgnoreStack::new();
+        if let Some(Ok(ic)) = repo.config().get_bool("core.ignorecase") {
+            s.set_ignore_case(ic);
+        }
+        s.add_rules(Path::new(""), text);
+        s
+    });
+
+    for entry in index.entries_mut() {
+        if entry.stage() != 0 {
+            continue;
+        }
+        let rel = entry.path().to_vec();
+        let want_present = match &stack_opt {
+            None => true,
+            Some(stack) => sparse_path_included(stack, &rel),
+        };
+        let fs_path = join_wt(wt, &rel);
+
+        if want_present {
+            entry.flags_mut().set_skip_worktree(false);
+            if fs::symlink_metadata(&fs_path).is_err() {
+                if let Some(parent) = fs_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if entry.is_gitlink() {
+                    fs::create_dir_all(&fs_path)?;
+                } else {
+                    let obj = super::index::repo_read_object(repo.odb(), entry.id())?;
+                    if entry.is_symlink() && symlinks {
+                        let target = bytes_to_path(obj.data());
+                        symlink(&target, &fs_path)?;
+                    } else {
+                        fs::write(&fs_path, obj.data())?;
+                        if entry.mode() == 0o100755 {
+                            let _ = fs::set_permissions(&fs_path, fs::Permissions::from_mode(0o755));
+                        }
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                        entry.set_stat(StatData::from_metadata(&meta));
+                    }
+                }
+            }
+        } else {
+            match fs::symlink_metadata(&fs_path) {
+                Ok(_) => {
+                    let chk = super::index::check_worktree_entry(
+                        entry,
+                        wt,
+                        index_mtime,
+                        filemode,
+                        trustctime,
+                        symlinks,
+                        false,
+                    )?;
+                    match chk {
+                        super::index::WorktreeCheck::UpToDate
+                        | super::index::WorktreeCheck::StatRefreshed(_) => {
+                            let _ = fs::remove_file(&fs_path);
+                            let mut cur = fs_path.parent();
+                            while let Some(dir) = cur {
+                                if dir == wt || !dir.starts_with(wt) {
+                                    break;
+                                }
+                                if fs::remove_dir(dir).is_err() {
+                                    break;
+                                }
+                                cur = dir.parent();
+                            }
+                            entry.flags_mut().set_skip_worktree(true);
+                        }
+                        super::index::WorktreeCheck::Missing => {
+                            entry.flags_mut().set_skip_worktree(true);
+                        }
+                        super::index::WorktreeCheck::Modified => {
+                            // Keep dirty worktree file on disk; do not mark skip-worktree.
+                            entry.flags_mut().set_skip_worktree(false);
+                        }
+                    }
+                }
+                Err(e) if is_missing_err(&e) => {
+                    entry.flags_mut().set_skip_worktree(true);
+                }
+                Err(e) => return Err(CliError::from(e)),
+            }
+        }
+    }
+
+    write_index(repo, &mut index)?;
+    Ok(())
+}
+
+fn cmd_sparse_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    if args.is_empty() {
+        return Err(CliError::usage(
+            "usage: git sparse-checkout (init | list | set | add | reapply | disable) [<options>]",
+        ));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    let repo = Repo::open(opts)?;
+    let _ = repo.work_tree()?;
+    let cfg_path = repo.paths().common_dir().join("config");
+    let info_dir = repo.paths().git_dir().join("info");
+    let sparse_file = info_dir.join("sparse-checkout");
+
+    match sub {
+        "list" => {
+            if sparse_file.is_file() {
+                let text = fs::read_to_string(&sparse_file)?;
+                print!("{}", text);
+            }
+            Ok(0)
+        }
+        "disable" => {
+            Config::set_in_file(&cfg_path, "core.sparseCheckout", "false", true)?;
+            apply_sparse_checkout_to_worktree(&repo, None)?;
+            Ok(0)
+        }
+        "reapply" => {
+            if config_bool(repo.config(), "core.sparsecheckout", false) && sparse_file.is_file() {
+                let text = fs::read_to_string(&sparse_file)?;
+                apply_sparse_checkout_to_worktree(&repo, Some(&text))?;
+            }
+            Ok(0)
+        }
+        "init" | "set" | "add" => {
+            let mut cone: Option<bool> = None;
+            let mut use_stdin = false;
+            let mut patterns: Vec<String> = Vec::new();
+            let mut end_of_opts = false;
+            for arg in rest {
+                if !end_of_opts && arg == "--" {
+                    end_of_opts = true;
+                    continue;
+                }
+                if !end_of_opts && arg.starts_with('-') {
+                    match arg.as_str() {
+                        "--cone" => cone = Some(true),
+                        "--no-cone" => cone = Some(false),
+                        "--stdin" => use_stdin = true,
+                        "--skip-checks" | "--sparse-index" | "--no-sparse-index" => {}
+                        other => {
+                            return Err(CliError::usage(format!("unknown option `{}`", other)));
+                        }
+                    }
+                } else {
+                    patterns.push(arg.clone());
+                }
+            }
+            if use_stdin {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf)?;
+                for line in buf.lines() {
+                    if !line.is_empty() {
+                        patterns.push(line.to_string());
+                    }
+                }
+            }
+            let effective_cone = cone.unwrap_or_else(|| {
+                if sub == "add" {
+                    config_bool(repo.config(), "core.sparsecheckoutcone", true)
+                } else {
+                    true
+                }
+            });
+
+            Config::set_in_file(&cfg_path, "core.sparseCheckout", "true", true)?;
+            Config::set_in_file(
+                &cfg_path,
+                "core.sparseCheckoutCone",
+                if effective_cone { "true" } else { "false" },
+                true,
+            )?;
+
+            fs::create_dir_all(&info_dir)?;
+            let final_text = if sub == "init" {
+                if sparse_file.is_file() {
+                    fs::read_to_string(&sparse_file)?
+                } else {
+                    let text = "/*\n!/*/\n".to_string();
+                    fs::write(&sparse_file, &text)?;
+                    text
+                }
+            } else if sub == "add" {
+                let mut existing = if sparse_file.is_file() {
+                    fs::read_to_string(&sparse_file)?
+                } else if effective_cone {
+                    "/*\n!/*/\n".to_string()
+                } else {
+                    String::new()
+                };
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                let added = if effective_cone {
+                    build_cone_patterns(&patterns)
+                        .into_iter()
+                        .skip(2)
+                        .collect::<Vec<_>>()
+                } else {
+                    patterns
+                };
+                for p in added {
+                    existing.push_str(&p);
+                    existing.push('\n');
+                }
+                fs::write(&sparse_file, &existing)?;
+                existing
+            } else {
+                // `set`
+                let lines = if effective_cone {
+                    build_cone_patterns(&patterns)
+                } else {
+                    patterns
+                };
+                let mut text = lines.join("\n");
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                fs::write(&sparse_file, &text)?;
+                text
+            };
+
+            apply_sparse_checkout_to_worktree(&repo, Some(&final_text))?;
+            Ok(0)
+        }
+        other => Err(CliError::usage(format!(
+            "unknown subcommand: `{}`",
+            other
+        ))),
+    }
 }
 
 // ============================================================================
@@ -5395,6 +5767,12 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         if include_paths {
             let mut idx = real_index.clone();
             for rel in &matched_paths {
+                if real_index
+                    .get(rel, 0)
+                    .map_or(false, |e| e.flags().skip_worktree())
+                {
+                    continue;
+                }
                 stage_or_remove_single_path(&wt, repo.odb(), &mut idx, rel, dry_run)?;
             }
             if !dry_run {
@@ -5418,6 +5796,12 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 }
             }
             for rel in &matched_paths {
+                if real_index
+                    .get(rel, 0)
+                    .map_or(false, |e| e.flags().skip_worktree())
+                {
+                    continue;
+                }
                 stage_or_remove_single_path(&wt, repo.odb(), &mut temp_idx, rel, dry_run)?;
                 if !dry_run {
                     stage_or_remove_single_path(&wt, repo.odb(), &mut real_index, rel, false)?;
