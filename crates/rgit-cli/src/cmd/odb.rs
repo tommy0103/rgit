@@ -992,12 +992,22 @@ fn commit_tree_with_io<R: BufRead, W: Write>(
     }
 
     let repo = Repo::open(opts)?;
-    let tree_ref = resolve_object_fast(&repo, &positional[0])?;
+    let tree_ref = crate::cmd::rev_parse::resolve_rev_with_hint(
+        &repo,
+        None,
+        &positional[0],
+        crate::cmd::rev_parse::DisambiguateHint::Tree,
+    )?;
     let tree_oid = peel_to_tree(repo.odb(), &tree_ref)?;
 
     let mut parents: Vec<ObjectId> = Vec::new();
     for ps in &parent_specs {
-        let p_ref = resolve_object_fast(&repo, ps)?;
+        let p_ref = crate::cmd::rev_parse::resolve_rev_with_hint(
+            &repo,
+            None,
+            ps,
+            crate::cmd::rev_parse::DisambiguateHint::Commit,
+        )?;
         let p_oid = peel_to_commit(repo.odb(), &p_ref)?;
         if parents.contains(&p_oid) {
             eprintln!("duplicate parent {} ignored", p_oid);

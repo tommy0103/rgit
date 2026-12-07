@@ -5,6 +5,34 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Parses a `GIT_TEST_FSYNC` value using Git's boolean rules (defaults to `true`).
+fn parse_fsync_env_val(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(val) = val else {
+        return true;
+    };
+    let Some(s) = val.to_str() else {
+        return true;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Returns whether `fsync` (`File::sync_all`) is enabled for lockfiles and object writes.
+///
+/// Matches upstream Git's `GIT_TEST_FSYNC` environment variable (`git_env_bool("GIT_TEST_FSYNC", 1)`):
+/// enabled by default, disabled when `GIT_TEST_FSYNC` is set to a falsey value (`0`, `false`,
+/// `no`, `off`, case-insensitive). Upstream `t/test-lib.sh` sets `GIT_TEST_FSYNC=0` to avoid
+/// saturating macOS APFS with `F_FULLFSYNC` barriers during parallel test runs.
+pub fn fsync_enabled() -> bool {
+    parse_fsync_env_val(std::env::var_os("GIT_TEST_FSYNC").as_deref())
+}
+
 /// An exclusive lock held on `<path>.lock`.
 ///
 /// The lock file is created with `O_CREAT | O_EXCL` semantics so a stale lock is never
@@ -83,7 +111,9 @@ impl LockFile {
             .as_mut()
             .ok_or_else(|| Error::LockContention(self.lock_path.display().to_string()))?;
         file.flush()?;
-        file.sync_all()?;
+        if fsync_enabled() {
+            file.sync_all()?;
+        }
         Ok(())
     }
 
@@ -91,7 +121,9 @@ impl LockFile {
     pub fn commit(mut self) -> Result<()> {
         if let Some(mut file) = self.file.take() {
             file.flush()?;
-            file.sync_all()?;
+            if fsync_enabled() {
+                file.sync_all()?;
+            }
             drop(file);
             if let Err(e) = fs::rename(&self.lock_path, &self.target) {
                 let _ = fs::remove_file(&self.lock_path);
@@ -224,5 +256,20 @@ mod tests {
         let lock2 = LockFile::acquire(&target).expect("acquire 2");
         lock2.commit().expect("commit");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_test_fsync_env_parsing() {
+        use std::ffi::OsStr;
+        assert!(parse_fsync_env_val(None));
+        assert!(parse_fsync_env_val(Some(OsStr::new(""))));
+        assert!(parse_fsync_env_val(Some(OsStr::new("1"))));
+        assert!(parse_fsync_env_val(Some(OsStr::new("true"))));
+        assert!(parse_fsync_env_val(Some(OsStr::new("yes"))));
+        assert!(!parse_fsync_env_val(Some(OsStr::new("0"))));
+        assert!(!parse_fsync_env_val(Some(OsStr::new("false"))));
+        assert!(!parse_fsync_env_val(Some(OsStr::new("FALSE"))));
+        assert!(!parse_fsync_env_val(Some(OsStr::new("no"))));
+        assert!(!parse_fsync_env_val(Some(OsStr::new("off"))));
     }
 }

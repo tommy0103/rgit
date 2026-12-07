@@ -501,14 +501,14 @@ fn run_apply(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             for (patch, meta) in parsed.iter_mut().zip(metas.iter()) {
                 if patch.old_id.is_none() {
                     if let Some(hex) = &meta.old_hex_prefix {
-                        if let Some(oid) = resolve_abbrev_oid_opt(repo.odb(), hex) {
+                        if let Some(oid) = resolve_abbrev_oid_opt(repo, hex) {
                             patch.old_id = Some(oid);
                         }
                     }
                 }
                 if patch.new_id.is_none() {
                     if let Some(hex) = &meta.new_hex_prefix {
-                        if let Some(oid) = resolve_abbrev_oid_opt(repo.odb(), hex) {
+                        if let Some(oid) = resolve_abbrev_oid_opt(repo, hex) {
                             patch.new_id = Some(oid);
                         }
                     }
@@ -662,6 +662,9 @@ fn run_apply(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 effective_dir.as_deref(),
                 ancestor_path,
             )?;
+        }
+        if !cli.apply && !cli.check {
+            return Ok(0);
         }
     }
 
@@ -936,15 +939,20 @@ fn combine_apply_directory(repo_prefix: &str, cli_dir: Option<&str>) -> Option<S
     }
 }
 
-fn resolve_abbrev_oid_opt(odb: &Odb, hex: &str) -> Option<ObjectId> {
-    if hex.len() < 4 || hex.bytes().all(|b| b == b'0') {
+fn resolve_abbrev_oid_opt(repo: &Repo, hex: &str) -> Option<ObjectId> {
+    if hex.len() < 4 || (hex.len() == 40 && hex.bytes().all(|b| b == b'0')) {
         return None;
     }
     if hex.len() == 40 {
         return ObjectId::from_hex(hex).ok().filter(|id| !id.is_null());
     }
-    match odb.resolve_prefix(hex) {
-        Ok(list) if list.len() == 1 => Some(list[0]),
+    match crate::cmd::rev_parse::disambiguate_prefix(
+        repo,
+        hex,
+        crate::cmd::rev_parse::DisambiguateHint::Blob,
+        false,
+    ) {
+        Ok(crate::cmd::rev_parse::DisambiguateResult::Unique(oid)) => Some(oid),
         _ => None,
     }
 }

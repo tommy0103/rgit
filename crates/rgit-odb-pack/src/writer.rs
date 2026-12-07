@@ -571,7 +571,9 @@ impl PackSink {
         self.bytes_written += 20;
         self.writer.flush()?;
         let file = self.writer.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-        file.sync_all()?;
+        if rgit_refs_config::lockfile::fsync_enabled() {
+            file.sync_all()?;
+        }
         Ok((checksum, self.bytes_written))
     }
 }
@@ -842,7 +844,9 @@ fn write_idx_v2_to_file(
     writer.flush()?;
 
     let file = writer.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-    file.sync_all()?;
+    if rgit_refs_config::lockfile::fsync_enabled() {
+        file.sync_all()?;
+    }
     Ok(())
 }
 

@@ -12,8 +12,8 @@ use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
 };
 use crate::cmd::rev_parse::{
-    cmd_rev_parse, resolve_full_refname, resolve_rev_extended, resolve_upstream_refname,
-    split_range_expr,
+    cmd_rev_parse, parse_rev_spec_with_hint, resolve_full_refname, resolve_rev_extended,
+    resolve_rev_with_hint, resolve_upstream_refname, split_range_expr, DisambiguateHint,
 };
 pub(crate) use crate::cmd::rev_parse::parse_rev_spec_extended;
 #[cfg(test)]
@@ -1794,7 +1794,7 @@ fn parse_walk_args(
         }
 
         if end_of_options {
-            match parse_rev_spec_extended(repo, None, arg) {
+            match parse_rev_spec_with_hint(repo, None, arg, DisambiguateHint::Committish) {
                 Ok(spec) => {
                     w.saw_rev_arg = true;
                     w.raw_rev_args.push(arg.to_string());
@@ -2392,7 +2392,10 @@ fn parse_walk_args(
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--ancestry-path=") {
-            let cid = peel_to_commit(repo.odb(), &resolve_rev_extended(repo, None, rest)?)?;
+            let cid = peel_to_commit(
+                repo.odb(),
+                &resolve_rev_with_hint(repo, None, rest, DisambiguateHint::Committish)?,
+            )?;
             w.ancestry_path = Some(Some(cid));
             i += 1;
             continue;
@@ -2417,7 +2420,7 @@ fn parse_walk_args(
         }
 
         // Positional revision or pathspec (when no `--` was seen yet).
-        match parse_rev_spec_extended(repo, None, arg) {
+        match parse_rev_spec_with_hint(repo, None, arg, DisambiguateHint::Committish) {
             Ok(spec) => {
                 w.saw_rev_arg = true;
                 w.raw_rev_args.push(arg.to_string());
@@ -2469,7 +2472,7 @@ fn parse_walk_args(
                 stdin_negated = !stdin_negated;
                 continue;
             }
-            match parse_rev_spec_extended(repo, None, trimmed) {
+            match parse_rev_spec_with_hint(repo, None, trimmed, DisambiguateHint::Committish) {
                 Ok(spec) => {
                     push_rev_spec_into_walk_opts(&mut w, &spec, stdin_negated, Some(trimmed));
                 }

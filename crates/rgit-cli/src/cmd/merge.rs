@@ -4507,7 +4507,13 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         path_args = after_dd;
     } else if !before_dd.is_empty() {
         let first = &before_dd[0];
-        let rev_ok = resolve_rev(&repo, first).is_ok();
+        let hint = if before_dd.len() == 1 {
+            crate::cmd::rev_parse::DisambiguateHint::Committish
+        } else {
+            crate::cmd::rev_parse::DisambiguateHint::Treeish
+        };
+        let rev_ok =
+            crate::cmd::rev_parse::resolve_rev_with_hint_quiet(&repo, None, first, hint).is_ok();
         let path_exists = repo
             .paths()
             .work_tree()
@@ -4611,7 +4617,12 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
     let target_oid = match rev_spec.as_deref() {
         Some(spec) => {
-            let oid = resolve_rev(&repo, spec)?;
+            let hint = if is_pathspec_mode {
+                crate::cmd::rev_parse::DisambiguateHint::Treeish
+            } else {
+                crate::cmd::rev_parse::DisambiguateHint::Committish
+            };
+            let oid = crate::cmd::rev_parse::resolve_rev_with_hint(&repo, None, spec, hint)?;
             if is_pathspec_mode {
                 Some(peel_to_tree(repo.odb(), &oid)?)
             } else {

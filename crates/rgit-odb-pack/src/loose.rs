@@ -429,7 +429,9 @@ impl LooseStore {
                 tmp_file.write_all(&tail)?;
             }
 
-            tmp_file.sync_all()?;
+            if rgit_refs_config::lockfile::fsync_enabled() {
+                tmp_file.sync_all()?;
+            }
             Ok(())
         })();
 

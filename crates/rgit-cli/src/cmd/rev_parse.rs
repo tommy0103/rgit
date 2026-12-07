@@ -20,8 +20,11 @@ use crate::cmd::rev::{
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
-use rgit_object::{Commit, ObjectId, ObjectKind};
+use rgit_hash_zlib::InflateStream;
+use rgit_object::{Commit, ObjectId, ObjectKind, Tag, Tree};
+use rgit_odb_pack::Odb;
 use rgit_refs_config::Head;
+use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{
     grep_bytes, merge_base_all, peel, peel_to_non_tag, GrepOptions, IndexView, RevSpec,
 };
@@ -607,56 +610,873 @@ fn find_top_level_trailing_caret_minus(expr: &str) -> Option<usize> {
     }
 }
 
-fn resolve_single_rev_chain(
+// ===========================================================================
+// Object & ref disambiguation (`t1512`) + colon-path diagnosis (`t1506`)
+// ===========================================================================
+
+/// Context hint controlling short object ID disambiguation (overrides `core.disambiguate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisambiguateHint {
+    /// No caller context hint: consult `core.disambiguate`, falling back to `Any`.
+    None,
+    /// Explicitly accept any object type without filtering.
+    Any,
+    /// Exact commit object (e.g. `commit-tree -p <parent>`, describe `-g<hex>`).
+    Commit,
+    /// Commit or tag peeling to a commit (e.g. `^{commit}`, `^0`, `A..B`, `log`, `reset`).
+    Committish,
+    /// Exact tree object (e.g. `commit-tree <tree>`).
+    Tree,
+    /// Tree, commit, or tag peeling to a tree (e.g. `<rev>:<path>`, `^{tree}`).
+    Treeish,
+    /// Exact blob object (e.g. `^{blob}`, `apply --build-fake-ancestor`).
+    Blob,
+    /// Exact tag object (e.g. `^{tag}`).
+    Tag,
+}
+
+/// Outcome of prefix disambiguation against the ODB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DisambiguateResult {
+    Unique(ObjectId),
+    Ambiguous,
+    NotFound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateKind {
+    CorruptZlib,
+    InvalidType,
+    Tag,
+    Commit,
+    Tree,
+    Blob,
+}
+
+impl CandidateKind {
+    fn sort_rank(self) -> u8 {
+        match self {
+            CandidateKind::CorruptZlib | CandidateKind::InvalidType => 0,
+            CandidateKind::Tag => 1,
+            CandidateKind::Commit => 2,
+            CandidateKind::Tree => 3,
+            CandidateKind::Blob => 4,
+        }
+    }
+}
+
+/// Internal error carrying whether ambiguity diagnostics or a fatal diagnosis were already produced.
+#[derive(Debug)]
+enum RevResolveErr {
+    /// Ambiguity error + candidate hints were already emitted (never re-emit or retry).
+    Ambiguous,
+    /// Specific fatal diagnostic (invalid object name, path diagnosis, reflog bounds, invalid
+    /// object type, outside repository, etc.) that MUST be reported directly.
+    Fatal(CliError),
+    /// Revision did not match any ref or object (caller may fall back to filename/wildcard check).
+    NotFound(CliError),
+}
+
+impl RevResolveErr {
+    fn into_cli_error(self, expr: &str) -> CliError {
+        match self {
+            RevResolveErr::Fatal(e) => e,
+            RevResolveErr::Ambiguous => CliError::fatal(format!(
+                "ambiguous argument '{}': unknown revision or path not in the working tree.\n\
+                 Use '--' to separate paths from revisions, like this:\n\
+                 'git <command> [<revision>...] -- [<file>...]'",
+                expr
+            )),
+            RevResolveErr::NotFound(e) => e,
+        }
+    }
+}
+
+impl From<rgit_odb_pack::Error> for RevResolveErr {
+    fn from(e: rgit_odb_pack::Error) -> Self {
+        RevResolveErr::Fatal(CliError::from(e))
+    }
+}
+
+impl From<rgit_refs_config::Error> for RevResolveErr {
+    fn from(e: rgit_refs_config::Error) -> Self {
+        RevResolveErr::Fatal(CliError::from(e))
+    }
+}
+
+impl From<rgit_object::Error> for RevResolveErr {
+    fn from(e: rgit_object::Error) -> Self {
+        RevResolveErr::Fatal(CliError::from(e))
+    }
+}
+
+impl From<rgit_revwalk_diff::Error> for RevResolveErr {
+    fn from(e: rgit_revwalk_diff::Error) -> Self {
+        RevResolveErr::Fatal(CliError::from(e))
+    }
+}
+
+fn resolve_effective_hint(repo: &Repo, caller_hint: DisambiguateHint) -> DisambiguateHint {
+    if caller_hint != DisambiguateHint::None {
+        return caller_hint;
+    }
+    let Some(val) = repo.config().get("core.disambiguate") else {
+        return DisambiguateHint::Any;
+    };
+    match val.trim().to_ascii_lowercase().as_str() {
+        "commit" => DisambiguateHint::Commit,
+        "committish" => DisambiguateHint::Committish,
+        "tree" => DisambiguateHint::Tree,
+        "treeish" => DisambiguateHint::Treeish,
+        "blob" => DisambiguateHint::Blob,
+        "tag" => DisambiguateHint::Tag,
+        _ => DisambiguateHint::Any,
+    }
+}
+
+fn find_loose_object_path(odb: &Odb, oid: &ObjectId) -> Option<PathBuf> {
+    let p = odb.loose().path_for(oid);
+    if p.exists() {
+        return Some(p);
+    }
+    for alt in odb.alternates() {
+        if let Some(ap) = find_loose_object_path(alt, oid) {
+            return Some(ap);
+        }
+    }
+    None
+}
+
+fn inspect_loose_corrupt_or_bad_type(odb: &Odb, oid: &ObjectId) -> CandidateKind {
+    let Some(path) = find_loose_object_path(odb, oid) else {
+        return CandidateKind::CorruptZlib;
+    };
+    let Ok(mut file) = fs::File::open(&path) else {
+        return CandidateKind::CorruptZlib;
+    };
+    let mut raw = [0u8; 256];
+    let Ok(n) = file.read(&mut raw) else {
+        return CandidateKind::CorruptZlib;
+    };
+    if n == 0 {
+        return CandidateKind::CorruptZlib;
+    }
+    let mut inflate = InflateStream::new();
+    let mut header_buf = Vec::with_capacity(64);
+    let mut scratch = Vec::with_capacity(128);
+    for chunk in raw[..n].chunks(16) {
+        scratch.clear();
+        if inflate.update_into(chunk, &mut scratch).is_err() {
+            return CandidateKind::CorruptZlib;
+        }
+        if let Some(nul) = scratch.iter().position(|&b| b == 0) {
+            header_buf.extend_from_slice(&scratch[..nul]);
+            if let Some(sp) = header_buf.iter().position(|&b| b == b' ') {
+                let kind_bytes = &header_buf[..sp];
+                if !matches!(kind_bytes, b"blob" | b"tree" | b"commit" | b"tag") {
+                    return CandidateKind::InvalidType;
+                }
+            } else {
+                return CandidateKind::InvalidType;
+            }
+            return CandidateKind::CorruptZlib;
+        }
+        header_buf.extend_from_slice(&scratch);
+        if header_buf.len() > 64 {
+            return CandidateKind::CorruptZlib;
+        }
+    }
+    CandidateKind::CorruptZlib
+}
+
+fn inspect_candidate_kind(repo: &Repo, oid: &ObjectId) -> CandidateKind {
+    match repo.odb().read_header(oid) {
+        Ok(Some((ObjectKind::Tag, _))) => CandidateKind::Tag,
+        Ok(Some((ObjectKind::Commit, _))) => CandidateKind::Commit,
+        Ok(Some((ObjectKind::Tree, _))) => CandidateKind::Tree,
+        Ok(Some((ObjectKind::Blob, _))) => CandidateKind::Blob,
+        Ok(None) | Err(_) => inspect_loose_corrupt_or_bad_type(repo.odb(), oid),
+    }
+}
+
+fn candidate_matches_hint(
+    repo: &Repo,
+    oid: &ObjectId,
+    kind: CandidateKind,
+    hint: DisambiguateHint,
+) -> bool {
+    match hint {
+        DisambiguateHint::None | DisambiguateHint::Any => true,
+        DisambiguateHint::Commit => kind == CandidateKind::Commit,
+        DisambiguateHint::Committish => {
+            kind == CandidateKind::Commit
+                || (kind == CandidateKind::Tag
+                    && peel(repo.odb(), oid, ObjectKind::Commit)
+                        .ok()
+                        .flatten()
+                        .is_some())
+        }
+        DisambiguateHint::Tree => kind == CandidateKind::Tree,
+        DisambiguateHint::Treeish => {
+            matches!(kind, CandidateKind::Tree | CandidateKind::Commit)
+                || (kind == CandidateKind::Tag
+                    && peel(repo.odb(), oid, ObjectKind::Tree)
+                        .ok()
+                        .flatten()
+                        .is_some())
+        }
+        DisambiguateHint::Blob => kind == CandidateKind::Blob,
+        DisambiguateHint::Tag => kind == CandidateKind::Tag,
+    }
+}
+
+fn format_candidate_hint_line(repo: &Repo, oid: &ObjectId, kind: CandidateKind) -> String {
+    let abbrev = abbrev_oid(repo.odb(), repo.config(), oid, None);
+    match kind {
+        CandidateKind::CorruptZlib | CandidateKind::InvalidType => {
+            format!("hint:   {} [bad object]", abbrev)
+        }
+        CandidateKind::Blob => format!("hint:   {} blob", abbrev),
+        CandidateKind::Tree => format!("hint:   {} tree", abbrev),
+        CandidateKind::Commit => {
+            if let Ok(Some(obj)) = repo.odb().read(oid) {
+                if let Ok(commit) = Commit::parse(obj.data()) {
+                    let date =
+                        format_timestamp(commit.author().when(), "short", None).unwrap_or_default();
+                    let subject = commit.message().lines().next().unwrap_or("");
+                    return format!("hint:   {} commit {} - {}", abbrev, date, subject);
+                }
+            }
+            format!("hint:   {} commit", abbrev)
+        }
+        CandidateKind::Tag => {
+            if let Ok(Some(obj)) = repo.odb().read(oid) {
+                if let Ok(tag) = Tag::parse(obj.data()) {
+                    if let Some(tagger) = tag.tagger() {
+                        let date =
+                            format_timestamp(tagger.when(), "short", None).unwrap_or_default();
+                        return format!("hint:   {} tag {} - {}", abbrev, date, tag.name());
+                    }
+                    return format!("hint:   {} tag - {}", abbrev, tag.name());
+                }
+            }
+            format!("hint:   {} tag", abbrev)
+        }
+    }
+}
+
+/// Disambiguates a short hex object prefix against both loose and packed objects, honouring
+/// `caller_hint` (or `core.disambiguate` when `caller_hint == DisambiguateHint::None`).
+///
+/// When `emit_diag` is `true` and the prefix remains ambiguous:
+/// - Emits `error: short object ID <prefix> is ambiguous` once.
+/// - Returns `Err(CliError::fatal("invalid object type"))` if any candidate has an invalid
+///   loose object header type (e.g. `OBJ_BAD`).
+/// - Sorts candidates by type rank (`[bad object]` < `tag` < `commit` < `tree` < `blob`) then
+///   OID hex, emits inflate errors for corrupt loose objects, and prints `hint: The candidates are:`.
+pub(crate) fn disambiguate_prefix(
+    repo: &Repo,
+    prefix: &str,
+    caller_hint: DisambiguateHint,
+    emit_diag: bool,
+) -> Result<DisambiguateResult, CliError> {
+    if prefix.len() < 4
+        || prefix.len() > 40
+        || !prefix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(DisambiguateResult::NotFound);
+    }
+
+    let mut matches = repo.odb().resolve_prefix(prefix)?;
+    matches.sort();
+    matches.dedup();
+
+    if matches.is_empty() {
+        return Ok(DisambiguateResult::NotFound);
+    }
+    if matches.len() == 1 {
+        return Ok(DisambiguateResult::Unique(matches[0]));
+    }
+
+    let all: Vec<(ObjectId, CandidateKind)> = matches
+        .iter()
+        .map(|oid| (*oid, inspect_candidate_kind(repo, oid)))
+        .collect();
+
+    let effective_hint = resolve_effective_hint(repo, caller_hint);
+    let mut shown: Vec<(ObjectId, CandidateKind)> = match effective_hint {
+        DisambiguateHint::None | DisambiguateHint::Any => all,
+        _ => {
+            let filtered: Vec<(ObjectId, CandidateKind)> = all
+                .iter()
+                .copied()
+                .filter(|(oid, kind)| candidate_matches_hint(repo, oid, *kind, effective_hint))
+                .collect();
+            if filtered.len() == 1 {
+                return Ok(DisambiguateResult::Unique(filtered[0].0));
+            }
+            if filtered.is_empty() {
+                all
+            } else {
+                filtered
+            }
+        }
+    };
+
+    if emit_diag {
+        eprintln!("error: short object ID {} is ambiguous", prefix);
+        if shown.iter().any(|(_, k)| *k == CandidateKind::InvalidType) {
+            return Err(CliError::fatal("invalid object type"));
+        }
+        shown.sort_by(|(oid_a, kind_a), (oid_b, kind_b)| {
+            kind_a.sort_rank().cmp(&kind_b.sort_rank()).then_with(|| oid_a.cmp(oid_b))
+        });
+        // Sort-phase inspection diagnostics for corrupt loose objects (matching upstream Git's
+        // `sort_ambiguous` + `show_ambiguous_object` sequence).
+        for (oid, kind) in &shown {
+            if *kind == CandidateKind::CorruptZlib {
+                eprintln!("error: inflate: data stream error (incorrect header check)");
+                eprintln!("error: unable to unpack {} header", oid.to_hex());
+            }
+        }
+        let mut hint_lines = Vec::with_capacity(shown.len());
+        for (oid, kind) in &shown {
+            if *kind == CandidateKind::CorruptZlib {
+                eprintln!("error: inflate: data stream error (incorrect header check)");
+                eprintln!("error: unable to unpack {} header", oid.to_hex());
+            }
+            hint_lines.push(format_candidate_hint_line(repo, oid, *kind));
+        }
+        eprintln!("hint: The candidates are:");
+        for line in hint_lines {
+            eprintln!("{}", line);
+        }
+    }
+
+    Ok(DisambiguateResult::Ambiguous)
+}
+
+/// Parses a `git describe` output name `<tag>-<gen>-g<hex>` and returns the `<hex>` slice.
+pub(crate) fn parse_describe_name(name: &str) -> Option<&str> {
+    let g_pos = name.rfind("-g")?;
+    let hex = &name[g_pos + 2..];
+    if !(4..=40).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let before_g = &name[..g_pos];
+    let dash_pos = before_g.rfind('-')?;
+    if dash_pos == 0 {
+        return None;
+    }
+    let gen_str = &before_g[dash_pos + 1..];
+    if gen_str.is_empty() || !gen_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(hex)
+}
+
+/// Returns `true` if `arg` contains an unescaped glob wildcard (`*`, `?`, `[`).
+/// Backslash-escaped characters (e.g. `\*`, `\\`) do NOT trigger the wildcard rule.
+pub(crate) fn has_unescaped_glob_wildcard(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'*' | b'?' | b'[' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn warn_ambiguous_refs(repo: &Repo) -> bool {
+    repo.config()
+        .get_bool("core.warnambiguousrefs")
+        .and_then(|r| r.ok())
+        .unwrap_or(true)
+}
+
+fn resolve_ref_dwim_oid(repo: &Repo, name: &str) -> Result<Option<ObjectId>, CliError> {
+    if name == "FETCH_HEAD" {
+        return Ok(None);
+    }
+    let refs = repo.refs();
+    let candidates = [
+        name.to_string(),
+        format!("refs/{}", name),
+        format!("refs/tags/{}", name),
+        format!("refs/heads/{}", name),
+        format!("refs/remotes/{}", name),
+        format!("refs/remotes/{}/HEAD", name),
+    ];
+    for cand in &candidates {
+        if let Ok(Some(oid)) = refs.resolve(cand) {
+            return Ok(Some(oid));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_base_with_hint(
+    repo: &Repo,
+    base: &str,
+    hint: DisambiguateHint,
+    emit_diag: bool,
+) -> Result<ObjectId, RevResolveErr> {
+    let is_all_hex = !base.is_empty() && base.bytes().all(|b| b.is_ascii_hexdigit());
+
+    // 1. Full 40-hex OID takes precedence over any ref with the same 40-hex name (`t1512.27`).
+    if base.len() == 40 && is_all_hex {
+        if let Ok(oid) = ObjectId::from_hex(base) {
+            if repo.odb().exists(&oid)? || oid == empty_tree_oid() {
+                if emit_diag
+                    && warn_ambiguous_refs(repo)
+                    && resolve_ref_dwim_oid(repo, base)
+                        .map_err(RevResolveErr::Fatal)?
+                        .is_some()
+                {
+                    eprintln!("warning: refname '{}' is ambiguous.", base);
+                }
+                return Ok(oid);
+            }
+        }
+    }
+
+    // 1b. Worktree-scoped refs (`main-worktree/<ref>`, `worktrees/<wt>/<ref>`) take
+    //     precedence over DWIM refs and warn if a matching `refs/...` exists (`t1415`).
+    if let Some((oid, ambiguous)) = crate::cli_util::resolve_worktree_ref(repo, base) {
+        if ambiguous && emit_diag && warn_ambiguous_refs(repo) {
+            eprintln!("warning: refname '{}' is ambiguous.", base);
+        }
+        return Ok(oid);
+    }
+
+    // 2. Ref DWIM lookup (short-hex ref wins over ODB prefix, with ambiguity warning `t1512.28`).
+    if !base.contains("@{") && base != "@" {
+        if let Some(ref_oid) = resolve_ref_dwim_oid(repo, base).map_err(RevResolveErr::Fatal)? {
+            if (4..40).contains(&base.len())
+                && is_all_hex
+                && emit_diag
+                && warn_ambiguous_refs(repo)
+                && !repo.odb().resolve_prefix(base)?.is_empty()
+            {
+                eprintln!("warning: refname '{}' is ambiguous.", base);
+            }
+            return Ok(ref_oid);
+        }
+    }
+
+    // 3. Short hex prefix disambiguation (4..40 hex chars).
+    if (4..40).contains(&base.len()) && is_all_hex {
+        match disambiguate_prefix(repo, base, hint, emit_diag) {
+            Ok(DisambiguateResult::Unique(oid)) => return Ok(oid),
+            Ok(DisambiguateResult::Ambiguous) => return Err(RevResolveErr::Ambiguous),
+            Ok(DisambiguateResult::NotFound) => {}
+            Err(e) => return Err(RevResolveErr::Fatal(e)),
+        }
+    }
+
+    // 4. `git describe` output name `<tag>-<gen>-g<hex>` (disambiguated as exact `Commit`).
+    if let Some(hex) = parse_describe_name(base) {
+        if hex.len() == 40 {
+            if let Ok(oid) = ObjectId::from_hex(hex) {
+                if matches!(repo.odb().read_header(&oid)?, Some((ObjectKind::Commit, _))) {
+                    return Ok(oid);
+                }
+            }
+        } else {
+            match disambiguate_prefix(repo, hex, DisambiguateHint::Commit, emit_diag) {
+                Ok(DisambiguateResult::Unique(oid)) => {
+                    if matches!(repo.odb().read_header(&oid)?, Some((ObjectKind::Commit, _))) {
+                        return Ok(oid);
+                    }
+                }
+                Ok(DisambiguateResult::Ambiguous) => return Err(RevResolveErr::Ambiguous),
+                Ok(DisambiguateResult::NotFound) => {}
+                Err(e) => return Err(RevResolveErr::Fatal(e)),
+            }
+        }
+    }
+
+    // 5. Fallback to `resolve_rev_with_index` (handles `@`, `FETCH_HEAD`, worktree refs,
+    //    `@{date}`, `@{N}`, empty tree virtual OID, etc.).
+    match resolve_rev_with_index(repo, None, base) {
+        Ok(oid) => Ok(oid),
+        Err(e) => {
+            let msg = e.to_string();
+            if (msg.contains("log for ") && (msg.contains(" only has ") || msg.contains(" is empty")))
+                || msg.contains("no such branch: ")
+                || msg.contains("no upstream configured for branch ")
+                || msg.contains("HEAD does not point to a branch")
+                || msg.contains("not stored as a remote-tracking branch")
+            {
+                Err(RevResolveErr::Fatal(e))
+            } else {
+                Err(RevResolveErr::NotFound(e))
+            }
+        }
+    }
+}
+
+/// Resolves relative `./` / `../` path syntax in `<rev>:<path>` and `:<stage>:<path>`.
+/// Returns `(normalized_repo_rel_path, was_relative)`.
+fn resolve_colon_relative_path(
+    repo: &Repo,
+    raw_path: &str,
+    active_prefix: &str,
+) -> Result<(String, bool), CliError> {
+    let is_rel = raw_path == "."
+        || raw_path == ".."
+        || raw_path.starts_with("./")
+        || raw_path.starts_with("../");
+    if !is_rel {
+        return Ok((raw_path.to_string(), false));
+    }
+
+    let Some(wt) = repo.paths().work_tree() else {
+        return Err(CliError::fatal(
+            "relative path syntax can't be used outside working tree",
+        ));
+    };
+    if !is_path_inside(repo.cwd(), wt) {
+        return Err(CliError::fatal(
+            "relative path syntax can't be used outside working tree",
+        ));
+    }
+
+    let joined = if active_prefix.is_empty() {
+        PathBuf::from(raw_path)
+    } else {
+        PathBuf::from(active_prefix).join(raw_path)
+    };
+    let normalized = normalize_path_lexical(&joined);
+    let rel_str = normalized.to_string_lossy();
+    if rel_str == ".." || rel_str.starts_with("../") {
+        return Err(CliError::fatal(format!(
+            "'{}' is outside repository at '{}'",
+            raw_path,
+            wt.display()
+        )));
+    }
+    let clean = if rel_str == "." {
+        String::new()
+    } else {
+        rel_str.into_owned()
+    };
+    Ok((clean, true))
+}
+
+fn lookup_tree_path_opt(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    path_str: &str,
+) -> Result<Option<ObjectId>, CliError> {
+    let clean = path_str.strip_prefix("./").unwrap_or(path_str);
+    if clean.is_empty() || clean == "." {
+        return Ok(Some(*tree_oid));
+    }
+    if clean.starts_with('/') {
+        return Ok(None);
+    }
+    if *tree_oid == empty_tree_oid() {
+        return Ok(None);
+    }
+
+    let components: Vec<&str> = clean.split('/').filter(|c| !c.is_empty()).collect();
+    let mut cur_id = *tree_oid;
+    for (idx, comp) in components.iter().enumerate() {
+        if *comp == "." {
+            continue;
+        }
+        if *comp == ".." {
+            return Ok(None);
+        }
+        let Some(obj) = odb.read(&cur_id)? else {
+            return Ok(None);
+        };
+        if obj.kind() != ObjectKind::Tree {
+            return Ok(None);
+        }
+        let tree = Tree::parse(obj.data())?;
+        let Some(entry) = tree.get(comp.as_bytes()) else {
+            return Ok(None);
+        };
+        cur_id = *entry.id();
+        let is_last = idx + 1 == components.len();
+        if !is_last && !entry.mode().is_tree() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cur_id))
+}
+
+fn worktree_path_exists(repo: &Repo, rel_path: &str) -> bool {
+    if rel_path.is_empty() {
+        return false;
+    }
+    repo.paths()
+        .work_tree()
+        .is_some_and(|wt| wt.join(rel_path).symlink_metadata().is_ok())
+}
+
+fn diagnose_invalid_tree_path(
+    repo: &Repo,
+    rev_part: &str,
+    tree_oid: &ObjectId,
+    raw_path: &str,
+    resolved_path: &str,
+    was_relative: bool,
+    active_prefix: &str,
+) -> CliError {
+    if worktree_path_exists(repo, resolved_path) {
+        return CliError::fatal(format!(
+            "path '{}' exists on disk, but not in '{}'",
+            resolved_path, rev_part
+        ));
+    }
+    if !was_relative && !active_prefix.is_empty() {
+        let prefixed = format!("{}{}", active_prefix, raw_path);
+        if lookup_tree_path_opt(repo.odb(), tree_oid, &prefixed)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return CliError::fatal(format!(
+                "path '{}' exists, but not '{}'\nhint: Did you mean '{}:{}' aka '{}:./{}'?",
+                prefixed, raw_path, rev_part, prefixed, rev_part, raw_path
+            ));
+        }
+    }
+    CliError::fatal(format!(
+        "path '{}' does not exist in '{}'",
+        resolved_path, rev_part
+    ))
+}
+
+fn diagnose_invalid_index_path(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    req_stage: u8,
+    raw_path: &str,
+    resolved_path: &str,
+    was_relative: bool,
+    active_prefix: &str,
+) -> CliError {
+    if let Some(idx) = index {
+        for s in 0u8..=3u8 {
+            if s != req_stage && idx.find(resolved_path.as_bytes(), s).is_some() {
+                return CliError::fatal(format!(
+                    "path '{}' is in the index, but not at stage {}\nhint: Did you mean ':{}:{}'?",
+                    resolved_path, req_stage, s, resolved_path
+                ));
+            }
+        }
+        if !was_relative && !active_prefix.is_empty() {
+            let prefixed = format!("{}{}", active_prefix, raw_path);
+            let found_stage = (0u8..=3u8).find(|&s| idx.find(prefixed.as_bytes(), s).is_some());
+            if let Some(s) = found_stage {
+                return CliError::fatal(format!(
+                    "path '{}' is in the index, but not '{}'\nhint: Did you mean ':{}:{}' aka ':{}:./{}'?",
+                    prefixed, raw_path, s, prefixed, s, raw_path
+                ));
+            }
+        }
+    }
+    if worktree_path_exists(repo, resolved_path) {
+        return CliError::fatal(format!(
+            "path '{}' exists on disk, but not in the index",
+            resolved_path
+        ));
+    }
+    CliError::fatal(format!(
+        "path '{}' does not exist (neither on disk nor in the index)",
+        resolved_path
+    ))
+}
+
+fn hint_from_first_suffix(suffix: &str, fallback: DisambiguateHint) -> DisambiguateHint {
+    if suffix.is_empty() {
+        return fallback;
+    }
+    if suffix.starts_with("^{commit}") {
+        DisambiguateHint::Committish
+    } else if suffix.starts_with("^{tree}") {
+        DisambiguateHint::Treeish
+    } else if suffix.starts_with("^{blob}") {
+        DisambiguateHint::Blob
+    } else if suffix.starts_with("^{tag}") {
+        DisambiguateHint::Tag
+    } else if suffix.starts_with("^{/") {
+        DisambiguateHint::Committish
+    } else if suffix.starts_with("^{}") || suffix.starts_with("^{object}") {
+        fallback
+    } else if suffix.starts_with('^') || suffix.starts_with('~') {
+        DisambiguateHint::Committish
+    } else {
+        fallback
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_rev_chain_internal(
     repo: &Repo,
     index: Option<&dyn IndexView>,
     expr: &str,
+    active_prefix: &str,
+    hint: DisambiguateHint,
+    emit_diag: bool,
+    diagnose_paths: bool,
     grafts_cache: &mut Option<HashMap<ObjectId, Vec<ObjectId>>>,
-) -> Result<ObjectId, CliError> {
+) -> Result<ObjectId, RevResolveErr> {
     if expr.is_empty() {
-        return Err(CliError::fatal("ambiguous argument '': empty revision"));
+        return Err(RevResolveErr::NotFound(CliError::fatal(
+            "ambiguous argument '': empty revision",
+        )));
     }
 
     // Leading `:` forms: `:/<regex>`, `:<path>`, `:<stage>:<path>`.
     if let Some(after_colon) = expr.strip_prefix(':') {
         if let Some(needle) = after_colon.strip_prefix('/') {
-            return search_all_refs_for_message_regex(repo, grafts_cache, needle);
+            return search_all_refs_for_message_regex(repo, grafts_cache, needle).map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("invalid commit search pattern") || msg.contains("invalid regex") {
+                    RevResolveErr::Fatal(e)
+                } else {
+                    RevResolveErr::NotFound(e)
+                }
+            });
         }
-        return resolve_rev_with_index(repo, index, expr);
+        let (req_stage, raw_path) = if after_colon.len() >= 2
+            && matches!(after_colon.as_bytes()[0], b'0'..=b'3')
+            && after_colon.as_bytes()[1] == b':'
+        {
+            (after_colon.as_bytes()[0] - b'0', &after_colon[2..])
+        } else {
+            (0u8, after_colon)
+        };
+        let (resolved_path, was_relative) =
+            resolve_colon_relative_path(repo, raw_path, active_prefix)
+                .map_err(RevResolveErr::Fatal)?;
+        if let Some(idx) = index {
+            if let Some(entry) = idx.find(resolved_path.as_bytes(), req_stage) {
+                return Ok(*entry.id);
+            }
+        }
+        if diagnose_paths {
+            return Err(RevResolveErr::Fatal(diagnose_invalid_index_path(
+                repo,
+                index,
+                req_stage,
+                raw_path,
+                &resolved_path,
+                was_relative,
+                active_prefix,
+            )));
+        }
+        return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+            "ambiguous argument '{}': path '{}' not in index at stage {}",
+            expr, resolved_path, req_stage
+        ))));
     }
 
     // `<rev>:<path>` (top-level `:` outside `{...}`).
     if let Some(colon_pos) = find_top_level_colon(expr) {
         let rev_part = &expr[..colon_pos];
-        let path_part = &expr[colon_pos + 1..];
-        let base_oid = resolve_single_rev_chain(repo, index, rev_part, grafts_cache)?;
-        if base_oid == empty_tree_oid()
-            && (path_part.is_empty() || path_part == "." || path_part == "./")
+        let raw_path = &expr[colon_pos + 1..];
+        let base_oid = match resolve_single_rev_chain_internal(
+            repo,
+            index,
+            rev_part,
+            active_prefix,
+            DisambiguateHint::Treeish,
+            emit_diag,
+            diagnose_paths,
+            grafts_cache,
+        ) {
+            Ok(oid) => oid,
+            Err(RevResolveErr::Ambiguous) => return Err(RevResolveErr::Ambiguous),
+            Err(RevResolveErr::Fatal(e)) => return Err(RevResolveErr::Fatal(e)),
+            Err(RevResolveErr::NotFound(e)) => {
+                if diagnose_paths {
+                    return Err(RevResolveErr::Fatal(CliError::fatal(format!(
+                        "invalid object name '{}'.",
+                        rev_part
+                    ))));
+                }
+                return Err(RevResolveErr::NotFound(e));
+            }
+        };
+        let (resolved_path, was_relative) =
+            resolve_colon_relative_path(repo, raw_path, active_prefix)
+                .map_err(RevResolveErr::Fatal)?;
+        let tree_oid = if base_oid == empty_tree_oid() {
+            empty_tree_oid()
+        } else {
+            match peel(repo.odb(), &base_oid, ObjectKind::Tree)? {
+                Some(t) => t,
+                None => {
+                    if diagnose_paths {
+                        return Err(RevResolveErr::Fatal(CliError::fatal(format!(
+                            "invalid object name '{}'.",
+                            rev_part
+                        ))));
+                    }
+                    return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+                        "{} does not point to a tree",
+                        rev_part
+                    ))));
+                }
+            }
+        };
+        if let Some(oid) = lookup_tree_path_opt(repo.odb(), &tree_oid, &resolved_path)
+            .map_err(RevResolveErr::Fatal)?
         {
-            return Ok(empty_tree_oid());
+            return Ok(oid);
         }
-        let rewritten = format!("{}:{}", base_oid.to_hex(), path_part);
-        return resolve_rev_with_index(repo, index, &rewritten).map_err(|_| {
-            CliError::fatal(format!(
-                "ambiguous argument '{}': unknown revision or path not in the working tree.",
-                expr
-            ))
-        });
+        if diagnose_paths {
+            return Err(RevResolveErr::Fatal(diagnose_invalid_tree_path(
+                repo,
+                rev_part,
+                &tree_oid,
+                raw_path,
+                &resolved_path,
+                was_relative,
+                active_prefix,
+            )));
+        }
+        return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+            "path '{}' does not exist in '{}'",
+            resolved_path, rev_part
+        ))));
     }
 
     // Expand `@{-N}`, `@{u}`/`@{upstream}`, `@{push}` shorthands first.
-    if let Some((refname, tail)) = try_expand_at_shorthand(repo, expr)? {
+    if let Some((refname, tail)) =
+        try_expand_at_shorthand(repo, expr).map_err(RevResolveErr::Fatal)?
+    {
         let rewritten = format!("{}{}", refname, tail);
-        return resolve_single_rev_chain(repo, index, &rewritten, grafts_cache);
+        return resolve_single_rev_chain_internal(
+            repo,
+            index,
+            &rewritten,
+            active_prefix,
+            hint,
+            emit_diag,
+            diagnose_paths,
+            grafts_cache,
+        );
     }
 
     let (_base_str, rest_start) = split_base_and_suffixes(expr);
     let cursor = if rest_start < expr.len() && expr[rest_start..].starts_with("@{") {
         let close = find_matching_brace(expr, rest_start + 1).ok_or_else(|| {
-            CliError::fatal(format!(
+            RevResolveErr::NotFound(CliError::fatal(format!(
                 "ambiguous argument '{}': unknown revision or path not in the working tree.",
                 expr
-            ))
+            )))
         })?;
         close + 1
     } else {
@@ -666,7 +1486,7 @@ fn resolve_single_rev_chain(
     let base_and_at = &expr[..cursor];
     let suffix = &expr[cursor..];
     if suffix.is_empty() {
-        return resolve_rev_with_index(repo, index, expr);
+        return resolve_base_with_hint(repo, expr, hint, emit_diag);
     }
 
     // Virtual empty tree `4b825dc642cb6eb9a060e54bf8d69288fbee4904^{tree}` / `^{}`.
@@ -676,7 +1496,8 @@ fn resolve_single_rev_chain(
         return Ok(empty_tree_oid());
     }
 
-    let mut current_id = resolve_rev_with_index(repo, index, base_and_at)?;
+    let base_hint = hint_from_first_suffix(suffix, hint);
+    let mut current_id = resolve_base_with_hint(repo, base_and_at, base_hint, emit_diag)?;
     let odb = repo.odb();
     let sbytes = suffix.as_bytes();
     let mut pos = 0usize;
@@ -687,10 +1508,10 @@ fn resolve_single_rev_chain(
                 pos += 1;
                 if pos < sbytes.len() && sbytes[pos] == b'{' {
                     let close = find_matching_brace(suffix, pos).ok_or_else(|| {
-                        CliError::fatal(format!(
+                        RevResolveErr::NotFound(CliError::fatal(format!(
                             "ambiguous argument '{}': unknown revision or path not in the working tree.",
                             expr
-                        ))
+                        )))
                     })?;
                     let spec = &suffix[pos + 1..close];
                     current_id = match spec {
@@ -699,28 +1520,43 @@ fn resolve_single_rev_chain(
                             if odb.exists(&current_id)? {
                                 current_id
                             } else {
-                                return Err(CliError::fatal(format!(
+                                return Err(RevResolveErr::NotFound(CliError::fatal(format!(
                                     "object {} not found",
                                     current_id
-                                )));
+                                ))));
                             }
                         }
                         "commit" => peel(odb, &current_id, ObjectKind::Commit)?.ok_or_else(|| {
-                            CliError::fatal(format!("{} cannot be peeled to commit", expr))
+                            RevResolveErr::NotFound(CliError::fatal(format!(
+                                "{} cannot be peeled to commit",
+                                expr
+                            )))
                         })?,
                         "tree" => peel(odb, &current_id, ObjectKind::Tree)?.ok_or_else(|| {
-                            CliError::fatal(format!("{} cannot be peeled to tree", expr))
+                            RevResolveErr::NotFound(CliError::fatal(format!(
+                                "{} cannot be peeled to tree",
+                                expr
+                            )))
                         })?,
                         "blob" => peel(odb, &current_id, ObjectKind::Blob)?.ok_or_else(|| {
-                            CliError::fatal(format!("{} cannot be peeled to blob", expr))
+                            RevResolveErr::NotFound(CliError::fatal(format!(
+                                "{} cannot be peeled to blob",
+                                expr
+                            )))
                         })?,
                         "tag" => peel(odb, &current_id, ObjectKind::Tag)?.ok_or_else(|| {
-                            CliError::fatal(format!("{} cannot be peeled to tag", expr))
+                            RevResolveErr::NotFound(CliError::fatal(format!(
+                                "{} cannot be peeled to tag",
+                                expr
+                            )))
                         })?,
                         _ if spec.starts_with('/') => {
                             let start_commit = peel(odb, &current_id, ObjectKind::Commit)?
                                 .ok_or_else(|| {
-                                    CliError::fatal(format!("{} cannot search non-commit", expr))
+                                    RevResolveErr::NotFound(CliError::fatal(format!(
+                                        "{} cannot search non-commit",
+                                        expr
+                                    )))
                                 })?;
                             search_commits_for_message_regex(
                                 repo,
@@ -728,13 +1564,23 @@ fn resolve_single_rev_chain(
                                 &[start_commit],
                                 &spec[1..],
                                 expr,
-                            )?
+                            )
+                            .map_err(|e| {
+                                let msg = e.to_string();
+                                if msg.contains("invalid commit search pattern")
+                                    || msg.contains("invalid regex")
+                                {
+                                    RevResolveErr::Fatal(e)
+                                } else {
+                                    RevResolveErr::NotFound(e)
+                                }
+                            })?
                         }
                         _ => {
-                            return Err(CliError::fatal(format!(
+                            return Err(RevResolveErr::NotFound(CliError::fatal(format!(
                                 "unknown peel specifier '^{{{}}}' in {}",
                                 spec, expr
-                            )));
+                            ))));
                         }
                     };
                     pos = close + 1;
@@ -747,18 +1593,25 @@ fn resolve_single_rev_chain(
                         1
                     } else {
                         suffix[num_start..pos].parse::<usize>().map_err(|_| {
-                            CliError::fatal(format!("ambiguous argument '{}'", expr))
+                            RevResolveErr::NotFound(CliError::fatal(format!(
+                                "ambiguous argument '{}'",
+                                expr
+                            )))
                         })?
                     };
                     let commit_id = peel(odb, &current_id, ObjectKind::Commit)?.ok_or_else(|| {
-                        CliError::fatal(format!("{} is not a commit", expr))
+                        RevResolveErr::NotFound(CliError::fatal(format!("{} is not a commit", expr)))
                     })?;
                     if n == 0 {
                         current_id = commit_id;
                     } else {
-                        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)?;
+                        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)
+                            .map_err(RevResolveErr::Fatal)?;
                         current_id = *parents.get(n - 1).ok_or_else(|| {
-                            CliError::fatal(format!("{} has no parent #{}", expr, n))
+                            RevResolveErr::NotFound(CliError::fatal(format!(
+                                "{} has no parent #{}",
+                                expr, n
+                            )))
                         })?;
                     }
                 }
@@ -773,24 +1626,32 @@ fn resolve_single_rev_chain(
                     1
                 } else {
                     suffix[num_start..pos].parse::<usize>().map_err(|_| {
-                        CliError::fatal(format!("ambiguous argument '{}'", expr))
+                        RevResolveErr::NotFound(CliError::fatal(format!(
+                            "ambiguous argument '{}'",
+                            expr
+                        )))
                     })?
                 };
-                let mut cur = peel(odb, &current_id, ObjectKind::Commit)?
-                    .ok_or_else(|| CliError::fatal(format!("{} is not a commit", expr)))?;
+                let mut cur = peel(odb, &current_id, ObjectKind::Commit)?.ok_or_else(|| {
+                    RevResolveErr::NotFound(CliError::fatal(format!("{} is not a commit", expr)))
+                })?;
                 for _ in 0..n {
-                    let parents = commit_parents_with_grafts(repo, grafts_cache, &cur)?;
+                    let parents = commit_parents_with_grafts(repo, grafts_cache, &cur)
+                        .map_err(RevResolveErr::Fatal)?;
                     cur = *parents.first().ok_or_else(|| {
-                        CliError::fatal(format!("{} does not have {} ancestors", expr, n))
+                        RevResolveErr::NotFound(CliError::fatal(format!(
+                            "{} does not have {} ancestors",
+                            expr, n
+                        )))
                     })?;
                 }
                 current_id = cur;
             }
             _ => {
-                return Err(CliError::fatal(format!(
+                return Err(RevResolveErr::NotFound(CliError::fatal(format!(
                     "ambiguous argument '{}': unknown revision or path not in the working tree.",
                     expr
-                )));
+                ))));
             }
         }
     }
@@ -798,12 +1659,16 @@ fn resolve_single_rev_chain(
     Ok(current_id)
 }
 
-fn try_parse_parent_shorthand_extended(
+#[allow(clippy::too_many_arguments)]
+fn try_parse_parent_shorthand_internal(
     repo: &Repo,
     index: Option<&dyn IndexView>,
     expr: &str,
+    active_prefix: &str,
+    emit_diag: bool,
+    diagnose_paths: bool,
     grafts_cache: &mut Option<HashMap<ObjectId, Vec<ObjectId>>>,
-) -> Result<Option<RevSpec>, CliError> {
+) -> Result<Option<RevSpec>, RevResolveErr> {
     if expr.starts_with(':') || find_top_level_colon(expr).is_some() {
         return Ok(None);
     }
@@ -811,12 +1676,26 @@ fn try_parse_parent_shorthand_extended(
 
     if let Some(prefix) = expr.strip_suffix("^@") {
         if prefix.is_empty() {
-            return Err(CliError::fatal(format!("ambiguous argument '{}'", expr)));
+            return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+                "ambiguous argument '{}'",
+                expr
+            ))));
         }
-        let id = resolve_single_rev_chain(repo, index, prefix, grafts_cache)?;
-        let commit_id = peel(odb, &id, ObjectKind::Commit)?
-            .ok_or_else(|| CliError::fatal(format!("{} is not a commit", expr)))?;
-        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)?;
+        let id = resolve_single_rev_chain_internal(
+            repo,
+            index,
+            prefix,
+            active_prefix,
+            DisambiguateHint::Committish,
+            emit_diag,
+            diagnose_paths,
+            grafts_cache,
+        )?;
+        let commit_id = peel(odb, &id, ObjectKind::Commit)?.ok_or_else(|| {
+            RevResolveErr::NotFound(CliError::fatal(format!("{} is not a commit", expr)))
+        })?;
+        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)
+            .map_err(RevResolveErr::Fatal)?;
         return Ok(Some(RevSpec {
             include: parents,
             exclude: Vec::new(),
@@ -828,12 +1707,26 @@ fn try_parse_parent_shorthand_extended(
 
     if let Some(prefix) = expr.strip_suffix("^!") {
         if prefix.is_empty() {
-            return Err(CliError::fatal(format!("ambiguous argument '{}'", expr)));
+            return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+                "ambiguous argument '{}'",
+                expr
+            ))));
         }
-        let id = resolve_single_rev_chain(repo, index, prefix, grafts_cache)?;
-        let commit_id = peel(odb, &id, ObjectKind::Commit)?
-            .ok_or_else(|| CliError::fatal(format!("{} is not a commit", expr)))?;
-        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)?;
+        let id = resolve_single_rev_chain_internal(
+            repo,
+            index,
+            prefix,
+            active_prefix,
+            DisambiguateHint::Committish,
+            emit_diag,
+            diagnose_paths,
+            grafts_cache,
+        )?;
+        let commit_id = peel(odb, &id, ObjectKind::Commit)?.ok_or_else(|| {
+            RevResolveErr::NotFound(CliError::fatal(format!("{} is not a commit", expr)))
+        })?;
+        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)
+            .map_err(RevResolveErr::Fatal)?;
         return Ok(Some(RevSpec {
             include: vec![id],
             exclude: parents,
@@ -848,24 +1741,44 @@ fn try_parse_parent_shorthand_extended(
         let n: usize = if after.is_empty() {
             1
         } else {
-            after
-                .parse::<usize>()
-                .map_err(|_| CliError::fatal(format!("ambiguous argument '{}'", expr)))?
+            after.parse::<usize>().map_err(|_| {
+                RevResolveErr::NotFound(CliError::fatal(format!("ambiguous argument '{}'", expr)))
+            })?
         };
         if n == 0 {
-            return Err(CliError::fatal(format!("ambiguous argument '{}'", expr)));
+            return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+                "ambiguous argument '{}'",
+                expr
+            ))));
         }
         let prefix = &expr[..caret_pos];
         if prefix.is_empty() {
-            return Err(CliError::fatal(format!("ambiguous argument '{}'", expr)));
+            return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+                "ambiguous argument '{}'",
+                expr
+            ))));
         }
-        let id = resolve_single_rev_chain(repo, index, prefix, grafts_cache)?;
-        let commit_id = peel(odb, &id, ObjectKind::Commit)?
-            .ok_or_else(|| CliError::fatal(format!("{} is not a commit", expr)))?;
-        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)?;
-        let parent = *parents
-            .get(n - 1)
-            .ok_or_else(|| CliError::fatal(format!("{} has no parent #{}", prefix, n)))?;
+        let id = resolve_single_rev_chain_internal(
+            repo,
+            index,
+            prefix,
+            active_prefix,
+            DisambiguateHint::Committish,
+            emit_diag,
+            diagnose_paths,
+            grafts_cache,
+        )?;
+        let commit_id = peel(odb, &id, ObjectKind::Commit)?.ok_or_else(|| {
+            RevResolveErr::NotFound(CliError::fatal(format!("{} is not a commit", expr)))
+        })?;
+        let parents = commit_parents_with_grafts(repo, grafts_cache, &commit_id)
+            .map_err(RevResolveErr::Fatal)?;
+        let parent = *parents.get(n - 1).ok_or_else(|| {
+            RevResolveErr::NotFound(CliError::fatal(format!(
+                "{} has no parent #{}",
+                prefix, n
+            )))
+        })?;
         return Ok(Some(RevSpec {
             include: vec![id],
             exclude: vec![parent],
@@ -878,78 +1791,47 @@ fn try_parse_parent_shorthand_extended(
     Ok(None)
 }
 
-pub(crate) fn rewrite_relative_tree_path(expr: &str, active_prefix: &str) -> Option<String> {
-    // Handles `<rev>:./<path>`, `<rev>:../<path>`, `:./<path>`, `:../<path>`,
-    // `:<stage>:./<path>`, `:<stage>:../<path>`.
-    let colon = expr.find(':')?;
-    let left = &expr[..colon];
-    let right = &expr[colon + 1..];
-    let (prefix_part, path_part) = if left.is_empty() {
-        if let Some((stage_s, rest)) = right.split_once(':') {
-            if stage_s.len() == 1 && matches!(stage_s.as_bytes()[0], b'0'..=b'3') {
-                (format!(":{}:", stage_s), rest)
-            } else {
-                (":".to_string(), right)
-            }
-        } else {
-            (":".to_string(), right)
-        }
-    } else {
-        (format!("{}:", left), right)
-    };
-
-    if !(path_part == "."
-        || path_part == ".."
-        || path_part.starts_with("./")
-        || path_part.starts_with("../"))
-    {
-        return None;
-    }
-
-    let joined = if active_prefix.is_empty() {
-        PathBuf::from(path_part)
-    } else {
-        PathBuf::from(active_prefix).join(path_part)
-    };
-    let normalized = normalize_path_lexical(&joined);
-    let rel_str = normalized.to_string_lossy();
-    if rel_str.starts_with("..") {
-        return None;
-    }
-    let clean = if rel_str == "." { "" } else { rel_str.as_ref() };
-    Some(format!("{}{}", prefix_part, clean))
-}
-
-/// Resolves a single revision expression (supporting `@{push}`, `@{u}`, `@{-N}`, `@{<date>}`,
-/// `.git/info/grafts`, `^{/...}` regex/negation, and all `rgit-revwalk-diff` revision syntax).
-pub(crate) fn resolve_rev_extended(
+#[allow(clippy::too_many_arguments)]
+fn parse_rev_spec_internal(
     repo: &Repo,
     index: Option<&dyn IndexView>,
     expr: &str,
-) -> Result<ObjectId, CliError> {
-    let mut grafts_cache = None;
-    resolve_single_rev_chain(repo, index, expr, &mut grafts_cache)
-}
-
-/// Parses a single revision or range expression with extended `@{-N}` / `@{push}` / `@{u}` /
-/// `<ref>@{<date>}` / grafts / `^{/...}` regex support.
-pub(crate) fn parse_rev_spec_extended(
-    repo: &Repo,
-    index: Option<&dyn IndexView>,
-    expr: &str,
-) -> Result<RevSpec, CliError> {
+    active_prefix: &str,
+    hint: DisambiguateHint,
+    emit_diag: bool,
+    diagnose_paths: bool,
+) -> Result<RevSpec, RevResolveErr> {
     let expr_trimmed = expr.trim();
     if expr_trimmed.is_empty() {
-        return Err(CliError::fatal("ambiguous argument '': empty revision"));
+        return Err(RevResolveErr::NotFound(CliError::fatal(
+            "ambiguous argument '': empty revision",
+        )));
     }
     let mut grafts_cache = None;
 
     // 1. Leading exclusion `^<rev>`
     if let Some(rest) = expr_trimmed.strip_prefix('^') {
         if rest.is_empty() {
-            return Err(CliError::fatal(format!("ambiguous argument '{}'", expr)));
+            return Err(RevResolveErr::NotFound(CliError::fatal(format!(
+                "ambiguous argument '{}'",
+                expr
+            ))));
         }
-        let oid = resolve_single_rev_chain(repo, index, rest, &mut grafts_cache)?;
+        let excl_hint = if hint == DisambiguateHint::None {
+            DisambiguateHint::Committish
+        } else {
+            hint
+        };
+        let oid = resolve_single_rev_chain_internal(
+            repo,
+            index,
+            rest,
+            active_prefix,
+            excl_hint,
+            emit_diag,
+            diagnose_paths,
+            &mut grafts_cache,
+        )?;
         return Ok(RevSpec {
             include: Vec::new(),
             exclude: vec![oid],
@@ -959,12 +1841,30 @@ pub(crate) fn parse_rev_spec_extended(
         });
     }
 
-    // 2. Range `lhs..rhs` or `lhs...rhs`
+    // 2. Range `lhs..rhs` or `lhs...rhs` (both ends take `Committish` hint, `t1512.12-13`).
     if let Some((lhs, rhs, sym)) = split_range_expr(expr_trimmed) {
         let lhs_expr = if lhs.is_empty() { "HEAD" } else { lhs };
         let rhs_expr = if rhs.is_empty() { "HEAD" } else { rhs };
-        let lhs_id = resolve_single_rev_chain(repo, index, lhs_expr, &mut grafts_cache)?;
-        let rhs_id = resolve_single_rev_chain(repo, index, rhs_expr, &mut grafts_cache)?;
+        let lhs_id = resolve_single_rev_chain_internal(
+            repo,
+            index,
+            lhs_expr,
+            active_prefix,
+            DisambiguateHint::Committish,
+            emit_diag,
+            diagnose_paths,
+            &mut grafts_cache,
+        )?;
+        let rhs_id = resolve_single_rev_chain_internal(
+            repo,
+            index,
+            rhs_expr,
+            active_prefix,
+            DisambiguateHint::Committish,
+            emit_diag,
+            diagnose_paths,
+            &mut grafts_cache,
+        )?;
         return if sym {
             Ok(RevSpec {
                 include: vec![lhs_id, rhs_id],
@@ -985,14 +1885,29 @@ pub(crate) fn parse_rev_spec_extended(
     }
 
     // 3. Parent shorthands (`^@`, `^!`, `^-`, `^-<n>`)
-    if let Some(spec) =
-        try_parse_parent_shorthand_extended(repo, index, expr_trimmed, &mut grafts_cache)?
-    {
+    if let Some(spec) = try_parse_parent_shorthand_internal(
+        repo,
+        index,
+        expr_trimmed,
+        active_prefix,
+        emit_diag,
+        diagnose_paths,
+        &mut grafts_cache,
+    )? {
         return Ok(spec);
     }
 
     // 4. Single object expression
-    let oid = resolve_single_rev_chain(repo, index, expr_trimmed, &mut grafts_cache)?;
+    let oid = resolve_single_rev_chain_internal(
+        repo,
+        index,
+        expr_trimmed,
+        active_prefix,
+        hint,
+        emit_diag,
+        diagnose_paths,
+        &mut grafts_cache,
+    )?;
     Ok(RevSpec {
         include: vec![oid],
         exclude: Vec::new(),
@@ -1002,7 +1917,86 @@ pub(crate) fn parse_rev_spec_extended(
     })
 }
 
+/// Resolves a single revision expression with an explicit `DisambiguateHint` (emitting ambiguity
+/// diagnostics to stderr).
+pub(crate) fn resolve_rev_with_hint(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    expr: &str,
+    hint: DisambiguateHint,
+) -> Result<ObjectId, CliError> {
+    let mut grafts_cache = None;
+    resolve_single_rev_chain_internal(
+        repo,
+        index,
+        expr,
+        repo.prefix(),
+        hint,
+        true,
+        false,
+        &mut grafts_cache,
+    )
+    .map_err(|e| e.into_cli_error(expr))
+}
+
+/// Resolves a single revision expression with an explicit `DisambiguateHint` without emitting
+/// stderr diagnostics (used for speculative revision-vs-path checks such as `git reset`).
+pub(crate) fn resolve_rev_with_hint_quiet(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    expr: &str,
+    hint: DisambiguateHint,
+) -> Result<ObjectId, CliError> {
+    let mut grafts_cache = None;
+    resolve_single_rev_chain_internal(
+        repo,
+        index,
+        expr,
+        repo.prefix(),
+        hint,
+        false,
+        false,
+        &mut grafts_cache,
+    )
+    .map_err(|e| e.into_cli_error(expr))
+}
+
+/// Resolves a single revision expression (supporting `@{push}`, `@{u}`, `@{-N}`, `@{<date>}`,
+/// `.git/info/grafts`, `^{/...}` regex/negation, describe names, and full disambiguation).
+pub(crate) fn resolve_rev_extended(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    expr: &str,
+) -> Result<ObjectId, CliError> {
+    resolve_rev_with_hint(repo, index, expr, DisambiguateHint::None)
+}
+
+/// Parses a single revision or range expression with an explicit `DisambiguateHint`.
+pub(crate) fn parse_rev_spec_with_hint(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    expr: &str,
+    hint: DisambiguateHint,
+) -> Result<RevSpec, CliError> {
+    parse_rev_spec_internal(repo, index, expr, repo.prefix(), hint, true, false)
+        .map_err(|e| e.into_cli_error(expr))
+}
+
+/// Parses a single revision or range expression with extended `@{-N}` / `@{push}` / `@{u}` /
+/// `<ref>@{<date>}` / grafts / `^{/...}` regex / disambiguation support.
+pub(crate) fn parse_rev_spec_extended(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    expr: &str,
+) -> Result<RevSpec, CliError> {
+    parse_rev_spec_with_hint(repo, index, expr, DisambiguateHint::None)
+}
+
 pub(crate) fn split_range_expr(expr: &str) -> Option<(&str, &str, bool)> {
+    // Bare `..` is a parent-directory path, never a `HEAD..HEAD` range (`t1506.18`).
+    if expr == ".." {
+        return None;
+    }
     let bytes = expr.as_bytes();
     let mut brace_depth = 0usize;
     let mut i = 0;
@@ -1245,6 +2239,31 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
         Ok(cache.repo.as_ref().expect("initialized"))
     }
 
+    // Pre-scan for `--` (which still separates revisions from paths even after `--end-of-options`).
+    let has_dashdash = {
+        let mut found = false;
+        let mut k = 0usize;
+        let mut eoo = false;
+        while k < args.len() {
+            let a = args[k].as_str();
+            if a == "--" {
+                found = true;
+                break;
+            }
+            if !eoo {
+                match a {
+                    "--end-of-options" => eoo = true,
+                    "--default" | "--prefix" | "--git-path" | "--resolve-git-dir" => {
+                        k += 1;
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        found
+    };
+
     // Options state
     let mut verify = false;
     let mut quiet = false;
@@ -1264,6 +2283,7 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
     let mut excludes: Vec<String> = Vec::new();
     let mut end_of_options = false;
     let mut seen_dashdash = false;
+    let mut seen_filename = false;
     let mut saw_any_rev = false;
     let mut saw_any_output = false;
     let mut saw_standalone_only = false;
@@ -1357,7 +2377,8 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
             continue;
         }
 
-        if !end_of_options && arg == "--" {
+        // `--` separates revisions from paths even after `--end-of-options` (`t1506.30`).
+        if arg == "--" {
             seen_dashdash = true;
             if !revs_only && !no_revs {
                 out_lines.push("--".to_string());
@@ -1461,6 +2482,10 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                 }
                 "--end-of-options" => {
                     end_of_options = true;
+                    if show_flags && !revs_only {
+                        out_lines.push("--end-of-options".to_string());
+                        saw_any_output = true;
+                    }
                     i += 1;
                     continue;
                 }
@@ -1990,19 +3015,63 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
         if !no_revs {
             let repo = get_repo(&mut repo_cache)?;
             let active_prefix = arg_prefix.as_deref().unwrap_or_else(|| repo.prefix());
-            let rewritten_arg = rewrite_relative_tree_path(arg, active_prefix);
-            let effective_arg = rewritten_arg.as_deref().unwrap_or(arg);
-            let idx_view = load_index_view_if_needed(repo, effective_arg);
+
+            // Filename-mode lock (`t1506.17`): once a positional filename has been accepted,
+            // every subsequent positional arg (before `--`) is verified as a filename rather
+            // than parsed as a revision.
+            if seen_filename {
+                if !revs_only {
+                    let rel = if active_prefix.is_empty() {
+                        arg.to_string()
+                    } else {
+                        format!("{}{}", active_prefix, arg)
+                    };
+                    if show_non_flags {
+                        non_revs.push(rel);
+                        saw_any_output = true;
+                    }
+                    if !is_valid_worktree_filename(repo, active_prefix, arg) {
+                        out_lines.extend(non_revs);
+                        let stdout = io::stdout();
+                        let mut w = BufWriter::new(stdout.lock());
+                        if sq {
+                            for line in &out_lines {
+                                write!(w, "{} ", sq_quote(line))?;
+                            }
+                            if !out_lines.is_empty() || saw_any_output {
+                                writeln!(w)?;
+                            }
+                        } else {
+                            for line in &out_lines {
+                                writeln!(w, "{}", line)?;
+                            }
+                        }
+                        w.flush()?;
+                        return Err(CliError::fatal(format!(
+                            "{}: no such path in the working tree.\n\
+                             Use 'git <command> -- <path>...' to specify paths that do not exist locally.",
+                            arg
+                        )));
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            let idx_view = load_index_view_if_needed(repo, arg);
             let idx_ref = idx_view.as_ref().map(|v| v as &dyn IndexView);
-            match emit_rev_parse_arg(
+            match emit_rev_parse_arg_internal(
                 repo,
                 idx_ref,
-                effective_arg,
+                arg,
+                active_prefix,
                 negated,
                 short,
                 symbolic,
                 symbolic_full_name,
                 abbrev_ref,
+                !quiet,
+                true,
             ) {
                 Ok(lines) => {
                     out_lines.extend(lines);
@@ -2012,28 +3081,58 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 Err(err) => {
-                    if !revs_only {
-                        if let Some(wt) = repo.paths().work_tree() {
-                            let rel = if active_prefix.is_empty() {
-                                arg.to_string()
-                            } else {
-                                format!("{}{}", active_prefix, arg)
-                            };
-                            if wt.join(&rel).exists() {
+                    // Any positional argument before an explicit `--` MUST be a revision (`t1506.20-21,29`).
+                    if has_dashdash {
+                        if revs_only && matches!(err, RevResolveErr::NotFound(_)) {
+                            i += 1;
+                            continue;
+                        }
+                        return match err {
+                            RevResolveErr::Fatal(e) => Err(e),
+                            RevResolveErr::Ambiguous | RevResolveErr::NotFound(_) => {
+                                Err(CliError::fatal(format!("bad revision '{}'", arg)))
+                            }
+                        };
+                    }
+
+                    match err {
+                        RevResolveErr::Fatal(e) => {
+                            return Err(e);
+                        }
+                        RevResolveErr::Ambiguous => {
+                            if revs_only {
+                                i += 1;
+                                continue;
+                            }
+                            return Err(err.into_cli_error(arg));
+                        }
+                        RevResolveErr::NotFound(_) => {
+                            if !revs_only && is_valid_worktree_filename(repo, active_prefix, arg) {
+                                seen_filename = true;
                                 if show_non_flags {
+                                    let rel = if active_prefix.is_empty() {
+                                        arg.to_string()
+                                    } else {
+                                        format!("{}{}", active_prefix, arg)
+                                    };
                                     non_revs.push(rel);
                                     saw_any_output = true;
                                 }
                                 i += 1;
                                 continue;
                             }
+                            if revs_only {
+                                i += 1;
+                                continue;
+                            }
+                            return Err(CliError::fatal(format!(
+                                "ambiguous argument '{}': unknown revision or path not in the working tree.\n\
+                                 Use '--' to separate paths from revisions, like this:\n\
+                                 'git <command> [<revision>...] -- [<file>...]'",
+                                arg
+                            )));
                         }
                     }
-                    if revs_only {
-                        i += 1;
-                        continue;
-                    }
-                    return Err(err);
                 }
             }
         } else if show_non_flags {
@@ -2077,6 +3176,7 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
             }
         };
 
+        let active_prefix = arg_prefix.as_deref().unwrap_or_else(|| repo.prefix());
         let idx_view = load_index_view_if_needed(repo, &target);
         let idx_ref = idx_view.as_ref().map(|v| v as &dyn IndexView);
 
@@ -2087,8 +3187,24 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
             return Err(CliError::fatal("Needed a single revision"));
         }
 
-        let resolved = resolve_rev_extended(repo, idx_ref, &target)
-            .or_else(|e| parse_bare_full_oid(&target).ok_or(e));
+        let mut grafts_cache = None;
+        let resolved = match resolve_single_rev_chain_internal(
+            repo,
+            idx_ref,
+            &target,
+            active_prefix,
+            DisambiguateHint::None,
+            !quiet,
+            false,
+            &mut grafts_cache,
+        ) {
+            Ok(oid) => Ok(oid),
+            Err(RevResolveErr::NotFound(e)) => match parse_bare_full_oid(&target) {
+                Some(oid) => Ok(oid),
+                None => Err(RevResolveErr::NotFound(e)),
+            },
+            Err(other) => Err(other),
+        };
 
         match resolved {
             Ok(oid) => {
@@ -2116,15 +3232,22 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                 if quiet {
                     return Ok(1);
                 }
-                let msg = e.to_string();
-                if msg.contains("no such branch: ")
-                    || msg.contains("no upstream configured for branch ")
-                    || msg.contains("HEAD does not point to a branch")
-                    || msg.contains("not stored as a remote-tracking branch")
-                    || msg.contains("no push destination configured for branch ")
-                    || msg.contains("has no upstream branch")
-                {
-                    return Err(e);
+                if let RevResolveErr::Fatal(fe) = e {
+                    let msg = fe.to_string();
+                    if msg.contains("no such branch: ")
+                        || msg.contains("no upstream configured for branch ")
+                        || msg.contains("HEAD does not point to a branch")
+                        || msg.contains("not stored as a remote-tracking branch")
+                        || msg.contains("no push destination configured for branch ")
+                        || msg.contains("has no upstream branch")
+                        || (msg.contains("log for ")
+                            && (msg.contains(" only has ") || msg.contains(" is empty")))
+                        || msg.contains("outside repository")
+                        || msg.contains("relative path syntax")
+                        || msg.contains("invalid object type")
+                    {
+                        return Err(fe);
+                    }
                 }
                 return Err(CliError::fatal("Needed a single revision"));
             }
@@ -2238,11 +3361,11 @@ fn format_emit_entry(
     symbolic: bool,
     symbolic_full_name: bool,
     abbrev_ref: Option<bool>,
-) -> Result<Option<String>, CliError> {
+) -> Result<Option<String>, RevResolveErr> {
     let pfx = if is_neg { "^" } else { "" };
     if symbolic_full_name {
         if let Some(name) = sym_name {
-            if let Some(rf) = resolve_full_refname(repo, name)? {
+            if let Some(rf) = resolve_full_refname(repo, name).map_err(RevResolveErr::Fatal)? {
                 return Ok(Some(format!("{}{}", pfx, rf)));
             }
         }
@@ -2250,7 +3373,7 @@ fn format_emit_entry(
     }
     if let Some(strict) = abbrev_ref {
         if let Some(name) = sym_name {
-            if let Some(rf) = resolve_full_refname(repo, name)? {
+            if let Some(rf) = resolve_full_refname(repo, name).map_err(RevResolveErr::Fatal)? {
                 return Ok(Some(format!(
                     "{}{}",
                     pfx,
@@ -2285,6 +3408,23 @@ fn format_emit_entry(
     )))
 }
 
+fn is_valid_worktree_filename(repo: &Repo, active_prefix: &str, arg: &str) -> bool {
+    if has_unescaped_glob_wildcard(arg) {
+        return true;
+    }
+    if let Some(wt) = repo.paths().work_tree() {
+        let rel = if active_prefix.is_empty() {
+            PathBuf::from(arg)
+        } else {
+            PathBuf::from(active_prefix).join(arg)
+        };
+        if wt.join(&rel).symlink_metadata().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_rev_parse_arg(
     repo: &Repo,
@@ -2296,9 +3436,47 @@ pub(crate) fn emit_rev_parse_arg(
     symbolic_full_name: bool,
     abbrev_ref: Option<bool>,
 ) -> Result<Vec<String>, CliError> {
-    let spec = match parse_rev_spec_extended(repo, index, arg) {
+    emit_rev_parse_arg_internal(
+        repo,
+        index,
+        arg,
+        repo.prefix(),
+        negated,
+        short,
+        symbolic,
+        symbolic_full_name,
+        abbrev_ref,
+        true,
+        false,
+    )
+    .map_err(|e| e.into_cli_error(arg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rev_parse_arg_internal(
+    repo: &Repo,
+    index: Option<&dyn IndexView>,
+    arg: &str,
+    active_prefix: &str,
+    negated: bool,
+    short: Option<Option<usize>>,
+    symbolic: bool,
+    symbolic_full_name: bool,
+    abbrev_ref: Option<bool>,
+    emit_diag: bool,
+    diagnose_paths: bool,
+) -> Result<Vec<String>, RevResolveErr> {
+    let spec = match parse_rev_spec_internal(
+        repo,
+        index,
+        arg,
+        active_prefix,
+        DisambiguateHint::None,
+        emit_diag,
+        diagnose_paths,
+    ) {
         Ok(s) => s,
-        Err(err) => {
+        Err(RevResolveErr::NotFound(err)) => {
             let (raw_hex, is_neg) = if let Some(rest) = arg.strip_prefix('^') {
                 (rest, !negated)
             } else {
@@ -2318,8 +3496,9 @@ pub(crate) fn emit_rev_parse_arg(
                     format_oid_with_short(repo, &oid, short)
                 )]);
             }
-            return Err(err);
+            return Err(RevResolveErr::NotFound(err));
         }
+        Err(other) => return Err(other),
     };
     let mut lines = Vec::new();
     let trimmed = arg.trim();
@@ -3412,6 +4591,150 @@ l,long-option-name=hint  wraps onto next line
         );
         // Out-of-bounds `@{2}` fails.
         assert!(resolve_rev_extended(&tr.repo, None, "@{2}").is_err());
+    }
+
+    #[test]
+    fn describe_name_wildcard_and_bare_dotdot_helpers() {
+        assert_eq!(
+            parse_describe_name("v1.0.0-0-g000000000"),
+            Some("000000000")
+        );
+        assert_eq!(parse_describe_name("v1-2-12-gabcdef0"), Some("abcdef0"));
+        assert_eq!(parse_describe_name("v1.0.0-x-gabcdef0"), None);
+        assert_eq!(parse_describe_name("-0-gabcdef0"), None);
+        assert_eq!(parse_describe_name("v1-0-gabc"), None);
+
+        assert!(has_unescaped_glob_wildcard("*.c"));
+        assert!(has_unescaped_glob_wildcard("foo?bar"));
+        assert!(has_unescaped_glob_wildcard("a[0-9]"));
+        assert!(!has_unescaped_glob_wildcard(r"foo\bar"));
+        assert!(!has_unescaped_glob_wildcard(r"foo\*bar"));
+        assert!(has_unescaped_glob_wildcard(r"foo\\*bar"));
+
+        assert_eq!(split_range_expr(".."), None);
+        assert_eq!(split_range_expr("HEAD.."), Some(("HEAD", "", false)));
+        assert_eq!(split_range_expr("..HEAD"), Some(("", "HEAD", false)));
+        assert_eq!(split_range_expr("A...B"), Some(("A", "B", true)));
+    }
+
+    #[test]
+    fn colon_path_diagnosis_and_relative_outside_repo() {
+        let tr = make_test_repo("colon_diag");
+        let wt = tr.repo.paths().work_tree().unwrap();
+        fs::write(wt.join("disk-only.txt"), "disk\n").unwrap();
+
+        let err = parse_rev_spec_internal(
+            &tr.repo,
+            None,
+            "foobar:a.txt",
+            "",
+            DisambiguateHint::None,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .into_cli_error("foobar:a.txt");
+        assert!(
+            err.to_string().contains("invalid object name 'foobar'"),
+            "got: {}",
+            err
+        );
+
+        let err = parse_rev_spec_internal(
+            &tr.repo,
+            None,
+            "HEAD:disk-only.txt",
+            "",
+            DisambiguateHint::None,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .into_cli_error("HEAD:disk-only.txt");
+        assert!(
+            err.to_string()
+                .contains("path 'disk-only.txt' exists on disk, but not in 'HEAD'"),
+            "got: {}",
+            err
+        );
+
+        let err = parse_rev_spec_internal(
+            &tr.repo,
+            None,
+            ":disk-only.txt",
+            "",
+            DisambiguateHint::None,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .into_cli_error(":disk-only.txt");
+        assert!(
+            err.to_string()
+                .contains("path 'disk-only.txt' exists on disk, but not in the index"),
+            "got: {}",
+            err
+        );
+
+        let err = parse_rev_spec_internal(
+            &tr.repo,
+            None,
+            ":missing.txt",
+            "",
+            DisambiguateHint::None,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .into_cli_error(":missing.txt");
+        assert!(
+            err.to_string()
+                .contains("does not exist (neither on disk nor in the index)"),
+            "got: {}",
+            err
+        );
+
+        // `tr.repo` has cwd outside worktree -> relative path syntax rejected.
+        let err = parse_rev_spec_internal(
+            &tr.repo,
+            None,
+            "HEAD:./a.txt",
+            "",
+            DisambiguateHint::None,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .into_cli_error("HEAD:./a.txt");
+        assert!(
+            err.to_string()
+                .contains("relative path syntax can't be used outside working tree"),
+            "got: {}",
+            err
+        );
+
+        // Inside worktree -> escaping above repo root reports `outside repository`.
+        let inside_repo = Repo::open_at(
+            &GlobalOpts {
+                git_dir: Some(tr.repo.paths().git_dir().to_path_buf()),
+                work_tree: Some(wt.to_path_buf()),
+                ..GlobalOpts::default()
+            },
+            wt,
+        )
+        .unwrap();
+        let err = parse_rev_spec_internal(
+            &inside_repo,
+            None,
+            "HEAD:../escape.txt",
+            "",
+            DisambiguateHint::None,
+            false,
+            true,
+        )
+        .unwrap_err()
+        .into_cli_error("HEAD:../escape.txt");
+        assert!(err.to_string().contains("outside repository"), "got: {}", err);
     }
 }
 

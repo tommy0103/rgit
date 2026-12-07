@@ -437,49 +437,6 @@ fn cmd_symbolic_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
     }
 
     match positional.len() {
-        1 => {
-            let name = &positional[0];
-            let target = if recurse {
-                let mut cur = name.clone();
-                let mut found_sym = None;
-                for _ in 0..32 {
-                    match repo.refs().read(&cur)? {
-                        Some(RefValue::Symbolic(next)) => {
-                            found_sym = Some(next.clone());
-                            cur = next;
-                        }
-                        _ => break,
-                    }
-                }
-                found_sym
-            } else {
-                match repo.refs().read(name)? {
-                    Some(RefValue::Symbolic(t)) => Some(t),
-                    _ => None,
-                }
-            };
-
-            match target {
-                Some(t) => {
-                    if short {
-                        println!("{}", shorten_refname(&t));
-                    } else {
-                        println!("{}", t);
-                    }
-                    Ok(0)
-                }
-                None => {
-                    if quiet {
-                        Ok(1)
-                    } else {
-                        Err(CliError::fatal(format!(
-                            "ref {} is not a symbolic ref",
-                            name
-                        )))
-                    }
-                }
-            }
-        }
         2 => {
             let name = &positional[0];
             let target = &positional[1];
