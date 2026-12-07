@@ -15,12 +15,13 @@
 use crate::cli_util::{
     peel_to_tree, quote_path_for_config, resolve_rev_with_index, CliError,
 };
+use crate::cmd::pack_idx::TolerantPackStore;
 use crate::global::{env_bool, GlobalOpts};
 use crate::repo::Repo;
 use rgit_hash_zlib::{inflate_zlib, InflateStream};
-use rgit_object::{FileMode, ObjectId, ObjectKind, Tree};
+use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::RefName;
+use rgit_refs_config::{RefName, RefStore, RepoPaths};
 use rgit_revwalk_diff::peel;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -692,7 +693,27 @@ pub(crate) fn cat_file_with_io<R: BufRead, W: Write>(
         ));
     }
 
-    let repo = Repo::open(opts)?;
+    let repo = match Repo::open(opts) {
+        Ok(r) => r,
+        Err(open_err) => {
+            if let Ok((paths, _cwd, object_dir)) = Repo::open_paths_for_inspection(opts) {
+                return cat_file_with_tolerant_store(
+                    &paths,
+                    &object_dir,
+                    mode,
+                    batch_all_objects,
+                    unordered,
+                    buffer_output,
+                    nul_input,
+                    nul_both,
+                    positional,
+                    &mut stdin,
+                    out,
+                );
+            }
+            return Err(open_err);
+        }
+    };
 
     // Determine effective mode when positional args supply `<type> <object>`.
     let effective_mode = match mode {
@@ -1622,6 +1643,321 @@ pub(crate) fn lookup_path_in_tree(
 
 // ============================================================================
 // `git replace`
+// ============================================================================
+// Tolerant fallback path (`TolerantPackStore`) for v1 / corrupt `.idx`/`.pack`
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn cat_file_with_tolerant_store<R: BufRead, W: Write>(
+    paths: &RepoPaths,
+    object_dir: &std::path::Path,
+    mode: Option<CatFileMode>,
+    batch_all_objects: bool,
+    unordered: bool,
+    buffer_output: bool,
+    nul_input: bool,
+    nul_both: bool,
+    mut positional: Vec<String>,
+    stdin: &mut R,
+    out: &mut W,
+) -> Result<i32, CliError> {
+    let store = TolerantPackStore::open(object_dir)?;
+    let refs = RefStore::open(paths).ok();
+    let effective_mode = match mode {
+        Some(m) => m,
+        None => {
+            let type_arg = positional.remove(0);
+            CatFileMode::RawType(type_arg)
+        }
+    };
+
+    let resolve_spec = |spec: &str| -> Option<ObjectId> {
+        if spec.len() == 40 {
+            if let Ok(id) = ObjectId::from_hex(spec) {
+                return Some(id);
+            }
+        }
+        if (4..40).contains(&spec.len()) && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(matches) = store.resolve_prefix(spec) {
+                if matches.len() == 1 {
+                    return Some(matches[0]);
+                }
+            }
+        }
+        if let Some(ref r) = refs {
+            if let Ok(Some(id)) = r.resolve(spec) {
+                return Some(id);
+            }
+            for prefix in &["refs/heads/", "refs/tags/", "refs/remotes/"] {
+                let full = format!("{}{}", prefix, spec);
+                if let Ok(Some(id)) = r.resolve(&full) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    };
+
+    match effective_mode {
+        CatFileMode::Type => {
+            let spec = &positional[0];
+            let oid = resolve_spec(spec)
+                .ok_or_else(|| CliError::fatal(format!("Not a valid object name {}", spec)))?;
+            let (kind, _) = store
+                .read_header(&oid)?
+                .ok_or_else(|| CliError::fatal("git cat-file: could not get object info"))?;
+            writeln!(out, "{}", kind.as_str())?;
+            Ok(0)
+        }
+        CatFileMode::Size => {
+            let spec = &positional[0];
+            let oid = resolve_spec(spec)
+                .ok_or_else(|| CliError::fatal(format!("Not a valid object name {}", spec)))?;
+            let (_, size) = store
+                .read_header(&oid)?
+                .ok_or_else(|| CliError::fatal("git cat-file: could not get object info"))?;
+            writeln!(out, "{}", size)?;
+            Ok(0)
+        }
+        CatFileMode::Exists => {
+            let spec = &positional[0];
+            let Some(oid) = resolve_spec(spec) else {
+                return Ok(1);
+            };
+            match store.read_header(&oid) {
+                Ok(Some(_)) => Ok(0),
+                _ => Ok(1),
+            }
+        }
+        CatFileMode::Pretty => {
+            let spec = &positional[0];
+            let oid = resolve_spec(spec)
+                .ok_or_else(|| CliError::fatal(format!("Not a valid object name {}", spec)))?;
+            let (kind, data) = store
+                .read(&oid)?
+                .ok_or_else(|| CliError::fatal(format!("Not a valid object name {}", spec)))?;
+            if kind == ObjectKind::Tree {
+                let tree = Tree::parse(&data)?;
+                for entry in tree.entries() {
+                    writeln!(
+                        out,
+                        "{} {} {}\t{}",
+                        format_mode_octal(entry.mode()),
+                        mode_object_type(entry.mode()),
+                        entry.id(),
+                        String::from_utf8_lossy(entry.name())
+                    )?;
+                }
+            } else {
+                out.write_all(&data)?;
+            }
+            Ok(0)
+        }
+        CatFileMode::Textconv | CatFileMode::Filters => {
+            let spec = &positional[0];
+            let oid = resolve_spec(spec)
+                .ok_or_else(|| CliError::fatal(format!("Not a valid object name {}", spec)))?;
+            let (_, data) = store
+                .read(&oid)?
+                .ok_or_else(|| CliError::fatal(format!("git cat-file {}: bad file", spec)))?;
+            out.write_all(&data)?;
+            Ok(0)
+        }
+        CatFileMode::RawType(req_type) => {
+            if positional.len() != 1 {
+                return Err(CliError::usage("usage: git cat-file <type> <object>"));
+            }
+            let spec = &positional[0];
+            let req_kind = ObjectKind::from_name(&req_type)
+                .map_err(|_| CliError::fatal(format!("invalid object type \"{}\"", req_type)))?;
+            let mut cur_oid = resolve_spec(spec)
+                .ok_or_else(|| CliError::fatal(format!("Not a valid object name {}", spec)))?;
+            for _ in 0..32 {
+                let (kind, data) = store
+                    .read(&cur_oid)?
+                    .ok_or_else(|| CliError::fatal(format!("git cat-file {}: bad file", spec)))?;
+                if kind == req_kind {
+                    out.write_all(&data)?;
+                    return Ok(0);
+                }
+                if kind == ObjectKind::Tag {
+                    let tag = Tag::parse(&data)?;
+                    cur_oid = *tag.object();
+                    continue;
+                }
+                if kind == ObjectKind::Commit && req_kind == ObjectKind::Tree {
+                    let commit = Commit::parse(&data)?;
+                    cur_oid = *commit.tree();
+                    continue;
+                }
+                break;
+            }
+            Err(CliError::fatal(format!("git cat-file {}: bad file", spec)))
+        }
+        CatFileMode::Batch(ref fmt) | CatFileMode::BatchCheck(ref fmt) => {
+            let include_contents = matches!(effective_mode, CatFileMode::Batch(_));
+            let delim = if nul_both { b'\0' } else { b'\n' };
+            let mut pending: Vec<u8> = Vec::new();
+            let emit_one = |id: &ObjectId, rest: &str, dst: &mut dyn Write| -> Result<(), CliError> {
+                let res = if include_contents {
+                    match store.read(id) {
+                        Ok(Some((k, d))) => Some((k, d.len() as u64, Some(d))),
+                        _ => None,
+                    }
+                } else {
+                    match store.read_header(id) {
+                        Ok(Some((k, sz))) => Some((k, sz, None)),
+                        _ => None,
+                    }
+                };
+                match res {
+                    Some((kind, size, data_opt)) => {
+                        let line = format_tolerant_batch_line(
+                            &store,
+                            &fmt,
+                            id,
+                            kind.as_str(),
+                            size,
+                            rest,
+                        );
+                        dst.write_all(line.as_bytes())?;
+                        dst.write_all(&[delim])?;
+                        if let Some(data) = data_opt {
+                            dst.write_all(&data)?;
+                            dst.write_all(&[delim])?;
+                        }
+                    }
+                    None => {
+                        write!(dst, "{} missing", id)?;
+                        dst.write_all(&[delim])?;
+                    }
+                }
+                Ok(())
+            };
+
+            if batch_all_objects {
+                let mut ids: Vec<ObjectId> = Vec::new();
+                store.for_each_id(&mut |id| {
+                    ids.push(id);
+                    Ok(())
+                })?;
+                if !unordered {
+                    ids.sort();
+                    ids.dedup();
+                }
+                for id in ids {
+                    if buffer_output {
+                        emit_one(&id, "", &mut pending)?;
+                    } else {
+                        emit_one(&id, "", out)?;
+                        out.flush()?;
+                    }
+                }
+                if buffer_output && !pending.is_empty() {
+                    out.write_all(&pending)?;
+                    out.flush()?;
+                }
+                return Ok(0);
+            }
+
+            let in_delim = if nul_input { b'\0' } else { b'\n' };
+            let mut raw = Vec::new();
+            let has_rest = fmt.contains("%(rest)");
+            loop {
+                raw.clear();
+                let n = stdin.read_until(in_delim, &mut raw)?;
+                if n == 0 {
+                    break;
+                }
+                if raw.last() == Some(&in_delim) {
+                    raw.pop();
+                }
+                if !nul_input && raw.last() == Some(&b'\r') {
+                    raw.pop();
+                }
+                let line = String::from_utf8_lossy(&raw);
+                let (obj_spec, rest) = split_batch_input(&line, has_rest);
+                let dst: &mut dyn Write = if buffer_output { &mut pending } else { out };
+                if let Some(oid) = resolve_spec(obj_spec) {
+                    emit_one(&oid, rest, dst)?;
+                } else {
+                    write!(dst, "{} missing", obj_spec)?;
+                    dst.write_all(&[delim])?;
+                }
+                if !buffer_output {
+                    out.flush()?;
+                }
+            }
+            if buffer_output && !pending.is_empty() {
+                out.write_all(&pending)?;
+                out.flush()?;
+            }
+            Ok(0)
+        }
+        CatFileMode::BatchCommand(_) => Err(CliError::fatal(
+            "cat-file --batch-command cannot operate on corrupt pack index",
+        )),
+    }
+}
+
+fn format_tolerant_batch_line(
+    store: &TolerantPackStore,
+    fmt: &str,
+    oid: &ObjectId,
+    kind_str: &str,
+    size: u64,
+    rest: &str,
+) -> String {
+    let mut out = String::with_capacity(fmt.len() + 48);
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if let Some(end_rel) = fmt[i + 2..].find(')') {
+                    let atom = &fmt[i + 2..i + 2 + end_rel];
+                    match atom {
+                        "objectname" => out.push_str(&oid.to_hex()),
+                        "objecttype" => out.push_str(kind_str),
+                        "objectsize" => out.push_str(&size.to_string()),
+                        "objectsize:disk" => {
+                            let disk = store
+                                .read_disk_info(oid)
+                                .ok()
+                                .flatten()
+                                .map(|(sz, _)| sz)
+                                .unwrap_or(size);
+                            out.push_str(&disk.to_string());
+                        }
+                        "deltabase" => {
+                            let base = store
+                                .read_disk_info(oid)
+                                .ok()
+                                .flatten()
+                                .and_then(|(_, b)| b)
+                                .unwrap_or_else(ObjectId::null);
+                            out.push_str(&base.to_hex());
+                        }
+                        "rest" => out.push_str(rest),
+                        _ => out.push_str(&fmt[i..i + 2 + end_rel + 1]),
+                    }
+                    i += 2 + end_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = fmt[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
