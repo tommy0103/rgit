@@ -12,7 +12,7 @@ use crate::repo::Repo;
 use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tag, Timestamp};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::refname::CheckRefFormatOptions;
-use rgit_refs_config::{Head, LockFile, RefName, RefValue};
+use rgit_refs_config::{Head, RefName, RefValue};
 use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{is_ancestor, peel_to_non_tag, RevWalk};
 use std::cmp::Ordering;
@@ -367,6 +367,51 @@ fn cmd_symbolic_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
         }
     }
 
+    if !delete && positional.len() == 1 {
+        let (_paths, refs) = Repo::open_refs_only(opts)?;
+        let name = &positional[0];
+        let target = if recurse {
+            let mut cur = name.clone();
+            let mut found_sym = None;
+            for _ in 0..32 {
+                match refs.read(&cur)? {
+                    Some(RefValue::Symbolic(next)) => {
+                        found_sym = Some(next.clone());
+                        cur = next;
+                    }
+                    _ => break,
+                }
+            }
+            found_sym
+        } else {
+            match refs.read(name)? {
+                Some(RefValue::Symbolic(t)) => Some(t),
+                _ => None,
+            }
+        };
+
+        return match target {
+            Some(t) => {
+                if short {
+                    println!("{}", shorten_refname(&t));
+                } else {
+                    println!("{}", t);
+                }
+                Ok(0)
+            }
+            None => {
+                if quiet {
+                    Ok(1)
+                } else {
+                    Err(CliError::fatal(format!(
+                        "ref {} is not a symbolic ref",
+                        name
+                    )))
+                }
+            }
+        };
+    }
+
     let repo = Repo::open(opts)?;
 
     if delete {
@@ -475,12 +520,10 @@ fn cmd_symbolic_ref(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
                 repo.paths().common_dir()
             };
             let loose_path = base.join(name);
-            if let Some(parent) = loose_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut lock = LockFile::acquire(&loose_path)?;
-            lock.write_all(format!("ref: {}\n", target).as_bytes())?;
-            lock.commit()?;
+            crate::cmd::setup::write_file_atomic_locked(
+                &loose_path,
+                format!("ref: {}\n", target).as_bytes(),
+            )?;
             if should_log_ref(&repo, name, false) && !new_oid.is_null() {
                 if let Ok(who) = IdentResolver::new(repo.config()).resolve_committer(None) {
                     let _ = repo.refs().append_reflog(

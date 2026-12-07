@@ -16,7 +16,7 @@ use rgit_odb_pack::{
     index_pack, repack, unpack_objects, IndexPackOptions, Odb, RepackOptions, UnpackObjectsOptions,
 };
 use rgit_refs_config::repo::{is_git_directory, parse_gitfile, resolve_common_dir};
-use rgit_refs_config::{Config, Head, LockFile, RefName, RefStore, RefValue, RepoPaths};
+use rgit_refs_config::{Config, Head, RefName, RefStore, RefValue, RepoPaths};
 use rgit_transport::{
     build_invocation_from_env, clone, connect_for_service, default_clone_dir, fetch,
     is_excluded_by_negative, ls_remote, map_ref_with_specs, parse_refspec, parse_url, push,
@@ -1342,29 +1342,29 @@ fn remote_add(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32
     }
 
     let cfg_path = repo.paths().config_path();
-    Config::set_in_file(&cfg_path, &format!("remote.{}.url", name), url, false)?;
+    crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.url", name), url, false)?;
 
     match mirror_mode.as_deref() {
         Some("both") => {
-            Config::add_in_file(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
-            Config::set_in_file(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
+            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
+            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
         }
         Some("fetch") => {
-            Config::add_in_file(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
+            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
         }
         Some("push") => {
-            Config::set_in_file(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
+            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
         }
         _ => {
             if tracks.is_empty() {
-                Config::add_in_file(
+                crate::cmd::setup::add_config_in_file_fast(
                     &cfg_path,
                     &format!("remote.{}.fetch", name),
                     &format!("+refs/heads/*:refs/remotes/{}/*", name),
                 )?;
             } else {
                 for br in &tracks {
-                    Config::add_in_file(
+                    crate::cmd::setup::add_config_in_file_fast(
                         &cfg_path,
                         &format!("remote.{}.fetch", name),
                         &format!("+refs/heads/{}:refs/remotes/{}/{}", br, name, br),
@@ -1375,7 +1375,7 @@ fn remote_add(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32
     }
 
     if let Some(topt) = tag_opt {
-        Config::set_in_file(&cfg_path, &format!("remote.{}.tagopt", name), topt, true)?;
+        crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.tagopt", name), topt, true)?;
     }
 
     if do_fetch {
@@ -1471,9 +1471,9 @@ fn remote_rename(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
         .collect();
     if updated_fetches != old_remote.fetch {
         let key = format!("remote.{}.fetch", new_name);
-        Config::unset_in_file(&cfg_path, &key, true)?;
+        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
         for f in &updated_fetches {
-            Config::add_in_file(&cfg_path, &key, f)?;
+            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, f)?;
         }
     }
 
@@ -1481,11 +1481,11 @@ fn remote_rename(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
     for br in repo.config().subsections("branch") {
         let rkey = format!("branch.{}.remote", br);
         if repo.config().get(&rkey).as_deref() == Some(old_name.as_str()) {
-            Config::set_in_file(&cfg_path, &rkey, new_name, true)?;
+            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &rkey, new_name, true)?;
         }
         let pkey = format!("branch.{}.pushremote", br);
         if repo.config().get(&pkey).as_deref() == Some(old_name.as_str()) {
-            Config::set_in_file(&cfg_path, &pkey, new_name, true)?;
+            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &pkey, new_name, true)?;
         }
     }
 
@@ -1541,12 +1541,16 @@ fn remote_remove(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
     for br in repo.config().subsections("branch") {
         let rkey = format!("branch.{}.remote", br);
         if repo.config().get(&rkey).as_deref() == Some(name.as_str()) {
-            let _ = Config::unset_in_file(&cfg_path, &rkey, true);
-            let _ = Config::unset_in_file(&cfg_path, &format!("branch.{}.merge", br), true);
+            let _ = crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &rkey, true);
+            let _ = crate::cmd::setup::unset_config_in_file_fast(
+                &cfg_path,
+                &format!("branch.{}.merge", br),
+                true,
+            );
         }
         let pkey = format!("branch.{}.pushremote", br);
         if repo.config().get(&pkey).as_deref() == Some(name.as_str()) {
-            let _ = Config::unset_in_file(&cfg_path, &pkey, true);
+            let _ = crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &pkey, true);
         }
     }
 
@@ -1723,11 +1727,11 @@ fn remote_set_branches(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
     let cfg_path = repo.paths().config_path();
     let key = format!("remote.{}.fetch", name);
     if !add_mode {
-        let _ = Config::unset_in_file(&cfg_path, &key, true)?;
+        let _ = crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
     }
     for br in &positional[1..] {
         let spec = format!("+refs/heads/{}:refs/remotes/{}/{}", br, name, br);
-        Config::add_in_file(&cfg_path, &key, &spec)?;
+        crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &spec)?;
     }
 
     Ok(0)
@@ -1871,7 +1875,7 @@ fn remote_set_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
                 "usage: git remote set-url --add [--push] <name> <newurl>",
             ));
         }
-        Config::add_in_file(&cfg_path, &key, &positional[1])?;
+        crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &positional[1])?;
         return Ok(0);
     }
 
@@ -1900,9 +1904,9 @@ fn remote_set_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
                 "Will not delete all non-push URLs",
             ));
         }
-        Config::unset_in_file(&cfg_path, &key, true)?;
+        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
         for u in remaining {
-            Config::add_in_file(&cfg_path, &key, &u)?;
+            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &u)?;
         }
         return Ok(0);
     }
@@ -1927,19 +1931,19 @@ fn remote_set_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
                 old_pat
             )));
         }
-        Config::unset_in_file(&cfg_path, &key, true)?;
+        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
         for u in updated {
-            Config::add_in_file(&cfg_path, &key, &u)?;
+            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &u)?;
         }
     } else if existing.len() <= 1 {
-        Config::set_in_file(&cfg_path, &key, new_url, true)?;
+        crate::cmd::setup::set_config_in_file_fast(&cfg_path, &key, new_url, true)?;
     } else {
         // Replace first URL, preserve remaining.
         let mut updated = existing;
         updated[0] = new_url.clone();
-        Config::unset_in_file(&cfg_path, &key, true)?;
+        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
         for u in updated {
-            Config::add_in_file(&cfg_path, &key, &u)?;
+            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &u)?;
         }
     }
 
@@ -3197,7 +3201,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         let cfg_path = initial_git_dir.join("config");
 
         if let Some(ref stored) = desired_stored_url {
-            Config::set_in_file(
+            crate::cmd::setup::set_config_in_file_fast(
                 &cfg_path,
                 &format!("remote.{}.url", origin_name),
                 stored,
@@ -3206,7 +3210,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
 
         if let Some(ref up) = upload_pack_exec {
-            Config::set_in_file(
+            crate::cmd::setup::set_config_in_file_fast(
                 &cfg_path,
                 &format!("remote.{}.uploadpack", origin_name),
                 up,
@@ -3217,9 +3221,9 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         // Apply `clone -c <key>=<val>` into the cloned repository's config.
         for pair in &config_pairs {
             if let Some((k, v)) = pair.split_once('=') {
-                Config::set_in_file(&cfg_path, k, v, false)?;
+                crate::cmd::setup::set_config_in_file_fast(&cfg_path, k, v, false)?;
             } else {
-                Config::set_in_file(&cfg_path, pair, "true", false)?;
+                crate::cmd::setup::set_config_in_file_fast(&cfg_path, pair, "true", false)?;
             }
         }
 
@@ -3255,8 +3259,8 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             match refs.read_head()? {
                 Head::Attached { refname, .. } | Head::Unborn { refname } => {
                     if let Some(br) = refname.strip_prefix("refs/heads/") {
-                        Config::unset_in_file(&paths.config_path(), &fetch_key, true)?;
-                        Config::add_in_file(
+                        crate::cmd::setup::unset_config_in_file_fast(&paths.config_path(), &fetch_key, true)?;
+                        crate::cmd::setup::add_config_in_file_fast(
                             &paths.config_path(),
                             &fetch_key,
                             &format!("+refs/heads/{}:refs/remotes/{}/{}", br, origin_name, br),
@@ -3271,7 +3275,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     }
                 }
                 Head::Detached { .. } => {
-                    Config::unset_in_file(&paths.config_path(), &fetch_key, true)?;
+                    crate::cmd::setup::unset_config_in_file_fast(&paths.config_path(), &fetch_key, true)?;
                     // Delete all remote-tracking branch refs.
                     for entry in refs.list(&prefix)? {
                         let _ = refs.delete(entry.name(), None);
@@ -3284,7 +3288,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                             format!("refs/tags/{}", b)
                         };
                         if refs.resolve(&tag_full)?.is_some() {
-                            Config::add_in_file(
+                            crate::cmd::setup::add_config_in_file_fast(
                                 &paths.config_path(),
                                 &fetch_key,
                                 &format!("+{}:{}", tag_full, tag_full),
@@ -3298,7 +3302,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
         // Handle `--no-tags`.
         if no_tags {
-            Config::set_in_file(
+            crate::cmd::setup::set_config_in_file_fast(
                 &paths.config_path(),
                 &format!("remote.{}.tagOpt", origin_name),
                 "--no-tags",
@@ -4082,10 +4086,10 @@ fn run_single_fetch(
     if let Some(prev) = saved_fh {
         if !prev.is_empty() {
             let new_bytes = fs::read(&fh_path).unwrap_or_default();
-            let mut lock = LockFile::acquire(&fh_path)?;
-            lock.write_all(&prev)?;
-            lock.write_all(&new_bytes)?;
-            lock.commit()?;
+            let mut combined = Vec::with_capacity(prev.len() + new_bytes.len());
+            combined.extend_from_slice(&prev);
+            combined.extend_from_slice(&new_bytes);
+            crate::cmd::setup::write_file_atomic_locked(&fh_path, &combined)?;
         }
     }
 
@@ -4175,13 +4179,13 @@ fn run_single_fetch(
         if let Some(mt) = merge_target {
             if let Some(cur_br) = current_branch_short(repo.refs()) {
                 let cfg_path = repo.paths().config_path();
-                let _ = Config::set_in_file(
+                let _ = crate::cmd::setup::set_config_in_file_fast(
                     &cfg_path,
                     &format!("branch.{}.remote", cur_br),
                     remote_name,
                     true,
                 );
-                let _ = Config::set_in_file(
+                let _ = crate::cmd::setup::set_config_in_file_fast(
                     &cfg_path,
                     &format!("branch.{}.merge", cur_br),
                     &mt,

@@ -203,6 +203,49 @@ impl Repo {
         Ok((paths, cwd, object_dir))
     }
 
+    /// Discovers the repository, enforces `safe.directory` / `safe.bareRepository`, emits
+    /// `GIT_TRACE_SETUP` when enabled, and opens only the `RefStore` without eagerly scanning
+    /// packfiles (`Odb::open`) or re-reading layered config a second time.
+    pub fn open_refs_only(opts: &GlobalOpts) -> Result<(RepoPaths, RefStore), CliError> {
+        Self::apply_chdirs(opts)?;
+        let cwd = env::current_dir()?;
+        let overrides = Self::overrides(opts);
+        let layout = discover_repo_layout(opts, &cwd, &overrides).map_err(|e| match e {
+            DiscoverError::NotFound(msg) => CliError::fatal(msg),
+            DiscoverError::Fatal(err) => err,
+        })?;
+        let paths = layout.paths;
+        let explicit_git_dir = layout.explicit_git_dir_raw.is_some();
+
+        let mut pre_config = Config::load_without_repo()?;
+        apply_env_config_parameters(&mut pre_config)?;
+        for (key, value) in &opts.config_overrides {
+            pre_config.add_command_override(key, value.as_deref());
+        }
+        let repo_root_for_safe = paths.work_tree().unwrap_or_else(|| paths.git_dir());
+        check_safe_directory(&pre_config, repo_root_for_safe)?;
+        check_safe_bare_repository(&pre_config, &paths, explicit_git_dir)?;
+
+        let refs = RefStore::open(&paths)?;
+
+        if env::var_os("GIT_TRACE_SETUP").is_some() {
+            let prefix = paths.prefix_for(&cwd).unwrap_or_default();
+            let trace_str = build_trace_setup_output(
+                &paths,
+                &cwd,
+                &prefix,
+                layout.git_dir_was_gitfile,
+                layout.discovered_from_dot_git,
+                layout.discovered_inside_git_dir,
+                layout.has_explicit_or_config_worktree,
+                layout.explicit_git_dir_raw.as_deref(),
+            );
+            write_git_trace("GIT_TRACE_SETUP", &trace_str);
+        }
+
+        Ok((paths, refs))
+    }
+
     fn open_from_dir(opts: &GlobalOpts, cwd: &Path) -> Result<Repo, CliError> {
         let overrides = Self::overrides(opts);
         let layout = discover_repo_layout(opts, cwd, &overrides).map_err(|e| match e {
@@ -257,7 +300,7 @@ impl Repo {
         let prefix = paths.prefix_for(&cwd).unwrap_or_default();
         let no_optional_locks = opts.effective_no_optional_locks();
 
-        if emit_trace {
+        if emit_trace && env::var_os("GIT_TRACE_SETUP").is_some() {
             let trace_str = build_trace_setup_output(
                 &paths,
                 &cwd,

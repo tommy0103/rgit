@@ -1122,13 +1122,13 @@ pub(crate) fn setup_branch_tracking_for_kind(
                 },
             };
             if should_track {
-                Config::set_in_file(
+                crate::cmd::setup::set_config_in_file_fast(
                     &cfg_path,
                     &format!("branch.{}.remote", new_branch),
                     remote,
                     true,
                 )?;
-                Config::set_in_file(
+                crate::cmd::setup::set_config_in_file_fast(
                     &cfg_path,
                     &format!("branch.{}.merge", new_branch),
                     &format!("refs/heads/{}", remote_branch),
@@ -1157,13 +1157,13 @@ pub(crate) fn setup_branch_tracking_for_kind(
                     repo.config().get(&format!("branch.{}.remote", branch_name)),
                     repo.config().get(&format!("branch.{}.merge", branch_name)),
                 ) {
-                    Config::set_in_file(
+                    crate::cmd::setup::set_config_in_file_fast(
                         &cfg_path,
                         &format!("branch.{}.remote", new_branch),
                         &r,
                         true,
                     )?;
-                    Config::set_in_file(
+                    crate::cmd::setup::set_config_in_file_fast(
                         &cfg_path,
                         &format!("branch.{}.merge", new_branch),
                         &m,
@@ -1189,13 +1189,13 @@ pub(crate) fn setup_branch_tracking_for_kind(
                 TrackMode::Inherit | TrackMode::None => false,
             };
             if direct_local {
-                Config::set_in_file(
+                crate::cmd::setup::set_config_in_file_fast(
                     &cfg_path,
                     &format!("branch.{}.remote", new_branch),
                     ".",
                     true,
                 )?;
-                Config::set_in_file(
+                crate::cmd::setup::set_config_in_file_fast(
                     &cfg_path,
                     &format!("branch.{}.merge", new_branch),
                     full_ref,

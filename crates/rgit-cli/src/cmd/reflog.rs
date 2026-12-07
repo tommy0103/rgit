@@ -30,7 +30,7 @@ use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{LockFile, Pathspec, RefName, RefStore, RefValue, ReflogEntry, RepoPaths};
+use rgit_refs_config::{Pathspec, RefName, RefStore, RefValue, ReflogEntry, RepoPaths};
 use rgit_revwalk_diff::{
     diff_trees, format_timestamp, is_ancestor, DiffOptions, PrettyOptions,
 };
@@ -945,9 +945,7 @@ pub(crate) fn write_reflog_file_atomic(
             ));
         }
     }
-    let mut lock = LockFile::acquire(path)?;
-    lock.write_all(buf.as_bytes())?;
-    lock.commit()?;
+    crate::cmd::setup::write_file_atomic_locked(path, buf.as_bytes())?;
     let mut cur = path.parent();
     while let Some(dir) = cur {
         adjust_shared_perm(config, dir)?;

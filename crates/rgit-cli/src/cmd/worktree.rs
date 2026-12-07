@@ -1386,7 +1386,7 @@ fn cmd_sparse_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
             Ok(0)
         }
         "disable" => {
-            Config::set_in_file(&cfg_path, "core.sparseCheckout", "false", true)?;
+            crate::cmd::setup::set_config_in_file_fast(&cfg_path, "core.sparseCheckout", "false", true)?;
             apply_sparse_checkout_to_worktree(&repo, None)?;
             Ok(0)
         }
@@ -1438,8 +1438,8 @@ fn cmd_sparse_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
                 }
             });
 
-            Config::set_in_file(&cfg_path, "core.sparseCheckout", "true", true)?;
-            Config::set_in_file(
+            crate::cmd::setup::set_config_in_file_fast(&cfg_path, "core.sparseCheckout", "true", true)?;
+            crate::cmd::setup::set_config_in_file_fast(
                 &cfg_path,
                 "core.sparseCheckoutCone",
                 if effective_cone { "true" } else { "false" },

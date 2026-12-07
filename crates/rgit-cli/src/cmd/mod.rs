@@ -20,6 +20,7 @@ pub mod refs;
 pub mod refs_packed;
 pub mod refs_tx;
 pub mod rev;
+pub mod rev_parse;
 pub mod sequencer;
 pub mod setup;
 pub mod status;

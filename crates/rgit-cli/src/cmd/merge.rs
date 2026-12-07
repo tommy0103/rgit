@@ -30,7 +30,7 @@ use rgit_object::{
     TreeEntry,
 };
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, LockFile, RefName, RefValue};
+use rgit_refs_config::{Config, Head, IgnoreStack, RefName, RefValue};
 use rgit_revwalk_diff::{
     diff_blobs, is_ancestor, merge_base_octopus, peel, peel_to_non_tag, DiffAlgorithm, DiffOptions,
     LineKind, RevWalk,
@@ -231,13 +231,7 @@ fn append_signoff(msg: &str, committer: &Signature) -> String {
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut lock = LockFile::acquire(path)?;
-    lock.write_all(bytes)?;
-    lock.commit()?;
-    Ok(())
+    crate::cmd::setup::write_file_atomic_locked(path, bytes)
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), CliError> {
@@ -6330,12 +6324,7 @@ fn rename_misnamed_branch_cli(
 
     if let Some(bytes) = old_reflog_bytes {
         let new_log_path = repo.paths().common_dir().join("logs").join(&new_full);
-        if let Some(parent) = new_log_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut lock = LockFile::acquire(&new_log_path)?;
-        lock.write_all(&bytes)?;
-        lock.commit()?;
+        crate::cmd::setup::write_file_atomic_locked(&new_log_path, &bytes)?;
     }
 
     let rename_msg = format!("Branch: renamed {} to {}", old_full, new_full);
@@ -6363,10 +6352,10 @@ fn rename_misnamed_branch_cli(
             if let Ok(text) = fs::read_to_string(&head_path) {
                 let target = text.trim().strip_prefix("ref:").map(str::trim);
                 if target == Some(old_full.as_str()) {
-                    if let Ok(mut lock) = LockFile::acquire(&head_path) {
-                        let _ = lock.write_all(format!("ref: {}\n", new_full).as_bytes());
-                        let _ = lock.commit();
-                    }
+                    let _ = crate::cmd::setup::write_file_atomic_locked(
+                        &head_path,
+                        format!("ref: {}\n", new_full).as_bytes(),
+                    );
                     let wt_paths = rgit_refs_config::RepoPaths::from_parts(
                         gd.clone(),
                         repo.paths().common_dir().to_path_buf(),

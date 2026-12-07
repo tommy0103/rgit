@@ -17,7 +17,7 @@ use rgit_refs_config::config::{
 };
 use rgit_refs_config::{
     AttributeStack, AttributeValue, Config, ConfigOriginEntry, ConfigScope, IgnoreMatch,
-    IgnoreStack, IncludeContext, LockFile, MatchResult, RefName, RepoPaths,
+    IgnoreStack, IncludeContext, MatchResult, RefName, RepoPaths,
 };
 use rgit_revwalk_diff::{grep_bytes, GrepOptions};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +25,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Dispatches setup and metadata plumbing subcommands.
@@ -599,7 +599,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         "refs/heads",
         "refs/tags",
     ] {
-        fs::create_dir_all(git_dir.join(sub))?;
+        create_dir_if_missing(&git_dir.join(sub))?;
     }
 
     // Copy template files if applicable (without overwriting existing files).
@@ -629,7 +629,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     } else {
         // Default built-in template (only when no explicit `--template` / `GIT_TEMPLATE_DIR`).
         for sub in ["branches", "hooks", "info"] {
-            fs::create_dir_all(git_dir.join(sub))?;
+            create_dir_if_missing(&git_dir.join(sub))?;
         }
         let desc_path = git_dir.join("description");
         if !desc_path.exists() {
@@ -709,10 +709,21 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     // Write or update `.git/config`.
     let config_path = git_dir.join("config");
     let config_existed = config_path.is_file();
-    if !config_existed {
-        fs::write(&config_path, "")?;
-    }
-    let filemode = probe_filemode(&config_path);
+    let mut fresh_config_file = if !config_existed {
+        Some(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&config_path)?,
+        )
+    } else {
+        None
+    };
+    let filemode = match fresh_config_file.as_ref() {
+        Some(f) => probe_filemode_file(f),
+        None => probe_filemode(&config_path),
+    };
     let ignorecase = probe_ignorecase(&git_dir);
 
     // Resolve effective `core.sharedRepository` (template/local config or global fallback
@@ -743,10 +754,10 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     }
 
-    if !config_existed {
+    if let Some(ref mut cfg_file) = fresh_config_file {
         // Fresh repository: write the initial `[core]` section in a single file write
         // rather than 6-7 sequential lock+fsync round trips.
-        let mut buf = String::with_capacity(200);
+        let mut buf = String::with_capacity(256);
         buf.push_str("[core]\n");
         buf.push_str("\trepositoryformatversion = 0\n");
         buf.push_str(if filemode {
@@ -768,6 +779,14 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         if cfg!(target_os = "macos") {
             buf.push_str("\tprecomposeunicode = true\n");
         }
+        if explicit_work_tree {
+            if let Some(ref wt) = work_tree {
+                let wt_str = wt.to_string_lossy();
+                buf.push_str("\tworktree = ");
+                buf.push_str(&escape_config_val(&wt_str));
+                buf.push('\n');
+            }
+        }
         if write_shared_config {
             match shared {
                 Some(SharedRepository::Group) => buf.push_str("\tsharedrepository = 1\n"),
@@ -778,62 +797,56 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 None | Some(SharedRepository::Umask) => {}
             }
         }
-        fs::write(&config_path, buf)?;
-        if explicit_work_tree {
-            if let Some(ref wt) = work_tree {
-                let wt_str = wt.to_string_lossy();
-                Config::set_in_file(&config_path, "core.worktree", &wt_str, false)?;
-            }
-        }
+        cfg_file.write_all(buf.as_bytes())?;
     } else {
-        Config::set_in_file(&config_path, "core.repositoryformatversion", "0", false)?;
-        Config::set_in_file(
+        set_config_in_file_fast(&config_path, "core.repositoryformatversion", "0", false)?;
+        set_config_in_file_fast(
             &config_path,
             "core.filemode",
             if filemode { "true" } else { "false" },
             false,
         )?;
-        Config::set_in_file(
+        set_config_in_file_fast(
             &config_path,
             "core.bare",
             if is_bare { "true" } else { "false" },
             false,
         )?;
         if !is_bare {
-            Config::set_in_file(&config_path, "core.logallrefupdates", "true", false)?;
+            set_config_in_file_fast(&config_path, "core.logallrefupdates", "true", false)?;
         }
         if ignorecase {
-            Config::set_in_file(&config_path, "core.ignorecase", "true", false)?;
+            set_config_in_file_fast(&config_path, "core.ignorecase", "true", false)?;
         }
         if cfg!(target_os = "macos") {
-            Config::set_in_file(&config_path, "core.precomposeunicode", "true", false)?;
+            set_config_in_file_fast(&config_path, "core.precomposeunicode", "true", false)?;
         }
         if explicit_work_tree {
             if let Some(ref wt) = work_tree {
                 let wt_str = wt.to_string_lossy();
-                Config::set_in_file(&config_path, "core.worktree", &wt_str, false)?;
+                set_config_in_file_fast(&config_path, "core.worktree", &wt_str, false)?;
             }
         }
         match shared {
             None => {}
             Some(SharedRepository::Umask) => {
                 if explicit_shared {
-                    let _ = Config::unset_in_file(&config_path, "core.sharedrepository", true);
+                    let _ = unset_config_in_file_fast(&config_path, "core.sharedrepository", true);
                 }
             }
             Some(SharedRepository::Group) => {
                 if write_shared_config {
-                    Config::set_in_file(&config_path, "core.sharedrepository", "1", false)?;
+                    set_config_in_file_fast(&config_path, "core.sharedrepository", "1", false)?;
                 }
             }
             Some(SharedRepository::All) => {
                 if write_shared_config {
-                    Config::set_in_file(&config_path, "core.sharedrepository", "2", false)?;
+                    set_config_in_file_fast(&config_path, "core.sharedrepository", "2", false)?;
                 }
             }
             Some(SharedRepository::Forced(mode)) => {
                 if write_shared_config {
-                    Config::set_in_file(
+                    set_config_in_file_fast(
                         &config_path,
                         "core.sharedrepository",
                         &format!("0{:o}", mode),
@@ -924,7 +937,20 @@ fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
+fn create_dir_if_missing(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn copy_template_dir(src: &Path, dst: &Path) -> Result<(), CliError> {
+    let mut buf = Vec::with_capacity(8192);
+    copy_template_dir_with_buf(src, dst, &mut buf)
+}
+
+fn copy_template_dir_with_buf(src: &Path, dst: &Path, buf: &mut Vec<u8>) -> Result<(), CliError> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -933,22 +959,59 @@ fn copy_template_dir(src: &Path, dst: &Path) -> Result<(), CliError> {
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        let meta = fs::symlink_metadata(&src_path)?;
-        if meta.file_type().is_symlink() {
-            if !dst_path.exists() && fs::symlink_metadata(&dst_path).is_err() {
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            if fs::symlink_metadata(&dst_path).is_err() {
                 let target = fs::read_link(&src_path)?;
                 std::os::unix::fs::symlink(target, &dst_path)?;
             }
-        } else if meta.is_dir() {
-            fs::create_dir_all(&dst_path)?;
-            copy_template_dir(&src_path, &dst_path)?;
-        } else if meta.is_file() && !dst_path.exists() {
-            fs::copy(&src_path, &dst_path)?;
-            let perms = meta.permissions();
-            let _ = fs::set_permissions(&dst_path, perms);
+        } else if ftype.is_dir() {
+            create_dir_if_missing(&dst_path)?;
+            copy_template_dir_with_buf(&src_path, &dst_path, buf)?;
+        } else if ftype.is_file() {
+            let mut src_file = fs::File::open(&src_path)?;
+            let meta = src_file.metadata()?;
+            let mode = meta.permissions().mode() & 0o777;
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&dst_path)
+            {
+                Ok(mut dst_file) => {
+                    let len = meta.len() as usize;
+                    if len > 0 {
+                        buf.resize(len, 0);
+                        src_file.read_exact(buf)?;
+                        dst_file.write_all(buf)?;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok(())
+}
+
+fn probe_filemode_file(file: &fs::File) -> bool {
+    let Ok(orig_meta) = file.metadata() else {
+        return true;
+    };
+    let orig_mode = orig_meta.permissions().mode();
+    let test_mode = orig_mode ^ 0o100;
+    if file
+        .set_permissions(fs::Permissions::from_mode(test_mode))
+        .is_err()
+    {
+        return false;
+    }
+    let changed = file
+        .metadata()
+        .map(|m| (m.permissions().mode() & 0o100) == (test_mode & 0o100))
+        .unwrap_or(false);
+    let _ = file.set_permissions(fs::Permissions::from_mode(orig_mode));
+    changed
 }
 
 fn probe_filemode(config_path: &Path) -> bool {
@@ -3896,8 +3959,10 @@ fn run_config_write(
             }
             validate_config_key_write(&positional[0])?;
             let val = format_typed_value_for_write(&positional[0], &positional[1], ctype)?;
-            Config::add_in_file(file_path, &positional[0], &val)
-                .map_err(map_config_write_err)?;
+            if !try_fast_config_set(file_path, &positional[0], &val, false, true)? {
+                Config::add_in_file(file_path, &positional[0], &val)
+                    .map_err(map_config_write_err)?;
+            }
             Ok(0)
         }
         ConfigAction::Default => {
@@ -3918,7 +3983,7 @@ fn run_config_write(
                     fixed_value,
                     false,
                 )?;
-            } else {
+            } else if !try_fast_config_set(file_path, &positional[0], &val, false, false)? {
                 Config::set_in_file(file_path, &positional[0], &val, false)
                     .map_err(map_config_write_err)?;
             }
@@ -3942,7 +4007,7 @@ fn run_config_write(
                     fixed_value,
                     true,
                 )?;
-            } else {
+            } else if !try_fast_config_set(file_path, &positional[0], &val, true, false)? {
                 Config::set_in_file(file_path, &positional[0], &val, true)
                     .map_err(map_config_write_err)?;
             }
@@ -3967,8 +4032,11 @@ fn run_config_write(
                 )?;
                 Ok(if removed > 0 { 0 } else { 5 })
             } else {
-                let removed = Config::unset_in_file(file_path, &positional[0], false)
-                    .map_err(map_config_write_err)?;
+                let removed = match try_fast_config_unset(file_path, &positional[0], false)? {
+                    Some(n) => n,
+                    None => Config::unset_in_file(file_path, &positional[0], false)
+                        .map_err(map_config_write_err)?,
+                };
                 Ok(if removed > 0 { 0 } else { 5 })
             }
         }
@@ -3991,8 +4059,11 @@ fn run_config_write(
                 )?;
                 Ok(if removed > 0 { 0 } else { 5 })
             } else {
-                let removed = Config::unset_in_file(file_path, &positional[0], true)
-                    .map_err(map_config_write_err)?;
+                let removed = match try_fast_config_unset(file_path, &positional[0], true)? {
+                    Some(n) => n,
+                    None => Config::unset_in_file(file_path, &positional[0], true)
+                        .map_err(map_config_write_err)?,
+                };
                 Ok(if removed > 0 { 0 } else { 5 })
             }
         }
@@ -4103,7 +4174,7 @@ fn edit_file_with_value_pattern(
     if matched_indices.is_empty() {
         if let Some(val) = new_val {
             // Append new value when pattern didn't match any existing line.
-            Config::add_in_file(path, key, val).map_err(map_config_write_err)?;
+            add_config_in_file_fast(path, key, val)?;
             return Ok(1);
         }
         return Ok(0);
@@ -4129,10 +4200,392 @@ fn edit_file_with_value_pattern(
         }
     }
 
-    let mut lock = LockFile::acquire(path)?;
-    lock.write_all(out.as_bytes())?;
-    lock.commit()?;
+    write_file_atomic_locked(path, out.as_bytes())?;
     Ok(matched_indices.len())
+}
+
+/// Atomically writes `bytes` to `path` via `<path>.lock` (`O_CREAT | O_EXCL`) + `rename`,
+/// matching Git 2.39.5's `commit_lock_file` without forcing a global APFS `F_FULLFSYNC`.
+pub(crate) fn write_file_atomic_locked(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(CliError::fatal(format!(
+                "unable to lock '{}': File exists",
+                lock_path.display()
+            )));
+        }
+        Err(e) => return Err(CliError::from(e)),
+    };
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&lock_path);
+        return Err(CliError::from(e));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&lock_path, path) {
+        let _ = fs::remove_file(&lock_path);
+        return Err(CliError::from(e));
+    }
+    Ok(())
+}
+
+pub(crate) fn set_config_in_file_fast(
+    path: &Path,
+    key: &str,
+    value: &str,
+    replace_all: bool,
+) -> Result<(), CliError> {
+    if !try_fast_config_set(path, key, value, replace_all, false)? {
+        Config::set_in_file(path, key, value, replace_all).map_err(map_config_write_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn add_config_in_file_fast(
+    path: &Path,
+    key: &str,
+    value: &str,
+) -> Result<(), CliError> {
+    if !try_fast_config_set(path, key, value, false, true)? {
+        Config::add_in_file(path, key, value).map_err(map_config_write_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unset_config_in_file_fast(
+    path: &Path,
+    key: &str,
+    unset_all: bool,
+) -> Result<usize, CliError> {
+    match try_fast_config_unset(path, key, unset_all)? {
+        Some(n) => Ok(n),
+        None => Config::unset_in_file(path, key, unset_all).map_err(map_config_write_err),
+    }
+}
+
+struct SimpleConfigSection {
+    section: String,
+    subsection: Option<String>,
+    section_end: usize,
+}
+
+struct SimpleConfigEntry {
+    line_start: usize,
+    line_end: usize,
+    indent: String,
+    norm_key: String,
+}
+
+/// Scans standard single-line INI config files without multiline continuations, inline
+/// post-header keys, or quoted line-spanning values. Returns `None` to fall back to the
+/// full `rgit-refs-config` parser for any unusual syntax.
+fn scan_simple_config(existing: &str) -> Option<(Vec<SimpleConfigSection>, Vec<SimpleConfigEntry>)> {
+    if existing.starts_with('\u{feff}') || existing.contains('\r') {
+        return None;
+    }
+    let mut sections: Vec<SimpleConfigSection> = Vec::new();
+    let mut entries: Vec<SimpleConfigEntry> = Vec::new();
+    let mut offset = 0usize;
+
+    for raw_line in existing.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        if line.ends_with('\\') {
+            return None;
+        }
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        let indent_len = line.len() - trimmed_start.len();
+        if trimmed_start.is_empty()
+            || trimmed_start.starts_with('#')
+            || trimmed_start.starts_with(';')
+        {
+            continue;
+        }
+
+        if let Some(rest) = trimmed_start.strip_prefix('[') {
+            let close = rest.find(']')?;
+            let after = rest[close + 1..].trim_start_matches([' ', '\t']);
+            if !after.is_empty() && !after.starts_with('#') && !after.starts_with(';') {
+                // Inline key after `]`: fall back to full parser.
+                return None;
+            }
+            let inner = rest[..close].trim();
+            let (sec, sub) = if let Some(q) = inner.find('"') {
+                let sec_part = inner[..q].trim();
+                if sec_part.is_empty()
+                    || !sec_part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                {
+                    return None;
+                }
+                let after_q = &inner[q + 1..];
+                if after_q.contains('\\') || !after_q.ends_with('"') {
+                    return None;
+                }
+                let sub_body = &after_q[..after_q.len() - 1];
+                if sub_body.contains('"') {
+                    return None;
+                }
+                (sec_part.to_ascii_lowercase(), Some(sub_body.to_string()))
+            } else if inner.contains('.') {
+                let (sec_part, sub_part) = inner.split_once('.')?;
+                if sec_part.is_empty()
+                    || !sec_part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+                (sec_part.to_ascii_lowercase(), Some(sub_part.to_string()))
+            } else {
+                if inner.is_empty()
+                    || !inner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                {
+                    return None;
+                }
+                (inner.to_ascii_lowercase(), None)
+            };
+            if let Some(prev) = sections.last_mut() {
+                prev.section_end = line_start;
+            }
+            sections.push(SimpleConfigSection {
+                section: sec,
+                subsection: sub,
+                section_end: existing.len(),
+            });
+            continue;
+        }
+
+        // Key-value or bare-key line: bail to full parser on any quote or backslash.
+        if trimmed_start.contains('"') || trimmed_start.contains('\\') {
+            return None;
+        }
+        let cur_sec = sections.last()?;
+        let var_raw = match trimmed_start.find('=') {
+            Some(eq) => trimmed_start[..eq].trim_end_matches([' ', '\t']),
+            None => {
+                let no_comment = trimmed_start
+                    .split(['#', ';'])
+                    .next()
+                    .unwrap_or(trimmed_start);
+                no_comment.trim_end_matches([' ', '\t'])
+            }
+        };
+        let vb = var_raw.as_bytes();
+        if vb.is_empty()
+            || !vb[0].is_ascii_alphabetic()
+            || !vb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+        let var_lower = var_raw.to_ascii_lowercase();
+        let norm_key = match &cur_sec.subsection {
+            Some(sub) => format!("{}.{}.{}", cur_sec.section, sub, var_lower),
+            None => format!("{}.{}", cur_sec.section, var_lower),
+        };
+        entries.push(SimpleConfigEntry {
+            line_start,
+            line_end,
+            indent: line[..indent_len].to_string(),
+            norm_key,
+        });
+    }
+
+    if let Some(last) = sections.last_mut() {
+        last.section_end = existing.len();
+    }
+    Some((sections, entries))
+}
+
+fn format_config_value_fast(value: &str) -> String {
+    let needs_quotes = value.starts_with(' ')
+        || value.starts_with('\t')
+        || value.ends_with(' ')
+        || value.ends_with('\t')
+        || value.contains('#')
+        || value.contains(';');
+    let mut out = String::with_capacity(value.len() + 2);
+    if needs_quotes {
+        out.push('"');
+    }
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            other => out.push(other),
+        }
+    }
+    if needs_quotes {
+        out.push('"');
+    }
+    out
+}
+
+fn format_section_header_fast(section: &str, subsection: Option<&str>) -> String {
+    match subsection {
+        None => format!("[{}]", section),
+        Some(sub) => {
+            let mut esc = String::with_capacity(sub.len());
+            for ch in sub.chars() {
+                match ch {
+                    '\\' => esc.push_str("\\\\"),
+                    '"' => esc.push_str("\\\""),
+                    other => esc.push(other),
+                }
+            }
+            format!("[{} \"{}\"]", section, esc)
+        }
+    }
+}
+
+fn try_fast_config_set(
+    path: &Path,
+    key: &str,
+    value: &str,
+    replace_all: bool,
+    always_add: bool,
+) -> Result<bool, CliError> {
+    let Some((sec_raw, sub_raw, var_raw)) = split_key(key) else {
+        return Ok(false);
+    };
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(CliError::from(e)),
+    };
+    let Some((sections, entries)) = scan_simple_config(&existing) else {
+        return Ok(false);
+    };
+
+    let sec_lower = sec_raw.to_ascii_lowercase();
+    let norm = normalize_key(key);
+    let formatted_val = format_config_value_fast(value);
+    let matching: Vec<&SimpleConfigEntry> = entries.iter().filter(|e| e.norm_key == norm).collect();
+
+    let updated = if !always_add && !matching.is_empty() {
+        if matching.len() > 1 && !replace_all {
+            return Err(CliError::new(
+                5,
+                format!(
+                    "error: cannot overwrite multiple values with a single value (config error: cannot overwrite multiple values with a single value for {})",
+                    key
+                ),
+            ));
+        }
+        let mut out = String::with_capacity(existing.len() + value.len() + 32);
+        let mut cursor = 0usize;
+        for (idx, m) in matching.iter().enumerate() {
+            out.push_str(&existing[cursor..m.line_start]);
+            if idx + 1 == matching.len() {
+                let indent = if m.indent.is_empty() {
+                    "\t"
+                } else {
+                    m.indent.as_str()
+                };
+                out.push_str(indent);
+                out.push_str(var_raw);
+                out.push_str(" = ");
+                out.push_str(&formatted_val);
+                out.push('\n');
+            }
+            cursor = m.line_end;
+        }
+        out.push_str(&existing[cursor..]);
+        out
+    } else {
+        let target_sec = sections
+            .iter()
+            .rev()
+            .find(|s| s.section == sec_lower && s.subsection.as_deref() == sub_raw);
+        let new_line = format!("\t{} = {}\n", var_raw, formatted_val);
+        if let Some(sec) = target_sec {
+            let insert_at = sec.section_end;
+            let mut out = String::with_capacity(existing.len() + new_line.len() + 2);
+            out.push_str(&existing[..insert_at]);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&new_line);
+            out.push_str(&existing[insert_at..]);
+            out
+        } else {
+            let mut out = String::with_capacity(existing.len() + key.len() + value.len() + 16);
+            out.push_str(&existing);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format_section_header_fast(sec_raw, sub_raw));
+            out.push('\n');
+            out.push_str(&new_line);
+            out
+        }
+    };
+
+    write_file_atomic_locked(path, updated.as_bytes())?;
+    Ok(true)
+}
+
+fn try_fast_config_unset(
+    path: &Path,
+    key: &str,
+    unset_all: bool,
+) -> Result<Option<usize>, CliError> {
+    if split_key(key).is_none() {
+        return Ok(None);
+    }
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(0)),
+        Err(e) => return Err(CliError::from(e)),
+    };
+    let Some((_sections, entries)) = scan_simple_config(&existing) else {
+        return Ok(None);
+    };
+    let norm = normalize_key(key);
+    let matching: Vec<&SimpleConfigEntry> = entries.iter().filter(|e| e.norm_key == norm).collect();
+    if matching.is_empty() {
+        return Ok(Some(0));
+    }
+    if matching.len() > 1 && !unset_all {
+        return Err(CliError::new(
+            5,
+            format!(
+                "error: cannot overwrite multiple values with a single value (config error: {} has multiple values)",
+                key
+            ),
+        ));
+    }
+    let mut out = String::with_capacity(existing.len());
+    let mut cursor = 0usize;
+    for m in &matching {
+        out.push_str(&existing[cursor..m.line_start]);
+        cursor = m.line_end;
+    }
+    out.push_str(&existing[cursor..]);
+    write_file_atomic_locked(path, out.as_bytes())?;
+    Ok(Some(matching.len()))
 }
 
 fn parse_section_header_simple(line: &str) -> Option<(String, Option<String>)> {
@@ -5450,5 +5903,70 @@ mod tests {
             fs::read_to_string(link2.join(".git")).unwrap(),
             format!("gitdir: {}\n", canon_sep2.join("worktrees/link2").display())
         );
+    }
+
+    #[test]
+    fn fast_config_writer_matches_refs_config_byte_for_byte() {
+        let dir = TempDir::new("fast_config_parity");
+        let fast_path = dir.path().join("fast.cfg");
+        let slow_path = dir.path().join("slow.cfg");
+
+        let seed = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n";
+        fs::write(&fast_path, seed).unwrap();
+        fs::write(&slow_path, seed).unwrap();
+
+        // 1. Replace existing key in `[core]`.
+        assert!(try_fast_config_set(&fast_path, "core.bare", "true", false, false).unwrap());
+        Config::set_in_file(&slow_path, "core.bare", "true", false).unwrap();
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+
+        // 2. Append new key to existing subsection `[branch "main"]`.
+        assert!(
+            try_fast_config_set(&fast_path, "branch.main.merge", "refs/heads/main", false, false)
+                .unwrap()
+        );
+        Config::set_in_file(&slow_path, "branch.main.merge", "refs/heads/main", false).unwrap();
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+
+        // 3. Create new section + add multi-value entries.
+        assert!(
+            try_fast_config_set(&fast_path, "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", false, true)
+                .unwrap()
+        );
+        Config::add_in_file(&slow_path, "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").unwrap();
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+
+        assert!(
+            try_fast_config_set(&fast_path, "remote.origin.fetch", "+refs/tags/*:refs/tags/*", false, true)
+                .unwrap()
+        );
+        Config::add_in_file(&slow_path, "remote.origin.fetch", "+refs/tags/*:refs/tags/*").unwrap();
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+
+        // 4. Single unset on multi-value fails; unset-all succeeds with exact match.
+        assert!(try_fast_config_unset(&fast_path, "remote.origin.fetch", false).is_err());
+        assert_eq!(
+            try_fast_config_unset(&fast_path, "remote.origin.fetch", true).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            Config::unset_in_file(&slow_path, "remote.origin.fetch", true).unwrap(),
+            2
+        );
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+
+        // 5. Quoted/escaped value formatting matches.
+        assert!(
+            try_fast_config_set(&fast_path, "user.name", " Alice #1 ", false, false).unwrap()
+        );
+        Config::set_in_file(&slow_path, "user.name", " Alice #1 ", false).unwrap();
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+
+        // 6. Lock contention on existing `.lock` returns fatal error without clobbering target.
+        let lock_path = dir.path().join("fast.cfg.lock");
+        fs::write(&lock_path, b"busy").unwrap();
+        assert!(write_file_atomic_locked(&fast_path, b"overwrite").is_err());
+        assert_eq!(fs::read(&fast_path).unwrap(), fs::read(&slow_path).unwrap());
+        let _ = fs::remove_file(&lock_path);
     }
 }
