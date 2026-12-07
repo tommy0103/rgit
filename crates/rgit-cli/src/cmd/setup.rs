@@ -3362,6 +3362,19 @@ fn global_config_path_cli() -> Result<PathBuf, CliError> {
     Ok(home_cfg)
 }
 
+fn has_linked_worktrees(common_dir: &Path) -> bool {
+    let wt_dir = common_dir.join("worktrees");
+    let Ok(entries) = fs::read_dir(&wt_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        if ent.path().is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_worktree_config_path(paths: &RepoPaths) -> Result<PathBuf, CliError> {
     let local_cfg_path = paths.common_dir().join("config");
     let wt_enabled = Config::from_file(&local_cfg_path)
@@ -3371,11 +3384,12 @@ fn resolve_worktree_config_path(paths: &RepoPaths) -> Result<PathBuf, CliError> 
         .unwrap_or(false);
     if wt_enabled {
         Ok(paths.git_dir().join("config.worktree"))
-    } else if paths.git_dir() == paths.common_dir() {
+    } else if paths.git_dir() == paths.common_dir() && !has_linked_worktrees(paths.common_dir()) {
         Ok(local_cfg_path)
     } else {
         Err(CliError::fatal(
-            "worktree config is not enabled; set extensions.worktreeConfig = true",
+            "--worktree cannot be used with multiple working trees unless the config\n\
+             extension worktreeConfig is enabled",
         ))
     }
 }

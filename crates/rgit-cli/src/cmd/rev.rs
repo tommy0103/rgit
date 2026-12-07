@@ -1512,12 +1512,45 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     } else {
                         repo.paths().common_dir()
                     };
+                    let norm_cd = normalize_path_lexical(repo.paths().common_dir());
+                    let norm_gd = normalize_path_lexical(repo.paths().git_dir());
                     let joined = normalize_path_lexical(&base.join(rel));
                     let formatted = match path_format_absolute {
-                        Some(true) => joined.to_string_lossy().into_owned(),
-                        _ => relative_path_between(&cwd, &joined)
+                        Some(true) => {
+                            let canon_base = fs::canonicalize(base)
+                                .unwrap_or_else(|_| normalize_path_lexical(base));
+                            normalize_path_lexical(&canon_base.join(rel))
+                                .to_string_lossy()
+                                .into_owned()
+                        }
+                        Some(false) => relative_path_between(&cwd, &joined)
                             .to_string_lossy()
                             .into_owned(),
+                        None => {
+                            if norm_cd != norm_gd {
+                                // Inside a linked worktree, Git formats `--git-path` using the
+                                // absolute git_dir/common_dir path (`t2402.3`).
+                                let canon_base = fs::canonicalize(base)
+                                    .unwrap_or_else(|_| normalize_path_lexical(base));
+                                normalize_path_lexical(&canon_base.join(rel))
+                                    .to_string_lossy()
+                                    .into_owned()
+                            } else if let Some(ref explicit) = opts.git_dir {
+                                normalize_path_lexical(&explicit.join(rel))
+                                    .to_string_lossy()
+                                    .into_owned()
+                            } else if let Some(env_gd) =
+                                env::var("GIT_DIR").ok().filter(|s| !s.is_empty())
+                            {
+                                normalize_path_lexical(&Path::new(&env_gd).join(rel))
+                                    .to_string_lossy()
+                                    .into_owned()
+                            } else {
+                                relative_path_between(&cwd, &joined)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            }
+                        }
                     };
                     out_lines.push(formatted);
                     saw_any_output = true;

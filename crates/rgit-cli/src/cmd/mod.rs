@@ -7,6 +7,7 @@ pub mod checkout;
 pub mod commit;
 pub mod diff;
 pub mod index;
+pub mod linked_worktree;
 pub mod ls_files;
 pub mod merge;
 pub mod odb;

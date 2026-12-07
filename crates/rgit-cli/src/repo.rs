@@ -1047,15 +1047,10 @@ fn discover_repo_layout(
         }
     }
 
-    // Read core.bare and core.worktree from <common_dir>/config (plus CLI/env overrides).
-    let (config_bare, config_worktree_raw) = read_repo_layout_config(&common_dir, opts);
-    // In a linked worktree (`<git_dir>/commondir` exists), `core.worktree` in the shared
-    // common config applies to the main worktree, not this linked checkout (`t1501.36`).
-    let effective_config_worktree = if is_linked_worktree {
-        None
-    } else {
-        config_worktree_raw
-    };
+    // Read core.bare and core.worktree from <common_dir>/config (plus <git_dir>/config.worktree
+    // when extensions.worktreeConfig = true, plus CLI/env overrides).
+    let (config_bare, effective_config_worktree) =
+        read_repo_layout_config(&git_dir, &common_dir, is_linked_worktree, opts);
 
     let mut bare_worktree_conflict = false;
     let has_explicit_or_config_worktree =
@@ -1109,20 +1104,77 @@ fn discover_repo_layout(
     })
 }
 
-fn read_repo_layout_config(common_dir: &Path, opts: &GlobalOpts) -> (Option<bool>, Option<String>) {
+fn read_repo_layout_config(
+    git_dir: &Path,
+    common_dir: &Path,
+    is_linked_worktree: bool,
+    opts: &GlobalOpts,
+) -> (Option<bool>, Option<String>) {
     let cfg_path = common_dir.join("config");
-    let mut cfg = if cfg_path.is_file() {
+    let local_cfg = if cfg_path.is_file() {
         Config::from_file(&cfg_path).unwrap_or_default()
     } else {
         Config::new()
     };
-    let _ = apply_env_config_parameters(&mut cfg);
+    let wt_enabled = local_cfg
+        .get_bool("extensions.worktreeconfig")
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+
+    let wt_cfg = if wt_enabled {
+        let wt_path = git_dir.join("config.worktree");
+        if wt_path.is_file() {
+            Config::from_file(&wt_path).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut ov_cfg = Config::new();
+    let _ = apply_env_config_parameters(&mut ov_cfg);
     for (k, v) in &opts.config_overrides {
-        cfg.add_command_override(k, v.as_deref());
+        ov_cfg.add_command_override(k, v.as_deref());
     }
-    let bare = cfg.get_bool("core.bare").and_then(|r| r.ok());
-    let wt = cfg.get("core.worktree").filter(|s| !s.is_empty());
-    (bare, wt)
+
+    // In a linked worktree without `extensions.worktreeConfig`, `core.bare` in shared
+    // `<common_dir>/config` applies to the main repository only (so linked worktrees of a
+    // bare main repo still have a working tree, `t2402.19-21`). Once
+    // `extensions.worktreeConfig` is enabled, shared `core.bare` applies to all worktrees
+    // unless overridden in `<git_dir>/config.worktree` (`t2404.10-11`).
+    let local_bare = if !is_linked_worktree || wt_enabled {
+        local_cfg.get_bool("core.bare").and_then(|r| r.ok())
+    } else {
+        None
+    };
+    let wt_bare = wt_cfg
+        .as_ref()
+        .and_then(|c| c.get_bool("core.bare"))
+        .and_then(|r| r.ok());
+    let ov_bare = ov_cfg.get_bool("core.bare").and_then(|r| r.ok());
+    let bare = ov_bare.or(wt_bare).or(local_bare);
+
+    // In a linked worktree (`<git_dir>/commondir` exists), `core.worktree` in the shared
+    // common config applies to the main worktree, not this linked checkout (`t1501.36`),
+    // while per-worktree `config.worktree` or CLI/env overrides apply to the active worktree.
+    let local_wt = local_cfg.get("core.worktree").filter(|s| !s.is_empty());
+    let wt_wt = wt_cfg
+        .as_ref()
+        .and_then(|c| c.get("core.worktree"))
+        .filter(|s| !s.is_empty());
+    let ov_wt = ov_cfg.get("core.worktree").filter(|s| !s.is_empty());
+    let effective_wt = if ov_wt.is_some() {
+        ov_wt
+    } else if wt_wt.is_some() {
+        wt_wt
+    } else if !is_linked_worktree {
+        local_wt
+    } else {
+        None
+    };
+
+    (bare, effective_wt)
 }
 
 /// Resolves `raw` relative to `base` following Git's `strbuf_realpath` semantics:
