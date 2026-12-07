@@ -3,14 +3,15 @@
 //! `upload-pack`, `receive-pack`, `upload-archive`, `archive`, `shell`, plus `run_dashed`
 //! for `git-{upload-pack,receive-pack,upload-archive,shell}` symlinks.
 
-use crate::cli_util::{resolve_rev, CliError};
+use crate::cli_util::{empty_tree_oid, resolve_rev, CliError};
 use crate::cmd::merge::{merge_after_fetch, PullMergeOpts};
+use crate::cmd::pack_idx::{self, CliPackIndex};
 use crate::cmd::sequencer::{rebase_after_fetch, PullRebaseOpts};
 use crate::dispatch::split_cmdline;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteOptions};
-use rgit_object::{Commit, ObjectId, ObjectKind};
+use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{
     index_pack, repack, unpack_objects, IndexPackOptions, Odb, RepackOptions, UnpackObjectsOptions,
 };
@@ -2688,6 +2689,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut template_dir: Option<PathBuf> = None;
     let mut upload_pack_exec: Option<String> = None;
     let mut depth: Option<u32> = None;
+    let mut filter_spec: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut end_opts = false;
     let mut i = 0;
@@ -2871,7 +2873,16 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     i += 1;
                     continue;
                 }
-                "-j" | "--jobs" | "--server-option" | "--filter" | "--bundle-uri" => {
+                "--filter" => {
+                    i += 1;
+                    let v = args
+                        .get(i)
+                        .ok_or_else(|| CliError::usage("option '--filter' requires a value"))?;
+                    filter_spec = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "-j" | "--jobs" | "--server-option" | "--bundle-uri" => {
                     i += 2;
                     continue;
                 }
@@ -2945,11 +2956,15 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     i += 1;
                     continue;
                 }
+                other if other.starts_with("--filter=") => {
+                    filter_spec = Some(other["--filter=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
                 other
                     if other.starts_with("--jobs=")
                         || other.starts_with("-j")
                         || other.starts_with("--server-option=")
-                        || other.starts_with("--filter=")
                         || other.starts_with("--recurse-submodules=") =>
                 {
                     i += 1;
@@ -3105,6 +3120,24 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     let origin_name = origin.clone().unwrap_or_else(|| "origin".to_string());
+    // Upstream `git clone <local-path>` (without `--no-local`, `--shared`, `--depth`,
+    // `--reference`, `--upload-pack`, or `--filter`) copies/hardlinks source objects directly
+    // instead of repacking through upload-pack. Point `rgit_transport::clone` temporarily at
+    // the source ODB via `reference` so ref cloning skips `fetch_pack`, then materialize the
+    // hardlinked/copied objects in `post_result` and remove the temporary alternate.
+    let use_local_copy = matches!(parsed_url, Url::Local { .. })
+        && !no_local
+        && !shared
+        && depth.is_none()
+        && effective_reference.is_none()
+        && upload_pack_exec.is_none()
+        && filter_spec.is_none();
+    let effective_ref_for_clone = if use_local_copy {
+        resolved_local_git_dir.clone()
+    } else {
+        effective_reference.clone()
+    };
+
     let clone_opts = CloneOptions {
         branch: branch.clone(),
         bare,
@@ -3112,7 +3145,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         detached: None,
         no_checkout,
         depth,
-        reference: effective_reference.clone(),
+        reference: effective_ref_for_clone,
         origin: Some(origin_name.clone()),
         local: local && !no_local,
         protocol: protocol_from_config(&cfg),
@@ -3121,7 +3154,7 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     clone(&clone_source_url, &dest_path, &clone_opts)?;
 
     // Post-clone steps wrapped in cleanup closure so any failure rolls back cleanly.
-    let post_result: Result<(), CliError> = (|| {
+    let post_result: Result<(RepoPaths, RefStore), CliError> = (|| {
         let initial_git_dir = if bare {
             dest_path.clone()
         } else {
@@ -3131,7 +3164,23 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         // Upstream `git clone <local-path>` (without `--no-local`, `--shared`, or `--depth`)
         // hardlinks/copies objects directly from the source repository's ODB, including staged
         // loose objects in empty/unborn repositories (needed by `t0003.23`).
-        if matches!(parsed_url, Url::Local { .. }) && !no_local && !shared && depth.is_none() {
+        if use_local_copy {
+            let alt_path = initial_git_dir
+                .join("objects")
+                .join("info")
+                .join("alternates");
+            if alt_path.exists() {
+                let _ = fs::remove_file(&alt_path);
+            }
+            if let Some(ref src_gd) = resolved_local_git_dir {
+                copy_missing_local_loose_objects(
+                    Path::new(src_gd),
+                    &initial_git_dir,
+                    no_hardlinks,
+                )?;
+                copy_local_alternates(Path::new(src_gd), &initial_git_dir)?;
+            }
+        } else if matches!(parsed_url, Url::Local { .. }) && !no_local && !shared && depth.is_none() {
             if let Some(ref src_gd) = resolved_local_git_dir {
                 copy_missing_local_loose_objects(
                     Path::new(src_gd),
@@ -3281,46 +3330,188 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
         }
 
-        // Populate working tree and index for non-bare clones unless `-n` / `--no-checkout`.
-        if !bare {
-            match refs.read_head()? {
-                Head::Attached { id: oid, .. } | Head::Detached { id: oid } => {
-                    if !no_checkout {
-                        let fresh_odb = Odb::open_repo(&paths)?;
-                        let mut index = Index::new();
-                        checkout_tree(
-                            &paths,
-                            &fresh_odb,
-                            &mut index,
-                            None,
-                            &oid,
-                            &CheckoutTreeOptions::forced(),
-                        )?;
-                        index.write(&paths.index_path(), &IndexWriteOptions::default())?;
-                    }
+        // Verify transport-cloned object connectivity (catches misnamed/missing objects sent
+        // over `--no-local` / remote transports without interfering with `--filter=blob:none`
+        // partial clones or `--local` direct-copy clones).
+        if !use_local_copy && filter_spec.is_none() {
+            let check_odb = Odb::open_repo(&paths)?;
+            verify_cloned_connectivity(&check_odb, &refs, depth.is_some())?;
+        }
+
+        Ok((paths, refs))
+    })();
+
+    let (paths, refs) = match post_result {
+        Ok(res) => res,
+        Err(err) => {
+            if !dest_existed {
+                let _ = fs::remove_dir_all(&dest_path);
+            }
+            if let Some(ref sep) = separate_git_dir {
+                let _ = fs::remove_dir_all(sep);
+            }
+            return Err(err);
+        }
+    };
+
+    // Populate working tree and index for non-bare clones unless `-n` / `--no-checkout`.
+    // Matches upstream Git's `JUNK_LEAVE_REPO`: once repository cloning has succeeded,
+    // an error during post-clone checkout leaves `<dest>/.git` intact (`t1060.12`).
+    if !bare {
+        match refs.read_head()? {
+            Head::Attached { id: oid, .. } | Head::Detached { id: oid } => {
+                if !no_checkout {
+                    let fresh_odb = Odb::open_repo(&paths)?;
+                    let mut index = Index::new();
+                    checkout_tree(
+                        &paths,
+                        &fresh_odb,
+                        &mut index,
+                        None,
+                        &oid,
+                        &CheckoutTreeOptions::forced(),
+                    )?;
+                    index.write(&paths.index_path(), &IndexWriteOptions::default())?;
                 }
-                Head::Unborn { .. } => {
-                    if !quiet {
-                        eprintln!("warning: You appear to have cloned an empty repository.");
-                    }
+            }
+            Head::Unborn { .. } => {
+                if !quiet {
+                    eprintln!("warning: You appear to have cloned an empty repository.");
                 }
             }
         }
-
-        Ok(())
-    })();
-
-    if let Err(err) = post_result {
-        if !dest_existed {
-            let _ = fs::remove_dir_all(&dest_path);
-        }
-        if let Some(ref sep) = separate_git_dir {
-            let _ = fs::remove_dir_all(sep);
-        }
-        return Err(err);
     }
 
     Ok(0)
+}
+
+/// Copies any `objects/info/alternates` entries from `src_git_dir` into `dst_git_dir`,
+/// resolving relative alternate paths against `src_git_dir`'s object directory.
+fn copy_local_alternates(src_git_dir: &Path, dst_git_dir: &Path) -> Result<(), CliError> {
+    let src_common = resolve_common_dir(src_git_dir).unwrap_or_else(|_| src_git_dir.to_path_buf());
+    let src_objects = src_common.join("objects");
+    let src_alt = src_objects.join("info").join("alternates");
+    if !src_alt.is_file() {
+        return Ok(());
+    }
+    let content = fs::read_to_string(&src_alt)?;
+    let mut resolved_lines = String::new();
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let joined = src_objects.join(p);
+            fs::canonicalize(&joined).unwrap_or(joined)
+        };
+        resolved_lines.push_str(&abs.to_string_lossy());
+        resolved_lines.push('\n');
+    }
+    if !resolved_lines.is_empty() {
+        let dst_info = dst_git_dir.join("objects").join("info");
+        fs::create_dir_all(&dst_info)?;
+        fs::write(dst_info.join("alternates"), resolved_lines.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Verifies that all objects reachable from refs in a freshly transport-cloned repository
+/// exist in `odb` and that commits/trees/tags hash to their expected OIDs.
+fn verify_cloned_connectivity(
+    odb: &Odb,
+    refs: &RefStore,
+    is_shallow: bool,
+) -> Result<(), CliError> {
+    let empty_tree = empty_tree_oid();
+    let mut queue: VecDeque<ObjectId> = VecDeque::new();
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+
+    if let Ok(entries) = refs.list("refs/") {
+        for e in entries {
+            if matches!(e.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            if let Ok(Some(oid)) = refs.resolve(e.name().as_str()) {
+                if visited.insert(oid) {
+                    queue.push_back(oid);
+                }
+            }
+        }
+    }
+    if let Ok(Head::Detached { id }) = refs.read_head() {
+        if visited.insert(id) {
+            queue.push_back(id);
+        }
+    }
+
+    let mut checked_blobs: HashSet<ObjectId> = HashSet::new();
+    while let Some(oid) = queue.pop_front() {
+        if oid == empty_tree {
+            continue;
+        }
+        let Some(obj) = odb.read(&oid)? else {
+            return Err(CliError::fatal(format!(
+                "remote did not send all necessary objects (missing {})",
+                oid
+            )));
+        };
+        let actual_oid = rgit_object::hash_object(obj.kind(), obj.data());
+        if actual_oid != oid {
+            return Err(CliError::fatal(format!(
+                "corrupt object {}: hash mismatch (got {})",
+                oid, actual_oid
+            )));
+        }
+        match obj.kind() {
+            ObjectKind::Commit => {
+                let commit = Commit::parse(obj.data())?;
+                let tree_id = *commit.tree();
+                if tree_id != empty_tree && visited.insert(tree_id) {
+                    queue.push_back(tree_id);
+                }
+                if !is_shallow {
+                    for &p in commit.parents() {
+                        if visited.insert(p) {
+                            queue.push_back(p);
+                        }
+                    }
+                }
+            }
+            ObjectKind::Tree => {
+                let tree = Tree::parse(obj.data())?;
+                for ent in tree.entries() {
+                    if ent.mode() == FileMode::Gitlink {
+                        continue;
+                    }
+                    let child_id = *ent.id();
+                    if ent.mode() == FileMode::Tree {
+                        if child_id != empty_tree && visited.insert(child_id) {
+                            queue.push_back(child_id);
+                        }
+                    } else if checked_blobs.insert(child_id) && !odb.exists(&child_id)? {
+                        return Err(CliError::fatal(format!(
+                            "remote did not send all necessary objects (missing blob {})",
+                            child_id
+                        )));
+                    }
+                }
+            }
+            ObjectKind::Tag => {
+                let tag = Tag::parse(obj.data())?;
+                let target = *tag.object();
+                if visited.insert(target) {
+                    queue.push_back(target);
+                }
+            }
+            ObjectKind::Blob => {}
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -3660,6 +3851,131 @@ fn validate_fetch_refspec_conflicts(
     Ok(())
 }
 
+fn list_pack_filenames(pack_dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(rd) = fs::read_dir(pack_dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if let Some(s) = name.to_str() {
+            if s.ends_with(".pack") {
+                out.insert(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Validates every newly installed `.pack` file in `pack_dir` against the pre-fetch `odb`
+/// whenever any object in the new pack overlaps with `odb` (or repeats inside the pack).
+///
+/// Pre-existing corrupt local objects fail with their underlying corrupt-object error (without
+/// emitting a misleading "collision" message), while pre-existing valid local objects with
+/// differing bytes fail with `SHA1 COLLISION FOUND WITH <oid> !`.
+fn validate_new_fetched_packs(
+    pre_fetch_odb: &Odb,
+    pack_dir: &Path,
+    before_packs: &HashSet<String>,
+) -> Result<(), CliError> {
+    let Ok(rd) = fs::read_dir(pack_dir) else {
+        return Ok(());
+    };
+    let mut new_packs: Vec<PathBuf> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if let Some(s) = name.to_str() {
+            if s.ends_with(".pack") && !before_packs.contains(s) {
+                new_packs.push(ent.path());
+            }
+        }
+    }
+    new_packs.sort();
+
+    for pack_path in new_packs {
+        let idx_path = pack_path.with_extension("idx");
+        let needs_check = match CliPackIndex::open(&idx_path) {
+            Ok(idx) => {
+                let mut overlap_or_dup = false;
+                let mut prev: Option<ObjectId> = None;
+                for slot in 0..idx.object_count() {
+                    let oid = idx.id_at(slot)?;
+                    if prev == Some(oid) || pre_fetch_odb.exists(&oid)? {
+                        overlap_or_dup = true;
+                        break;
+                    }
+                    prev = Some(oid);
+                }
+                overlap_or_dup
+            }
+            Err(_) => true,
+        };
+        if !needs_check {
+            continue;
+        }
+        let existing_checker =
+            |oid: &ObjectId| -> Result<Option<(ObjectKind, Vec<u8>)>, CliError> {
+                if !pre_fetch_odb.exists(oid).unwrap_or(false) {
+                    return Ok(None);
+                }
+                pre_fetch_odb
+                    .read(oid)
+                    .map(|opt| opt.map(|o| (o.kind(), o.into_data())))
+                    .map_err(CliError::from)
+            };
+        pack_idx::index_pack_file_to_entries_checked(
+            &pack_path,
+            true,
+            false,
+            false,
+            Some(existing_checker),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn rollback_failed_fetch(
+    refs: &RefStore,
+    pack_dir: &Path,
+    before_packs: &HashSet<String>,
+    before_refs: &HashMap<String, ObjectId>,
+    updated: &[(String, ObjectId)],
+    fh_path: &Path,
+    before_fh: Option<&[u8]>,
+) {
+    if let Ok(rd) = fs::read_dir(pack_dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if let Some(s) = name.to_str() {
+                if s.ends_with(".pack") && !before_packs.contains(s) {
+                    let pack_path = ent.path();
+                    let _ = fs::remove_file(&pack_path);
+                    let _ = fs::remove_file(pack_path.with_extension("idx"));
+                }
+            }
+        }
+    }
+    for (dst, _) in updated {
+        if !dst.starts_with("refs/") {
+            continue;
+        }
+        let Ok(refname) = RefName::new(dst) else {
+            continue;
+        };
+        if let Some(old_oid) = before_refs.get(dst) {
+            let _ = refs.update_no_deref(&refname, old_oid, None, None);
+        } else {
+            let _ = refs.delete(&refname, None);
+        }
+    }
+    if let Some(prev) = before_fh {
+        let _ = fs::write(fh_path, prev);
+    } else {
+        let _ = fs::remove_file(fh_path);
+    }
+}
+
 fn run_single_fetch(
     repo: &Repo,
     remote_name: &str,
@@ -3689,9 +4005,16 @@ fn run_single_fetch(
     }
 
     let before_refs = snapshot_local_refs(repo.refs());
+    let pack_dir = repo.odb().objects_dir().join("pack");
+    let before_packs = list_pack_filenames(&pack_dir);
     let fh_path = repo.paths().git_dir().join("FETCH_HEAD");
-    let saved_fh = if append_fetch_head && !fopts_base.no_write_fetch_head && !fopts_base.dry_run {
+    let before_fh = if !fopts_base.dry_run {
         fs::read(&fh_path).ok()
+    } else {
+        None
+    };
+    let saved_fh = if append_fetch_head && !fopts_base.no_write_fetch_head && !fopts_base.dry_run {
+        before_fh.clone()
     } else {
         None
     };
@@ -3735,6 +4058,25 @@ fn run_single_fetch(
         &fetch_target,
         &fopts,
     )?;
+
+    // When `fetch` installed one or more new `.pack` files (e.g. `transfer.unpackLimit=1`),
+    // verify overlapping objects against the pre-fetch local ODB (`repo.odb()`) so corrupt
+    // pre-existing local objects fail cleanly without emitting a misleading "collision"
+    // message (`t1060.15`) while genuine SHA-1 collisions still report `SHA1 COLLISION FOUND`.
+    if !fopts.dry_run {
+        if let Err(err) = validate_new_fetched_packs(repo.odb(), &pack_dir, &before_packs) {
+            rollback_failed_fetch(
+                repo.refs(),
+                &pack_dir,
+                &before_packs,
+                &before_refs,
+                &updated,
+                &fh_path,
+                before_fh.as_deref(),
+            );
+            return Err(err);
+        }
+    }
 
     // Restore prepended FETCH_HEAD content when `-a` / `--append` is active.
     if let Some(prev) = saved_fh {
@@ -6432,6 +6774,127 @@ mod tests {
         assert!(upload_pack_is_strict(Some("git-upload-pack --strict")));
         assert!(!upload_pack_is_strict(Some("git upload-pack")));
         assert!(!upload_pack_is_strict(None));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_t1060_object_corruption_clone_and_fetch_invariants() {
+        let root = temp_dir("t1060_corruption");
+
+        // 1. Setup `bit-error` (corrupt loose blob), `no-bit-error` (distinct commit, healthy same blob),
+        //    and `misnamed` (valid loose object for different bytes stored under expected blob OID).
+        let bit_error = root.join("bit-error");
+        let _c_bit = init_seed_repo(&bit_error, &[("content.t", b"content\n")]);
+        let blob_oid = rgit_object::hash_object(ObjectKind::Blob, b"content\n");
+        let hex = blob_oid.to_hex();
+        let corrupt_path = bit_error
+            .join(".git/objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        let mut raw = fs::read(&corrupt_path).unwrap();
+        let mut perms = fs::metadata(&corrupt_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&corrupt_path, perms).unwrap();
+        raw[10] = 0;
+        fs::write(&corrupt_path, &raw).unwrap();
+
+        let no_bit_error = root.join("no-bit-error");
+        let no_bit_gd = no_bit_error.join(".git");
+        init_bare_repo(&no_bit_gd);
+        let nb_paths = RepoPaths::from_git_dir(&no_bit_gd, Some(no_bit_error.clone())).unwrap();
+        Config::set_in_file(&nb_paths.config_path(), "core.bare", "false", true).unwrap();
+        let nb_odb = Odb::open_repo(&nb_paths).unwrap();
+        let nb_refs = RefStore::open(&nb_paths).unwrap();
+        let _c_clean = write_commit(
+            &nb_paths,
+            &nb_odb,
+            &nb_refs,
+            "refs/heads/main",
+            &[],
+            &[("content.t", b"content\n")],
+            "content",
+            1_700_000_050,
+        );
+        nb_refs
+            .set_symbolic(&RefName::from_raw("HEAD"), "refs/heads/main", None)
+            .unwrap();
+
+        let misnamed = root.join("misnamed");
+        let _c_mis = init_seed_repo(&misnamed, &[("content.t", b"content\n")]);
+        let mis_paths =
+            RepoPaths::from_git_dir(&misnamed.join(".git"), Some(misnamed.clone())).unwrap();
+        let mis_odb = Odb::open_repo(&mis_paths).unwrap();
+        let bad_oid = mis_odb.write(ObjectKind::Blob, b"corrupt\n").unwrap();
+        let bad_hex = bad_oid.to_hex();
+        let good_path = misnamed
+            .join(".git/objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        let bad_path = misnamed
+            .join(".git/objects")
+            .join(&bad_hex[..2])
+            .join(&bad_hex[2..]);
+        let _ = fs::remove_file(&good_path);
+        fs::rename(&bad_path, &good_path).unwrap();
+
+        let gopts = GlobalOpts::default();
+
+        // t1060.10: `clone --no-local --bare` detects misnamed object and cleans up dest.
+        let misnamed_dst = root.join("misnamed-transport");
+        assert!(run(
+            &gopts,
+            "clone",
+            &s(&[
+                "-q",
+                "--no-local",
+                "--bare",
+                misnamed.to_str().unwrap(),
+                misnamed_dst.to_str().unwrap()
+            ])
+        )
+        .is_err());
+        assert!(!misnamed_dst.exists());
+
+        // t1060.11 + t1060.12: `clone --local` detects corruption on checkout and leaves `<dest>/.git` intact.
+        let local_dst = root.join("corrupt-checkout");
+        assert!(run(
+            &gopts,
+            "clone",
+            &s(&[
+                "-q",
+                "--local",
+                bit_error.to_str().unwrap(),
+                local_dst.to_str().unwrap()
+            ])
+        )
+        .is_err());
+        assert!(
+            local_dst.join(".git").is_dir(),
+            "post-clone checkout failure must leave <dest>/.git intact"
+        );
+
+        // t1060.15: `fetch` with `transfer.unpackLimit=1` fails on corrupt existing local object
+        // without emitting a misleading "collision" message, and rolls back the new pack.
+        let mut fetch_opts = repo_opts(&bit_error);
+        fetch_opts
+            .config_overrides
+            .push(("transfer.unpackLimit".to_string(), Some("1".to_string())));
+        let err = run(
+            &fetch_opts,
+            "fetch",
+            &s(&["-q", no_bit_error.to_str().unwrap()]),
+        )
+        .expect_err("fetch into corrupt repo with unpackLimit=1 must fail");
+        assert!(
+            !err.message.to_ascii_lowercase().contains("collision"),
+            "fetch error must not mention collision, got: {}",
+            err.message
+        );
+        assert!(
+            list_pack_filenames(&bit_error.join(".git/objects/pack")).is_empty(),
+            "failed fetch must roll back newly installed pack"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

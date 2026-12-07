@@ -3,9 +3,9 @@
 //! `describe`, `show-branch`, `cherry`, `patch-id`, `format-patch`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, expand_fetch_head_expr, expand_worktree_ref_expr,
+    abbrev_oid, build_pathspec, empty_tree_oid, expand_fetch_head_expr, expand_worktree_ref_expr,
     normalize_repo_pathspec_args, parse_git_date_now, peel_to_commit, peel_to_tree,
-    resolve_reflog_date_expr, resolve_rev_with_index, CliError, IdentResolver,
+    resolve_reflog_date_expr, resolve_rev_with_index, CliError, IdentResolver, EMPTY_TREE_HEX,
 };
 use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
@@ -849,8 +849,33 @@ pub(crate) fn parse_rev_spec_extended(
         )
         .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
     }
-    parse_revision_with_index(repo.odb(), repo.refs(), index, expr, head_name.as_deref())
-        .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)))
+    match parse_revision_with_index(repo.odb(), repo.refs(), index, expr, head_name.as_deref()) {
+        Ok(spec) => Ok(spec),
+        Err(e) => {
+            let trimmed = expr.trim();
+            let (negated, inner) = match trimmed.strip_prefix('^') {
+                Some(rest) => (true, rest),
+                None => (false, trimmed),
+            };
+            let base = inner
+                .strip_suffix("^{tree}")
+                .or_else(|| inner.strip_suffix("^{}"))
+                .unwrap_or(inner);
+            if base.eq_ignore_ascii_case(EMPTY_TREE_HEX) {
+                let mut spec = RevSpec::new();
+                if negated {
+                    spec.exclude.push(empty_tree_oid());
+                } else {
+                    spec.include.push(empty_tree_oid());
+                }
+                return Ok(spec);
+            }
+            Err(CliError::fatal(format!(
+                "ambiguous argument '{}': {}",
+                expr, e
+            )))
+        }
+    }
 }
 
 fn split_range_expr(expr: &str) -> Option<(&str, &str, bool)> {
@@ -4965,11 +4990,16 @@ fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
     // Build commit list (via `--no-walk` or `RevWalk`)
     let mut walk = RevWalk::new(repo.odb());
+    let empty_tree = empty_tree_oid();
     for &id in &w.include {
-        walk.push(id);
+        if id != empty_tree {
+            walk.push(id);
+        }
     }
     for &id in &w.exclude {
-        walk.hide(id);
+        if id != empty_tree {
+            walk.hide(id);
+        }
     }
     walk.set_order(w.order);
     walk.set_reverse(w.reverse);
@@ -5517,6 +5547,8 @@ fn run_rev_list_objects(
                     excluded_objs.insert(ex);
                 }
             }
+        } else if ex == empty_tree_oid() {
+            excluded_objs.insert(ex);
         }
     }
     for &b in boundaries {
@@ -5751,6 +5783,22 @@ fn emit_non_commit_tip(
             }
             ObjectKind::Commit => {}
         },
+        None if *tip == empty_tree_oid() => {
+            collect_tree_objects(
+                odb,
+                tip,
+                "",
+                0,
+                excluded_objs,
+                seen,
+                w,
+                pathspec,
+                emitted,
+                omitted,
+                missing,
+                total_du,
+            )?;
+        }
         None => handle_missing_obj(w.missing_mode, tip, missing)?,
     }
     Ok(())
@@ -5850,18 +5898,27 @@ fn collect_tree_objects(
     if excluded.contains(tree_id) || !seen.insert(*tree_id) {
         return Ok(());
     }
-    let Some(obj) = odb.read(tree_id)? else {
-        return handle_missing_obj(w.missing_mode, tree_id, missing);
+    let (raw_len, tree_obj) = match odb.read(tree_id)? {
+        Some(obj) => {
+            if obj.kind() != ObjectKind::Tree {
+                return Err(CliError::fatal(format!(
+                    "object {} is {}, expected tree",
+                    tree_id,
+                    obj.kind()
+                )));
+            }
+            (obj.data().len() as u64, Some(obj))
+        }
+        // Git treats the canonical empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`)
+        // as an internal virtual tree object even when not physically stored in `.git/objects`.
+        None if *tree_id == empty_tree_oid() => (0, None),
+        None => return handle_missing_obj(w.missing_mode, tree_id, missing),
     };
-    if obj.kind() != ObjectKind::Tree {
-        return Err(CliError::fatal(format!(
-            "object {} is {}, expected tree",
-            tree_id,
-            obj.kind()
-        )));
-    }
-    let raw_len = obj.data().len() as u64;
-    let sz = object_disk_size(odb, tree_id, raw_len);
+    let sz = if tree_obj.is_some() {
+        object_disk_size(odb, tree_id, raw_len)
+    } else {
+        0
+    };
     if filter_allows(w.filter_spec.as_ref(), ObjectKind::Tree, raw_len, depth) {
         *total_du = total_du.saturating_add(sz);
         emitted.push((*tree_id, Some(prefix.to_string()), sz));
@@ -5873,6 +5930,9 @@ fn collect_tree_objects(
         }
     }
 
+    let Some(obj) = tree_obj else {
+        return Ok(());
+    };
     let tree = Tree::parse(obj.data())?;
     for ent in tree.entries() {
         if ent.mode() == FileMode::Gitlink {
@@ -10226,5 +10286,46 @@ mod tests {
         bad_opts.work_tree = Some(PathBuf::from("/.invalid/work/tree"));
         let err = run(&bad_opts, "rev-parse", &[]).expect_err("invalid work tree must fail");
         assert_eq!(err.code, 128);
+    }
+
+    #[test]
+    fn test_rev_list_objects_handles_virtual_empty_tree() {
+        let fx = make_fixture("virtual_empty_tree");
+        let repo = Repo::open(&fx.opts).unwrap();
+        let empty_tree = empty_tree_oid();
+        assert_eq!(
+            empty_tree.to_hex(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+        // Ensure the empty tree is NOT physically present in `.git/objects`.
+        assert!(!repo.odb().exists(&empty_tree).unwrap());
+
+        // `resolve_rev_with_index` and `peel_to_tree` must recognize the virtual empty tree.
+        assert_eq!(
+            resolve_rev_with_index(&repo, None, &empty_tree.to_hex()).unwrap(),
+            empty_tree
+        );
+        assert_eq!(peel_to_tree(repo.odb(), &empty_tree).unwrap(), empty_tree);
+
+        // Write a commit referencing the missing virtual empty tree and walk with `--objects`.
+        let sig = rgit_object::Signature::new(
+            "Tester",
+            "t@example.com",
+            rgit_object::Timestamp::new(1_700_000_000, 0),
+        );
+        let commit = Commit::new(empty_tree, vec![], sig.clone(), sig, vec![], "empty\n");
+        let cid = repo
+            .odb()
+            .write(ObjectKind::Commit, &commit.serialize())
+            .unwrap();
+
+        assert_eq!(
+            run(&fx.opts, "rev-list", &v(&["--objects", &cid.to_hex()])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&fx.opts, "rev-list", &v(&["--objects", &empty_tree.to_hex()])).unwrap(),
+            0
+        );
     }
 }

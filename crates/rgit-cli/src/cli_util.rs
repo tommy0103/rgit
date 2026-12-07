@@ -2142,6 +2142,14 @@ pub fn resolve_reflog_date_expr<'a>(
     Some((lookup, tail))
 }
 
+/// Canonical SHA-1 hex of Git's well-known empty tree object (`tree 0\0`).
+pub const EMPTY_TREE_HEX: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Returns Git's canonical empty tree object ID (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`).
+pub fn empty_tree_oid() -> ObjectId {
+    hash_object(ObjectKind::Tree, &[])
+}
+
 /// Resolves a single revision expression with optional read-only index access (for `:<path>`
 /// and `:<stage>:<path>`).
 pub fn resolve_rev_with_index(
@@ -2169,14 +2177,31 @@ pub fn resolve_rev_with_index(
     } else {
         expr
     };
-    resolve_single_object(
+    match resolve_single_object(
         repo.odb(),
         repo.refs(),
         index,
         effective,
         head_name.as_deref(),
-    )
-    .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)))
+    ) {
+        Ok(oid) => Ok(oid),
+        Err(e) => {
+            // Git treats the canonical empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`)
+            // as an internal virtual object even when not physically stored in `.git/objects`.
+            let trimmed = effective.trim();
+            let base = trimmed
+                .strip_suffix("^{tree}")
+                .or_else(|| trimmed.strip_suffix("^{}"))
+                .unwrap_or(trimmed);
+            if base.eq_ignore_ascii_case(EMPTY_TREE_HEX) {
+                return Ok(empty_tree_oid());
+            }
+            Err(CliError::fatal(format!(
+                "ambiguous argument '{}': {}",
+                expr, e
+            )))
+        }
+    }
 }
 
 fn current_head_refname(repo: &Repo) -> Option<String> {
@@ -2197,6 +2222,9 @@ pub fn peel_to_commit(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliError> {
 /// Peels an object id (through annotated tags and commits) to a `Tree`, or returns a fatal
 /// `CliError`.
 pub fn peel_to_tree(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliError> {
+    if *id == empty_tree_oid() {
+        return Ok(*id);
+    }
     match peel(odb, id, ObjectKind::Tree)? {
         Some(tree_id) => Ok(tree_id),
         None => Err(CliError::fatal(format!("{} is not a tree-ish", id))),

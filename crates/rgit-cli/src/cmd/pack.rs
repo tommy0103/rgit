@@ -2502,20 +2502,19 @@ fn index_pack_with_streams_inner<R: Read, W: Write, E: Write>(
     };
 
     let idx_res = {
-        let existing_checker = |oid: &ObjectId| -> Option<(ObjectKind, Vec<u8>)> {
+        let existing_checker = |oid: &ObjectId| -> Result<Option<(ObjectKind, Vec<u8>)>, CliError> {
             if let Some(ref repo) = repo_opt {
                 if !repo.odb().exists(oid).unwrap_or(false) {
-                    return None;
+                    return Ok(None);
                 }
                 repo.odb()
                     .read(oid)
-                    .ok()
-                    .flatten()
-                    .map(|o| (o.kind(), o.into_data()))
+                    .map(|opt| opt.map(|o| (o.kind(), o.into_data())))
+                    .map_err(CliError::from)
             } else if let Some(ref store) = tolerant_store {
-                store.read(oid).ok().flatten()
+                store.read(oid)
             } else {
-                None
+                Ok(None)
             }
         };
         let has_repo = repo_opt.is_some() || tolerant_store.is_some();

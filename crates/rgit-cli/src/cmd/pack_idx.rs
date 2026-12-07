@@ -843,11 +843,14 @@ impl TolerantPackStore {
         depth: usize,
         visiting: &mut HashSet<ObjectId>,
     ) -> Result<Option<(ObjectKind, Vec<u8>)>, CliError> {
-        if let Ok(Some(obj)) = self.loose.read(oid) {
-            return Ok(Some(obj));
-        }
-
         let mut first_err: Option<CliError> = None;
+        match self.loose.read(oid) {
+            Ok(Some(obj)) => return Ok(Some(obj)),
+            Ok(None) => {}
+            Err(e) => {
+                first_err = Some(CliError::from(e));
+            }
+        }
         for pack in &self.packs {
             let Some(ref pf) = pack.pack_file else {
                 continue;
@@ -1937,7 +1940,9 @@ pub fn index_pack_file_to_entries(
     strict: bool,
     check_self_contained: bool,
 ) -> Result<IndexPackResult, CliError> {
-    index_pack_file_to_entries_checked::<fn(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>>(
+    index_pack_file_to_entries_checked::<
+        fn(&ObjectId) -> Result<Option<(ObjectKind, Vec<u8>)>, CliError>,
+    >(
         pack_path,
         allow_duplicates,
         strict,
@@ -1949,8 +1954,12 @@ pub fn index_pack_file_to_entries(
 /// Validates and indexes a `.pack` v2 file with optional local-repository SHA-1 collision checking.
 ///
 /// When `existing_reader` is `Some(f)`, every resolved object `(oid, kind, payload)` is compared
-/// against any pre-existing local copy returned by `f(&oid)`; if the type or bytes differ,
-/// indexing fails with `SHA1 COLLISION FOUND WITH <oid> !`.
+/// against any pre-existing local copy returned by `f(&oid)`:
+/// - `Ok(None)`: object does not exist locally.
+/// - `Ok(Some((local_kind, local_data)))`: if type or bytes differ, fails with
+///   `SHA1 COLLISION FOUND WITH <oid> !`.
+/// - `Err(err)`: local object exists but is corrupt (bad zlib/header/CRC); propagates `err`
+///   without emitting a misleading collision message.
 pub fn index_pack_file_to_entries_checked<F>(
     pack_path: &Path,
     allow_duplicates: bool,
@@ -1959,7 +1968,7 @@ pub fn index_pack_file_to_entries_checked<F>(
     mut existing_reader: Option<F>,
 ) -> Result<IndexPackResult, CliError>
 where
-    F: FnMut(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>,
+    F: FnMut(&ObjectId) -> Result<Option<(ObjectKind, Vec<u8>)>, CliError>,
 {
     let pack_file = File::open(pack_path).map_err(|e| {
         CliError::fatal(format!("cannot open packfile '{}': {}", pack_path.display(), e))
@@ -2044,7 +2053,7 @@ where
             }
         }
         if let Some(ref mut read_existing) = existing_reader {
-            if let Some((local_kind, local_data)) = read_existing(&oid) {
+            if let Some((local_kind, local_data)) = read_existing(&oid)? {
                 if local_kind != kind || local_data.as_slice() != payload {
                     return Err(CliError::fatal(format!(
                         "SHA1 COLLISION FOUND WITH {} !",
@@ -2712,6 +2721,63 @@ mod tests {
         assert!(w.contains(&tag_oid.to_hex()), "missing oid in warning: {}", w);
         assert!(w.contains("missingTaggerEntry"), "missing tagger code: {}", w);
         assert!(w.contains("expected 'tagger' line"), "missing detail: {}", w);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_pack_distinguishes_corrupt_local_object_from_sha1_collision() {
+        let dir = temp_dir("corrupt_vs_collision");
+        let blob_data = b"content\n";
+        let blob_oid = rgit_object::hash_object(ObjectKind::Blob, blob_data);
+        let (pack_bytes, _, _) = build_minimal_pack(&[(ObjectKind::Blob, blob_data)]);
+        let pack_path = dir.join("sample.pack");
+        fs::write(&pack_path, &pack_bytes).unwrap();
+
+        // Case 1: valid pre-existing local object with different bytes -> SHA1 COLLISION FOUND.
+        let collision_err = index_pack_file_to_entries_checked(
+            &pack_path,
+            true,
+            false,
+            false,
+            Some(|oid: &ObjectId| {
+                if *oid == blob_oid {
+                    Ok(Some((ObjectKind::Blob, b"different bytes\n".to_vec())))
+                } else {
+                    Ok(None)
+                }
+            }),
+        )
+        .expect_err("different valid local bytes must trigger SHA1 collision");
+        assert!(
+            collision_err.message.contains("SHA1 COLLISION FOUND"),
+            "expected SHA1 COLLISION FOUND, got: {}",
+            collision_err.message
+        );
+
+        // Case 2: corrupt pre-existing local object -> propagate corrupt error WITHOUT "collision".
+        let corrupt_err = index_pack_file_to_entries_checked(
+            &pack_path,
+            true,
+            false,
+            false,
+            Some(|oid: &ObjectId| {
+                if *oid == blob_oid {
+                    Err(CliError::fatal(format!(
+                        "corrupt zlib stream in loose object {}",
+                        oid
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }),
+        )
+        .expect_err("corrupt local object must fail");
+        assert!(
+            !corrupt_err.message.to_ascii_lowercase().contains("collision"),
+            "corrupt local object must NOT mention collision, got: {}",
+            corrupt_err.message
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

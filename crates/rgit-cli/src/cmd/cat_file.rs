@@ -76,11 +76,12 @@ fn mode_object_type(mode: FileMode) -> &'static str {
 }
 
 /// Fast-path OID resolution: parses exact 40-hex strings directly when the object (or a
-/// replace ref for it) exists, falling back to full revision parsing with index support.
+/// replace ref for it, or Git's virtual empty tree) exists, falling back to full revision
+/// parsing with index support.
 pub(crate) fn resolve_object_fast(repo: &Repo, spec: &str) -> Result<ObjectId, CliError> {
     if spec.len() == 40 {
         if let Ok(oid) = ObjectId::from_hex(spec) {
-            if repo.odb().exists(&oid)? {
+            if oid == crate::cli_util::empty_tree_oid() || repo.odb().exists(&oid)? {
                 return Ok(oid);
             }
         }
