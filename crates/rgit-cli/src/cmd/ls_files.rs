@@ -1,11 +1,12 @@
 //! `git ls-files` subcommand implementation (extracted from `cmd/index.rs`).
 
 use crate::cli_util::{
-    abbrev_oid, load_repo_ignore_defaults, peel_to_tree, resolve_rev_with_index, CliError,
+    abbrev_oid, is_foreign_nested_git_repo, load_repo_ignore_defaults, peel_to_tree,
+    resolve_rev_with_index, CliError,
 };
 use crate::cmd::index::{
     check_worktree_entry, core_filemode, core_symlinks, core_trustctime, flatten_tree,
-    format_output_path, is_missing_err, is_nested_git_repo, join_wt, load_index_at, os_bytes,
+    format_output_path, is_missing_err, join_wt, load_index_at, os_bytes,
     parse_reuc_extension, WorktreeCheck,
 };
 use crate::global::GlobalOpts;
@@ -13,7 +14,9 @@ use crate::repo::Repo;
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, StatData};
 use rgit_object::ObjectId;
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{AttributeStack, AttributeValue, IgnoreStack, MatchResult, Pathspec};
+use rgit_refs_config::{
+    AttributeStack, AttributeValue, IgnoreStack, MatchResult, Pathspec, PathspecOptions,
+};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -345,13 +348,19 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
             None
         }
     } else {
-        Some(Pathspec::parse(&preprocessed_specs, &ps_opts, prefix_path)?)
+        let mut expanded = Vec::with_capacity(preprocessed_specs.len());
+        for spec in &preprocessed_specs {
+            expand_default_literal_fallback(spec, &ps_opts, &mut expanded);
+        }
+        Some(Pathspec::parse(&expanded, &ps_opts, prefix_path)?)
     };
 
     let mut per_arg_specs: Vec<(String, Pathspec, bool)> = Vec::new();
     if ls.error_unmatch {
         for (raw, pre) in ls.pathspecs.iter().zip(preprocessed_specs.iter()) {
-            let sp = Pathspec::parse(&[pre.clone()], &ps_opts, prefix_path)?;
+            let mut expanded = Vec::with_capacity(2);
+            expand_default_literal_fallback(pre, &ps_opts, &mut expanded);
+            let sp = Pathspec::parse(&expanded, &ps_opts, prefix_path)?;
             per_arg_specs.push((raw.clone(), sp, false));
         }
     }
@@ -568,7 +577,7 @@ pub(crate) fn cmd_ls_files(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     // -----------------------------------------------------------------------
     if ls.show_killed {
         let wt = repo.work_tree()?;
-        let killed = collect_killed_paths(wt, &index, &pathspec)?;
+        let killed = collect_killed_paths(wt, repo.paths().git_dir(), &index, &pathspec)?;
         for rel in killed {
             mark_matched(&rel, false);
             if effective_dedup && !dedup_seen.insert(rel.clone()) {
@@ -1088,8 +1097,25 @@ fn collect_tracked_dirs(index: &Index) -> HashSet<Vec<u8>> {
 /// 1. If index has `a/b`, and on disk `a` is a regular file or symlink -> `a` is killed.
 /// 2. If index has file `a`, and on disk `a` is a directory -> every file inside `a/` on disk
 ///    is killed.
+fn expand_default_literal_fallback(spec: &str, ps_opts: &PathspecOptions, out: &mut Vec<String>) {
+    out.push(spec.to_string());
+    if ps_opts.glob || ps_opts.literal || ps_opts.noglob {
+        return;
+    }
+    if let Some(rest) = spec.strip_prefix(":(top)") {
+        if rest.contains('*') || rest.contains('?') || rest.contains('[') {
+            out.push(format!(":(top,literal){}", rest));
+        }
+    } else if !spec.starts_with(':')
+        && (spec.contains('*') || spec.contains('?') || spec.contains('['))
+    {
+        out.push(format!(":(literal){}", spec));
+    }
+}
+
 fn collect_killed_paths(
     wt: &Path,
+    our_git_dir: &Path,
     index: &Index,
     pathspec: &Option<Pathspec>,
 ) -> Result<Vec<Vec<u8>>, CliError> {
@@ -1115,7 +1141,7 @@ fn collect_killed_paths(
         let fs_path = join_wt(wt, rel);
         if let Ok(meta) = fs::symlink_metadata(&fs_path) {
             if meta.is_dir() {
-                collect_all_files_under_dir(&fs_path, rel, pathspec, &mut killed)?;
+                collect_all_files_under_dir(&fs_path, rel, our_git_dir, pathspec, &mut killed)?;
             }
         }
     }
@@ -1126,6 +1152,7 @@ fn collect_killed_paths(
 fn collect_all_files_under_dir(
     dir_fs: &Path,
     rel_dir: &[u8],
+    our_git_dir: &Path,
     pathspec: &Option<Pathspec>,
     out: &mut BTreeSet<Vec<u8>>,
 ) -> Result<(), CliError> {
@@ -1152,14 +1179,14 @@ fn collect_all_files_under_dir(
         child_rel.extend_from_slice(&name);
 
         if ft.is_dir() {
-            if is_nested_git_repo(&child_fs) {
+            if is_foreign_nested_git_repo(&child_fs, our_git_dir) {
                 let mut with_slash = child_rel.clone();
                 with_slash.push(b'/');
                 if matches_opt_ps(pathspec, &child_rel, true) {
                     out.insert(with_slash);
                 }
             } else {
-                collect_all_files_under_dir(&child_fs, &child_rel, pathspec, out)?;
+                collect_all_files_under_dir(&child_fs, &child_rel, our_git_dir, pathspec, out)?;
             }
         } else if matches_opt_ps(pathspec, &child_rel, false) {
             out.insert(child_rel);
@@ -1288,8 +1315,8 @@ fn collect_other_paths(
                     || check_ignore_entry(cmdl_ignore, ignore, &child_rel, true)
                         == MatchResult::Ignored;
 
-                // Nested git repository (untracked): Git treats it as an untracked dir with trailing `/`
-                if !has_tracked && is_nested_git_repo(&child_fs) {
+                // Foreign nested git repository (untracked): Git treats it as an untracked dir with trailing `/`
+                if !has_tracked && is_foreign_nested_git_repo(&child_fs, repo.paths().git_dir()) {
                     let want = if ls.show_ignored {
                         is_ignored
                     } else {

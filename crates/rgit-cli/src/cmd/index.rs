@@ -279,7 +279,7 @@ fn read_stdin_lines(nul_terminated: bool, unquote: bool) -> Result<Vec<Vec<u8>>,
 
 /// Returns `Some(head_oid)` if `dir` is a nested git repository (has `.git` directory or valid
 /// gitfile) whose `HEAD` resolves to a valid object ID.
-fn read_submodule_head(dir: &Path) -> Option<ObjectId> {
+pub(crate) fn read_submodule_head(dir: &Path) -> Option<ObjectId> {
     let dot_git = dir.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     let git_dir = if meta.is_dir() {
@@ -328,7 +328,15 @@ pub(crate) fn clear_df_conflicts_for_file(index: &mut Index, rel: &[u8]) {
     let mut prefix = Vec::with_capacity(rel.len() + 1);
     prefix.extend_from_slice(rel);
     prefix.push(b'/');
-    index.entries_mut().retain(|e| !e.path().starts_with(&prefix));
+    let descendants: Vec<Vec<u8>> = index
+        .entries()
+        .iter()
+        .filter(|e| e.path().starts_with(&prefix))
+        .map(|e| e.path().to_vec())
+        .collect();
+    for p in descendants {
+        index.remove(&p, None);
+    }
 }
 
 /// Checks whether `index` has any file/dir conflict with `rel`.
@@ -598,7 +606,7 @@ fn set_reuc_extension(index: &mut Index, entries: &[ReucEntry]) {
 }
 
 /// Records any unmerged stages for `path` into the index's `REUC` extension before resolving.
-fn record_reuc_before_resolve(index: &mut Index, path: &[u8]) {
+pub(crate) fn record_reuc_before_resolve(index: &mut Index, path: &[u8]) {
     let mut modes = [0u32; 3];
     let mut oids = [None, None, None];
     let mut any = false;
@@ -1363,13 +1371,14 @@ fn update_single_rel_path(
                     }
                 }
             }
-            // Preserve executable bit from existing entry when `core.filemode = false`.
+            // Preserve executable bit from existing entry when `core.filemode = false`,
+            // and default newly added regular files to `100644` (`t3700.8`).
             if !filemode && (mode == 0o100644 || mode == 0o100755) {
-                if let Some(ref ex) = existing {
-                    if ex.mode() == 0o100644 || ex.mode() == 0o100755 {
-                        mode = ex.mode();
-                    }
-                }
+                mode = existing
+                    .as_ref()
+                    .filter(|ex| ex.mode() == 0o100644 || ex.mode() == 0o100755)
+                    .map(|ex| ex.mode())
+                    .unwrap_or(0o100644);
             }
             if let Some(exec) = st.chmod_mode {
                 if mode == 0o100644 || mode == 0o100755 {

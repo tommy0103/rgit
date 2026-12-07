@@ -2868,47 +2868,43 @@ fn collect_tree_to_worktree_diff(
         // If present in index, use index stat cache to avoid reading clean files; if missing from
         // index, it is deleted (unless present on disk? In Git `diff <tree>` & `diff-index <tree>`
         // ONLY consider tracked paths in index/tree, never untracked files!).
-        let new_side: Option<(u32, ObjectId, Option<Vec<u8>>, bool)> = match idx_entries {
+        let new_side: Option<(u32, ObjectId, Option<Vec<u8>>, bool, bool)> = match idx_entries {
             None => None,
             Some(entries) => {
                 let entry = entries[0];
                 if entry.flags().assume_unchanged() || entry.flags().skip_worktree() {
-                    Some((entry.mode(), *entry.id(), None, false))
+                    Some((entry.mode(), *entry.id(), None, false, false))
                 } else if is_gitlink_mode(Some(entry.mode())) {
                     let full = wt.join(String::from_utf8_lossy(&path).as_ref());
                     if let Some(sub_oid) = read_gitlink_head(&full) {
                         let dirty = sub_oid != *entry.id();
-                        Some((0o160000, sub_oid, None, dirty))
+                        Some((0o160000, sub_oid, None, dirty, false))
                     } else {
-                        Some((0o160000, *entry.id(), None, false))
+                        Some((0o160000, *entry.id(), None, false, false))
                     }
-                } else if classify_worktree_index_stat(
-                    wt,
-                    entry,
-                    idx_mtime,
-                    cli_opts.file_mode,
-                    cli_opts.trust_ctime,
-                ) == WorktreeStatState::Clean
-                {
-                    Some((entry.mode(), *entry.id(), None, false))
                 } else {
-                    match read_worktree_entry(wt, &path, entry.mode(), cli_opts.file_mode)? {
-                        None => {
-                            if cli_opts.flag_m && cli_opts.plumbing {
-                                // `diff-index -m`: match missing files as deleted even when
-                                // index stat is clean (already handled by returning None).
-                                None
-                            } else {
-                                None
+                    let stat_state = classify_worktree_index_stat(
+                        wt,
+                        entry,
+                        idx_mtime,
+                        cli_opts.file_mode,
+                        cli_opts.trust_ctime,
+                    );
+                    if stat_state == WorktreeStatState::Clean {
+                        Some((entry.mode(), *entry.id(), None, false, false))
+                    } else {
+                        match read_worktree_entry(wt, &path, entry.mode(), cli_opts.file_mode)? {
+                            None => None,
+                            Some((wt_mode, wt_bytes)) => {
+                                let wt_id = hash_object(ObjectKind::Blob, &wt_bytes);
+                                let dirty = wt_mode != entry.mode() || wt_id != *entry.id();
+                                if dirty {
+                                    extra.blobs.entry(wt_id).or_insert_with(|| wt_bytes.clone());
+                                }
+                                let stat_dirty_plumbing = cli_opts.plumbing
+                                    && stat_state == WorktreeStatState::StatDirty;
+                                Some((wt_mode, wt_id, Some(wt_bytes), dirty, stat_dirty_plumbing))
                             }
-                        }
-                        Some((wt_mode, wt_bytes)) => {
-                            let wt_id = hash_object(ObjectKind::Blob, &wt_bytes);
-                            let dirty = wt_mode != entry.mode() || wt_id != *entry.id();
-                            if dirty {
-                                extra.blobs.entry(wt_id).or_insert_with(|| wt_bytes.clone());
-                            }
-                            Some((wt_mode, wt_id, Some(wt_bytes), dirty))
                         }
                     }
                 }
@@ -2936,7 +2932,7 @@ fn collect_tree_to_worktree_diff(
                     need_hunks,
                 )?);
             }
-            (None, Some((nm, nid, wt_bytes_opt, dirty))) => {
+            (None, Some((nm, nid, wt_bytes_opt, dirty, _))) => {
                 if dirty {
                     extra.dirty_worktree_new.insert(path.clone());
                 }
@@ -2961,8 +2957,24 @@ fn collect_tree_to_worktree_diff(
                     need_hunks,
                 )?);
             }
-            (Some((om, oid)), Some((nm, nid, wt_bytes_opt, dirty))) => {
+            (Some((om, oid)), Some((nm, nid, wt_bytes_opt, dirty, stat_dirty_plumbing))) => {
                 if om == nm && oid == nid {
+                    if stat_dirty_plumbing {
+                        extra.dirty_worktree_new.insert(path.clone());
+                        files.push(DiffFile {
+                            old_path: Some(path.clone()),
+                            new_path: Some(path),
+                            old_mode: Some(om),
+                            new_mode: Some(nm),
+                            old_id: Some(oid),
+                            new_id: Some(nid),
+                            status: DiffStatus::Modified,
+                            similarity: None,
+                            hunks: Vec::new(),
+                            binary: false,
+                        });
+                        continue;
+                    }
                     if cli_opts.find_copies_harder {
                         unmodified.push(UnmodifiedSource {
                             path,

@@ -3184,6 +3184,28 @@ pub fn load_repo_ignore_defaults(repo: &Repo) -> Result<IgnoreStack, CliError> {
     Ok(stack)
 }
 
+/// Returns `true` when `dir` contains a `.git` directory or valid gitfile pointing to a
+/// **foreign** repository (i.e. NOT equal to `our_git_dir`).
+///
+/// When `core.worktree` or `--git-dir` points at a repository located inside the worktree
+/// (e.g. `git --git-dir=repo/.git add repo` or `git -C repo ls-files -o ..` when `core.worktree`
+/// is the parent of `repo`), `repo/.git` is our own `git_dir` and `repo/` must be traversed
+/// normally rather than treated as an embedded nested repository (`t2205`).
+pub fn is_foreign_nested_git_repo(dir: &Path, our_git_dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let nested_git_dir = match fs::metadata(&dot_git) {
+        Ok(m) if m.is_dir() => dot_git,
+        Ok(m) if m.is_file() => match rgit_refs_config::repo::parse_gitfile(&dot_git) {
+            Ok(gd) => gd,
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    let canon_nested = fs::canonicalize(&nested_git_dir).unwrap_or(nested_git_dir);
+    let canon_ours = fs::canonicalize(our_git_dir).unwrap_or_else(|_| our_git_dir.to_path_buf());
+    canon_nested != canon_ours
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -4028,6 +4050,47 @@ mod tests {
         let pack_mtime_after = fs::metadata(&res.pack_path).unwrap().modified().unwrap();
         assert!(pack_mtime_after > SystemTime::now() - Duration::from_secs(60));
         assert!(!loose_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_foreign_nested_git_repo_distinguishes_own_git_dir_from_foreign() {
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-foreign-nested-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let own_repo = root.join("repo");
+        let own_gd = own_repo.join(".git");
+        let foreign_repo = root.join("foreign");
+        let foreign_gd = foreign_repo.join(".git");
+        let plain_dir = root.join("plain");
+        let gitfile_own = root.join("linked_own");
+        let gitfile_foreign = root.join("linked_foreign");
+
+        fs::create_dir_all(&own_gd).unwrap();
+        fs::create_dir_all(&foreign_gd).unwrap();
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::create_dir_all(&gitfile_own).unwrap();
+        fs::create_dir_all(&gitfile_foreign).unwrap();
+
+        fs::write(
+            gitfile_own.join(".git"),
+            format!("gitdir: {}\n", own_gd.display()),
+        )
+        .unwrap();
+        fs::write(
+            gitfile_foreign.join(".git"),
+            format!("gitdir: {}\n", foreign_gd.display()),
+        )
+        .unwrap();
+
+        assert!(!is_foreign_nested_git_repo(&own_repo, &own_gd));
+        assert!(is_foreign_nested_git_repo(&foreign_repo, &own_gd));
+        assert!(!is_foreign_nested_git_repo(&plain_dir, &own_gd));
+        assert!(!is_foreign_nested_git_repo(&gitfile_own, &own_gd));
+        assert!(is_foreign_nested_git_repo(&gitfile_foreign, &own_gd));
 
         let _ = fs::remove_dir_all(&root);
     }

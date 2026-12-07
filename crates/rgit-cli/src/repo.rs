@@ -406,38 +406,44 @@ impl Repo {
 }
 
 /// Converts a repository-relative path `repo_rel` into a path relative to `prefix`
-/// (`""` or `"a/b/"`).
+/// (`""` or `"a/b/"`), preserving any trailing `'/'` directory marker (`t2205.3`).
 pub fn relative_to_prefix(prefix: &str, repo_rel: &str) -> String {
+    let trailing_slash = repo_rel.ends_with('/');
     let clean_prefix = prefix.trim_matches('/');
     let clean_rel = repo_rel.trim_matches('/');
-    if clean_prefix.is_empty() {
-        return clean_rel.to_string();
-    }
-    if clean_rel == clean_prefix {
-        return ".".to_string();
-    }
-    let p_parts: Vec<&str> = clean_prefix.split('/').collect();
-    let r_parts: Vec<&str> = if clean_rel.is_empty() {
-        Vec::new()
-    } else {
-        clean_rel.split('/').collect()
-    };
-    let mut common = 0;
-    while common < p_parts.len() && common < r_parts.len() && p_parts[common] == r_parts[common] {
-        common += 1;
-    }
-    let mut out: Vec<&str> = Vec::new();
-    for _ in common..p_parts.len() {
-        out.push("..");
-    }
-    for part in &r_parts[common..] {
-        out.push(part);
-    }
-    if out.is_empty() {
+    let mut result = if clean_prefix.is_empty() {
+        clean_rel.to_string()
+    } else if clean_rel == clean_prefix {
         ".".to_string()
     } else {
-        out.join("/")
+        let p_parts: Vec<&str> = clean_prefix.split('/').collect();
+        let r_parts: Vec<&str> = if clean_rel.is_empty() {
+            Vec::new()
+        } else {
+            clean_rel.split('/').collect()
+        };
+        let mut common = 0;
+        while common < p_parts.len() && common < r_parts.len() && p_parts[common] == r_parts[common]
+        {
+            common += 1;
+        }
+        let mut out: Vec<&str> = Vec::new();
+        for _ in common..p_parts.len() {
+            out.push("..");
+        }
+        for part in &r_parts[common..] {
+            out.push(part);
+        }
+        if out.is_empty() {
+            ".".to_string()
+        } else {
+            out.join("/")
+        }
+    };
+    if trailing_slash && !result.is_empty() && !result.ends_with('/') {
+        result.push('/');
     }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1318,9 @@ mod tests {
         assert_eq!(repo.display_path("crates/other/a.rs"), "../other/a.rs");
         assert_eq!(repo.display_path("Cargo.toml"), "../../Cargo.toml");
         assert_eq!(repo.display_path("crates/core"), ".");
+        assert_eq!(repo.display_path("crates/core/"), "./");
+        assert_eq!(repo.display_path("crates/other/"), "../other/");
+        assert_eq!(relative_to_prefix("", "repo/"), "repo/");
 
         let _ = fs::remove_dir_all(&root);
     }

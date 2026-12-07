@@ -2,29 +2,26 @@
 //! `add`, `rm`, `mv`, `clean`, `status`, `checkout`, `switch`, `restore`, `worktree`, `commit`.
 
 use crate::cli_util::{
-    abbrev_oid, adjust_shared_perm_repo, build_pathspec, canonicalize_dir_case_for_index,
-    checkout_tree_case_aware, core_ignorecase, emit_odb_permission_denied, freshen_object,
-    freshen_tree_objects, has_symlink_leading_path, is_odb_permission_denied_idx,
+    abbrev_oid, adjust_shared_perm_repo, build_pathspec, checkout_tree_case_aware, core_ignorecase,
+    emit_odb_permission_denied, freshen_object, freshen_tree_objects, is_odb_permission_denied_idx,
     is_odb_permission_denied_odb, load_repo_ignore_defaults, parse_git_date_now, peel_to_commit,
     peel_to_tree, quote_path_for_config, resolve_reflog_signature, resolve_rev,
-    resolve_rev_with_index, should_log_ref, write_object_and_freshen, CliError, IdentResolver,
+    resolve_rev_with_index, should_log_ref, CliError, IdentResolver,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
     add_paths, clean_paths, move_paths, remove_paths, restore_paths, status, update_head,
     AddOptions, CheckoutTreeOptions, CleanOptions, ConflictSide, EntryFlags, HeadTarget, Index,
-    IndexEntry, IndexWriteOptions, MoveOptions, RefreshOptions, RemoveOptions, RestoreOptions,
-    StatData, StatusEntry, StatusOptions, StatusReport, StatusState, WorktreeAddOptions,
-    WorktreeOps, WorktreeRemoveOptions,
+    IndexEntry, IndexWriteOptions, MoveOptions, RemoveOptions, RestoreOptions, StatData,
+    StatusEntry, StatusOptions, StatusReport, StatusState, WorktreeAddOptions, WorktreeOps,
+    WorktreeRemoveOptions,
 };
 use rgit_merge_rebase::{merge_blobs, BlobMergeOptions, ConflictStyle};
 use rgit_object::{hash_object, Commit, FileMode, ObjectId, ObjectKind, Signature, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::repo::parse_gitfile;
-use rgit_refs_config::{
-    AttributeStack, AttributeValue, Config, Head, IgnoreStack, MatchResult, Pathspec, RefName,
-};
+use rgit_refs_config::{Config, Head, IgnoreStack, MatchResult, Pathspec, RefName};
 use rgit_revwalk_diff::{
     detect_renames_with_odb, DiffFile, DiffOptions, DiffStatus, IndexView, RenameOptions,
 };
@@ -41,7 +38,7 @@ const ZERO_OID_HEX: &str = "0000000000000000000000000000000000000000";
 /// Dispatches worktree porcelain subcommands.
 pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, CliError> {
     match command {
-        "add" => cmd_add(opts, args),
+        "add" => crate::cmd::add::cmd_add(opts, args),
         "rm" => cmd_rm(opts, args),
         "mv" => cmd_mv(opts, args),
         "clean" => cmd_clean(opts, args),
@@ -63,14 +60,14 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
 // Shared helpers
 // ============================================================================
 
-fn config_bool(config: &Config, key: &str, default: bool) -> bool {
+pub(crate) fn config_bool(config: &Config, key: &str, default: bool) -> bool {
     config
         .get_bool(key)
         .and_then(|r| r.ok())
         .unwrap_or(default)
 }
 
-fn is_missing_err(e: &io::Error) -> bool {
+pub(crate) fn is_missing_err(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(20)
 }
 
@@ -78,7 +75,7 @@ fn bytes_to_path(b: &[u8]) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(b.to_vec()))
 }
 
-fn join_wt(wt: &Path, rel: &[u8]) -> PathBuf {
+pub(crate) fn join_wt(wt: &Path, rel: &[u8]) -> PathBuf {
     if rel.is_empty() {
         wt.to_path_buf()
     } else {
@@ -86,14 +83,14 @@ fn join_wt(wt: &Path, rel: &[u8]) -> PathBuf {
     }
 }
 
-fn is_strict_descendant(path: &[u8], dir: &[u8]) -> bool {
+pub(crate) fn is_strict_descendant(path: &[u8], dir: &[u8]) -> bool {
     if dir.is_empty() {
         return !path.is_empty();
     }
     path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
 }
 
-fn has_pathspec_magic_or_glob(s: &str) -> bool {
+pub(crate) fn has_pathspec_magic_or_glob(s: &str) -> bool {
     s.starts_with(":(")
         || s.starts_with(":/")
         || s.starts_with(":!")
@@ -103,18 +100,18 @@ fn has_pathspec_magic_or_glob(s: &str) -> bool {
         || s.contains('[')
 }
 
-fn read_or_empty_index(repo: &Repo) -> Result<Index, CliError> {
+pub(crate) fn read_or_empty_index(repo: &Repo) -> Result<Index, CliError> {
     Ok(crate::cmd::index::load_index_at(repo.index_path(), repo.config())?.0)
 }
 
-fn write_index(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
+pub(crate) fn write_index(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
     crate::cmd::index::normalize_index_version_for_write(index, None);
     index
         .write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())
         .map_err(CliError::from)
 }
 
-fn format_display_path(repo: &Repo, rel: &[u8], relative: bool, quote: bool) -> String {
+pub(crate) fn format_display_path(repo: &Repo, rel: &[u8], relative: bool, quote: bool) -> String {
     let raw = if relative {
         let s = String::from_utf8_lossy(rel);
         repo.display_path(&s).into_bytes()
@@ -341,7 +338,7 @@ fn resolve_conflict_style(config: &Config, explicit: Option<&str>) -> Result<Con
     }
 }
 
-fn parse_pathspec_flag(
+pub(crate) fn parse_pathspec_flag(
     args: &[String],
     i: &mut usize,
     from_file: &mut Option<PathBuf>,
@@ -371,7 +368,10 @@ fn parse_pathspec_flag(
 
 /// Converts absolute pathspec arguments inside the worktree into repo-root `:/...` pathspecs
 /// so `Pathspec::parse` matches them accurately (e.g. `git commit "$(pwd)/a/b"`).
-fn normalize_pathspecs_for_repo(repo: &Repo, raw: &[String]) -> Result<Vec<String>, CliError> {
+pub(crate) fn normalize_pathspecs_for_repo(
+    repo: &Repo,
+    raw: &[String],
+) -> Result<Vec<String>, CliError> {
     let mut out = Vec::with_capacity(raw.len());
     for s in raw {
         if s.starts_with('/') && !s.starts_with(':') {
@@ -402,623 +402,7 @@ fn commit_subject(odb: &Odb, oid: &ObjectId) -> String {
         .unwrap_or_default()
 }
 
-// ============================================================================
-// 1. `git add`
-// ============================================================================
-
-fn cmd_add(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut all = false;
-    let mut no_all = false;
-    let mut update = false;
-    let mut force = false;
-    let mut dry_run = false;
-    let mut verbose = false;
-    let mut intent_to_add = false;
-    let mut refresh = false;
-    let mut ignore_errors = false;
-    let mut ignore_missing = false;
-    let mut renormalize = false;
-    let mut chmod_exec: Option<bool> = None;
-    let mut pathspec_from_file: Option<PathBuf> = None;
-    let mut pathspec_file_nul = false;
-    let mut positionals: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    let mut after_dd = false;
-    while i < args.len() {
-        if after_dd {
-            positionals.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        let arg = args[i].as_str();
-        if arg == "--" {
-            after_dd = true;
-            i += 1;
-            continue;
-        }
-        if parse_pathspec_flag(args, &mut i, &mut pathspec_from_file, &mut pathspec_file_nul)? {
-            continue;
-        }
-        match arg {
-            "-A" | "--all" | "--no-ignore-removal" => {
-                all = true;
-                no_all = false;
-            }
-            "--no-all" | "--ignore-removal" => {
-                no_all = true;
-                all = false;
-            }
-            "-u" | "--update" => update = true,
-            "-f" | "--force" => force = true,
-            "-n" | "--dry-run" => dry_run = true,
-            "-v" | "--verbose" => verbose = true,
-            "-N" | "--intent-to-add" => intent_to_add = true,
-            "--refresh" => refresh = true,
-            "--ignore-errors" => ignore_errors = true,
-            "--ignore-missing" => ignore_missing = true,
-            "--renormalize" => renormalize = true,
-            "--sparse" | "--no-warn-embedded-repo" => {}
-            "--chmod" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--chmod' requires a value"))?;
-                chmod_exec = Some(parse_chmod_val(v)?);
-                i += 1;
-            }
-            s if s.starts_with("--chmod=") => {
-                chmod_exec = Some(parse_chmod_val(&s["--chmod=".len()..])?);
-            }
-            s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
-                for ch in s[1..].chars() {
-                    match ch {
-                        'A' => {
-                            all = true;
-                            no_all = false;
-                        }
-                        'u' => update = true,
-                        'f' => force = true,
-                        'n' => dry_run = true,
-                        'v' => verbose = true,
-                        'N' => intent_to_add = true,
-                        _ => {
-                            return Err(CliError::usage(format!("unknown switch '{}'", ch)));
-                        }
-                    }
-                }
-            }
-            s if s.starts_with("--") => {
-                return Err(CliError::usage(format!("unknown option '{}'", s)));
-            }
-            _ => positionals.push(arg.to_string()),
-        }
-        i += 1;
-    }
-
-    if all && update {
-        return Err(CliError::usage(
-            "option '--all' cannot be used together with '--update'",
-        ));
-    }
-    if ignore_missing && !dry_run {
-        return Err(CliError::usage(
-            "option '--ignore-missing' can only be used together with '--dry-run'",
-        ));
-    }
-    if pathspec_file_nul && pathspec_from_file.is_none() {
-        return Err(CliError::usage(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
-    }
-    if pathspec_from_file.is_some() && !positionals.is_empty() {
-        return Err(CliError::fatal(
-            "'--pathspec-from-file' and pathspec arguments cannot be used together",
-        ));
-    }
-    if (all || update) && pathspec_from_file.is_some() {
-        return Err(CliError::fatal(
-            "options '--all' and '--update' cannot be used with '--pathspec-from-file'",
-        ));
-    }
-
-    let repo = Repo::open(opts)?;
-    let work_tree = repo.work_tree()?.to_path_buf();
-
-    if !all
-        && !update
-        && !refresh
-        && !renormalize
-        && positionals.is_empty()
-        && pathspec_from_file.is_none()
-    {
-        eprintln!("Nothing specified, nothing added.");
-        eprintln!("hint: Maybe you wanted to say 'git add .'?");
-        return Ok(0);
-    }
-
-    let mut index = read_or_empty_index(&repo)?;
-    let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
-
-    // Handle `--refresh`
-    if refresh {
-        let mut r_opts = RefreshOptions::default();
-        r_opts.fix_racy = true;
-        r_opts.ignore_missing = false;
-        let report = index.refresh(&work_tree, &r_opts)?;
-        if !dry_run && !repo.no_optional_locks() && !report.updated.is_empty() {
-            write_index(&repo, &mut index)?;
-            adjust_shared_perm_repo(&repo)?;
-        }
-        if !report.needs_content_check.is_empty() || !report.missing.is_empty() {
-            for p in &report.needs_content_check {
-                println!("{}: needs update", format_display_path(&repo, p, true, true));
-            }
-            for p in &report.missing {
-                println!("{}: needs update", format_display_path(&repo, p, true, true));
-            }
-            if !ignore_errors {
-                return Ok(1);
-            }
-        }
-        return Ok(0);
-    }
-
-    // Build pathspec / explicit paths.
-    // A path containing glob metacharacters (e.g. `a[a]/three`) without pathspec magic
-    // matches literally when that exact path exists in the worktree or index (unless
-    // `--glob-pathspecs` forces globbing).
-    let ps_opts_eff = opts.effective_pathspec_options(None);
-    let has_magic = |p: &str| {
-        p.starts_with(":(") || p.starts_with(":/") || p.starts_with(":!") || p.starts_with(":^")
-    };
-    let exists_literally = |p: &str| -> bool {
-        if has_magic(p) || ps_opts_eff.glob {
-            return false;
-        }
-        if let Ok(rel) = repo.rel_path(p) {
-            let rel_b = rel.as_bytes();
-            return index.get(rel_b, 0).is_some()
-                || fs::symlink_metadata(join_wt(&work_tree, rel_b)).is_ok();
-        }
-        false
-    };
-    let needs_pathspec = !positionals.is_empty()
-        && positionals
-            .iter()
-            .any(|p| has_pathspec_magic_or_glob(p) && !exists_literally(p));
-
-    let ps_opt: Option<Pathspec> = if let Some(ref pf) = pathspec_from_file {
-        Some(build_pathspec(opts, repo.prefix(), &[], Some(pf), pathspec_file_nul)?)
-    } else if needs_pathspec {
-        let adjusted: Vec<String> = positionals
-            .iter()
-            .map(|p| {
-                if has_pathspec_magic_or_glob(p) && exists_literally(p) {
-                    format!(":(literal){}", p)
-                } else {
-                    p.clone()
-                }
-            })
-            .collect();
-        let norm = normalize_pathspecs_for_repo(&repo, &adjusted)?;
-        Some(build_pathspec(opts, repo.prefix(), &norm, None, false)?)
-    } else {
-        None
-    };
-
-    let ignorecase = core_ignorecase(repo.config());
-    let explicit_paths: Vec<PathBuf> = if ps_opt.is_some() {
-        for p in &positionals {
-            if !p.starts_with(":(") && !p.starts_with(":/") && !p.starts_with(":!") {
-                if let Ok(rel) = repo.rel_path(p) {
-                    let check_rel: Vec<u8> = if p.ends_with('/') && !rel.is_empty() {
-                        let mut v = rel.as_bytes().to_vec();
-                        v.push(b'/');
-                        v
-                    } else {
-                        rel.as_bytes().to_vec()
-                    };
-                    if has_symlink_leading_path(&work_tree, &check_rel) {
-                        return Err(CliError::fatal(format!(
-                            "pathspec '{}' is beyond a symbolic link",
-                            p
-                        )));
-                    }
-                }
-            }
-        }
-        Vec::new()
-    } else {
-        let mut out = Vec::with_capacity(positionals.len());
-        for p in &positionals {
-            let rel = repo.rel_path(p)?;
-            let check_rel: Vec<u8> = if p.ends_with('/') && !rel.is_empty() {
-                let mut v = rel.as_bytes().to_vec();
-                v.push(b'/');
-                v
-            } else {
-                rel.as_bytes().to_vec()
-            };
-            if has_symlink_leading_path(&work_tree, &check_rel) {
-                return Err(CliError::fatal(format!(
-                    "pathspec '{}' is beyond a symbolic link",
-                    p
-                )));
-            }
-            let pb = PathBuf::from(&rel);
-            let pb = if ignorecase {
-                canonicalize_dir_case_for_index(&work_tree, &index, &pb)
-            } else {
-                pb
-            };
-            out.push(pb);
-        }
-        out
-    };
-
-    // Snapshot pre-add tracked paths to distinguish add vs remove for verbose/dry-run output.
-    let before_entries: BTreeMap<Vec<u8>, (u32, ObjectId)> = index
-        .entries()
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path().to_vec(), (e.mode(), *e.id())))
-        .collect();
-
-    // Handle `--renormalize` (re-hash all tracked files with CRLF normalization if text attr/autocrlf).
-    if renormalize {
-        let filter_ps = if let Some(ps) = ps_opt {
-            Some(ps)
-        } else if !positionals.is_empty() {
-            Some(build_pathspec(opts, repo.prefix(), &positionals, None, false)?)
-        } else {
-            None
-        };
-        let mut attrs = AttributeStack::new();
-        let _ = attrs.load_global(repo.config());
-        let root_attr = work_tree.join(".gitattributes");
-        if root_attr.is_file() {
-            let _ = attrs.add_file(Path::new(""), &root_attr);
-        }
-        let _ = attrs.add_info_attributes(repo.paths());
-        let autocrlf = repo.config().get("core.autocrlf").unwrap_or_default();
-        let auto_crlf_on = matches!(
-            autocrlf.trim().to_ascii_lowercase().as_str(),
-            "true" | "input"
-        );
-        let tracked: Vec<Vec<u8>> = index
-            .entries()
-            .iter()
-            .filter(|e| e.stage() == 0 && (e.mode() == 0o100644 || e.mode() == 0o100755))
-            .map(|e| e.path().to_vec())
-            .collect();
-        let mut changed_paths = Vec::new();
-        for rel in tracked {
-            if let Some(ref ps) = filter_ps {
-                if !ps.matches(&rel, false) {
-                    continue;
-                }
-            }
-            let fs_path = join_wt(&work_tree, &rel);
-            let Ok(meta) = fs::symlink_metadata(&fs_path) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let mut data = fs::read(&fs_path)?;
-            let is_text = match attrs.get(&rel, "text") {
-                AttributeValue::Set => true,
-                AttributeValue::Unset => false,
-                _ => auto_crlf_on && !data.iter().take(8000).any(|&b| b == 0),
-            };
-            if is_text && data.windows(2).any(|w| w == b"\r\n") {
-                let mut norm = Vec::with_capacity(data.len());
-                let mut idx_b = 0;
-                while idx_b < data.len() {
-                    if idx_b + 1 < data.len() && data[idx_b] == b'\r' && data[idx_b + 1] == b'\n' {
-                        norm.push(b'\n');
-                        idx_b += 2;
-                    } else {
-                        norm.push(data[idx_b]);
-                        idx_b += 1;
-                    }
-                }
-                data = norm;
-            }
-            let new_oid = if dry_run {
-                hash_object(ObjectKind::Blob, &data)
-            } else {
-                write_object_and_freshen(repo.odb(), ObjectKind::Blob, &data)?
-            };
-            if let Some(entry) = index.get_mut(&rel, 0) {
-                if entry.id() != &new_oid {
-                    entry.set_id(new_oid);
-                    entry.set_stat(StatData::from_metadata(&meta));
-                    changed_paths.push(rel);
-                }
-            }
-        }
-        if !dry_run && !changed_paths.is_empty() {
-            write_index(&repo, &mut index)?;
-            adjust_shared_perm_repo(&repo)?;
-        }
-        if verbose || dry_run {
-            for p in &changed_paths {
-                println!("add '{}'", format_display_path(&repo, p, false, true));
-            }
-        }
-        return Ok(0);
-    }
-
-    // For `--dry-run`, work on a cloned index (and avoid writing to disk).
-    let mut work_index = if dry_run { index.clone() } else { index };
-
-    // If `--ignore-missing` with `--dry-run`, check missing & ignored paths explicitly first.
-    let mut missing_or_ignored_exit = 0;
-    if dry_run && ignore_missing && !explicit_paths.is_empty() {
-        let mut ignored_found = Vec::new();
-        for p in &explicit_paths {
-            let rel = p.as_os_str().as_bytes();
-            let fs_path = join_wt(&work_tree, rel);
-            let is_dir = fs::symlink_metadata(&fs_path).map(|m| m.is_dir()).unwrap_or(false);
-            if !force && !before_entries.contains_key(rel) {
-                let mut st = ignore.clone();
-                // Load ancestor .gitignore files
-                load_ancestor_gitignores(&work_tree, rel, &mut st);
-                if st.check_with_parents(rel, is_dir) == MatchResult::Ignored {
-                    ignored_found.push(rel.to_vec());
-                }
-            }
-        }
-        if !ignored_found.is_empty() {
-            eprintln!("The following paths are ignored by one of your .gitignore files:");
-            for p in &ignored_found {
-                eprintln!("{}", format_display_path(&repo, p, true, false));
-            }
-            eprintln!("hint: Use -f if you really want to add them.");
-            return Ok(1);
-        }
-        // Filter out non-existent untracked paths when `--ignore-missing` is set.
-        let filtered: Vec<PathBuf> = explicit_paths
-            .iter()
-            .filter(|p| {
-                let rel = p.as_os_str().as_bytes();
-                before_entries.contains_key(rel)
-                    || fs::symlink_metadata(join_wt(&work_tree, rel)).is_ok()
-            })
-            .cloned()
-            .collect();
-        if filtered.is_empty() {
-            return Ok(0);
-        }
-        let add_opts = AddOptions {
-            all,
-            update_only: update,
-            intent_to_add,
-            ignore_removal: no_all,
-            force,
-            no_content: false,
-            refresh_only: false,
-            pathspec: None,
-        };
-        let affected = add_paths(
-            repo.paths(),
-            repo.odb(),
-            &mut work_index,
-            &ignore,
-            &filtered,
-            &add_opts,
-        )?;
-        for p in &affected {
-            if work_index.get(p, 0).is_some() {
-                println!("add '{}'", format_display_path(&repo, p, false, true));
-            } else {
-                println!("remove '{}'", format_display_path(&repo, p, false, true));
-            }
-        }
-        return Ok(0);
-    }
-
-    let add_opts = AddOptions {
-        all: all || (ps_opt.is_some() && !update),
-        update_only: update,
-        intent_to_add,
-        ignore_removal: no_all,
-        force,
-        no_content: false,
-        refresh_only: false,
-        pathspec: ps_opt.clone(),
-    };
-
-    let res = add_paths(
-        repo.paths(),
-        repo.odb(),
-        &mut work_index,
-        &ignore,
-        &explicit_paths,
-        &add_opts,
-    );
-
-    let mut affected = match res {
-        Ok(paths) => paths,
-        Err(rgit_index_worktree::Error::ProtectedPath(msg)) => {
-            if let Some(rest) = msg.strip_prefix("ignored path(s) refused without -f: ") {
-                eprintln!("The following paths are ignored by one of your .gitignore files:");
-                for item in rest.split(", ") {
-                    eprintln!("{}", format_display_path(&repo, item.as_bytes(), true, false));
-                }
-                eprintln!("hint: Use -f if you really want to add them.");
-                return Ok(1);
-            }
-            if ignore_errors {
-                eprintln!("error: {}", msg);
-                missing_or_ignored_exit = 1;
-                Vec::new()
-            } else {
-                return Err(CliError::fatal(msg));
-            }
-        }
-        Err(rgit_index_worktree::Error::PathNotFound(p)) => {
-            if ignore_errors {
-                eprintln!("fatal: pathspec '{}' did not match any files", p);
-                missing_or_ignored_exit = 1;
-                Vec::new()
-            } else {
-                return Err(CliError::fatal(format!(
-                    "pathspec '{}' did not match any files",
-                    p
-                )));
-            }
-        }
-        Err(e) if is_odb_permission_denied_idx(&e) => {
-            emit_odb_permission_denied(&repo);
-            let mut failing: Option<String> = None;
-            for p in &explicit_paths {
-                let rel = p.as_os_str().as_bytes();
-                let fs_path = join_wt(&work_tree, rel);
-                if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-                    if !meta.is_dir() {
-                        let blob_bytes = if meta.file_type().is_symlink() {
-                            fs::read_link(&fs_path)
-                                .ok()
-                                .map(|t| t.as_os_str().as_bytes().to_vec())
-                        } else {
-                            fs::read(&fs_path).ok()
-                        };
-                        if let Some(bytes) = blob_bytes {
-                            let oid = hash_object(ObjectKind::Blob, &bytes);
-                            if !repo.odb().exists(&oid).unwrap_or(false) {
-                                failing = Some(format_display_path(&repo, rel, true, false));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if failing.is_none() && explicit_paths.len() == 1 {
-                failing = Some(format_display_path(
-                    &repo,
-                    explicit_paths[0].as_os_str().as_bytes(),
-                    true,
-                    false,
-                ));
-            }
-            if let Some(p) = failing {
-                eprintln!("error: {}: failed to insert into database", p);
-                eprintln!("error: unable to index file '{}'", p);
-            }
-            return Err(CliError::fatal("updating files failed"));
-        }
-        Err(e) => return Err(CliError::from(e)),
-    };
-
-    if !dry_run {
-        for p in &affected {
-            if let Some(entry) = work_index.get(p, 0) {
-                freshen_object(repo.odb(), entry.id());
-            }
-        }
-    }
-
-    // If a glob pathspec matched nothing (not even already-tracked files), fail like Git.
-    if let Some(ref ps) = ps_opt {
-        if affected.is_empty() && !all && !update {
-            let any_tracked = work_index.entries().iter().any(|e| ps.matches(e.path(), false));
-            if !any_tracked {
-                return Err(CliError::fatal(format!(
-                    "pathspec '{}' did not match any files",
-                    positionals.first().map(String::as_str).unwrap_or("")
-                )));
-            }
-        }
-    }
-
-    // Apply `--chmod=(+|-)x` to matched regular files in the index.
-    if let Some(make_exec) = chmod_exec {
-        let target_mode = if make_exec { 0o100755 } else { 0o100644 };
-        let chmod_targets: Vec<Vec<u8>> = if !affected.is_empty() {
-            affected.clone()
-        } else if !explicit_paths.is_empty() {
-            explicit_paths
-                .iter()
-                .map(|p| p.as_os_str().as_bytes().to_vec())
-                .collect()
-        } else if let Some(ref ps) = ps_opt {
-            work_index
-                .entries()
-                .iter()
-                .filter(|e| e.stage() == 0 && ps.matches(e.path(), false))
-                .map(|e| e.path().to_vec())
-                .collect()
-        } else {
-            work_index
-                .entries()
-                .iter()
-                .filter(|e| e.stage() == 0)
-                .map(|e| e.path().to_vec())
-                .collect()
-        };
-        let mut affected_set: BTreeSet<Vec<u8>> = affected.into_iter().collect();
-        for rel in chmod_targets {
-            if let Some(entry) = work_index.get_mut(&rel, 0) {
-                if entry.mode() == 0o100644 || entry.mode() == 0o100755 {
-                    if entry.mode() != target_mode {
-                        entry.set_mode(target_mode);
-                        affected_set.insert(rel);
-                    }
-                }
-            }
-        }
-        affected = affected_set.into_iter().collect();
-    }
-
-    if verbose || dry_run {
-        for p in &affected {
-            if work_index.get(p, 0).is_some() {
-                println!("add '{}'", format_display_path(&repo, p, false, true));
-            } else if before_entries.contains_key(p) {
-                println!("remove '{}'", format_display_path(&repo, p, false, true));
-            }
-        }
-    }
-
-    if !dry_run {
-        write_index(&repo, &mut work_index)?;
-        adjust_shared_perm_repo(&repo)?;
-    }
-
-    Ok(missing_or_ignored_exit)
-}
-
-fn parse_chmod_val(v: &str) -> Result<bool, CliError> {
-    match v {
-        "+x" => Ok(true),
-        "-x" => Ok(false),
-        other => Err(CliError::usage(format!(
-            "--chmod param '{}' must be either -x or +x",
-            other
-        ))),
-    }
-}
-
-fn load_ancestor_gitignores(wt: &Path, rel: &[u8], stack: &mut IgnoreStack) {
-    let root_gi = wt.join(".gitignore");
-    if root_gi.is_file() {
-        let _ = stack.add_file(Path::new(""), &root_gi);
-    }
-    let rel_str = String::from_utf8_lossy(rel);
-    let mut cur = PathBuf::new();
-    let parts: Vec<&str> = rel_str.split('/').collect();
-    if parts.len() > 1 {
-        for part in &parts[..parts.len() - 1] {
-            cur.push(part);
-            let gi = wt.join(&cur).join(".gitignore");
-            if gi.is_file() {
-                let _ = stack.add_file(&cur, &gi);
-            }
-        }
-    }
-}
+// 1. `git add` lives in `crate::cmd::add`.
 
 // ============================================================================
 // 2. `git rm`
