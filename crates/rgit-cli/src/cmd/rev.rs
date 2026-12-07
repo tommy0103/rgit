@@ -764,6 +764,12 @@ pub(crate) fn parse_rev_spec_extended(
     if let Some(rest) = expr.strip_prefix('^') {
         if let Some((refname, tail)) = try_expand_at_shorthand(repo, rest)? {
             let rewritten = format!("^{}{}", refname, tail);
+            crate::cli_util::check_missing_numeric_reflog(repo, &rewritten).map_err(|_| {
+                CliError::fatal(format!(
+                    "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                    expr
+                ))
+            })?;
             return parse_revision_with_index(
                 repo.odb(),
                 repo.refs(),
@@ -778,6 +784,12 @@ pub(crate) fn parse_rev_spec_extended(
             .or_else(|| expand_reflog_date_for_rev_spec(repo, rest))
         {
             let rewritten = format!("^{}", fh);
+            crate::cli_util::check_missing_numeric_reflog(repo, &rewritten).map_err(|_| {
+                CliError::fatal(format!(
+                    "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                    expr
+                ))
+            })?;
             return parse_revision_with_index(
                 repo.odb(),
                 repo.refs(),
@@ -814,6 +826,22 @@ pub(crate) fn parse_rev_spec_extended(
         } else {
             rhs.to_string()
         };
+        if !lhs.is_empty() {
+            crate::cli_util::check_missing_numeric_reflog(repo, &lhs_exp).map_err(|_| {
+                CliError::fatal(format!(
+                    "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                    expr
+                ))
+            })?;
+        }
+        if !rhs.is_empty() {
+            crate::cli_util::check_missing_numeric_reflog(repo, &rhs_exp).map_err(|_| {
+                CliError::fatal(format!(
+                    "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                    expr
+                ))
+            })?;
+        }
         let op = if sym { "..." } else { ".." };
         let rewritten = format!("{}{}{}", lhs_exp, op, rhs_exp);
         return parse_revision_with_index(
@@ -827,6 +855,12 @@ pub(crate) fn parse_rev_spec_extended(
     }
     if let Some((refname, tail)) = try_expand_at_shorthand(repo, expr)? {
         let rewritten = format!("{}{}", refname, tail);
+        crate::cli_util::check_missing_numeric_reflog(repo, &rewritten).map_err(|_| {
+            CliError::fatal(format!(
+                "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                expr
+            ))
+        })?;
         return parse_revision_with_index(
             repo.odb(),
             repo.refs(),
@@ -840,6 +874,12 @@ pub(crate) fn parse_rev_spec_extended(
         .or_else(|| expand_worktree_ref_expr(repo, expr))
         .or_else(|| expand_reflog_date_for_rev_spec(repo, expr))
     {
+        crate::cli_util::check_missing_numeric_reflog(repo, &fh).map_err(|_| {
+            CliError::fatal(format!(
+                "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                expr
+            ))
+        })?;
         return parse_revision_with_index(
             repo.odb(),
             repo.refs(),
@@ -849,6 +889,7 @@ pub(crate) fn parse_rev_spec_extended(
         )
         .map_err(|e| CliError::fatal(format!("ambiguous argument '{}': {}", expr, e)));
     }
+    crate::cli_util::check_missing_numeric_reflog(repo, expr)?;
     match parse_revision_with_index(repo.odb(), repo.refs(), index, expr, head_name.as_deref()) {
         Ok(spec) => Ok(spec),
         Err(e) => {
@@ -10407,5 +10448,69 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_numeric_reflog_ranges_paths_and_missing_reflog() {
+        let fx = make_fixture("numeric_reflog_check");
+        let repo = Repo::open(&fx.opts).unwrap();
+
+        // Add a commit with a file literally named `file@{0}` and message containing `@{0}`.
+        let tree_at = write_tree(repo.odb(), &[("file@{0}", b"literal at-brace\n")]);
+        let expected_blob = repo.odb().write(ObjectKind::Blob, b"literal at-brace\n").unwrap();
+        let c4 = write_commit(repo.odb(), tree_at, vec![fx.c3], "msg @{0} literal\n", 1_700_000_500);
+        repo.refs()
+            .update(&RefName::new("refs/heads/main").unwrap(), &c4, None, None)
+            .unwrap();
+
+        // Give `refs/heads/main` a valid reflog entry, while `refs/heads/noreflog` has no reflog.
+        let sig = make_sig(1_700_000_500);
+        repo.refs()
+            .append_reflog(
+                "refs/heads/main",
+                &fx.c3,
+                &c4,
+                &sig,
+                "commit: msg @{0} literal",
+            )
+            .unwrap();
+        repo.refs()
+            .update(&RefName::new("refs/heads/noreflog").unwrap(), &c4, None, None)
+            .unwrap();
+        assert!(repo.refs().reflog_exists("refs/heads/main"));
+        assert!(!repo.refs().reflog_exists("refs/heads/noreflog"));
+
+        // 1. Valid range with reflog selector on RHS succeeds.
+        let spec = parse_rev_spec_extended(&repo, None, "HEAD~1..main@{0}").unwrap();
+        assert_eq!(spec.include, vec![c4]);
+        assert_eq!(spec.exclude, vec![fx.c3]);
+
+        // 2. Range with missing reflog on either endpoint fails.
+        assert!(parse_rev_spec_extended(&repo, None, "main@{0}..noreflog@{0}").is_err());
+        assert!(parse_rev_spec_extended(&repo, None, "noreflog@{0}..main@{0}").is_err());
+        assert!(parse_rev_spec_extended(&repo, None, "..noreflog@{0}").is_err());
+
+        // 3. `<rev>:<path>` containing `@{0}` succeeds via both rev-spec and single-rev resolution.
+        let path_oid = resolve_rev_with_index(&repo, None, "HEAD:file@{0}").unwrap();
+        assert_eq!(path_oid, expected_blob);
+        let path_spec = parse_rev_spec_extended(&repo, None, "HEAD:file@{0}").unwrap();
+        assert_eq!(path_spec.include, vec![expected_blob]);
+
+        // 4. `<branch>@{0}:file@{0}` succeeds when branch has reflog, fails when branch lacks reflog.
+        assert_eq!(
+            resolve_rev_with_index(&repo, None, "main@{0}:file@{0}").unwrap(),
+            expected_blob
+        );
+        assert!(resolve_rev_with_index(&repo, None, "noreflog@{0}:file@{0}").is_err());
+
+        // 5. Commit-message search containing `@{0}` is not rejected by reflog prefix guard.
+        assert!(crate::cli_util::check_missing_numeric_reflog(&repo, "HEAD^{/msg @{0}}").is_ok());
+        assert!(crate::cli_util::check_missing_numeric_reflog(&repo, ":/msg @{0}").is_ok());
+
+        // 6. Direct and negated `<noreflog>@{0}` fail, while `main@{0}` succeeds.
+        assert!(resolve_rev_with_index(&repo, None, "noreflog@{0}").is_err());
+        assert!(parse_rev_spec_extended(&repo, None, "noreflog@{0}").is_err());
+        assert!(parse_rev_spec_extended(&repo, None, "^noreflog@{0}").is_err());
+        assert_eq!(resolve_rev_with_index(&repo, None, "main@{0}").unwrap(), c4);
     }
 }

@@ -3,6 +3,7 @@
 pub mod add;
 pub mod apply_blame_grep;
 pub mod cat_file;
+pub mod checkout;
 pub mod commit;
 pub mod diff;
 pub mod index;

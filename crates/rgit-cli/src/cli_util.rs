@@ -2262,6 +2262,60 @@ pub fn empty_tree_oid() -> ObjectId {
     hash_object(ObjectKind::Tree, &[])
 }
 
+/// Rejects numeric reflog selectors `<ref>@{<n>}` when `<ref>` is a non-HEAD reference
+/// without an existing reflog file (matching upstream Git's `read_ref_at` behavior in `t2017.8`).
+///
+/// Only inspects a leading `<ref>@{<n>}` prefix on a single revision expression; bails out with
+/// `Ok(())` whenever the prefix before `@{` contains revision/path/range operators (`:`, `..`,
+/// `^`, `~`, `{`, `}`, or whitespace) so `<rev>:<path>`, `^{/...}`, `:/...`, and unsplit ranges
+/// are never misparsed.
+pub(crate) fn check_missing_numeric_reflog(repo: &Repo, expr: &str) -> Result<(), CliError> {
+    let trimmed = expr.strip_prefix('^').unwrap_or(expr);
+    let Some(at_pos) = trimmed.find("@{") else {
+        return Ok(());
+    };
+    let base = &trimmed[..at_pos];
+    if base.contains([':', '^', '~', '{', '}'])
+        || base.contains("..")
+        || base.chars().any(char::is_whitespace)
+    {
+        return Ok(());
+    }
+    let rest = &trimmed[at_pos + 2..];
+    let Some(close_rel) = rest.find('}') else {
+        return Ok(());
+    };
+    let inner = &rest[..close_rel];
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(());
+    }
+    if base.is_empty() || base == "HEAD" || base == "@" {
+        return Ok(());
+    }
+    let full_ref = if base.starts_with("refs/") {
+        base.to_string()
+    } else {
+        let mut found = None;
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/"] {
+            let cand = format!("{}{}", prefix, base);
+            if repo.refs().reflog_exists(&cand)
+                || repo.refs().read(&cand).ok().flatten().is_some()
+            {
+                found = Some(cand);
+                break;
+            }
+        }
+        found.unwrap_or_else(|| base.to_string())
+    };
+    if !repo.refs().reflog_exists(&full_ref) {
+        return Err(CliError::fatal(format!(
+            "ambiguous argument '{}': unknown revision or path not in the working tree.",
+            expr
+        )));
+    }
+    Ok(())
+}
+
 /// Resolves a single revision expression with optional read-only index access (for `:<path>`
 /// and `:<stage>:<path>`).
 pub fn resolve_rev_with_index(
@@ -2289,6 +2343,7 @@ pub fn resolve_rev_with_index(
     } else {
         expr
     };
+    check_missing_numeric_reflog(repo, effective)?;
     match resolve_single_object(
         repo.odb(),
         repo.refs(),
@@ -2964,6 +3019,73 @@ fn check_assume_unchanged_overwrite(
     Ok(())
 }
 
+/// Prevents `checkout_tree` from following symbolic links in leading directory components when
+/// removing entries absent in `new_tree` (e.g. `t2021.7`: `mv dir untracked && ln -s untracked dir && git checkout -f HEAD~`).
+fn protect_symlink_leading_paths_for_checkout(
+    repo: &Repo,
+    index: &mut Index,
+    new_tree: &ObjectId,
+    force: bool,
+) -> Result<(), CliError> {
+    let Ok(wt) = repo.work_tree() else {
+        return Ok(());
+    };
+    // Fast check: inspect each unique parent directory of nested index entries once.
+    let mut checked_dirs: HashSet<&[u8]> = HashSet::new();
+    let mut has_any_symlink_parent = false;
+    for entry in index.entries() {
+        let p = entry.path();
+        if let Some(slash) = p.iter().rposition(|&b| b == b'/') {
+            let parent = &p[..slash];
+            if checked_dirs.insert(parent) && has_symlink_leading_path(wt, p) {
+                has_any_symlink_parent = true;
+                break;
+            }
+        }
+    }
+    if !has_any_symlink_parent {
+        return Ok(());
+    }
+
+    let target_tree_id = peel_to_tree(repo.odb(), new_tree)?;
+    let target_map = crate::cmd::worktree::flatten_tree(repo.odb(), &target_tree_id)?;
+
+    // For index entries absent from `new_tree` whose leading path traverses a symlink on disk,
+    // drop them from the index before `checkout_tree` runs so `checkout_tree` does not follow
+    // the symlink and unlink files inside the symlink target directory.
+    let mut drop_from_index: Vec<Vec<u8>> = Vec::new();
+    for entry in index.entries() {
+        let rel = entry.path();
+        if !target_map.contains_key(rel) && has_symlink_leading_path(wt, rel) {
+            drop_from_index.push(rel.to_vec());
+        }
+    }
+    for rel in drop_from_index {
+        index.remove(&rel, None);
+    }
+
+    // Under `--force`, if `new_tree` materializes a path beneath an obstructing symlink,
+    // unlink the symlink itself (never following it) before checkout writes the directory.
+    if force {
+        for rel in target_map.keys() {
+            if has_symlink_leading_path(wt, rel) {
+                let parts: Vec<&[u8]> = rel.split(|&b| b == b'/').filter(|p| !p.is_empty()).collect();
+                let mut cur = wt.to_path_buf();
+                for comp in parts.iter().take(parts.len().saturating_sub(1)) {
+                    cur.push(OsStr::from_bytes(comp));
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            let _ = fs::remove_file(&cur);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Case-insensitive-aware wrapper around `rgit_index_worktree::checkout_tree`.
 pub fn checkout_tree_case_aware(
     repo: &Repo,
@@ -2975,6 +3097,7 @@ pub fn checkout_tree_case_aware(
     if !opts.force {
         check_assume_unchanged_overwrite(repo, index, new_tree)?;
     }
+    protect_symlink_leading_paths_for_checkout(repo, index, new_tree, opts.force)?;
     prepare_case_insensitive_tree_switch(repo, index, old_tree, new_tree, opts.force)?;
     checkout_tree(repo.paths(), repo.odb(), index, old_tree, new_tree, opts).map_err(CliError::from)
 }

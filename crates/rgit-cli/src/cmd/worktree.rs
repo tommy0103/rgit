@@ -2,24 +2,20 @@
 //! `add`, `rm`, `mv`, `clean`, `status`, `checkout`, `switch`, `restore`, `worktree`, `commit`.
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, checkout_tree_case_aware, core_ignorecase, parse_git_date_now,
-    peel_to_commit, peel_to_tree, quote_path_for_config, resolve_reflog_signature, resolve_rev,
-    resolve_rev_with_index, should_log_ref, CliError,
+    abbrev_oid, build_pathspec, core_ignorecase, parse_git_date_now, peel_to_commit, peel_to_tree,
+    quote_path_for_config, resolve_rev, CliError,
 };
+use crate::cmd::checkout::{find_dwim_remote_branch, setup_branch_tracking, TrackMode};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
-    clean_paths, move_paths, remove_paths, restore_paths, update_head, CheckoutTreeOptions,
-    CleanOptions, ConflictSide, EntryFlags, HeadTarget, Index, IndexEntry, IndexWriteOptions,
-    MoveOptions, RemoveOptions, RestoreOptions, StatData, WorktreeAddOptions, WorktreeOps,
-    WorktreeRemoveOptions,
+    clean_paths, move_paths, remove_paths, CleanOptions, Index, IndexEntry, IndexWriteOptions,
+    MoveOptions, RemoveOptions, StatData, WorktreeAddOptions, WorktreeOps, WorktreeRemoveOptions,
 };
-use rgit_merge_rebase::{merge_blobs, BlobMergeOptions, ConflictStyle};
 use rgit_object::{hash_object, Commit, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::repo::parse_gitfile;
-use rgit_refs_config::{Config, Head, IgnoreStack, MatchResult, Pathspec, RefName};
-use rgit_revwalk_diff::IndexView;
+use rgit_refs_config::{Config, Head, IgnoreStack, MatchResult, Pathspec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -38,9 +34,9 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
         "mv" => cmd_mv(opts, args),
         "clean" => cmd_clean(opts, args),
         "status" => crate::cmd::status::cmd_status(opts, args),
-        "checkout" => cmd_checkout(opts, args),
-        "switch" => cmd_switch(opts, args),
-        "restore" => cmd_restore(opts, args),
+        "checkout" => crate::cmd::checkout::cmd_checkout(opts, args),
+        "switch" => crate::cmd::checkout::cmd_switch(opts, args),
+        "restore" => crate::cmd::checkout::cmd_restore(opts, args),
         "sparse-checkout" => cmd_sparse_checkout(opts, args),
         "worktree" => cmd_worktree(opts, args),
         "commit" => crate::cmd::commit::cmd_commit(opts, args),
@@ -171,52 +167,17 @@ fn flatten_tree_rec(
     Ok(())
 }
 
-fn read_blob_bytes(odb: &Odb, oid: &ObjectId) -> Result<Vec<u8>, CliError> {
+pub(crate) fn read_blob_bytes(odb: &Odb, oid: &ObjectId) -> Result<Vec<u8>, CliError> {
     let obj = odb
         .read(oid)?
         .ok_or_else(|| CliError::fatal(format!("missing object {}", oid)))?;
     Ok(obj.into_data())
 }
 
-fn materialize_blob_to_wt(
-    odb: &Odb,
-    wt: &Path,
-    rel: &[u8],
-    mode: u32,
-    oid: &ObjectId,
-) -> Result<(), CliError> {
-    let dest = join_wt(wt, rel);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Clear any obstructing file/symlink at dest or ancestor.
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.is_dir() && mode != 0o160000 {
-            fs::remove_dir_all(&dest)?;
-        } else if !meta.is_dir() {
-            let _ = fs::remove_file(&dest);
-        }
-    }
-    if mode == 0o160000 {
-        fs::create_dir_all(&dest)?;
-        return Ok(());
-    }
-    let data = read_blob_bytes(odb, oid)?;
-    if mode == 0o120000 {
-        let target = std::ffi::OsString::from_vec(data);
-        symlink(&target, &dest)?;
-    } else {
-        fs::write(&dest, &data)?;
-        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
-    }
-    Ok(())
-}
-
 /// Checks whether a worktree file is modified or type-changed relative to its index entry
 /// (missing files return `false`, matching `git rm` safety where already-deleted files don't
 /// block removal).
-fn is_index_entry_modified_in_wt(entry: &IndexEntry, wt: &Path) -> Result<bool, CliError> {
+pub(crate) fn is_index_entry_modified_in_wt(entry: &IndexEntry, wt: &Path) -> Result<bool, CliError> {
     let fs_path = join_wt(wt, entry.path());
     let meta = match fs::symlink_metadata(&fs_path) {
         Ok(m) => m,
@@ -252,88 +213,6 @@ fn is_index_entry_modified_in_wt(entry: &IndexEntry, wt: &Path) -> Result<bool, 
     let data = fs::read(&fs_path)?;
     let oid = hash_object(ObjectKind::Blob, &data);
     Ok(&oid != entry.id())
-}
-
-/// Checks whether a worktree file differs from its index entry in any way (including deletion).
-fn is_index_entry_dirty_in_wt(entry: &IndexEntry, wt: &Path) -> Result<bool, CliError> {
-    let fs_path = join_wt(wt, entry.path());
-    if fs::symlink_metadata(&fs_path).is_err() {
-        return Ok(true);
-    }
-    is_index_entry_modified_in_wt(entry, wt)
-}
-
-fn prune_empty_parents(wt: &Path, path: &Path) {
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir == wt || !dir.starts_with(wt) {
-            break;
-        }
-        if fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
-}
-
-/// Resolves `-` or `@{-N}` by scanning `HEAD` reflog checkout entries (`checkout: moving from X to Y`).
-fn resolve_nth_prior_checkout(repo: &Repo, n: usize) -> Option<String> {
-    if n == 0 {
-        return None;
-    }
-    let entries = repo.refs().reflog("HEAD").ok()?;
-    let mut count = 0usize;
-    for entry in entries.iter().rev() {
-        let msg = entry.message();
-        if let Some(rest) = msg.strip_prefix("checkout: moving from ") {
-            if let Some((from, _to)) = rest.split_once(" to ") {
-                count += 1;
-                if count == n {
-                    return Some(from.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn resolve_at_minus_syntax(repo: &Repo, arg: &str) -> Option<String> {
-    if arg == "-" {
-        return resolve_nth_prior_checkout(repo, 1);
-    }
-    if let Some(inner) = arg.strip_prefix("@{-").and_then(|s| s.strip_suffix('}')) {
-        if let Ok(n) = inner.parse::<usize>() {
-            return resolve_nth_prior_checkout(repo, n);
-        }
-    }
-    None
-}
-
-fn current_head_label(repo: &Repo) -> String {
-    match repo.refs().read_head() {
-        Ok(Head::Attached { refname, .. }) | Ok(Head::Unborn { refname }) => refname
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&refname)
-            .to_string(),
-        Ok(Head::Detached { id }) => id.to_hex(),
-        Err(_) => "HEAD".to_string(),
-    }
-}
-
-fn resolve_conflict_style(config: &Config, explicit: Option<&str>) -> Result<ConflictStyle, CliError> {
-    let raw = explicit
-        .map(str::to_string)
-        .or_else(|| config.get("merge.conflictstyle"))
-        .unwrap_or_else(|| "merge".to_string());
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "merge" | "" => Ok(ConflictStyle::Merge),
-        "diff3" => Ok(ConflictStyle::Diff3),
-        "zdiff3" => Ok(ConflictStyle::ZDiff3),
-        other => Err(CliError::fatal(format!(
-            "unknown conflict style '{}'",
-            other
-        ))),
-    }
 }
 
 pub(crate) fn parse_pathspec_flag(
@@ -942,6 +821,80 @@ fn cmd_mv(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         return Ok(0);
     }
 
+    // Upstream `git mv` permits moving a tracked file or directory onto a destination path that is
+    // still tracked in the index when that destination has already been removed from disk
+    // (`rm -f after && git mv before after`, required by `t6400`). Clear such missing-on-disk
+    // colliding index entries before delegating to `move_paths`.
+    let dst_fs = if dst_rel.is_empty() {
+        work_tree.clone()
+    } else {
+        work_tree.join(&dst_path)
+    };
+    let dst_is_dir = dst_rel.is_empty()
+        || fs::symlink_metadata(&dst_fs)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+    if src_paths.len() == 1 || dst_is_dir {
+        for src in &src_paths {
+            let src_bytes = src.as_os_str().as_bytes();
+            let src_fs = join_wt(&work_tree, src_bytes);
+            let Ok(src_meta) = fs::symlink_metadata(&src_fs) else {
+                continue;
+            };
+            let src_tracked = index.get(src_bytes, 0).is_some()
+                || (src_meta.is_dir()
+                    && index
+                        .entries()
+                        .iter()
+                        .any(|e| is_strict_descendant(e.path(), src_bytes)));
+            if !src_tracked {
+                continue;
+            }
+            let target_rel = if dst_is_dir {
+                let base = src.file_name().unwrap_or_default().to_string_lossy();
+                if dst_rel.is_empty() {
+                    base.into_owned()
+                } else {
+                    format!("{}/{}", dst_rel, base)
+                }
+            } else {
+                dst_rel.clone()
+            };
+            let target_bytes = target_rel.as_bytes();
+            let target_fs = join_wt(&work_tree, target_bytes);
+            if fs::symlink_metadata(&target_fs).is_err() {
+                let src_is_dir = src_meta.is_dir();
+                let to_clear: Vec<Vec<u8>> = index
+                    .entries()
+                    .iter()
+                    .filter(|e| {
+                        if e.path() == target_bytes {
+                            return true;
+                        }
+                        if !is_strict_descendant(e.path(), target_bytes)
+                            || fs::symlink_metadata(join_wt(&work_tree, e.path())).is_ok()
+                        {
+                            return false;
+                        }
+                        if !src_is_dir {
+                            return true;
+                        }
+                        let suffix = &e.path()[target_bytes.len() + 1..];
+                        let mut src_equiv = Vec::with_capacity(src_bytes.len() + 1 + suffix.len());
+                        src_equiv.extend_from_slice(src_bytes);
+                        src_equiv.push(b'/');
+                        src_equiv.extend_from_slice(suffix);
+                        index.get(&src_equiv, 0).is_some()
+                    })
+                    .map(|e| e.path().to_vec())
+                    .collect();
+                for p in to_clear {
+                    index.remove(&p, None);
+                }
+            }
+        }
+    }
+
     let mv_opts = MoveOptions { force, skip_errors };
     let moved = move_paths(repo.paths(), &mut index, &src_paths, &dst_path, &mv_opts)?;
     if !moved.is_empty() {
@@ -1238,1541 +1191,7 @@ fn find_untracked_nested_repos(
 
 // 5. `git status` lives in `crate::cmd::status`.
 
-// ============================================================================
-// 6 & 7. `git checkout` and `git switch`
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrackMode {
-    Auto,
-    Direct,
-    Inherit,
-    None,
-}
-
-fn find_dwim_remote_branch(repo: &Repo, branch: &str) -> Option<(String, String, ObjectId)> {
-    let refs = repo.refs().list("refs/remotes/").ok()?;
-    let mut matches: Vec<(String, String, ObjectId)> = Vec::new();
-    for entry in refs {
-        let full = entry.name().as_str();
-        let Some(rest) = full.strip_prefix("refs/remotes/") else {
-            continue;
-        };
-        let Some((remote, rem_branch)) = rest.split_once('/') else {
-            continue;
-        };
-        if rem_branch == "HEAD" {
-            continue;
-        }
-        if rem_branch == branch {
-            if let Ok(Some(oid)) = repo.refs().resolve(full) {
-                matches.push((remote.to_string(), rem_branch.to_string(), oid));
-            }
-        }
-    }
-    if matches.len() == 1 {
-        Some(matches.remove(0))
-    } else {
-        None
-    }
-}
-
-fn check_branch_checked_out_elsewhere(repo: &Repo, branch: &str) -> Result<(), CliError> {
-    let full = format!("refs/heads/{}", branch);
-    let current_wt = repo
-        .paths()
-        .work_tree()
-        .and_then(|p| fs::canonicalize(p).ok());
-    let list = WorktreeOps::new(repo.paths()).list()?;
-    for info in list.worktrees {
-        if info.branch.as_deref() == Some(full.as_str()) {
-            let other = fs::canonicalize(&info.path).unwrap_or_else(|_| info.path.clone());
-            if current_wt.as_ref() != Some(&other) {
-                return Err(CliError::fatal(format!(
-                    "'{}' is already checked out at '{}'",
-                    branch,
-                    info.path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn setup_branch_tracking(
-    repo: &Repo,
-    new_branch: &str,
-    start_point_str: Option<&str>,
-    track: TrackMode,
-    quiet: bool,
-) -> Result<(), CliError> {
-    if track == TrackMode::None {
-        return Ok(());
-    }
-    let Some(sp) = start_point_str else {
-        return Ok(());
-    };
-    let auto_merge = repo
-        .config()
-        .get("branch.autosetupmerge")
-        .unwrap_or_else(|| "true".to_string());
-    let auto_lower = auto_merge.trim().to_ascii_lowercase();
-
-    // Check if start_point is a remote-tracking branch `refs/remotes/<remote>/<branch>` or `<remote>/<branch>`.
-    let remote_ref = if sp.starts_with("refs/remotes/") {
-        if repo.refs().resolve(sp)?.is_some() {
-            Some(sp.to_string())
-        } else {
-            None
-        }
-    } else {
-        let cand = format!("refs/remotes/{}", sp);
-        if repo.refs().resolve(&cand)?.is_some() {
-            Some(cand)
-        } else {
-            None
-        }
-    };
-
-    let cfg_path = repo.paths().common_dir().join("config");
-    if let Some(ref full_remote) = remote_ref {
-        if track == TrackMode::Auto && matches!(auto_lower.as_str(), "false" | "no" | "off" | "0") {
-            return Ok(());
-        }
-        if let Some(rest) = full_remote.strip_prefix("refs/remotes/") {
-            if let Some((remote, rem_branch)) = rest.split_once('/') {
-                Config::set_in_file(&cfg_path, &format!("branch.{}.remote", new_branch), remote, true)?;
-                Config::set_in_file(
-                    &cfg_path,
-                    &format!("branch.{}.merge", new_branch),
-                    &format!("refs/heads/{}", rem_branch),
-                    true,
-                )?;
-                if !quiet {
-                    println!(
-                        "branch '{}' set up to track '{}/{}'.",
-                        new_branch, remote, rem_branch
-                    );
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // Local branch tracking if explicitly `--track` or `branch.autoSetupMerge = always`.
-    let local_ref = if sp.starts_with("refs/heads/") {
-        sp.to_string()
-    } else {
-        format!("refs/heads/{}", sp)
-    };
-    if repo.refs().resolve(&local_ref)?.is_some() {
-        let should_track = matches!(track, TrackMode::Direct | TrackMode::Inherit)
-            || auto_lower == "always";
-        if should_track {
-            let short_src = local_ref.strip_prefix("refs/heads/").unwrap_or(&local_ref);
-            if track == TrackMode::Inherit {
-                if let (Some(r), Some(m)) = (
-                    repo.config().get(&format!("branch.{}.remote", short_src)),
-                    repo.config().get(&format!("branch.{}.merge", short_src)),
-                ) {
-                    Config::set_in_file(&cfg_path, &format!("branch.{}.remote", new_branch), &r, true)?;
-                    Config::set_in_file(&cfg_path, &format!("branch.{}.merge", new_branch), &m, true)?;
-                    if !quiet {
-                        println!("branch '{}' set up to track '{}'.", new_branch, m);
-                    }
-                    return Ok(());
-                }
-            }
-            Config::set_in_file(&cfg_path, &format!("branch.{}.remote", new_branch), ".", true)?;
-            Config::set_in_file(&cfg_path, &format!("branch.{}.merge", new_branch), &local_ref, true)?;
-            if !quiet {
-                println!("branch '{}' set up to track '{}'.", new_branch, short_src);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Performs a 3-way merge checkout (`git checkout -m` / `git switch -m`) when switching trees
-/// with dirty local changes that would otherwise conflict with the target tree.
-fn checkout_tree_with_merge(
-    repo: &Repo,
-    index: &mut Index,
-    old_tree_id: Option<&ObjectId>,
-    target_tree_id: &ObjectId,
-    target_label: &str,
-    conflict_style: ConflictStyle,
-) -> Result<(), CliError> {
-    let wt = repo.work_tree()?;
-    let old_map = match old_tree_id {
-        Some(tid) => flatten_tree(repo.odb(), tid)?,
-        None => BTreeMap::new(),
-    };
-    let target_map = flatten_tree(repo.odb(), target_tree_id)?;
-
-    let mut dirty_paths: BTreeMap<Vec<u8>, (Vec<u8>, u32)> = BTreeMap::new();
-
-    let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for k in old_map.keys() {
-        all_paths.insert(k.clone());
-    }
-    for k in target_map.keys() {
-        all_paths.insert(k.clone());
-    }
-    for e in index.entries() {
-        all_paths.insert(e.path().to_vec());
-    }
-
-    for rel in &all_paths {
-        let old_e = old_map.get(rel).copied();
-        let tgt_e = target_map.get(rel).copied();
-        if old_e == tgt_e {
-            continue;
-        }
-        // Check if worktree/index has local changes compared to old_e.
-        let fs_path = join_wt(wt, rel);
-        let idx_e = index.get(rel, 0).cloned();
-        let is_locally_dirty = match (&idx_e, &old_e) {
-            (Some(ie), Some((om, ooid))) => {
-                if ie.mode() != *om || ie.id() != ooid {
-                    true
-                } else {
-                    is_index_entry_dirty_in_wt(ie, wt)?
-                }
-            }
-            (Some(_), None) | (None, Some(_)) => true,
-            (None, None) => fs::symlink_metadata(&fs_path).is_ok(),
-        };
-        if is_locally_dirty {
-            if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-                if meta.is_file() {
-                    let bytes = fs::read(&fs_path)?;
-                    let mode = if (meta.permissions().mode() & 0o111) != 0 {
-                        0o100755
-                    } else {
-                        0o100644
-                    };
-                    dirty_paths.insert(rel.clone(), (bytes, mode));
-                }
-            }
-        }
-    }
-
-    // First try normal safe checkout_tree if no conflicting dirty files.
-    if dirty_paths.is_empty() {
-        checkout_tree_case_aware(
-            repo,
-            index,
-            old_tree_id,
-            target_tree_id,
-            &CheckoutTreeOptions::safe(),
-        )?;
-        return Ok(());
-    }
-
-    // Force-switch tree first, then replay 3-way blob merges on dirty paths.
-    checkout_tree_case_aware(
-        repo,
-        index,
-        old_tree_id,
-        target_tree_id,
-        &CheckoutTreeOptions::forced(),
-    )?;
-
-    for (rel, (ours_bytes, ours_mode)) in dirty_paths {
-        let base_entry = old_map.get(&rel).copied();
-        let theirs_entry = target_map.get(&rel).copied();
-        let base_bytes = match base_entry {
-            Some((_, oid)) => read_blob_bytes(repo.odb(), &oid)?,
-            None => Vec::new(),
-        };
-        let theirs_bytes = match theirs_entry {
-            Some((_, oid)) => read_blob_bytes(repo.odb(), &oid)?,
-            None => Vec::new(),
-        };
-        let mut m_opts = BlobMergeOptions::default();
-        m_opts.style = conflict_style;
-        m_opts.ours_label = "local".to_string();
-        m_opts.base_label = "base".to_string();
-        m_opts.theirs_label = target_label.to_string();
-
-        let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
-        let dest = join_wt(wt, &rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&dest, &merged.content)?;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(if ours_mode == 0o100755 { 0o755 } else { 0o644 }));
-
-        if merged.conflicts > 0 {
-            index.remove(&rel, None);
-            if let Some((bm, boid)) = base_entry {
-                index.insert(IndexEntry::new(
-                    StatData::default(),
-                    bm,
-                    boid,
-                    1,
-                    rel.clone(),
-                    EntryFlags::new(),
-                ));
-            }
-            let ours_oid = repo.odb().write(ObjectKind::Blob, &ours_bytes)?;
-            index.insert(IndexEntry::new(
-                StatData::default(),
-                ours_mode,
-                ours_oid,
-                2,
-                rel.clone(),
-                EntryFlags::new(),
-            ));
-            if let Some((tm, toid)) = theirs_entry {
-                index.insert(IndexEntry::new(
-                    StatData::default(),
-                    tm,
-                    toid,
-                    3,
-                    rel.clone(),
-                    EntryFlags::new(),
-                ));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Recreates conflict markers from index stages 1/2/3 (`git checkout -m -- <paths>` / `git restore -m <paths>`).
-fn recreate_conflicts_from_index(
-    repo: &Repo,
-    index: &Index,
-    filter: &Pathspec,
-    conflict_style: ConflictStyle,
-) -> Result<usize, CliError> {
-    let wt = repo.work_tree()?;
-    let mut paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for e in index.entries() {
-        if e.stage() > 0 && filter.matches(e.path(), false) {
-            paths.insert(e.path().to_vec());
-        }
-    }
-    let mut count = 0usize;
-    for rel in paths {
-        let base_bytes = match index.get(&rel, 1) {
-            Some(e) => read_blob_bytes(repo.odb(), e.id())?,
-            None => Vec::new(),
-        };
-        let ours_bytes = match index.get(&rel, 2) {
-            Some(e) => read_blob_bytes(repo.odb(), e.id())?,
-            None => Vec::new(),
-        };
-        let theirs_bytes = match index.get(&rel, 3) {
-            Some(e) => read_blob_bytes(repo.odb(), e.id())?,
-            None => Vec::new(),
-        };
-        let mut m_opts = BlobMergeOptions::default();
-        m_opts.style = conflict_style;
-        m_opts.ours_label = "ours".to_string();
-        m_opts.base_label = "base".to_string();
-        m_opts.theirs_label = "theirs".to_string();
-        let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
-        let dest = join_wt(wt, &rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&dest, &merged.content)?;
-        count += 1;
-    }
-    Ok(count)
-}
-
-/// Performs overlay path restoration from a source tree (updating only paths present in `source_tree`
-/// without deleting paths absent in `source_tree`).
-fn restore_paths_overlay(
-    repo: &Repo,
-    index: &mut Index,
-    source_tree: &ObjectId,
-    filter: &Pathspec,
-    staged: bool,
-    worktree: bool,
-) -> Result<usize, CliError> {
-    let wt = repo.work_tree()?;
-    let tree_map = flatten_tree(repo.odb(), source_tree)?;
-    let mut matched = Vec::new();
-    for (path, (mode, oid)) in tree_map {
-        if filter.matches(&path, false) {
-            matched.push((path, mode, oid));
-        }
-    }
-    if matched.is_empty() {
-        return Err(CliError::fatal("pathspec did not match any file(s) known to git"));
-    }
-    for (path, mode, oid) in &matched {
-        if worktree {
-            materialize_blob_to_wt(repo.odb(), wt, path, *mode, oid)?;
-        }
-        if staged {
-            let stat = if worktree {
-                fs::symlink_metadata(join_wt(wt, path))
-                    .map(|m| StatData::from_metadata(&m))
-                    .unwrap_or_default()
-            } else {
-                StatData::default()
-            };
-            index.remove(path, None);
-            let ent = IndexEntry::new(stat, *mode, *oid, 0, path.clone(), EntryFlags::new());
-            index.insert(ent);
-        }
-    }
-    Ok(matched.len())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn perform_branch_switch(
-    repo: &Repo,
-    target_arg: Option<&str>,
-    create_branch: Option<&str>,
-    force_create_branch: bool,
-    orphan_branch: Option<&str>,
-    detach: bool,
-    force: bool,
-    merge_local: bool,
-    track: TrackMode,
-    guess: bool,
-    ignore_other_worktrees: bool,
-    conflict_style: ConflictStyle,
-    quiet: bool,
-    is_switch_cmd: bool,
-) -> Result<i32, CliError> {
-    let wt = repo.work_tree()?.to_path_buf();
-    let mut index = read_or_empty_index(repo)?;
-    let old_head_label = current_head_label(repo);
-    let old_head_oid = read_head_commit_oid(repo)?.unwrap_or_else(ObjectId::null);
-    let old_tree_id = read_head_tree_oid(repo)?;
-
-    // 1. Handle `--orphan <new-branch> [<start-point>]`
-    if let Some(orphan_name) = orphan_branch {
-        if !RefName::is_valid_branch_name(orphan_name) {
-            return Err(CliError::fatal(format!(
-                "'{}' is not a valid branch name",
-                orphan_name
-            )));
-        }
-        let full_ref = format!("refs/heads/{}", orphan_name);
-        if repo.refs().resolve(&full_ref)?.is_some() {
-            return Err(CliError::fatal(format!(
-                "a branch named '{}' already exists",
-                orphan_name
-            )));
-        }
-        if is_switch_cmd {
-            // `git switch --orphan`: remove all tracked files from index and worktree.
-            if !force && index.has_conflicts() {
-                return Err(CliError::fatal("cannot switch branch with unmerged files"));
-            }
-            let tracked: Vec<Vec<u8>> = index.entries().iter().map(|e| e.path().to_vec()).collect();
-            for rel in &tracked {
-                let fs_path = join_wt(&wt, rel);
-                if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-                    if !meta.is_dir() {
-                        let _ = fs::remove_file(&fs_path);
-                        prune_empty_parents(&wt, &fs_path);
-                    }
-                }
-            }
-            index = Index::new();
-            let _ = index.set_version(crate::cmd::index::default_fresh_index_version(repo.config()));
-            write_index(repo, &mut index)?;
-        } else if let Some(sp) = target_arg {
-            let sp_resolved = resolve_at_minus_syntax(repo, sp).unwrap_or_else(|| sp.to_string());
-            let sp_oid = resolve_rev(repo, &sp_resolved)?;
-            let target_tree = peel_to_tree(repo.odb(), &sp_oid)?;
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                &co_opts,
-            )?;
-            write_index(repo, &mut index)?;
-        }
-        let log_msg = format!("checkout: moving from {} to {}", old_head_label, orphan_name);
-        update_head(
-            repo.paths(),
-            &HeadTarget::Orphan(orphan_name.to_string()),
-            Some(&log_msg),
-        )?;
-        if !quiet {
-            eprintln!("Switched to a new branch '{}'", orphan_name);
-        }
-        return Ok(0);
-    }
-
-    // 2. Handle `-b`/`-B` (or `switch -c`/`-C`)
-    if let Some(new_branch) = create_branch {
-        if !RefName::is_valid_branch_name(new_branch) {
-            return Err(CliError::fatal(format!(
-                "'{}' is not a valid branch name",
-                new_branch
-            )));
-        }
-        let full_ref = format!("refs/heads/{}", new_branch);
-        let already_exists = repo.refs().resolve(&full_ref)?.is_some();
-        if already_exists && !force_create_branch {
-            return Err(CliError::fatal(format!(
-                "a branch named '{}' already exists",
-                new_branch
-            )));
-        }
-        if already_exists && !ignore_other_worktrees {
-            check_branch_checked_out_elsewhere(repo, new_branch)?;
-        }
-
-        let sp_resolved = target_arg
-            .map(|s| resolve_at_minus_syntax(repo, s).unwrap_or_else(|| s.to_string()));
-        if sp_resolved.is_none() && read_head_commit_oid(repo)?.is_none() {
-            if already_exists {
-                return Err(CliError::fatal("You are on a branch yet to be born"));
-            }
-            let log_msg = format!("checkout: moving from {} to {}", old_head_label, new_branch);
-            update_head(
-                repo.paths(),
-                &HeadTarget::Orphan(new_branch.to_string()),
-                Some(&log_msg),
-            )?;
-            if !quiet {
-                eprintln!("Switched to a new branch '{}'", new_branch);
-            }
-            return Ok(0);
-        }
-        let start_oid = match sp_resolved.as_deref() {
-            Some(sp) => {
-                let raw = resolve_rev(repo, sp)?;
-                peel_to_commit(repo.odb(), &raw)?
-            }
-            None => read_head_commit_oid(repo)?
-                .ok_or_else(|| CliError::fatal("You are on a branch yet to be born"))?,
-        };
-        let target_tree = peel_to_tree(repo.odb(), &start_oid)?;
-
-        if merge_local && !force {
-            checkout_tree_with_merge(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                new_branch,
-                conflict_style,
-            )?;
-        } else {
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                &co_opts,
-            )?;
-        }
-        write_index(repo, &mut index)?;
-
-        let start_label = target_arg.unwrap_or("HEAD");
-        let branch_log_msg = if already_exists && force_create_branch {
-            format!("branch: Reset to {}", start_label)
-        } else {
-            format!("branch: Created from {}", start_label)
-        };
-        let branch_ref = RefName::new(&full_ref)?;
-        let old_branch_oid = repo.refs().resolve(&full_ref)?.unwrap_or_else(ObjectId::null);
-        let expected = if force_create_branch {
-            None
-        } else {
-            Some(ObjectId::null())
-        };
-        let who = resolve_reflog_signature(repo);
-        repo.refs()
-            .update(&branch_ref, &start_oid, expected.as_ref(), None)?;
-        if should_log_ref(repo, &full_ref, false) {
-            repo.refs().append_reflog(
-                &full_ref,
-                &old_branch_oid,
-                &start_oid,
-                &who,
-                &branch_log_msg,
-            )?;
-        }
-        let head_log_msg = format!("checkout: moving from {} to {}", old_head_label, new_branch);
-        update_head(
-            repo.paths(),
-            &HeadTarget::Branch(new_branch.to_string()),
-            None,
-        )?;
-        if should_log_ref(repo, "HEAD", false) {
-            repo.refs()
-                .append_reflog("HEAD", &old_head_oid, &start_oid, &who, &head_log_msg)?;
-        }
-        setup_branch_tracking(repo, new_branch, sp_resolved.as_deref(), track, quiet)?;
-        if !quiet {
-            if already_exists && force_create_branch {
-                eprintln!("Switched to and reset branch '{}'", new_branch);
-            } else {
-                eprintln!("Switched to a new branch '{}'", new_branch);
-            }
-        }
-        return Ok(0);
-    }
-
-    // 3. Handle switching to existing branch / DWIM remote branch / detached commit
-    let raw_target = match target_arg {
-        Some(t) => t,
-        None => {
-            if detach {
-                "HEAD"
-            } else if force {
-                // `git checkout -f` with no target resets worktree to HEAD.
-                let head_oid = read_head_commit_oid(repo)?
-                    .ok_or_else(|| CliError::fatal("You are on a branch yet to be born"))?;
-                let target_tree = peel_to_tree(repo.odb(), &head_oid)?;
-                checkout_tree_case_aware(
-                    repo,
-                    &mut index,
-                    old_tree_id.as_ref(),
-                    &target_tree,
-                    &CheckoutTreeOptions::forced(),
-                )?;
-                write_index(repo, &mut index)?;
-                return Ok(0);
-            } else {
-                // `git checkout` with no args prints nothing (or local mods) and exits 0.
-                return Ok(0);
-            }
-        }
-    };
-
-    let resolved_target = if raw_target == "-" || raw_target.starts_with("@{-") {
-        resolve_at_minus_syntax(repo, raw_target).ok_or_else(|| {
-            CliError::fatal(format!("invalid reference: {}", raw_target))
-        })?
-    } else {
-        raw_target.to_string()
-    };
-
-    let local_branch_ref = format!("refs/heads/{}", resolved_target);
-    let is_local_branch = !detach && repo.refs().resolve(&local_branch_ref)?.is_some();
-
-    if is_local_branch {
-        if !ignore_other_worktrees {
-            check_branch_checked_out_elsewhere(repo, &resolved_target)?;
-        }
-        let target_oid = repo.refs().resolve(&local_branch_ref)?.unwrap();
-        let target_tree = peel_to_tree(repo.odb(), &target_oid)?;
-        let already_on = matches!(
-            repo.refs().read_head()?,
-            Head::Attached { ref refname, .. } if refname == &local_branch_ref
-        );
-
-        if merge_local && !force {
-            checkout_tree_with_merge(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                &resolved_target,
-                conflict_style,
-            )?;
-        } else {
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                &co_opts,
-            )?;
-        }
-        write_index(repo, &mut index)?;
-
-        if !already_on {
-            let log_msg = format!(
-                "checkout: moving from {} to {}",
-                old_head_label, resolved_target
-            );
-            update_head(
-                repo.paths(),
-                &HeadTarget::Branch(resolved_target.clone()),
-                None,
-            )?;
-            if should_log_ref(repo, "HEAD", false) {
-                let who = resolve_reflog_signature(repo);
-                repo.refs()
-                    .append_reflog("HEAD", &old_head_oid, &target_oid, &who, &log_msg)?;
-            }
-        }
-        if !quiet {
-            if already_on {
-                eprintln!("Already on '{}'", resolved_target);
-            } else {
-                eprintln!("Switched to branch '{}'", resolved_target);
-            }
-        }
-        return Ok(0);
-    }
-
-    // Check DWIM remote tracking branch if not detached and `--guess` enabled.
-    let mut dwim_hit = None;
-    if !detach && guess && resolve_rev(repo, &resolved_target).is_err() {
-        dwim_hit = find_dwim_remote_branch(repo, &resolved_target);
-    }
-    if let Some((remote, rem_branch, rem_oid)) = dwim_hit {
-        let target_commit = peel_to_commit(repo.odb(), &rem_oid)?;
-        let target_tree = peel_to_tree(repo.odb(), &target_commit)?;
-        if merge_local && !force {
-            checkout_tree_with_merge(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                &resolved_target,
-                conflict_style,
-            )?;
-        } else {
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
-                repo,
-                &mut index,
-                old_tree_id.as_ref(),
-                &target_tree,
-                &co_opts,
-            )?;
-        }
-        write_index(repo, &mut index)?;
-        let remote_spec = format!("refs/remotes/{}/{}", remote, rem_branch);
-        let branch_full = format!("refs/heads/{}", resolved_target);
-        let branch_ref = RefName::new(&branch_full)?;
-        let branch_log_msg = format!("branch: Created from {}", remote_spec);
-        let head_log_msg = format!(
-            "checkout: moving from {} to {}",
-            old_head_label, resolved_target
-        );
-        let who = resolve_reflog_signature(repo);
-        repo.refs()
-            .update(&branch_ref, &target_commit, Some(&ObjectId::null()), None)?;
-        if should_log_ref(repo, &branch_full, false) {
-            repo.refs().append_reflog(
-                &branch_full,
-                &ObjectId::null(),
-                &target_commit,
-                &who,
-                &branch_log_msg,
-            )?;
-        }
-        update_head(
-            repo.paths(),
-            &HeadTarget::Branch(resolved_target.clone()),
-            None,
-        )?;
-        if should_log_ref(repo, "HEAD", false) {
-            repo.refs()
-                .append_reflog("HEAD", &old_head_oid, &target_commit, &who, &head_log_msg)?;
-        }
-        setup_branch_tracking(repo, &resolved_target, Some(&remote_spec), track, quiet)?;
-        if !quiet {
-            eprintln!("Switched to a new branch '{}'", resolved_target);
-        }
-        return Ok(0);
-    }
-
-    // Otherwise resolve as commit-ish for detached HEAD.
-    if is_switch_cmd && !detach {
-        return Err(CliError::fatal(format!(
-            "a branch is expected, got commit '{}'\nhint: If you want to detach HEAD at the named commit, try again with the --detach option.",
-            resolved_target
-        )));
-    }
-
-    let raw_oid = resolve_rev(repo, &resolved_target)
-        .map_err(|_| CliError::fatal(format!("invalid reference: {}", resolved_target)))?;
-    let target_commit = peel_to_commit(repo.odb(), &raw_oid)?;
-    let target_tree = peel_to_tree(repo.odb(), &target_commit)?;
-
-    if merge_local && !force {
-        checkout_tree_with_merge(
-            repo,
-            &mut index,
-            old_tree_id.as_ref(),
-            &target_tree,
-            &resolved_target,
-            conflict_style,
-        )?;
-    } else {
-        let co_opts = if force {
-            CheckoutTreeOptions::forced()
-        } else {
-            CheckoutTreeOptions::safe()
-        };
-        checkout_tree_case_aware(
-            repo,
-            &mut index,
-            old_tree_id.as_ref(),
-            &target_tree,
-            &co_opts,
-        )?;
-    }
-    write_index(repo, &mut index)?;
-
-    let log_msg = format!(
-        "checkout: moving from {} to {}",
-        old_head_label, resolved_target
-    );
-    update_head(repo.paths(), &HeadTarget::Detach(target_commit), None)?;
-    if should_log_ref(repo, "HEAD", false) {
-        let who = resolve_reflog_signature(repo);
-        repo.refs()
-            .append_reflog("HEAD", &old_head_oid, &target_commit, &who, &log_msg)?;
-    }
-    if !quiet {
-        let short = abbrev_oid(repo.odb(), repo.config(), &target_commit, None);
-        let subj = commit_subject(repo.odb(), &target_commit);
-        eprintln!("Note: switching to '{}'.", resolved_target);
-        eprintln!("HEAD is now at {} {}", short, subj);
-    }
-    Ok(0)
-}
-
-fn cmd_checkout(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut create_branch: Option<String> = None;
-    let mut force_create_branch = false;
-    let mut orphan_branch: Option<String> = None;
-    let mut detach = false;
-    let mut force = false;
-    let mut merge_flag = false;
-    let mut ours = false;
-    let mut theirs = false;
-    let mut conflict_style_arg: Option<String> = None;
-    let mut track = TrackMode::Auto;
-    let mut guess_explicit: Option<bool> = None;
-    let mut overlay_explicit: Option<bool> = None;
-    let mut ignore_other_worktrees = false;
-    let mut ignore_skip_worktree_bits = false;
-    let mut quiet = false;
-    let mut pathspec_from_file: Option<PathBuf> = None;
-    let mut pathspec_file_nul = false;
-
-    let mut before_dd: Vec<String> = Vec::new();
-    let mut after_dd_paths: Vec<String> = Vec::new();
-    let mut saw_dd = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        if saw_dd {
-            after_dd_paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        let arg = args[i].as_str();
-        if arg == "--" {
-            saw_dd = true;
-            i += 1;
-            continue;
-        }
-        if parse_pathspec_flag(args, &mut i, &mut pathspec_from_file, &mut pathspec_file_nul)? {
-            continue;
-        }
-        match arg {
-            "-b" => {
-                let name = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("switch 'b' requires a value"))?;
-                create_branch = Some(name.clone());
-                force_create_branch = false;
-                i += 1;
-            }
-            "-B" => {
-                let name = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("switch 'B' requires a value"))?;
-                create_branch = Some(name.clone());
-                force_create_branch = true;
-                i += 1;
-            }
-            "--orphan" => {
-                let name = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--orphan' requires a value"))?;
-                orphan_branch = Some(name.clone());
-                i += 1;
-            }
-            s if s.starts_with("--orphan=") => {
-                orphan_branch = Some(s["--orphan=".len()..].to_string());
-            }
-            "-d" | "--detach" => detach = true,
-            "-f" | "--force" => force = true,
-            "-m" | "--merge" => merge_flag = true,
-            "--ours" => ours = true,
-            "--theirs" => theirs = true,
-            "--conflict" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--conflict' requires a value"))?;
-                conflict_style_arg = Some(v.clone());
-                merge_flag = true;
-                i += 1;
-            }
-            s if s.starts_with("--conflict=") => {
-                conflict_style_arg = Some(s["--conflict=".len()..].to_string());
-                merge_flag = true;
-            }
-            "-t" | "--track" | "--track=direct" => track = TrackMode::Direct,
-            "--track=inherit" => track = TrackMode::Inherit,
-            "--no-track" => track = TrackMode::None,
-            "--guess" => guess_explicit = Some(true),
-            "--no-guess" => guess_explicit = Some(false),
-            "--overlay" => overlay_explicit = Some(true),
-            "--no-overlay" => overlay_explicit = Some(false),
-            "--ignore-other-worktrees" => ignore_other_worktrees = true,
-            "--ignore-skip-worktree-bits" => ignore_skip_worktree_bits = true,
-            "--no-ignore-skip-worktree-bits" => ignore_skip_worktree_bits = false,
-            "-q" | "--quiet" => quiet = true,
-            "-l" | "--recurse-submodules" | "--no-recurse-submodules" | "--progress" | "--no-progress" => {}
-            "-" => before_dd.push("-".to_string()),
-            s if s.starts_with("-b") && s.len() > 2 => {
-                create_branch = Some(s[2..].to_string());
-                force_create_branch = false;
-            }
-            s if s.starts_with("-B") && s.len() > 2 => {
-                create_branch = Some(s[2..].to_string());
-                force_create_branch = true;
-            }
-            s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
-                for ch in s[1..].chars() {
-                    match ch {
-                        'f' => force = true,
-                        'm' => merge_flag = true,
-                        'q' => quiet = true,
-                        't' => track = TrackMode::Direct,
-                        'd' => detach = true,
-                        'l' => {}
-                        _ => return Err(CliError::usage(format!("unknown switch '{}'", ch))),
-                    }
-                }
-            }
-            s if s.starts_with("--") => {
-                return Err(CliError::usage(format!("unknown option '{}'", s)));
-            }
-            _ => before_dd.push(arg.to_string()),
-        }
-        i += 1;
-    }
-
-    if ours && theirs {
-        return Err(CliError::usage("--ours and --theirs cannot be used together"));
-    }
-    if pathspec_file_nul && pathspec_from_file.is_none() {
-        return Err(CliError::usage(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
-    }
-
-    let repo = Repo::open(opts)?;
-    let _ = repo.work_tree()?;
-    let conflict_style = resolve_conflict_style(repo.config(), conflict_style_arg.as_deref())?;
-    let guess = guess_explicit.unwrap_or_else(|| config_bool(repo.config(), "checkout.guess", true));
-    let overlay = overlay_explicit.unwrap_or(true);
-
-    // Determine whether this is path-checkout mode vs branch-switch mode.
-    let explicit_branch_op = create_branch.is_some() || orphan_branch.is_some() || detach;
-    let is_path_mode = saw_dd
-        || ours
-        || theirs
-        || pathspec_from_file.is_some()
-        || overlay_explicit.is_some();
-
-    if explicit_branch_op && is_path_mode {
-        return Err(CliError::fatal(
-            "cannot combine branch creation/detach with path checkout",
-        ));
-    }
-
-    if is_path_mode {
-        let tree_ish = if before_dd.len() == 1 {
-            Some(before_dd[0].as_str())
-        } else if before_dd.len() > 1 {
-            return Err(CliError::fatal("only one tree-ish may be specified before '--'"));
-        } else {
-            None
-        };
-        return run_checkout_paths(
-            opts,
-            &repo,
-            tree_ish,
-            &after_dd_paths,
-            pathspec_from_file.as_deref(),
-            pathspec_file_nul,
-            ours,
-            theirs,
-            merge_flag,
-            conflict_style,
-            overlay,
-            ignore_skip_worktree_bits,
-        );
-    }
-
-    if explicit_branch_op {
-        if before_dd.len() > 1 {
-            return Err(CliError::fatal("too many arguments for branch switch"));
-        }
-        return perform_branch_switch(
-            &repo,
-            before_dd.first().map(String::as_str),
-            create_branch.as_deref(),
-            force_create_branch,
-            orphan_branch.as_deref(),
-            detach,
-            force,
-            merge_flag,
-            track,
-            guess,
-            ignore_other_worktrees,
-            conflict_style,
-            quiet,
-            false,
-        );
-    }
-
-    // Disambiguate positional arguments without `--`.
-    if before_dd.is_empty() {
-        return perform_branch_switch(
-            &repo,
-            None,
-            None,
-            false,
-            None,
-            false,
-            force,
-            merge_flag,
-            track,
-            guess,
-            ignore_other_worktrees,
-            conflict_style,
-            quiet,
-            false,
-        );
-    }
-
-    if before_dd.len() == 1 {
-        let arg = &before_dd[0];
-        let is_rev_or_branch = arg == "-"
-            || arg.starts_with("@{-")
-            || repo.refs().resolve(&format!("refs/heads/{}", arg))?.is_some()
-            || resolve_rev(&repo, arg).is_ok()
-            || (guess && find_dwim_remote_branch(&repo, arg).is_some());
-
-        if is_rev_or_branch {
-            return perform_branch_switch(
-                &repo,
-                Some(arg.as_str()),
-                None,
-                false,
-                None,
-                false,
-                force,
-                merge_flag,
-                track,
-                guess,
-                ignore_other_worktrees,
-                conflict_style,
-                quiet,
-                false,
-            );
-        }
-        // Not a branch/rev -> try path checkout from index.
-        return run_checkout_paths(
-            opts,
-            &repo,
-            None,
-            &before_dd,
-            None,
-            false,
-            false,
-            false,
-            merge_flag,
-            conflict_style,
-            overlay,
-            ignore_skip_worktree_bits,
-        );
-    }
-
-    // Multiple positional args without `--`: check if first arg is a tree-ish.
-    let first = &before_dd[0];
-    let first_is_treeish = resolve_rev(&repo, first)
-        .ok()
-        .and_then(|oid| peel_to_tree(repo.odb(), &oid).ok())
-        .is_some();
-    if first_is_treeish {
-        return run_checkout_paths(
-            opts,
-            &repo,
-            Some(first.as_str()),
-            &before_dd[1..],
-            None,
-            false,
-            false,
-            false,
-            merge_flag,
-            conflict_style,
-            overlay,
-            ignore_skip_worktree_bits,
-        );
-    }
-
-    // Otherwise treat all args as paths from index.
-    run_checkout_paths(
-        opts,
-        &repo,
-        None,
-        &before_dd,
-        None,
-        false,
-        false,
-        false,
-        merge_flag,
-        conflict_style,
-        overlay,
-        ignore_skip_worktree_bits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_checkout_paths(
-    opts: &GlobalOpts,
-    repo: &Repo,
-    tree_ish: Option<&str>,
-    path_args: &[String],
-    pathspec_from_file: Option<&Path>,
-    pathspec_file_nul: bool,
-    ours: bool,
-    theirs: bool,
-    recreate_merge: bool,
-    conflict_style: ConflictStyle,
-    overlay: bool,
-    ignore_skip_worktree_bits: bool,
-) -> Result<i32, CliError> {
-    let mut index = read_or_empty_index(repo)?;
-    let norm_paths = normalize_pathspecs_for_repo(repo, path_args)?;
-    let ps = build_pathspec(
-        opts,
-        repo.prefix(),
-        &norm_paths,
-        pathspec_from_file,
-        pathspec_file_nul,
-    )?;
-
-    if ignore_skip_worktree_bits {
-        for e in index.entries_mut() {
-            if ps.matches(e.path(), false) && e.flags().skip_worktree() {
-                e.flags_mut().set_skip_worktree(false);
-            }
-        }
-    }
-
-    if tree_ish.is_none() && recreate_merge && !ours && !theirs {
-        let n = recreate_conflicts_from_index(repo, &index, &ps, conflict_style)?;
-        if n == 0 {
-            // Fall through to normal index restore if no unmerged entries matched.
-            let r_opts = RestoreOptions {
-                staged: false,
-                worktree: true,
-                source: None,
-                conflict_side: None,
-                pathspec: Some(ps),
-            };
-            restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
-            write_index(repo, &mut index)?;
-        }
-        return Ok(0);
-    }
-
-    let source_tree = match tree_ish {
-        Some(spec) => {
-            let oid = resolve_rev_with_index(repo, Some(&index as &dyn IndexView), spec)?;
-            Some(peel_to_tree(repo.odb(), &oid)?)
-        }
-        None => None,
-    };
-
-    if let Some(ref tid) = source_tree {
-        if overlay {
-            restore_paths_overlay(repo, &mut index, tid, &ps, true, true)?;
-        } else {
-            let r_opts = RestoreOptions {
-                staged: true,
-                worktree: true,
-                source: Some(*tid),
-                conflict_side: None,
-                pathspec: Some(ps),
-            };
-            restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
-        }
-        write_index(repo, &mut index)?;
-        return Ok(0);
-    }
-
-    let conflict_side = if ours {
-        Some(ConflictSide::Ours)
-    } else if theirs {
-        Some(ConflictSide::Theirs)
-    } else {
-        None
-    };
-
-    let r_opts = RestoreOptions {
-        staged: false,
-        worktree: true,
-        source: None,
-        conflict_side,
-        pathspec: Some(ps),
-    };
-    restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
-    write_index(repo, &mut index)?;
-    Ok(0)
-}
-
-fn cmd_switch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut create_branch: Option<String> = None;
-    let mut force_create_branch = false;
-    let mut orphan_branch: Option<String> = None;
-    let mut detach = false;
-    let mut force = false;
-    let mut merge_flag = false;
-    let mut conflict_style_arg: Option<String> = None;
-    let mut track = TrackMode::Auto;
-    let mut guess_explicit: Option<bool> = None;
-    let mut ignore_other_worktrees = false;
-    let mut quiet = false;
-    let mut positionals: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    let mut after_dd = false;
-    while i < args.len() {
-        if after_dd {
-            positionals.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        let arg = args[i].as_str();
-        if arg == "--" {
-            after_dd = true;
-            i += 1;
-            continue;
-        }
-        match arg {
-            "-c" | "--create" => {
-                let name = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '-c' requires a value"))?;
-                create_branch = Some(name.clone());
-                force_create_branch = false;
-                i += 1;
-            }
-            s if s.starts_with("--create=") => {
-                create_branch = Some(s["--create=".len()..].to_string());
-                force_create_branch = false;
-            }
-            "-C" | "--force-create" => {
-                let name = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '-C' requires a value"))?;
-                create_branch = Some(name.clone());
-                force_create_branch = true;
-                i += 1;
-            }
-            s if s.starts_with("--force-create=") => {
-                create_branch = Some(s["--force-create=".len()..].to_string());
-                force_create_branch = true;
-            }
-            "--orphan" => {
-                let name = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--orphan' requires a value"))?;
-                orphan_branch = Some(name.clone());
-                i += 1;
-            }
-            s if s.starts_with("--orphan=") => {
-                orphan_branch = Some(s["--orphan=".len()..].to_string());
-            }
-            "-d" | "--detach" => detach = true,
-            "-f" | "--force" | "--discard-changes" => force = true,
-            "-m" | "--merge" => merge_flag = true,
-            "--conflict" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--conflict' requires a value"))?;
-                conflict_style_arg = Some(v.clone());
-                merge_flag = true;
-                i += 1;
-            }
-            s if s.starts_with("--conflict=") => {
-                conflict_style_arg = Some(s["--conflict=".len()..].to_string());
-                merge_flag = true;
-            }
-            "-t" | "--track" | "--track=direct" => track = TrackMode::Direct,
-            "--track=inherit" => track = TrackMode::Inherit,
-            "--no-track" => track = TrackMode::None,
-            "--guess" => guess_explicit = Some(true),
-            "--no-guess" => guess_explicit = Some(false),
-            "--ignore-other-worktrees" => ignore_other_worktrees = true,
-            "-q" | "--quiet" => quiet = true,
-            "--recurse-submodules" | "--no-recurse-submodules" | "--progress" | "--no-progress" => {}
-            "-" => positionals.push("-".to_string()),
-            s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
-                for ch in s[1..].chars() {
-                    match ch {
-                        'd' => detach = true,
-                        'f' => force = true,
-                        'm' => merge_flag = true,
-                        't' => track = TrackMode::Direct,
-                        'q' => quiet = true,
-                        _ => return Err(CliError::usage(format!("unknown switch '{}'", ch))),
-                    }
-                }
-            }
-            s if s.starts_with("--") => {
-                return Err(CliError::usage(format!("unknown option '{}'", s)));
-            }
-            _ => positionals.push(arg.to_string()),
-        }
-        i += 1;
-    }
-
-    if create_branch.is_some() && orphan_branch.is_some() {
-        return Err(CliError::usage("options '-c/-C' and '--orphan' cannot be used together"));
-    }
-    if orphan_branch.is_some() && !positionals.is_empty() {
-        return Err(CliError::fatal(
-            "option '--orphan' does not accept a start-point",
-        ));
-    }
-    if positionals.len() > 1 {
-        return Err(CliError::fatal("only one reference expected"));
-    }
-    if positionals.is_empty() && create_branch.is_none() && orphan_branch.is_none() && !detach {
-        return Err(CliError::fatal("missing branch or commit argument"));
-    }
-
-    let repo = Repo::open(opts)?;
-    let _ = repo.work_tree()?;
-    let conflict_style = resolve_conflict_style(repo.config(), conflict_style_arg.as_deref())?;
-    let guess = guess_explicit.unwrap_or_else(|| config_bool(repo.config(), "checkout.guess", true));
-
-    perform_branch_switch(
-        &repo,
-        positionals.first().map(String::as_str),
-        create_branch.as_deref(),
-        force_create_branch,
-        orphan_branch.as_deref(),
-        detach,
-        force,
-        merge_flag,
-        track,
-        guess,
-        ignore_other_worktrees,
-        conflict_style,
-        quiet,
-        true,
-    )
-}
-
-// ============================================================================
-// 8. `git restore`
-// ============================================================================
-
-fn cmd_restore(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut source_arg: Option<String> = None;
-    let mut staged = false;
-    let mut worktree = false;
-    let mut ours = false;
-    let mut theirs = false;
-    let mut merge_flag = false;
-    let mut conflict_style_arg: Option<String> = None;
-    let mut overlay = false;
-    let mut _quiet = false;
-    let mut _ignore_unmerged = false;
-    let mut pathspec_from_file: Option<PathBuf> = None;
-    let mut pathspec_file_nul = false;
-    let mut positionals: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    let mut after_dd = false;
-    while i < args.len() {
-        if after_dd {
-            positionals.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        let arg = args[i].as_str();
-        if arg == "--" {
-            after_dd = true;
-            i += 1;
-            continue;
-        }
-        if parse_pathspec_flag(args, &mut i, &mut pathspec_from_file, &mut pathspec_file_nul)? {
-            continue;
-        }
-        match arg {
-            "-s" | "--source" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--source' requires a value"))?;
-                source_arg = Some(v.clone());
-                i += 1;
-            }
-            s if s.starts_with("--source=") => {
-                source_arg = Some(s["--source=".len()..].to_string());
-            }
-            "-S" | "--staged" => staged = true,
-            "-W" | "--worktree" => worktree = true,
-            "--ours" => ours = true,
-            "--theirs" => theirs = true,
-            "-m" | "--merge" => merge_flag = true,
-            "--conflict" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("option '--conflict' requires a value"))?;
-                conflict_style_arg = Some(v.clone());
-                merge_flag = true;
-                i += 1;
-            }
-            s if s.starts_with("--conflict=") => {
-                conflict_style_arg = Some(s["--conflict=".len()..].to_string());
-                merge_flag = true;
-            }
-            "--overlay" => overlay = true,
-            "--no-overlay" => overlay = false,
-            "-q" | "--quiet" => _quiet = true,
-            "--ignore-unmerged" => _ignore_unmerged = true,
-            "--recurse-submodules" | "--no-recurse-submodules" | "--progress" | "--no-progress" => {}
-            s if s.starts_with('-') && s.len() > 1 && !s.starts_with("--") => {
-                for ch in s[1..].chars() {
-                    match ch {
-                        'S' => staged = true,
-                        'W' => worktree = true,
-                        'm' => merge_flag = true,
-                        'q' => _quiet = true,
-                        _ => return Err(CliError::usage(format!("unknown switch '{}'", ch))),
-                    }
-                }
-            }
-            s if s.starts_with("--") => {
-                return Err(CliError::usage(format!("unknown option '{}'", s)));
-            }
-            _ => positionals.push(arg.to_string()),
-        }
-        i += 1;
-    }
-
-    if ours && theirs {
-        return Err(CliError::usage("--ours and --theirs cannot be used together"));
-    }
-    if pathspec_file_nul && pathspec_from_file.is_none() {
-        return Err(CliError::usage(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
-    }
-    if positionals.is_empty() && pathspec_from_file.is_none() {
-        return Err(CliError::fatal("you must specify path(s) to restore"));
-    }
-
-    // Default target: worktree when neither -S nor -W specified.
-    if !staged && !worktree {
-        worktree = true;
-    }
-
-    if (ours || theirs) && (source_arg.is_some() || staged) {
-        return Err(CliError::fatal(
-            "--ours/--theirs cannot be used with --source or --staged",
-        ));
-    }
-    if merge_flag && (source_arg.is_some() || staged) {
-        return Err(CliError::fatal(
-            "--merge cannot be used with --source or --staged",
-        ));
-    }
-
-    let repo = Repo::open(opts)?;
-    let _ = repo.work_tree()?;
-    let mut index = read_or_empty_index(&repo)?;
-    let conflict_style = resolve_conflict_style(repo.config(), conflict_style_arg.as_deref())?;
-
-    let norm_pos = normalize_pathspecs_for_repo(&repo, &positionals)?;
-    let ps = build_pathspec(
-        opts,
-        repo.prefix(),
-        &norm_pos,
-        pathspec_from_file.as_deref(),
-        pathspec_file_nul,
-    )?;
-
-    if merge_flag {
-        let n = recreate_conflicts_from_index(&repo, &index, &ps, conflict_style)?;
-        if n > 0 {
-            return Ok(0);
-        }
-    }
-
-    let source_oid = match source_arg.as_deref() {
-        Some(spec) => {
-            let oid = resolve_rev_with_index(&repo, Some(&index as &dyn IndexView), spec)?;
-            Some(peel_to_tree(repo.odb(), &oid)?)
-        }
-        None => None,
-    };
-
-    if overlay {
-        let tree_id = match source_oid {
-            Some(t) => t,
-            None => read_head_tree_oid(&repo)?
-                .ok_or_else(|| CliError::fatal("could not resolve HEAD"))?,
-        };
-        restore_paths_overlay(&repo, &mut index, &tree_id, &ps, staged, worktree)?;
-        write_index(&repo, &mut index)?;
-        return Ok(0);
-    }
-
-    let conflict_side = if ours {
-        Some(ConflictSide::Ours)
-    } else if theirs {
-        Some(ConflictSide::Theirs)
-    } else {
-        None
-    };
-
-    let r_opts = RestoreOptions {
-        staged,
-        worktree,
-        source: source_oid,
-        conflict_side,
-        pathspec: Some(ps),
-    };
-    restore_paths(repo.paths(), repo.odb(), &mut index, &[], &r_opts)?;
-    write_index(&repo, &mut index)?;
-    Ok(0)
-}
+// 6, 7 & 8. `git checkout`, `git switch`, and `git restore` live in `crate::cmd::checkout`.
 
 // ============================================================================
 // 8b. `git sparse-checkout`
@@ -3731,6 +2150,7 @@ fn cmd_worktree_repair(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgit_index_worktree::EntryFlags;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -4251,6 +2671,49 @@ mod tests {
 
         assert!(!root.join(".git/refs/heads/HEAD").exists());
         assert!(!root.join(".git/refs/heads/-dash").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mv_onto_index_tracked_path_removed_on_disk() {
+        let root = make_test_repo("mv_removed_dst");
+        let opts = opts_for(&root);
+
+        // Scenario 1 (t6400 setup): tracked directory `before/f` moved onto tracked file `after`
+        // that was already removed on disk (`rm -f after && git mv before after`).
+        fs::create_dir_all(root.join("before")).unwrap();
+        fs::write(root.join("before/f"), "dir-content\n").unwrap();
+        fs::write(root.join("after"), "old-file\n").unwrap();
+        assert_eq!(run(&opts, "add", &v(&["-A"])).unwrap(), 0);
+        assert_eq!(run(&opts, "commit", &v(&["-m", "init"])).unwrap(), 0);
+
+        fs::remove_file(root.join("after")).unwrap();
+        assert_eq!(run(&opts, "mv", &v(&["before", "after"])).unwrap(), 0);
+        assert!(!root.join("before").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("after/f")).unwrap(),
+            "dir-content\n"
+        );
+        let idx = Index::read(&root.join(".git/index")).unwrap();
+        assert!(idx.get(b"before/f", 0).is_none());
+        assert!(idx.get(b"after", 0).is_none());
+        assert!(idx.get(b"after/f", 0).is_some());
+
+        // Scenario 2: tracked file moved onto another tracked file removed on disk without `-f`.
+        fs::write(root.join("src.txt"), "new-src\n").unwrap();
+        fs::write(root.join("dst.txt"), "old-dst\n").unwrap();
+        assert_eq!(run(&opts, "add", &v(&["src.txt", "dst.txt"])).unwrap(), 0);
+        fs::remove_file(root.join("dst.txt")).unwrap();
+        assert_eq!(run(&opts, "mv", &v(&["src.txt", "dst.txt"])).unwrap(), 0);
+        assert!(!root.join("src.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("dst.txt")).unwrap(),
+            "new-src\n"
+        );
+        let idx2 = Index::read(&root.join(".git/index")).unwrap();
+        assert!(idx2.get(b"src.txt", 0).is_none());
+        assert!(idx2.get(b"dst.txt", 0).is_some());
 
         let _ = fs::remove_dir_all(&root);
     }
