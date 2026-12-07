@@ -782,11 +782,43 @@ fn cmd_merge(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     } else {
         for spec in &positional {
-            let oid = resolve_rev(&repo, spec)
+            let eff_spec = if spec == "-" { "@{-1}" } else { spec.as_str() };
+            let expanded = crate::cmd::rev_parse::try_expand_at_shorthand(&repo, eff_spec)?;
+            let oid = crate::cmd::rev_parse::resolve_rev_extended(&repo, None, eff_spec)
                 .map_err(|_| CliError::fatal(format!("merge: {} - not something we can merge", spec)))?;
             let cid = peel_to_commit(repo.odb(), &oid)
                 .map_err(|_| CliError::fatal(format!("merge: {} - not something we can merge", spec)))?;
-            heads.push((cid, spec.clone(), None));
+            let (label, desc) = match expanded {
+                Some((full_ref, tail)) if tail.is_empty() => {
+                    if let Some(br) = full_ref.strip_prefix("refs/heads/") {
+                        (br.to_string(), Some(format!("branch '{}'", br)))
+                    } else if let Some(rem) = full_ref.strip_prefix("refs/remotes/") {
+                        (
+                            rem.to_string(),
+                            Some(format!("remote-tracking branch '{}'", rem)),
+                        )
+                    } else {
+                        (full_ref, None)
+                    }
+                }
+                Some((full_ref, tail)) if tail.starts_with('~') || tail.starts_with('^') => {
+                    if let Some(br) = full_ref.strip_prefix("refs/heads/") {
+                        (
+                            format!("{}{}", br, tail),
+                            Some(format!("branch '{}' (early part)", br)),
+                        )
+                    } else if let Some(rem) = full_ref.strip_prefix("refs/remotes/") {
+                        (
+                            format!("{}{}", rem, tail),
+                            Some(format!("remote-tracking branch '{}' (early part)", rem)),
+                        )
+                    } else {
+                        (format!("{}{}", full_ref, tail), None)
+                    }
+                }
+                _ => (spec.clone(), None),
+            };
+            heads.push((cid, label, desc));
         }
     }
 
@@ -5530,12 +5562,32 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             return Err(CliError::fatal("branch name required"));
         }
         let mut had_err = false;
-        for name in &positional {
+        for raw_name in &positional {
+            let expanded = match crate::cmd::rev_parse::try_expand_at_shorthand(&repo, raw_name) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    had_err = true;
+                    continue;
+                }
+            };
             if scope == BranchListScope::Remotes {
-                let full_str = if name.starts_with("refs/remotes/") {
-                    name.clone()
-                } else {
-                    format!("refs/remotes/{}", name)
+                let (full_str, display_name) = match expanded {
+                    Some((full_ref, tail)) if tail.is_empty() => {
+                        let disp = full_ref
+                            .strip_prefix("refs/remotes/")
+                            .unwrap_or(&full_ref)
+                            .to_string();
+                        (full_ref, disp)
+                    }
+                    _ => {
+                        let full = if raw_name.starts_with("refs/remotes/") {
+                            raw_name.clone()
+                        } else {
+                            format!("refs/remotes/{}", raw_name)
+                        };
+                        (full, raw_name.clone())
+                    }
                 };
                 match repo.refs().resolve(&full_str)? {
                     Some(oid) => {
@@ -5543,16 +5595,27 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                         let rn = RefName::new(&full_str)?;
                         repo.refs().delete(&rn, Some(&oid))?;
                         if !quiet {
-                            println!("Deleted remote-tracking branch {} (was {}).", name, short);
+                            println!(
+                                "Deleted remote-tracking branch {} (was {}).",
+                                display_name, short
+                            );
                         }
                     }
                     None => {
-                        eprintln!("error: remote-tracking branch '{}' not found.", name);
+                        eprintln!("error: remote-tracking branch '{}' not found.", display_name);
                         had_err = true;
                     }
                 }
             } else {
-                if let Err(msg) = delete_local_branch_cli(&repo, name, force, quiet, abbrev) {
+                let target_name = match expanded {
+                    Some((full_ref, tail)) if tail.is_empty() => full_ref
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(&full_ref)
+                        .to_string(),
+                    _ => raw_name.clone(),
+                };
+                if let Err(msg) = delete_local_branch_cli(&repo, &target_name, force, quiet, abbrev)
+                {
                     eprintln!("error: {}", msg);
                     had_err = true;
                 }
@@ -5601,9 +5664,17 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             1 => positional[0].clone(),
             _ => return Err(CliError::fatal("too many arguments to set new upstream")),
         };
-        set_branch_upstream(repo.paths(), repo.refs(), &target_branch, Some(upstream))?;
+        let eff_upstream = match crate::cmd::rev_parse::try_expand_at_shorthand(&repo, upstream)? {
+            Some((full_ref, tail)) if tail.is_empty() => full_ref,
+            _ => upstream.clone(),
+        };
+        set_branch_upstream(repo.paths(), repo.refs(), &target_branch, Some(&eff_upstream))?;
         if !quiet {
-            println!("branch '{}' set up to track '{}'.", target_branch, upstream);
+            let disp = eff_upstream
+                .strip_prefix("refs/remotes/")
+                .or_else(|| eff_upstream.strip_prefix("refs/heads/"))
+                .unwrap_or(&eff_upstream);
+            println!("branch '{}' set up to track '{}'.", target_branch, disp);
         }
         return Ok(0);
     }
@@ -5635,16 +5706,24 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
         let branch_name = &positional[0];
         let start_spec = positional.get(1).map(String::as_str);
+        let expanded_start_ref = match start_spec {
+            Some(spec) => match crate::cmd::rev_parse::try_expand_at_shorthand(&repo, spec)? {
+                Some((full_ref, tail)) if tail.is_empty() => Some(full_ref),
+                _ => None,
+            },
+            None => None,
+        };
         let target_oid = match start_spec {
             Some(spec) => {
-                let oid = resolve_rev(&repo, spec)?;
+                let oid = crate::cmd::rev_parse::resolve_rev_extended(&repo, None, spec)?;
                 Some(peel_to_commit(repo.odb(), &oid)?)
             }
             None => None,
         };
 
+        let effective_track_spec = expanded_start_ref.as_deref().or(start_spec);
         let auto_track = track.unwrap_or_else(|| {
-            if let Some(spec) = start_spec {
+            if let Some(spec) = effective_track_spec {
                 // Default `branch.autoSetupMerge = true`: track remote-tracking branches.
                 let cfg_val = repo
                     .config()
@@ -5653,12 +5732,14 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 match cfg_val.to_ascii_lowercase().as_str() {
                     "false" | "never" | "0" => false,
                     "always" => true,
-                    _ => repo
-                        .refs()
-                        .read(&format!("refs/remotes/{}", spec))
-                        .ok()
-                        .flatten()
-                        .is_some(),
+                    _ => {
+                        let remote_ref = if spec.starts_with("refs/remotes/") {
+                            spec.to_string()
+                        } else {
+                            format!("refs/remotes/{}", spec)
+                        };
+                        repo.refs().read(&remote_ref).ok().flatten().is_some()
+                    }
                 }
             } else {
                 false
@@ -5666,7 +5747,7 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         });
 
         let upstream = if auto_track {
-            start_spec.map(str::to_string)
+            effective_track_spec.map(str::to_string)
         } else {
             None
         };
@@ -5716,13 +5797,15 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 format!("branch: Created from {}", start_spec.unwrap_or("HEAD"))
             };
             let mut entries = repo.refs().reflog(&full_ref_str).unwrap_or_default();
+            let resolved_who = IdentResolver::new(repo.config()).resolve_committer(None).ok();
             if entries.len() > prev_reflog_len {
                 if let Some(last) = entries.last_mut() {
-                    if last.message() != expected_msg {
+                    let who = resolved_who.unwrap_or_else(|| last.who().clone());
+                    if last.message() != expected_msg || last.who() != &who {
                         let updated = rgit_refs_config::ReflogEntry::new(
                             *last.old(),
                             *last.new_id(),
-                            last.who().clone(),
+                            who,
                             expected_msg,
                         );
                         *last = updated;
@@ -5735,7 +5818,10 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     }
                 }
             } else if let Some(oid) = repo.refs().resolve(&full_ref_str)? {
-                let who = IdentResolver::new(repo.config()).resolve_committer(None)?;
+                let who = match resolved_who {
+                    Some(w) => w,
+                    None => IdentResolver::new(repo.config()).resolve_committer(None)?,
+                };
                 let _ = repo.refs().append_reflog(
                     &full_ref_str,
                     &ObjectId::null(),

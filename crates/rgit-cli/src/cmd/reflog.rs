@@ -18,14 +18,15 @@
 
 use crate::cli_util::{
     abbrev_oid, adjust_shared_perm, build_pathspec, current_unix_seconds,
-    normalize_repo_pathspec_args, parse_git_date_now, peel_to_commit, peel_to_tree,
-    read_reflog_for_spec, resolve_worktree_ref_store, CliError,
+    normalize_repo_pathspec_args, parse_git_date_now, parse_reflog_approxidate_now,
+    peel_to_commit, peel_to_tree, read_reflog_for_spec, resolve_worktree_ref_store, CliError,
 };
 use crate::cmd::diff::render_commit_diff;
 use crate::cmd::rev::{
     cmd_log, commit_passes_filters_ignoring_age, emit_rev_list_commit, escape_percent,
     format_commit_cli, resolve_pretty_alias, DecorateMode, WalkOpts,
 };
+use crate::cmd::rev_parse::{abbreviate_refname, try_expand_at_shorthand};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
@@ -288,34 +289,41 @@ fn cmd_reflog_delete(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
     let repo = Repo::open(opts)?;
     for spec in &specs {
         let (ref_part, selector) = parse_reflog_spec(spec)?;
-        let full_ref = resolve_reflog_refname(&repo, &ref_part);
+        let full_ref = if let Some((expanded, tail)) = try_expand_at_shorthand(&repo, &ref_part)? {
+            if tail.is_empty() {
+                expanded
+            } else {
+                resolve_reflog_refname(&repo, &ref_part)
+            }
+        } else {
+            resolve_reflog_refname(&repo, &ref_part)
+        };
+        if !repo.refs().reflog_exists(&full_ref) {
+            return Err(CliError::fatal(format!("no reflog for '{}'", ref_part)));
+        }
         let mut entries = repo.refs().reflog(&full_ref)?;
         if entries.is_empty() {
-            return Err(CliError::fatal(format!(
-                "reflog for '{}' is empty",
-                ref_part
-            )));
+            continue;
         }
 
         let drop_idx = match selector.parse::<usize>() {
             Ok(rev_n) => {
                 if rev_n >= entries.len() {
-                    return Err(CliError::fatal(format!(
-                        "log for {} only has {} entries",
-                        ref_part,
-                        entries.len()
-                    )));
+                    // Upstream `git reflog delete` silently succeeds (exit 0) when the
+                    // numeric index exceeds the number of reflog entries (`t1503.5`).
+                    continue;
                 }
                 entries.len() - 1 - rev_n
             }
             Err(_) => {
-                let ts = parse_git_date_now(&selector)?.seconds();
-                entries
+                let ts = parse_reflog_approxidate_now(&selector)?.seconds();
+                match entries
                     .iter()
                     .rposition(|e| e.who().when().seconds() <= ts)
-                    .ok_or_else(|| {
-                        CliError::fatal(format!("no reflog entry matching '{}'", spec))
-                    })?
+                {
+                    Some(idx) => idx,
+                    None => continue,
+                }
             }
         };
 
@@ -966,6 +974,8 @@ pub(crate) fn write_reflog_file_atomic(
 struct ParsedWalkSpec {
     /// Raw refname as supplied by user without any `@{...}` suffix (e.g. `HEAD`, `main`, `refs/heads/main`).
     raw_ref: String,
+    /// Optional resolved full refname when expanded from `@{-N}` / `@{u}` / `@{push}`.
+    full_ref: Option<String>,
     /// Starting selector mode.
     start: ReflogStartMode,
     /// Whether this reflog stream formats its selector as a date rather than a numeric index.
@@ -979,7 +989,43 @@ enum ReflogStartMode {
     AtOrBeforeTs(i64),
 }
 
-fn parse_walk_reflog_spec(spec: &str, explicit_cli_date: bool) -> Result<ParsedWalkSpec, CliError> {
+fn parse_walk_reflog_spec(
+    repo: &Repo,
+    spec: &str,
+    explicit_cli_date: bool,
+) -> Result<ParsedWalkSpec, CliError> {
+    if let Some((expanded_full, tail)) = try_expand_at_shorthand(repo, spec)? {
+        let display = abbreviate_refname(repo, &expanded_full, false);
+        if tail.is_empty() {
+            return Ok(ParsedWalkSpec {
+                raw_ref: display,
+                full_ref: Some(expanded_full),
+                start: ReflogStartMode::All,
+                use_date: explicit_cli_date,
+            });
+        }
+        if let Some(inner) = tail.strip_prefix("@{").and_then(|s| s.strip_suffix('}')) {
+            if inner.bytes().all(|b| b.is_ascii_digit()) && !inner.is_empty() {
+                let n = inner.parse::<usize>().map_err(|_| {
+                    CliError::fatal(format!("invalid reflog index: {}", spec))
+                })?;
+                return Ok(ParsedWalkSpec {
+                    raw_ref: display,
+                    full_ref: Some(expanded_full),
+                    start: ReflogStartMode::FromIndex(n),
+                    use_date: false,
+                });
+            }
+            let ts = parse_reflog_approxidate_now(inner)?.seconds();
+            return Ok(ParsedWalkSpec {
+                raw_ref: display,
+                full_ref: Some(expanded_full),
+                start: ReflogStartMode::AtOrBeforeTs(ts),
+                use_date: true,
+            });
+        }
+    }
+
     if let Some(at_pos) = spec.rfind("@{") {
         if let Some(inner) = spec[at_pos + 2..].strip_suffix('}') {
             let before = &spec[..at_pos];
@@ -994,6 +1040,7 @@ fn parse_walk_reflog_spec(spec: &str, explicit_cli_date: bool) -> Result<ParsedW
                 })?;
                 return Ok(ParsedWalkSpec {
                     raw_ref,
+                    full_ref: None,
                     start: ReflogStartMode::FromIndex(n),
                     // Explicit numeric `@{N}` overrides `--date=` magic (`t1411.15`).
                     use_date: false,
@@ -1006,9 +1053,10 @@ fn parse_walk_reflog_spec(spec: &str, explicit_cli_date: bool) -> Result<ParsedW
                     && inner.len() > 1
                     && inner[1..].bytes().all(|b| b.is_ascii_digit()))
             {
-                let ts = parse_git_date_now(inner)?.seconds();
+                let ts = parse_reflog_approxidate_now(inner)?.seconds();
                 return Ok(ParsedWalkSpec {
                     raw_ref,
+                    full_ref: None,
                     start: ReflogStartMode::AtOrBeforeTs(ts),
                     // Explicit `@{<date>}` activates date display for this stream only (`t1411.6-8`, `t1414.9`).
                     use_date: true,
@@ -1023,6 +1071,7 @@ fn parse_walk_reflog_spec(spec: &str, explicit_cli_date: bool) -> Result<ParsedW
     };
     Ok(ParsedWalkSpec {
         raw_ref,
+        full_ref: None,
         start: ReflogStartMode::All,
         // Plain `<ref>` uses date display iff `--date=` was explicitly passed on CLI (not `log.date`).
         use_date: explicit_cli_date,
@@ -1082,8 +1131,13 @@ fn collect_reflog_walk_items(
     let mut streams: Vec<ReflogStream> = Vec::with_capacity(raw_specs.len());
 
     for raw_spec in raw_specs {
-        let parsed = parse_walk_reflog_spec(raw_spec, explicit_cli_date)?;
-        let (full_ref, entries) = read_reflog_for_spec(repo, &parsed.raw_ref)?;
+        let parsed = parse_walk_reflog_spec(repo, raw_spec, explicit_cli_date)?;
+        let (full_ref, entries) = if let Some(ref rf) = parsed.full_ref {
+            let ents = repo.refs().reflog(rf)?;
+            (rf.clone(), ents)
+        } else {
+            read_reflog_for_spec(repo, &parsed.raw_ref)?
+        };
 
         let short_ref = full_ref
             .strip_prefix("refs/heads/")

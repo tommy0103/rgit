@@ -37,6 +37,17 @@ use std::path::{Component, Path, PathBuf};
 
 /// Resolves a branch's upstream refname (`refs/remotes/...` or `refs/heads/...`) from config.
 pub(crate) fn resolve_upstream_refname(repo: &Repo, branch_short: &str) -> Result<String, CliError> {
+    let full_branch = format!("refs/heads/{}", branch_short);
+    let is_current_unborn = matches!(
+        repo.refs().read_head()?,
+        Head::Unborn { refname } if refname == full_branch
+    );
+    if repo.refs().read(&full_branch)?.is_none() && !is_current_unborn {
+        return Err(CliError::fatal(format!(
+            "no such branch: '{}'",
+            branch_short
+        )));
+    }
     let cfg = repo.config();
     let remote = cfg
         .get(&format!("branch.{}.remote", branch_short))
@@ -55,21 +66,35 @@ pub(crate) fn resolve_upstream_refname(repo: &Repo, branch_short: &str) -> Resul
             ))
         })?;
     if remote == "." {
-        return Ok(merge);
+        if merge.starts_with("refs/") {
+            return Ok(merge);
+        }
+        return Ok(format!("refs/heads/{}", merge));
     }
     // Map through `remote.<remote>.fetch` refspecs.
     let fetch_specs = cfg.get_all(&format!("remote.{}.fetch", remote));
+    let full_merge = if merge.starts_with("refs/") {
+        merge.clone()
+    } else {
+        format!("refs/heads/{}", merge)
+    };
     for spec in &fetch_specs {
+        if spec.starts_with('^') {
+            continue;
+        }
         let spec = spec.strip_prefix('+').unwrap_or(spec);
         if let Some((src, dst)) = spec.split_once(':') {
-            if let Some(mapped) = apply_simple_refspec(src, dst, &merge) {
+            if let Some(mapped) = apply_simple_refspec(src, dst, &merge)
+                .or_else(|| apply_simple_refspec(src, dst, &full_merge))
+            {
                 return Ok(mapped);
             }
         }
     }
-    // Fallback to standard remote tracking ref.
-    let tail = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-    Ok(format!("refs/remotes/{}/{}", remote, tail))
+    Err(CliError::fatal(format!(
+        "upstream branch '{}' not stored as a remote-tracking branch",
+        merge
+    )))
 }
 
 /// Resolves a branch's push destination refname (`@{push}`) from config.
@@ -191,9 +216,13 @@ pub(crate) fn resolve_push_refname(repo: &Repo, branch_short: &str) -> Result<St
 }
 
 fn apply_simple_refspec(src: &str, dst: &str, candidate: &str) -> Option<String> {
-    if let (Some(src_prefix), Some(dst_prefix)) = (src.strip_suffix('*'), dst.strip_suffix('*')) {
-        let rest = candidate.strip_prefix(src_prefix)?;
-        Some(format!("{}{}", dst_prefix, rest))
+    if let (Some((src_prefix, src_suffix)), Some((dst_prefix, dst_suffix))) =
+        (src.split_once('*'), dst.split_once('*'))
+    {
+        let mid = candidate
+            .strip_prefix(src_prefix)?
+            .strip_suffix(src_suffix)?;
+        Some(format!("{}{}{}", dst_prefix, mid, dst_suffix))
     } else if src == candidate {
         Some(dst.to_string())
     } else {
@@ -232,12 +261,19 @@ pub(crate) fn try_expand_at_shorthand(
     repo: &Repo,
     expr: &str,
 ) -> Result<Option<(String, String)>, CliError> {
-    if let Some(rest) = expr.strip_prefix("@{-") {
+    // Never expand shorthands past a top-level `:` (e.g. `HEAD:@{upstream}` is a tree path).
+    let search_end = find_top_level_colon(expr).unwrap_or(expr.len());
+    if search_end == 0 {
+        return Ok(None);
+    }
+    let prefix = &expr[..search_end];
+
+    if let Some(rest) = prefix.strip_prefix("@{-") {
         if let Some(close) = rest.find('}') {
             let num_str = &rest[..close];
             if let Ok(n) = num_str.parse::<usize>() {
                 let prev = resolve_previous_branch(repo, n)?;
-                let tail = &rest[close + 1..];
+                let tail = &expr[3 + close + 1..];
                 let expanded = format!("{}{}", prev, tail);
                 if let Some((refn, t2)) = try_expand_at_shorthand(repo, &expanded)? {
                     return Ok(Some((refn, t2)));
@@ -258,12 +294,12 @@ pub(crate) fn try_expand_at_shorthand(
         }
     }
 
-    if let Some(at_pos) = expr.find("@{") {
-        let before = &expr[..at_pos];
-        let after = &expr[at_pos + 2..];
+    if let Some(at_pos) = prefix.find("@{") {
+        let before = &prefix[..at_pos];
+        let after = &prefix[at_pos + 2..];
         if let Some(close) = after.find('}') {
             let inside = &after[..close];
-            let tail = &after[close + 1..];
+            let tail = &expr[at_pos + 2 + close + 1..];
             let kind = match inside.to_ascii_lowercase().as_str() {
                 "u" | "upstream" => Some("u"),
                 "push" => Some("push"),
@@ -281,10 +317,9 @@ pub(crate) fn try_expand_at_shorthand(
                         }
                     }
                 } else {
-                    before
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(before)
-                        .to_string()
+                    // Do NOT strip `refs/heads/`; `refs/heads/my-side@{upstream}` must fail
+                    // with `fatal: no such branch: 'refs/heads/my-side'`.
+                    before.to_string()
                 };
                 let target_ref = if kind == "u" {
                     resolve_upstream_refname(repo, &branch_short)?
@@ -2077,9 +2112,19 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                 }
                 return Ok(0);
             }
-            Err(_) => {
+            Err(e) => {
                 if quiet {
                     return Ok(1);
+                }
+                let msg = e.to_string();
+                if msg.contains("no such branch: ")
+                    || msg.contains("no upstream configured for branch ")
+                    || msg.contains("HEAD does not point to a branch")
+                    || msg.contains("not stored as a remote-tracking branch")
+                    || msg.contains("no push destination configured for branch ")
+                    || msg.contains("has no upstream branch")
+                {
+                    return Err(e);
                 }
                 return Err(CliError::fatal("Needed a single revision"));
             }
@@ -3296,6 +3341,77 @@ l,long-option-name=hint  wraps onto next line
         let spec_minus = parse_rev_spec_extended(&tr.repo, None, "main^-").unwrap();
         assert_eq!(spec_minus.include, vec![tr.merge]);
         assert_eq!(spec_minus.exclude, vec![tr.c1]);
+    }
+
+    #[test]
+    fn upstream_shorthand_errors_and_colon_boundary() {
+        let tr = make_test_repo("upstream_errors");
+        let cfg_path = tr.repo.paths().common_dir().join("config");
+        let mut cfg_txt = fs::read_to_string(&cfg_path).unwrap_or_default();
+        cfg_txt.push_str(
+            "\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/side\n\
+             [remote \"origin\"]\n\turl = .\n\tfetch = +refs/heads/main:refs/remotes/origin/main\n",
+        );
+        fs::write(&cfg_path, cfg_txt).unwrap();
+        let reopened = Repo::open(&GlobalOpts {
+            git_dir: Some(tr.repo.paths().git_dir().to_path_buf()),
+            work_tree: tr.repo.paths().work_tree().map(Path::to_path_buf),
+            ..GlobalOpts::default()
+        })
+        .unwrap();
+
+        // `refs/heads/main@{u}` must NOT strip `refs/heads/`.
+        let err = try_expand_at_shorthand(&reopened, "refs/heads/main@{u}").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no such branch: 'refs/heads/main'"),
+            "unexpected err: {}",
+            err
+        );
+
+        // `HEAD:@{upstream}` must NOT parse `@{upstream}` past top-level `:`.
+        assert!(try_expand_at_shorthand(&reopened, "HEAD:@{upstream}")
+            .unwrap()
+            .is_none());
+
+        // Unfetched upstream branch returns exact Git error wording.
+        let err = resolve_upstream_refname(&reopened, "main").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("upstream branch 'refs/heads/side' not stored as a remote-tracking branch"),
+            "unexpected err: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn empty_base_reflog_targets_attached_branch_and_oldest_boundary() {
+        let tr = make_test_repo("reflog_target");
+        let who = rgit_object::Signature::new(
+            "Test",
+            "t@example.com",
+            rgit_object::Timestamp::new(1_700_000_000, 0),
+        );
+        // Append 1 entry to `refs/heads/main` with non-null old OID (`tr.c1 -> tr.merge`),
+        // and 1 distinct entry to `HEAD` (`tr.c2 -> tr.merge`).
+        tr.repo
+            .refs()
+            .append_reflog("refs/heads/main", &tr.c1, &tr.merge, &who, "branch update")
+            .unwrap();
+        tr.repo
+            .refs()
+            .append_reflog("HEAD", &tr.c2, &tr.merge, &who, "head update")
+            .unwrap();
+
+        // Empty-base `@{1}` on attached branch reads `refs/heads/main` (entries.len()==1 -> old=c1).
+        assert_eq!(resolve_rev_extended(&tr.repo, None, "@{1}").unwrap(), tr.c1);
+        // Explicit `HEAD@{1}` reads `HEAD` reflog (entries.len()==1 -> old=c2).
+        assert_eq!(
+            resolve_rev_extended(&tr.repo, None, "HEAD@{1}").unwrap(),
+            tr.c2
+        );
+        // Out-of-bounds `@{2}` fails.
+        assert!(resolve_rev_extended(&tr.repo, None, "@{2}").is_err());
     }
 }
 

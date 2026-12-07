@@ -149,8 +149,8 @@ fn resolve_merge_base_syntax(repo: &Repo, spec: &str) -> Result<Option<ObjectId>
     } else {
         resolve_at_minus_syntax(repo, rhs_raw).unwrap_or_else(|| rhs_raw.to_string())
     };
-    let lhs_raw_oid = resolve_rev(repo, &lhs_str)?;
-    let rhs_raw_oid = resolve_rev(repo, &rhs_str)?;
+    let lhs_raw_oid = crate::cmd::rev_parse::resolve_rev_extended(repo, None, &lhs_str)?;
+    let rhs_raw_oid = crate::cmd::rev_parse::resolve_rev_extended(repo, None, &rhs_str)?;
     let lhs_oid = peel_to_commit(repo.odb(), &lhs_raw_oid)?;
     let rhs_oid = peel_to_commit(repo.odb(), &rhs_raw_oid)?;
     let bases = merge_base_all(repo.odb(), &lhs_oid, &rhs_oid)?;
@@ -165,12 +165,12 @@ fn resolve_merge_base_syntax(repo: &Repo, spec: &str) -> Result<Option<ObjectId>
 }
 
 /// Resolves a checkout revision target, supporting symmetric `A...B` merge-base syntax
-/// as well as normal revisions.
+/// as well as normal revisions (including `@{-N}`, `@{u}`, and `@{push}`).
 fn resolve_checkout_target_oid(repo: &Repo, spec: &str) -> Result<ObjectId, CliError> {
     if let Some(mb) = resolve_merge_base_syntax(repo, spec)? {
         return Ok(mb);
     }
-    resolve_rev(repo, spec)
+    crate::cmd::rev_parse::resolve_rev_extended(repo, None, spec)
 }
 
 fn current_head_label(repo: &Repo) -> String {
@@ -1011,6 +1011,12 @@ pub(crate) fn classify_start_point(repo: &Repo, start_point: Option<&str>) -> St
         }
         Some(s) => s,
     };
+
+    let expanded_owned = match crate::cmd::rev_parse::try_expand_at_shorthand(repo, raw) {
+        Ok(Some((full_ref, tail))) if tail.is_empty() => Some(full_ref),
+        _ => None,
+    };
+    let raw = expanded_owned.as_deref().unwrap_or(raw);
 
     if is_ambiguous_short_ref(repo, raw) {
         return StartPointKind::Ambiguous;
@@ -2147,9 +2153,21 @@ fn perform_branch_switch(
         }
     };
 
-    let resolved_target = if raw_target == "-" || raw_target.starts_with("@{-") {
+    let resolved_target = if raw_target == "-" {
         resolve_at_minus_syntax(repo, raw_target)
             .ok_or_else(|| CliError::fatal(format!("invalid reference: {}", raw_target)))?
+    } else if let Some((full_ref, tail)) =
+        crate::cmd::rev_parse::try_expand_at_shorthand(repo, raw_target)?
+    {
+        if tail.is_empty() {
+            if let Some(local) = full_ref.strip_prefix("refs/heads/") {
+                local.to_string()
+            } else {
+                full_ref
+            }
+        } else {
+            format!("{}{}", full_ref, tail)
+        }
     } else {
         raw_target.to_string()
     };

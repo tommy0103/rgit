@@ -580,6 +580,228 @@ pub fn parse_git_date_now(input: &str) -> Result<Timestamp, CliError> {
     parse_git_date(input, now, tz)
 }
 
+/// Parses a reflog `@{<date>}` approxidate using the current wall clock and local timezone.
+///
+/// Tries strict `parse_git_date` first, then falls back to Git's lenient approxidate scanner
+/// (splitting on `.` / punctuation / whitespace and accepting any recognized date/time token,
+/// e.g. `@{3.hot.dogs.on.2001-09-17}`, while rejecting zero-date-token strings like `@{usptream}`
+/// or `@{utter.bogosity}`).
+pub fn parse_reflog_approxidate_now(input: &str) -> Result<Timestamp, CliError> {
+    let now = current_unix_seconds();
+    let tz = local_tz_offset_minutes(now);
+    parse_reflog_approxidate(input, now, tz)
+}
+
+/// Parses a reflog `@{<date>}` approxidate against an explicit `now` and `default_tz_minutes`.
+pub fn parse_reflog_approxidate(
+    input: &str,
+    now: i64,
+    default_tz_minutes: i16,
+) -> Result<Timestamp, CliError> {
+    if let Ok(ts) = parse_git_date(input, now, default_tz_minutes) {
+        return Ok(ts);
+    }
+    if let Some(ts) = try_parse_lenient_reflog_approxidate(input, now, default_tz_minutes) {
+        return Ok(ts);
+    }
+    Err(CliError::fatal(format!("invalid date format: '{}'", input)))
+}
+
+fn try_parse_lenient_reflog_approxidate(
+    input: &str,
+    now: i64,
+    default_tz: i16,
+) -> Option<Timestamp> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = s
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '.' | ',' | ';'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut base_secs = now;
+    let mut saw_date_or_time = false;
+    let mut explicit_ymd = false;
+    let mut year: Option<i64> = None;
+    let mut month: Option<u32> = None;
+    let mut day: Option<u32> = None;
+    let mut time: Option<(u32, u32, u32)> = None;
+    let mut tz: Option<i16> = None;
+    let mut candidate_year: Option<i64> = None;
+    let mut candidate_day: Option<u32> = None;
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        let lower = tok.to_ascii_lowercase();
+
+        // Embedded `<N> <unit> ago` relative clause.
+        if idx + 2 < tokens.len() && tokens[idx + 2].eq_ignore_ascii_case("ago") {
+            let count = if lower == "a" || lower == "an" {
+                Some(1i64)
+            } else {
+                lower.parse::<i64>().ok()
+            };
+            if let Some(c) = count {
+                let unit = tokens[idx + 1].to_ascii_lowercase();
+                if let Some(new_secs) = subtract_relative_unit(base_secs, default_tz, c, &unit) {
+                    base_secs = new_secs;
+                    saw_date_or_time = true;
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+
+        // ISO date (`YYYY-MM-DD`, `YYYY/MM/DD`) or compact/US date token (`MM/DD/YYYY`).
+        if let Ok(Some(ts)) = try_parse_iso_date(tok, default_tz) {
+            let local = ts.seconds() + (ts.tz_minutes() as i64) * 60;
+            let (y, m, d, hh, mm, ss) = unix_to_civil_utc(local);
+            year = Some(y);
+            month = Some(m);
+            day = Some(d);
+            if tok.len() > 10 {
+                time = Some((hh, mm, ss));
+            }
+            explicit_ymd = true;
+            saw_date_or_time = true;
+            idx += 1;
+            continue;
+        }
+        if let Ok(Some(ts)) = try_parse_compact_or_dmy_date(tok, default_tz) {
+            let local = ts.seconds() + (ts.tz_minutes() as i64) * 60;
+            let (y, m, d, hh, mm, ss) = unix_to_civil_utc(local);
+            year = Some(y);
+            month = Some(m);
+            day = Some(d);
+            if tok.len() > 10 {
+                time = Some((hh, mm, ss));
+            }
+            explicit_ymd = true;
+            saw_date_or_time = true;
+            idx += 1;
+            continue;
+        }
+
+        match lower.as_str() {
+            "now" | "today" => {
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+            "yesterday" => {
+                base_secs -= 86_400;
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+            "midnight" => {
+                time = Some((0, 0, 0));
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+            "noon" => {
+                time = Some((12, 0, 0));
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+            "tea" => {
+                time = Some((17, 0, 0));
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if month.is_none() {
+            if let Some(m) = parse_month(&lower) {
+                month = Some(m);
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+        }
+        if time.is_none() {
+            if let Some(hms) = parse_ampm_time(&lower) {
+                time = Some(hms);
+                saw_date_or_time = true;
+                idx += 1;
+                continue;
+            }
+            if tok.contains(':') {
+                if let Some((h, m, sec, rem)) = parse_hms_prefix(tok) {
+                    if rem.is_empty() && h < 24 && m < 60 && sec < 60 {
+                        time = Some((h, m, sec));
+                        saw_date_or_time = true;
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if tz.is_none() {
+            if let Some(parsed_tz) = parse_any_tz(tok) {
+                tz = Some(parsed_tz);
+                idx += 1;
+                continue;
+            }
+        }
+        if candidate_year.is_none() && tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(y) = tok.parse::<i64>() {
+                if (1900..=9999).contains(&y) {
+                    candidate_year = Some(y);
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+        if candidate_day.is_none() {
+            if let Some(d) = parse_ordinal_day(tok) {
+                candidate_day = Some(d);
+            }
+        }
+        idx += 1;
+    }
+
+    if !saw_date_or_time {
+        return None;
+    }
+
+    let eff_tz = tz.unwrap_or(default_tz);
+    let local_base = base_secs + (eff_tz as i64) * 60;
+    let (cur_y, cur_m, cur_d, cur_h, cur_min, cur_s) = unix_to_civil_utc(local_base);
+
+    let eff_y = year
+        .or(if month.is_some() { candidate_year } else { None })
+        .unwrap_or(cur_y);
+    let eff_m = month.unwrap_or(cur_m);
+    let eff_d = day
+        .or(if month.is_some() && !explicit_ymd {
+            candidate_day
+        } else {
+            None
+        })
+        .unwrap_or(cur_d);
+    if eff_d == 0 || eff_d > days_in_month(eff_y, eff_m) {
+        return None;
+    }
+    let (hh, mm, ss) = match time {
+        Some(t) => t,
+        None if explicit_ymd => (0, 0, 0),
+        None => (cur_h, cur_min, cur_s),
+    };
+    let secs = civil_to_unix(eff_y, eff_m, eff_d, hh, mm, ss, eff_tz);
+    Some(Timestamp::new(secs, eff_tz))
+}
+
 /// Parses Git date formats:
 /// - `"now"`
 /// - Raw Git internal format: `<unix-seconds> <+hhmm|-hhmm>`
@@ -2203,6 +2425,55 @@ pub fn lookup_reflog_at_timestamp(
     })
 }
 
+/// Resolves the target reflog `(display_ref, full_ref)` for a `<base>@{...}` selector:
+/// - Empty base (`@{N}`, `@{date}`): targets the current attached branch (`refs/heads/<cur>`)
+///   when attached, falling back to `HEAD` only when detached (`t1508`).
+/// - Explicit `"HEAD"` or `"@"`: always targets `HEAD`.
+/// - Any other ref name: resolves via DWIM ref/reflog lookup.
+fn resolve_at_reflog_target(repo: &Repo, base: &str) -> Option<(String, String)> {
+    if base.is_empty() {
+        return match repo.refs().read_head().ok()? {
+            Head::Attached { refname, .. } | Head::Unborn { refname } => {
+                let short = refname
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&refname)
+                    .to_string();
+                Some((short, refname))
+            }
+            Head::Detached { .. } => Some(("HEAD".to_string(), "HEAD".to_string())),
+        };
+    }
+    if base == "HEAD" || base == "@" {
+        return Some(("HEAD".to_string(), "HEAD".to_string()));
+    }
+    if resolve_worktree_ref_store(repo, base).is_some() {
+        return Some((base.to_string(), base.to_string()));
+    }
+    if base.starts_with("refs/") || repo.refs().reflog_exists(base) {
+        return Some((base.to_string(), base.to_string()));
+    }
+    for prefix in [
+        "refs/",
+        "refs/tags/",
+        "refs/heads/",
+        "refs/remotes/",
+    ] {
+        let cand = format!("{}{}", prefix, base);
+        if repo.refs().reflog_exists(&cand)
+            || repo.refs().read(&cand).ok().flatten().is_some()
+        {
+            return Some((base.to_string(), cand));
+        }
+    }
+    let remote_head = format!("refs/remotes/{}/HEAD", base);
+    if repo.refs().reflog_exists(&remote_head)
+        || repo.refs().read(&remote_head).ok().flatten().is_some()
+    {
+        return Some((base.to_string(), remote_head));
+    }
+    None
+}
+
 /// If `expr` has the form `<ref>@{<date>}<tail>` (where `<date>` is not a numeric reflog index,
 /// `@{-N}`, or `@{u}`/`@{upstream}`/`@{push}`), resolves it against the ref's reflog and returns
 /// `(lookup, tail)`.
@@ -2212,7 +2483,10 @@ pub fn resolve_reflog_date_expr<'a>(
 ) -> Option<(ReflogDateLookup, &'a str)> {
     let at_pos = expr.find("@{")?;
     let before = &expr[..at_pos];
-    if before.contains([':', '^', '~']) {
+    if before.contains([':', '^', '~', '{', '}'])
+        || before.contains("..")
+        || before.chars().any(char::is_whitespace)
+    {
         return None;
     }
     let after = &expr[at_pos + 2..];
@@ -2220,7 +2494,7 @@ pub fn resolve_reflog_date_expr<'a>(
     let inside = &after[..close];
     let tail = &after[close + 1..];
 
-    if inside.is_empty() {
+    if inside.is_empty() || tail.starts_with("@{") {
         return None;
     }
     let is_numeric = inside.bytes().all(|b| b.is_ascii_digit())
@@ -2235,23 +2509,119 @@ pub fn resolve_reflog_date_expr<'a>(
         return None;
     }
 
-    let target_ts = parse_git_date_now(inside).ok()?.seconds();
-    let display_ref = if before.is_empty() || before == "@" {
-        "HEAD"
-    } else {
-        before
-    };
-    let (full_ref, entries) = read_reflog_for_spec(repo, display_ref).ok()?;
+    let target_ts = parse_reflog_approxidate_now(inside).ok()?.seconds();
+    let (display_ref, target_ref) = resolve_at_reflog_target(repo, before)?;
+    let (full_ref, entries) = read_reflog_for_spec(repo, &target_ref).ok()?;
     if entries.is_empty() {
         return None;
     }
-    let tip_oid = if let Some((store, inner)) = resolve_worktree_ref_store(repo, display_ref) {
+    let tip_oid = if let Some((store, inner)) = resolve_worktree_ref_store(repo, &target_ref) {
         store.resolve(&inner).ok().flatten()
     } else {
         repo.refs().resolve(&full_ref).ok().flatten()
     };
-    let lookup = lookup_reflog_at_timestamp(display_ref, &full_ref, tip_oid, &entries, target_ts)?;
+    let lookup =
+        lookup_reflog_at_timestamp(&display_ref, &full_ref, tip_oid, &entries, target_ts)?;
     Some((lookup, tail))
+}
+
+/// Resolves leading numeric reflog selectors `<base>@{<n>}<tail>` with full upstream Git
+/// `read_ref_at` semantics (`t1503`, `t1508`, `t2017`):
+/// - Empty base (`@{n}`) targets the current attached branch reflog (`refs/heads/<cur>`) when
+///   attached, and `HEAD` only when detached.
+/// - `HEAD@{n}` and `@@{n}` always target `HEAD`.
+/// - Chained `@{...}` immediately after `@{n}` (e.g. `@{0}@{0}`, `@{1}@{u}`) is rejected.
+/// - `n == entries.len()` (`entries.len() >= 1`) returns `entries[0].old()` iff it is non-null.
+/// - `n == 0` with an empty existing reflog file (or empty/HEAD base without reflog) falls back
+///   to the current ref value, while non-HEAD refs without any reflog file fail.
+fn resolve_numeric_reflog_expr<'a>(
+    repo: &Repo,
+    expr: &'a str,
+) -> Result<Option<(ObjectId, &'a str)>, CliError> {
+    let Some(at_pos) = expr.find("@{") else {
+        return Ok(None);
+    };
+    let base = &expr[..at_pos];
+    if base.contains([':', '^', '~', '{', '}'])
+        || base.contains("..")
+        || base.chars().any(char::is_whitespace)
+    {
+        return Ok(None);
+    }
+    let after = &expr[at_pos + 2..];
+    let Some(close) = after.find('}') else {
+        return Ok(None);
+    };
+    let inside = &after[..close];
+    let tail = &after[close + 1..];
+
+    if inside.is_empty() || !inside.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    if tail.starts_with("@{") {
+        return Err(CliError::fatal(format!(
+            "ambiguous argument '{}': unknown revision or path not in the working tree.",
+            expr
+        )));
+    }
+    let n = inside.parse::<usize>().map_err(|_| {
+        CliError::fatal(format!(
+            "ambiguous argument '{}': unknown revision or path not in the working tree.",
+            expr
+        ))
+    })?;
+
+    let Some((display_ref, target_ref)) = resolve_at_reflog_target(repo, base) else {
+        return Err(CliError::fatal(format!(
+            "ambiguous argument '{}': unknown revision or path not in the working tree.",
+            expr
+        )));
+    };
+
+    let has_reflog = if let Some((store, inner)) = resolve_worktree_ref_store(repo, &target_ref) {
+        store.reflog_exists(&inner)
+    } else {
+        repo.refs().reflog_exists(&target_ref)
+    };
+
+    let is_head_or_empty = base.is_empty() || base == "HEAD" || base == "@";
+    if !has_reflog {
+        if is_head_or_empty && n == 0 {
+            if let Some(oid) = repo.refs().resolve(&target_ref)? {
+                return Ok(Some((oid, tail)));
+            }
+        }
+        return Err(CliError::fatal(format!(
+            "ambiguous argument '{}': unknown revision or path not in the working tree.",
+            expr
+        )));
+    }
+
+    let (full_ref, entries) = read_reflog_for_spec(repo, &target_ref)?;
+    if entries.is_empty() {
+        if n == 0 {
+            if let Some(oid) = repo.refs().resolve(&full_ref)? {
+                return Ok(Some((oid, tail)));
+            }
+        }
+        return Err(CliError::fatal(format!("log for {} is empty", full_ref)));
+    }
+
+    if n < entries.len() {
+        return Ok(Some((*entries[entries.len() - 1 - n].new_id(), tail)));
+    }
+    if n == entries.len() {
+        let oldest_old = *entries[0].old();
+        if !oldest_old.is_null() {
+            return Ok(Some((oldest_old, tail)));
+        }
+    }
+
+    Err(CliError::fatal(format!(
+        "log for '{}' only has {} entries",
+        display_ref,
+        entries.len()
+    )))
 }
 
 /// Canonical SHA-1 hex of Git's well-known empty tree object (`tree 0\0`).
@@ -2339,6 +2709,12 @@ pub fn resolve_rev_with_index(
             return Ok(lookup.oid);
         }
         expanded = format!("{}{}", lookup.oid.to_hex(), tail);
+        expanded.as_str()
+    } else if let Some((oid, tail)) = resolve_numeric_reflog_expr(repo, expr)? {
+        if tail.is_empty() {
+            return Ok(oid);
+        }
+        expanded = format!("{}{}", oid.to_hex(), tail);
         expanded.as_str()
     } else {
         expr
@@ -4348,5 +4724,18 @@ mod tests {
         assert!(is_foreign_nested_git_repo(&gitfile_foreign, &own_gd));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lenient_reflog_approxidate_accepts_silly_dates_and_rejects_bogus() {
+        let now = 1_700_000_000i64;
+        let ts = parse_reflog_approxidate("3.hot.dogs.on.2001-09-17", now, 0).unwrap();
+        // 2001-09-17 UTC starts at 1000684800 and ends at 1000771200.
+        assert!(ts.seconds() >= 1_000_684_800 && ts.seconds() < 1_000_771_200);
+
+        assert!(parse_reflog_approxidate("usptream", now, 0).is_err());
+        assert!(parse_reflog_approxidate("utter.bogosity", now, 0).is_err());
+        // Strict `parse_git_date` used by `t0006` remains strict.
+        assert!(parse_git_date("3.hot.dogs.on.2001-09-17", now, 0).is_err());
     }
 }
