@@ -822,6 +822,9 @@ fn write_tree_with_io<W: Write>(
     }
 
     for entry in index.entries() {
+        if entry.flags().intent_to_add() {
+            continue;
+        }
         if *entry.id() == ObjectId::null() {
             return Err(CliError::fatal(format!(
                 "invalid object {} for '{}'",
@@ -838,7 +841,7 @@ fn write_tree_with_io<W: Write>(
         }
     }
 
-    let root_tree_oid = match index.write_tree_and_cache(repo.odb()) {
+    let root_tree_oid = match crate::cmd::index::write_tree_and_cache_ignoring_ita(&mut index, repo.odb()) {
         Ok(oid) => oid,
         Err(e) if is_odb_permission_denied_idx(&e) => {
             emit_odb_permission_denied(&repo);

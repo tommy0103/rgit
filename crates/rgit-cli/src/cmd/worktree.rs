@@ -11,8 +11,8 @@ use crate::cli_util::{
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{
-    add_paths, clean_paths, move_paths, remove_paths, restore_paths, status, update_head,
-    AddOptions, CheckoutTreeOptions, CleanOptions, ConflictSide, EntryFlags, HeadTarget, Index,
+    clean_paths, move_paths, remove_paths, restore_paths, status, update_head,
+    CheckoutTreeOptions, CleanOptions, ConflictSide, EntryFlags, HeadTarget, Index,
     IndexEntry, IndexWriteOptions, MoveOptions, RemoveOptions, RestoreOptions, StatData,
     StatusEntry, StatusOptions, StatusReport, StatusState, WorktreeAddOptions, WorktreeOps,
     WorktreeRemoveOptions,
@@ -1455,6 +1455,12 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         apply_staged_renames_and_copies(&repo, &index, &mut report, rename_threshold)?;
     }
 
+    let wt_rename_scores = if detect_renames {
+        apply_worktree_renames(&repo, &index, &mut report, rename_threshold)?
+    } else {
+        BTreeMap::new()
+    };
+
     // If show_branch was requested with --no-ahead-behind, populate upstream name without ahead/behind counts.
     if show_branch && !ahead_behind {
         populate_upstream_name_only(&repo, &mut report);
@@ -1475,6 +1481,7 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 &repo,
                 &index,
                 &report,
+                &wt_rename_scores,
                 show_branch,
                 ahead_behind,
                 show_stash,
@@ -1713,6 +1720,219 @@ fn apply_staged_renames_and_copies(
     Ok(())
 }
 
+/// Detects worktree-only renames (pairing `worktree_state == Deleted` against
+/// `worktree_state == Added`, e.g. from `git add -N`) without writing to the ODB.
+///
+/// Guarded on the presence of BOTH a worktree deletion and a worktree addition so clean repos
+/// and ordinary dirty repos incur zero I/O and zero allocations (`t2203.15-16`).
+fn apply_worktree_renames(
+    repo: &Repo,
+    index: &Index,
+    report: &mut StatusReport,
+    threshold: u8,
+) -> Result<BTreeMap<Vec<u8>, u8>, CliError> {
+    let has_wt_del = report
+        .entries
+        .iter()
+        .any(|e| !e.is_unmerged() && e.worktree_state == StatusState::Deleted);
+    let has_wt_add = report
+        .entries
+        .iter()
+        .any(|e| !e.is_unmerged() && e.worktree_state == StatusState::Added);
+    if !has_wt_del || !has_wt_add {
+        return Ok(BTreeMap::new());
+    }
+
+    let wt = repo.work_tree()?;
+    let odb = repo.odb();
+    let thr = if threshold == 0 { 50 } else { threshold.min(100) };
+
+    struct WtSrc {
+        entry_idx: usize,
+        path: Vec<u8>,
+        mode: u32,
+        id: ObjectId,
+        bytes: Option<Vec<u8>>,
+        consumed: bool,
+    }
+    struct WtDst {
+        entry_idx: usize,
+        path: Vec<u8>,
+        mode: u32,
+        id: ObjectId,
+        bytes: Vec<u8>,
+        matched: bool,
+    }
+
+    let mut srcs: Vec<WtSrc> = Vec::new();
+    let mut dsts: Vec<WtDst> = Vec::new();
+
+    for (idx, e) in report.entries.iter().enumerate() {
+        if e.is_unmerged() {
+            continue;
+        }
+        if e.worktree_state == StatusState::Deleted {
+            if let Some(ie) = index.get(&e.path, 0) {
+                if !ie.flags().intent_to_add() {
+                    srcs.push(WtSrc {
+                        entry_idx: idx,
+                        path: e.path.clone(),
+                        mode: ie.mode(),
+                        id: *ie.id(),
+                        bytes: None,
+                        consumed: false,
+                    });
+                }
+            }
+        }
+        if e.worktree_state == StatusState::Added {
+            let full = join_wt(wt, &e.path);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                let (mode, bytes) = if meta.file_type().is_symlink() {
+                    match fs::read_link(&full) {
+                        Ok(t) => (0o120000u32, t.as_os_str().as_bytes().to_vec()),
+                        Err(_) => continue,
+                    }
+                } else if meta.is_file() {
+                    let m = if (meta.permissions().mode() & 0o111) != 0 {
+                        0o100755u32
+                    } else {
+                        0o100644u32
+                    };
+                    match fs::read(&full) {
+                        Ok(b) => (m, b),
+                        Err(_) => continue,
+                    }
+                } else {
+                    continue;
+                };
+                let id = hash_object(ObjectKind::Blob, &bytes);
+                dsts.push(WtDst {
+                    entry_idx: idx,
+                    path: e.path.clone(),
+                    mode,
+                    id,
+                    bytes,
+                    matched: false,
+                });
+            }
+        }
+    }
+
+    if srcs.is_empty() || dsts.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut pairings: Vec<(usize, usize, u8)> = Vec::new();
+
+    // Pass 1: exact OID matches within the same file category.
+    for di in 0..dsts.len() {
+        let d_cat = dsts[di].mode & 0o170000;
+        let cand = (0..srcs.len())
+            .filter(|&si| {
+                !srcs[si].consumed
+                    && srcs[si].id == dsts[di].id
+                    && (srcs[si].mode & 0o170000) == d_cat
+            })
+            .min_by(|&a, &b| srcs[a].path.cmp(&srcs[b].path));
+        if let Some(si) = cand {
+            srcs[si].consumed = true;
+            dsts[di].matched = true;
+            pairings.push((si, di, 100));
+        }
+    }
+
+    // Pass 2: inexact similarity matching for remaining candidates.
+    let mut scored: Vec<(u8, usize, usize)> = Vec::new();
+    for si in 0..srcs.len() {
+        if srcs[si].consumed {
+            continue;
+        }
+        if srcs[si].bytes.is_none() {
+            let b = odb
+                .read(&srcs[si].id)?
+                .map(|o| o.into_data())
+                .unwrap_or_default();
+            srcs[si].bytes = Some(b);
+        }
+        let s_cat = srcs[si].mode & 0o170000;
+        let s_bytes = srcs[si].bytes.as_deref().unwrap_or(b"");
+        for di in 0..dsts.len() {
+            if dsts[di].matched || (dsts[di].mode & 0o170000) != s_cat {
+                continue;
+            }
+            let score = rgit_revwalk_diff::similarity_score(s_bytes, &dsts[di].bytes);
+            if score >= thr {
+                scored.push((score, si, di));
+            }
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| srcs[a.1].path.cmp(&srcs[b.1].path))
+            .then_with(|| dsts[a.2].path.cmp(&dsts[b.2].path))
+    });
+    for (score, si, di) in scored {
+        if srcs[si].consumed || dsts[di].matched {
+            continue;
+        }
+        srcs[si].consumed = true;
+        dsts[di].matched = true;
+        pairings.push((si, di, score));
+    }
+
+    if pairings.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut scores: BTreeMap<Vec<u8>, u8> = BTreeMap::new();
+    let mut extra_entries: Vec<StatusEntry> = Vec::new();
+    let mut drop_indices: BTreeSet<usize> = BTreeSet::new();
+
+    for (si, di, score) in pairings {
+        let src_entry_idx = srcs[si].entry_idx;
+        let dst_entry_idx = dsts[di].entry_idx;
+        let src_path = srcs[si].path.clone();
+        let dst_path = dsts[di].path.clone();
+
+        if report.entries[src_entry_idx].index_state == StatusState::Unmodified {
+            drop_indices.insert(src_entry_idx);
+        } else {
+            report.entries[src_entry_idx].worktree_state = StatusState::Unmodified;
+        }
+
+        scores.insert(dst_path.clone(), score);
+        if report.entries[dst_entry_idx].index_state == StatusState::Unmodified {
+            report.entries[dst_entry_idx].worktree_state = StatusState::Renamed;
+            report.entries[dst_entry_idx].orig_path = Some(src_path);
+        } else {
+            report.entries[dst_entry_idx].worktree_state = StatusState::Unmodified;
+            extra_entries.push(StatusEntry {
+                path: dst_path,
+                orig_path: Some(src_path),
+                index_state: StatusState::Unmodified,
+                worktree_state: StatusState::Renamed,
+                is_dir: false,
+            });
+        }
+    }
+
+    if !drop_indices.is_empty() {
+        let mut idx = 0usize;
+        report.entries.retain(|_| {
+            let keep = !drop_indices.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+    if !extra_entries.is_empty() {
+        report.entries.extend(extra_entries);
+        report.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    Ok(scores)
+}
+
 fn populate_upstream_name_only(repo: &Repo, report: &mut StatusReport) {
     let Some(ref branch) = report.branch else {
         return;
@@ -1790,6 +2010,7 @@ fn write_status_porcelain_v2<W: Write>(
     repo: &Repo,
     index: &Index,
     report: &StatusReport,
+    wt_rename_scores: &BTreeMap<Vec<u8>, u8>,
     show_branch: bool,
     ahead_behind: bool,
     show_stash: bool,
@@ -1922,15 +2143,36 @@ fn write_status_porcelain_v2<W: Write>(
             continue;
         }
 
-        let head_key = entry.orig_path.as_deref().unwrap_or(&entry.path);
-        let (mh, hh) = head_map
-            .get(head_key)
-            .map(|(m, id)| (*m, id.to_hex()))
-            .unwrap_or((0, ZERO_OID_HEX.to_string()));
-        let (mi, hi) = index
-            .get(&entry.path, 0)
-            .map(|e| (e.mode(), e.id().to_hex()))
-            .unwrap_or((0, ZERO_OID_HEX.to_string()));
+        let (mh, hh, mi, hi) = if entry.index_state == StatusState::Unmodified
+            && entry.worktree_state == StatusState::Renamed
+        {
+            // Worktree-only rename (`2 .R`): both HEAD and index slots reflect the
+            // renamed-from index entry (`t2203.15-16`).
+            let orig_key = entry.orig_path.as_deref().unwrap_or(&entry.path);
+            let (m, h) = index
+                .get(orig_key, 0)
+                .filter(|e| !e.flags().intent_to_add())
+                .map(|e| (e.mode(), e.id().to_hex()))
+                .unwrap_or((0, ZERO_OID_HEX.to_string()));
+            (m, h.clone(), m, h)
+        } else {
+            let head_key = entry.orig_path.as_deref().unwrap_or(&entry.path);
+            let (mh, hh) = head_map
+                .get(head_key)
+                .map(|(m, id)| (*m, id.to_hex()))
+                .unwrap_or((0, ZERO_OID_HEX.to_string()));
+            let (mi, hi) = index
+                .get(&entry.path, 0)
+                .filter(|e| !e.flags().intent_to_add())
+                .map(|e| (e.mode(), e.id().to_hex()))
+                .unwrap_or((0, ZERO_OID_HEX.to_string()));
+            (mh, hh, mi, hi)
+        };
+        let m_wt = if entry.worktree_state == StatusState::Unmodified {
+            mi
+        } else {
+            wt_mode
+        };
         let sub = if mh == 0o160000 || mi == 0o160000 {
             "S..."
         } else {
@@ -1939,14 +2181,17 @@ fn write_status_porcelain_v2<W: Write>(
 
         if let Some(ref orig) = entry.orig_path {
             let score = if entry.index_state == StatusState::Copied {
-                "C100"
+                "C100".to_string()
+            } else if entry.worktree_state == StatusState::Renamed {
+                let s = wt_rename_scores.get(&entry.path).copied().unwrap_or(100);
+                format!("R{}", s)
             } else {
-                "R100"
+                "R100".to_string()
             };
             write!(
                 out,
                 "2 {}{} {} {:06o} {:06o} {:06o} {} {} {} ",
-                x, y, sub, mh, mi, wt_mode, hh, hi, score
+                x, y, sub, mh, mi, m_wt, hh, hi, score
             )?;
             write_v2_path(out, repo, &entry.path, false, nul_terminated)?;
             out.write_all(if nul_terminated { b"\0" } else { b"\t" })?;
@@ -1956,7 +2201,7 @@ fn write_status_porcelain_v2<W: Write>(
             write!(
                 out,
                 "1 {}{} {} {:06o} {:06o} {:06o} {} {} ",
-                x, y, sub, mh, mi, wt_mode, hh, hi
+                x, y, sub, mh, mi, m_wt, hh, hi
             )?;
             write_v2_path(out, repo, &entry.path, false, nul_terminated)?;
             out.write_all(term)?;
@@ -2183,8 +2428,21 @@ fn write_status_long_inner<W: Write>(
                 StatusState::Deleted => "deleted:",
                 StatusState::TypeChanged => "typechange:",
                 StatusState::Added => "new file:",
+                StatusState::Renamed => "renamed:",
                 _ => "modified:",
             };
+            if e.worktree_state == StatusState::Renamed {
+                if let Some(ref orig) = e.orig_path {
+                    writeln!(
+                        out,
+                        "\t{:<12}{} -> {}",
+                        label,
+                        format_display_path(repo, orig, relative_paths, true),
+                        format_display_path(repo, &e.path, relative_paths, true)
+                    )?;
+                    continue;
+                }
+            }
             writeln!(
                 out,
                 "\t{:<12}{}",
@@ -5106,18 +5364,17 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
     // Determine commit index (either real_index or temporary index for `-o` partial commit).
     let mut commit_index = if all_tracked {
-        let mut idx = if dry_run {
-            real_index.clone()
-        } else {
-            real_index.clone()
-        };
-        let add_opts = AddOptions {
-            update_only: true,
-            ..AddOptions::default()
-        };
-        let added = add_paths(repo.paths(), repo.odb(), &mut idx, &ignore, &[], &add_opts)?;
+        let mut idx = real_index.clone();
+        let upd = crate::cmd::add::update_tracked_entries(
+            &repo,
+            &mut idx,
+            None,
+            dry_run,
+            false,
+            false,
+        )?;
         if !dry_run {
-            for p in &added {
+            for p in &upd.affected {
                 if let Some(entry) = idx.get(p, 0) {
                     freshen_object(repo.odb(), entry.id());
                 }
@@ -5267,7 +5524,10 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     // Write tree object and check for empty commit.
-    let new_tree_oid = match commit_index.write_tree_and_cache(repo.odb()) {
+    let new_tree_oid = match crate::cmd::index::write_tree_and_cache_ignoring_ita(
+        &mut commit_index,
+        repo.odb(),
+    ) {
         Ok(oid) => oid,
         Err(e) if is_odb_permission_denied_idx(&e) => {
             emit_odb_permission_denied(&repo);
@@ -5278,7 +5538,10 @@ fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     freshen_tree_objects(repo.odb(), &new_tree_oid);
     let is_empty_change = match compare_tree_oid {
         Some(ref prev_tree) => *prev_tree == new_tree_oid,
-        None => commit_index.entries().is_empty(),
+        None => !commit_index
+            .entries()
+            .iter()
+            .any(|e| !e.flags().intent_to_add()),
     };
     if is_empty_change && !allow_empty && !in_merge {
         let mut st_idx = real_index.clone();
@@ -6571,6 +6834,73 @@ mod tests {
 
         assert!(!root.join(".git/refs/heads/HEAD").exists());
         assert!(!root.join(".git/refs/heads/-dash").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_double_rename_and_ita_porcelain_v2() {
+        let root = make_test_repo("status_double_rename_ita");
+        let opts = opts_for(&root);
+
+        fs::write(root.join("first"), "contents\n").unwrap();
+        assert_eq!(run(&opts, "add", &v(&["first"])).unwrap(), 0);
+        assert_eq!(run(&opts, "commit", &v(&["-m", "first"])).unwrap(), 0);
+        assert_eq!(run(&opts, "mv", &v(&["first", "second"])).unwrap(), 0);
+        fs::rename(root.join("second"), root.join("third")).unwrap();
+        assert_eq!(run(&opts, "add", &v(&["-N", "third"])).unwrap(), 0);
+
+        let repo = Repo::open(&opts).unwrap();
+        let mut index = read_or_empty_index(&repo).unwrap();
+        let ignore = load_repo_ignore_defaults(&repo).unwrap();
+        let st_opts = StatusOptions {
+            untracked: Some(0),
+            detect_renames: true,
+            rename_threshold: 50,
+            may_write_index: false,
+            ..StatusOptions::default()
+        };
+        let mut report = status(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            &mut index,
+            &ignore,
+            &st_opts,
+        )
+        .unwrap();
+        let scores = apply_worktree_renames(&repo, &index, &mut report, 50).unwrap();
+
+        let p1 = String::from_utf8(report.format_porcelain(false, false)).unwrap();
+        assert_eq!(p1, "R  first -> second\n R second -> third\n");
+
+        let hash = hash_object(ObjectKind::Blob, b"contents\n").to_hex();
+        let mut p2_buf = Vec::new();
+        write_status_porcelain_v2(
+            &mut p2_buf,
+            &repo,
+            &index,
+            &report,
+            &scores,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let p2 = String::from_utf8(p2_buf).unwrap();
+        let expected_p2 = format!(
+            "2 R. N... 100644 100644 100644 {0} {0} R100 second\tfirst\n\
+             2 .R N... 100644 100644 100644 {0} {0} R100 third\tsecond\n",
+            hash
+        );
+        assert_eq!(p2, expected_p2);
+
+        let mut long_buf = Vec::new();
+        write_status_long(&mut long_buf, &repo, &report, false, true).unwrap();
+        let long_text = String::from_utf8(long_buf).unwrap();
+        assert!(long_text.contains("renamed:    first -> second"));
+        assert!(long_text.contains("renamed:    second -> third"));
 
         let _ = fs::remove_dir_all(&root);
     }

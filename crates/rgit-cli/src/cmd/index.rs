@@ -61,6 +61,40 @@ pub(crate) fn core_filemode(config: &Config) -> bool {
     config_bool(config, "core.filemode", true)
 }
 
+/// Builds the root tree object from `index` while skipping `intent-to-add` entries (omitting
+/// directories that become empty), writes it to `odb`, and stores an updated `CacheTree` on
+/// `index` with every `intent-to-add` path invalidated (`t2203.7,10-14`).
+pub(crate) fn write_tree_and_cache_ignoring_ita(
+    index: &mut Index,
+    odb: &Odb,
+) -> Result<ObjectId, rgit_index_worktree::Error> {
+    let has_ita = index.entries().iter().any(|e| e.flags().intent_to_add());
+    if !has_ita {
+        return index.write_tree_and_cache(odb);
+    }
+
+    let mut filtered = Index::new();
+    let mut ita_paths: Vec<Vec<u8>> = Vec::new();
+    for entry in index.entries() {
+        if entry.flags().intent_to_add() {
+            ita_paths.push(entry.path().to_vec());
+        } else {
+            filtered.insert(entry.clone());
+        }
+    }
+
+    let root_oid = filtered.write_tree_and_cache(odb)?;
+    if let Some(mut ct) = filtered.cache_tree().cloned() {
+        for p in &ita_paths {
+            ct.invalidate_path(p);
+        }
+        index.set_cache_tree(Some(ct));
+    } else {
+        index.set_cache_tree(None);
+    }
+    Ok(root_oid)
+}
+
 pub(crate) fn core_trustctime(config: &Config) -> bool {
     config_bool(config, "core.trustctime", true)
 }
@@ -2759,6 +2793,85 @@ mod tests {
             fs::read(root.join("out/sub/doc.txt")).unwrap(),
             b"line1\r\nline2\r\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_tree_and_cache_ignoring_ita_skips_empty_dirs_and_invalidates_paths() {
+        let root = make_temp_repo("ita_write_tree");
+        let opts = opts_for(&root);
+        let repo = Repo::open_at(&opts, &root).unwrap();
+
+        let blob_id = repo.odb().write(ObjectKind::Blob, b"hello\n").unwrap();
+        let empty_id = hash_object(ObjectKind::Blob, b"");
+
+        let mut ita_flags = EntryFlags::new();
+        ita_flags.set_intent_to_add(true);
+
+        // 1. All-i-t-a index under nested dirs yields empty tree and invalidated root cache-tree.
+        let mut idx_only_ita = Index::new();
+        idx_only_ita.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            empty_id,
+            0,
+            b"1/2/3/4".to_vec(),
+            ita_flags,
+        ));
+        let empty_tree_id = write_tree_and_cache_ignoring_ita(&mut idx_only_ita, repo.odb()).unwrap();
+        assert_eq!(
+            empty_tree_id.to_hex(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+        assert!(idx_only_ita
+            .cache_tree()
+            .and_then(|ct| ct.valid_id(b""))
+            .is_none());
+
+        // 2. Mixed directory keeps real siblings while invalidating root + dir cache-tree.
+        let mut idx_mixed = Index::new();
+        idx_mixed.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            blob_id,
+            0,
+            b"dir/keep.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        idx_mixed.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            empty_id,
+            0,
+            b"dir/ita.txt".to_vec(),
+            ita_flags,
+        ));
+        idx_mixed.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            blob_id,
+            0,
+            b"other/clean.txt".to_vec(),
+            EntryFlags::new(),
+        ));
+        let tree_id = write_tree_and_cache_ignoring_ita(&mut idx_mixed, repo.odb()).unwrap();
+        let tree_obj = repo.odb().read(&tree_id).unwrap().unwrap();
+        let root_tree = Tree::parse(tree_obj.data()).unwrap();
+        let dir_entry = root_tree
+            .entries()
+            .iter()
+            .find(|e| e.name() == b"dir")
+            .expect("dir subtree kept");
+        let dir_obj = repo.odb().read(dir_entry.id()).unwrap().unwrap();
+        let dir_tree = Tree::parse(dir_obj.data()).unwrap();
+        assert_eq!(dir_tree.entries().len(), 1);
+        assert_eq!(dir_tree.entries()[0].name(), b"keep.txt");
+
+        let ct = idx_mixed.cache_tree().expect("cache-tree populated");
+        assert!(ct.valid_id(b"").is_none());
+        assert!(ct.valid_id(b"dir").is_none());
+        assert!(ct.valid_id(b"other").is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1941,7 +1941,9 @@ fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             return Err(CliError::fatal("Needed a single revision"));
         }
 
-        match resolve_rev_extended(repo, idx_ref, &target) {
+        let resolved = resolve_rev_extended(repo, idx_ref, &target)
+            .or_else(|e| parse_bare_full_oid(&target).ok_or(e));
+        match resolved {
             Ok(oid) => {
                 // Note: `-q` with `--verify` only suppresses error messages on invalid revs;
                 // valid revs still print to stdout!
@@ -2064,6 +2066,16 @@ fn format_rev_parse_item(
     format!("{}{}", prefix, format_oid_with_short(repo, oid, short))
 }
 
+/// Parses a bare 40-hex SHA-1 object id even when the object is not present in the ODB
+/// (matching upstream `git rev-parse [--short] <40-hex>`, e.g. `t2203.17-18`).
+fn parse_bare_full_oid(s: &str) -> Option<ObjectId> {
+    if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        ObjectId::from_hex(s).ok()
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_rev_parse_arg(
     repo: &Repo,
@@ -2075,7 +2087,31 @@ fn emit_rev_parse_arg(
     symbolic_full_name: bool,
     abbrev_ref: Option<bool>,
 ) -> Result<Vec<String>, CliError> {
-    let spec = parse_rev_spec_extended(repo, index, arg)?;
+    let spec = match parse_rev_spec_extended(repo, index, arg) {
+        Ok(s) => s,
+        Err(err) => {
+            let (raw_hex, is_neg) = if let Some(rest) = arg.strip_prefix('^') {
+                (rest, !negated)
+            } else {
+                (arg, negated)
+            };
+            if let Some(oid) = parse_bare_full_oid(raw_hex) {
+                let pfx = if is_neg { "^" } else { "" };
+                if symbolic_full_name {
+                    return Ok(Vec::new());
+                }
+                if abbrev_ref.is_some() || symbolic {
+                    return Ok(vec![format!("{}{}", pfx, raw_hex)]);
+                }
+                return Ok(vec![format!(
+                    "{}{}",
+                    pfx,
+                    format_oid_with_short(repo, &oid, short)
+                )]);
+            }
+            return Err(err);
+        }
+    };
     let mut lines = Vec::new();
 
     // Handle symmetric range `A...B`: upstream emits B, A, and ^<merge-base>...
@@ -10327,5 +10363,53 @@ mod tests {
             run(&fx.opts, "rev-list", &v(&["--objects", &empty_tree.to_hex()])).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn test_rev_parse_bare_40_hex_not_in_odb() {
+        let fx = make_fixture("bare_40_hex_rev_parse");
+        let repo = Repo::open(&fx.opts).unwrap();
+        let missing_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let missing_oid = ObjectId::from_hex(missing_hex).unwrap();
+        assert!(!repo.odb().exists(&missing_oid).unwrap());
+
+        let lines = emit_rev_parse_arg(
+            &repo,
+            None,
+            missing_hex,
+            false,
+            Some(None),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(lines, vec!["a1b2c3d".to_string()]);
+
+        let neg_lines = emit_rev_parse_arg(
+            &repo,
+            None,
+            &format!("^{}", missing_hex),
+            false,
+            Some(Some(8)),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(neg_lines, vec!["^a1b2c3d4".to_string()]);
+
+        // Non-40-hex unknown revision still fails.
+        assert!(emit_rev_parse_arg(
+            &repo,
+            None,
+            "deadbeef",
+            false,
+            Some(None),
+            false,
+            false,
+            None,
+        )
+        .is_err());
     }
 }

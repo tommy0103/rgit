@@ -2272,7 +2272,9 @@ pub fn abbrev_oid(
     let mut len = min_len;
     while len < 40 {
         match odb.resolve_prefix(&full[..len]) {
-            Ok(matches) if matches.len() <= 1 => return full[..len].to_string(),
+            Ok(matches) if matches.len() <= 1 && matches.iter().all(|m| m == id) => {
+                return full[..len].to_string();
+            }
             Ok(_) => len += 1,
             Err(_) => return full[..len].to_string(),
         }

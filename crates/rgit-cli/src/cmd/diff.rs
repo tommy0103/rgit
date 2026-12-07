@@ -2,8 +2,8 @@
 //! option parsing / rendering hooks consumed by `cmd::rev` (`log`, `show`, `format-patch`).
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, peel_to_commit, peel_to_tree, quote_path, resolve_rev,
-    resolve_rev_with_index, CliError,
+    abbrev_oid, build_pathspec, has_symlink_leading_path, is_foreign_nested_git_repo,
+    peel_to_commit, peel_to_tree, quote_path, resolve_rev, resolve_rev_with_index, CliError,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -2361,14 +2361,20 @@ fn recompute_hunks_for_extended_flags(
 // Worktree inspection helpers (index-to-worktree & tree-to-worktree)
 // ---------------------------------------------------------------------------
 
-/// Reads a single worktree path (regular file or symlink) and returns `(canonical_mode, bytes)`.
-/// Returns `Ok(None)` if the path does not exist or is a directory (non-gitlink).
+/// Reads a single worktree path (regular file, symlink, or gitlink/foreign nested repo) and
+/// returns `(canonical_mode, bytes, optional_gitlink_oid)`.
+/// Returns `Ok(None)` if a leading path component is a symlink, the path does not exist, or the
+/// path is an ordinary (non-gitlink, non-nested-repo) directory.
 fn read_worktree_entry(
     wt: &Path,
+    our_git_dir: &Path,
     rel_path: &[u8],
     index_mode: u32,
     file_mode_enabled: bool,
-) -> Result<Option<(u32, Vec<u8>)>, CliError> {
+) -> Result<Option<(u32, Vec<u8>, Option<ObjectId>)>, CliError> {
+    if has_symlink_leading_path(wt, rel_path) {
+        return Ok(None);
+    }
     let full = wt.join(String::from_utf8_lossy(rel_path).as_ref());
     let meta = match fs::symlink_metadata(&full) {
         Ok(m) => m,
@@ -2400,19 +2406,33 @@ fn read_worktree_entry(
         };
         #[cfg(not(unix))]
         let bytes = target.to_string_lossy().as_bytes().to_vec();
-        Ok(Some((0o120000, bytes)))
+        Ok(Some((0o120000, bytes, None)))
     } else if (mode & 0o170000) == 0o160000 {
         // Directory on disk: if index entry is a gitlink, check if `.git` exists inside and resolve HEAD.
         if (index_mode & 0o170000) == 0o160000 {
             if let Some(sub_oid) = read_gitlink_head(&full) {
-                return Ok(Some((0o160000, format!("Subproject commit {}\n", sub_oid.to_hex()).into_bytes())));
+                return Ok(Some((
+                    0o160000,
+                    format!("Subproject commit {}\n", sub_oid.to_hex()).into_bytes(),
+                    Some(sub_oid),
+                )));
             }
-            return Ok(Some((0o160000, Vec::new())));
+            return Ok(Some((0o160000, Vec::new(), None)));
+        }
+        // Foreign nested git repository replacing a tracked non-gitlink entry (`t2201.3-4`).
+        if is_foreign_nested_git_repo(&full, our_git_dir) {
+            if let Some(sub_oid) = read_gitlink_head(&full) {
+                return Ok(Some((
+                    0o160000,
+                    format!("Subproject commit {}\n", sub_oid.to_hex()).into_bytes(),
+                    Some(sub_oid),
+                )));
+            }
         }
         Ok(None)
     } else {
         let bytes = fs::read(&full)?;
-        Ok(Some((mode, bytes)))
+        Ok(Some((mode, bytes, None)))
     }
 }
 
@@ -2578,6 +2598,7 @@ fn collect_index_to_worktree_diff(
                     emit_index_entry_vs_worktree(
                         odb,
                         wt,
+                        repo.paths().git_dir(),
                         se,
                         idx_mtime,
                         cli_opts,
@@ -2602,8 +2623,20 @@ fn collect_index_to_worktree_diff(
         // - In `git diff` (index vs worktree), an i-t-a entry is shown as a new file (Added)
         //   whose old side is absent (000000 / /dev/null), unless `--ita-visible-in-index`.
         if entry.flags().intent_to_add() {
-            if let Some((wt_mode, wt_bytes)) = read_worktree_entry(wt, path, entry.mode(), cli_opts.file_mode)? {
-                let wt_id = extra.insert_blob(wt_bytes.clone());
+            if let Some((wt_mode, wt_bytes, sub_oid)) = read_worktree_entry(
+                wt,
+                repo.paths().git_dir(),
+                path,
+                entry.mode(),
+                cli_opts.file_mode,
+            )? {
+                let wt_id = match sub_oid {
+                    Some(id) => {
+                        extra.blobs.entry(id).or_insert_with(|| wt_bytes.clone());
+                        id
+                    }
+                    None => extra.insert_blob(wt_bytes.clone()),
+                };
                 extra.dirty_worktree_new.insert(path.to_vec());
                 files.push(build_diff_file_from_payloads(
                     None,
@@ -2626,6 +2659,7 @@ fn collect_index_to_worktree_diff(
         emit_index_entry_vs_worktree(
             odb,
             wt,
+            repo.paths().git_dir(),
             entry,
             idx_mtime,
             cli_opts,
@@ -2659,6 +2693,7 @@ fn collect_index_to_worktree_diff(
 fn emit_index_entry_vs_worktree(
     odb: &Odb,
     wt: &Path,
+    our_git_dir: &Path,
     entry: &rgit_index_worktree::IndexEntry,
     idx_mtime: Option<(i64, u32)>,
     cli_opts: &DiffCliOpts,
@@ -2717,7 +2752,7 @@ fn emit_index_entry_vs_worktree(
         return Ok(());
     }
 
-    let wt_entry = read_worktree_entry(wt, path, entry.mode(), cli_opts.file_mode)?;
+    let wt_entry = read_worktree_entry(wt, our_git_dir, path, entry.mode(), cli_opts.file_mode)?;
     match wt_entry {
         None => {
             if cli_opts.diff_files_quiet {
@@ -2741,8 +2776,8 @@ fn emit_index_entry_vs_worktree(
                 need_hunks,
             )?);
         }
-        Some((wt_mode, wt_bytes)) => {
-            let wt_id = hash_object(ObjectKind::Blob, &wt_bytes);
+        Some((wt_mode, wt_bytes, sub_oid)) => {
+            let wt_id = sub_oid.unwrap_or_else(|| hash_object(ObjectKind::Blob, &wt_bytes));
             if wt_mode == entry.mode() && wt_id == *entry.id() {
                 if cli_opts.plumbing && stat_state == WorktreeStatState::StatDirty {
                     extra.dirty_worktree_new.insert(path.to_vec());
@@ -2893,11 +2928,20 @@ fn collect_tree_to_worktree_diff(
                     if stat_state == WorktreeStatState::Clean {
                         Some((entry.mode(), *entry.id(), None, false, false))
                     } else {
-                        match read_worktree_entry(wt, &path, entry.mode(), cli_opts.file_mode)? {
+                        match read_worktree_entry(
+                            wt,
+                            repo.paths().git_dir(),
+                            &path,
+                            entry.mode(),
+                            cli_opts.file_mode,
+                        )? {
                             None => None,
-                            Some((wt_mode, wt_bytes)) => {
-                                let wt_id = hash_object(ObjectKind::Blob, &wt_bytes);
-                                let dirty = wt_mode != entry.mode() || wt_id != *entry.id();
+                            Some((wt_mode, wt_bytes, sub_oid)) => {
+                                let wt_id = sub_oid
+                                    .unwrap_or_else(|| hash_object(ObjectKind::Blob, &wt_bytes));
+                                let dirty = wt_mode != entry.mode()
+                                    || wt_id != *entry.id()
+                                    || entry.flags().intent_to_add();
                                 if dirty {
                                     extra.blobs.entry(wt_id).or_insert_with(|| wt_bytes.clone());
                                 }
@@ -8684,5 +8728,51 @@ mod tests {
             out.trim(),
             "3 files changed, 3 insertions(+), 2 deletions(-)"
         );
+    }
+
+    #[test]
+    fn read_worktree_entry_handles_symlink_leading_path_and_nested_git_repo() {
+        let repo = TestRepo::new("typechange_worktree_entry");
+        let wt = repo.root.clone();
+
+        // 1. Leading component replaced by symlink pointing to directory containing target file.
+        fs::create_dir_all(wt.join("xyzzy")).unwrap();
+        fs::write(wt.join("xyzzy/bozbar"), b"gnusto\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("xyzzy", wt.join("rezrov")).unwrap();
+            let entry = read_worktree_entry(
+                &wt,
+                &repo.git_dir(),
+                b"rezrov/bozbar",
+                0o100644,
+                true,
+            )
+            .unwrap();
+            assert!(
+                entry.is_none(),
+                "path beneath symlinked directory must be treated as deleted"
+            );
+        }
+
+        // 2. Foreign nested git repo with valid HEAD replacing a regular tracked file -> 160000.
+        let sub = TestRepo::new("typechange_nested_sub");
+        let (sub_head, _) = sub.commit_files(
+            &[("yomin", 0o100644, b"")],
+            vec![],
+            "sub initial\n",
+            Some("main"),
+        );
+        let entry = read_worktree_entry(
+            sub.root.parent().unwrap(),
+            &repo.git_dir(),
+            sub.root.file_name().unwrap().as_encoded_bytes(),
+            0o100644,
+            true,
+        )
+        .unwrap()
+        .expect("foreign nested repo must report gitlink mode");
+        assert_eq!(entry.0, 0o160000);
+        assert_eq!(entry.2, Some(sub_head));
     }
 }
