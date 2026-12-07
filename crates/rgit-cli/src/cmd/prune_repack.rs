@@ -1480,21 +1480,41 @@ pub(crate) fn prune_packed_with_io<W: Write>(
         }
     }
     let _ = quiet;
-    let repo = Repo::open(opts)?;
-
-    let mut packed_oids: HashSet<ObjectId> = HashSet::new();
-    for pack in repo.odb().packs() {
-        let idx = pack.index();
-        for n in 0..idx.object_count() {
-            packed_oids.insert(idx.id_at(n)?);
+    let (loose, packed_oids) = match Repo::open(opts) {
+        Ok(repo) => {
+            let mut set: HashSet<ObjectId> = HashSet::new();
+            for pack in repo.odb().packs() {
+                let idx = pack.index();
+                for n in 0..idx.object_count() {
+                    set.insert(idx.id_at(n)?);
+                }
+            }
+            (rgit_odb_pack::LooseStore::new(repo.odb().objects_dir().to_path_buf()), set)
         }
-    }
+        Err(open_err) => {
+            let mut no_chdir = opts.clone();
+            no_chdir.chdirs.clear();
+            let Ok((_paths, _cwd, obj_dir)) = Repo::open_paths_for_inspection(&no_chdir) else {
+                return Err(open_err);
+            };
+            let store = crate::cmd::pack_idx::TolerantPackStore::open(&obj_dir)?;
+            let mut set: HashSet<ObjectId> = HashSet::new();
+            for pack in store.packs() {
+                if pack.pack_file.is_some() {
+                    for n in 0..pack.idx.object_count() {
+                        set.insert(pack.idx.id_at(n)?);
+                    }
+                }
+            }
+            (rgit_odb_pack::LooseStore::new(obj_dir), set)
+        }
+    };
     if packed_oids.is_empty() {
         return Ok(());
     }
 
     let mut to_remove: Vec<ObjectId> = Vec::new();
-    repo.odb().loose().for_each_id(&mut |id| {
+    loose.for_each_id(&mut |id| {
         if packed_oids.contains(&id) {
             to_remove.push(id);
         }
@@ -1504,13 +1524,13 @@ pub(crate) fn prune_packed_with_io<W: Write>(
 
     if dry_run {
         for oid in &to_remove {
-            writeln!(out, "rm -f {}", repo.odb().loose().path_for(oid).display())?;
+            writeln!(out, "rm -f {}", loose.path_for(oid).display())?;
         }
     } else {
         let mut dirs = HashSet::new();
         for oid in &to_remove {
-            let p = repo.odb().loose().path_for(oid);
-            if repo.odb().loose().remove(oid)? {
+            let p = loose.path_for(oid);
+            if loose.remove(oid)? {
                 if let Some(parent) = p.parent() {
                     dirs.insert(parent.to_path_buf());
                 }

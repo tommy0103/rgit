@@ -696,7 +696,9 @@ pub(crate) fn cat_file_with_io<R: BufRead, W: Write>(
     let repo = match Repo::open(opts) {
         Ok(r) => r,
         Err(open_err) => {
-            if let Ok((paths, _cwd, object_dir)) = Repo::open_paths_for_inspection(opts) {
+            let mut no_chdir = opts.clone();
+            no_chdir.chdirs.clear();
+            if let Ok((paths, _cwd, object_dir)) = Repo::open_paths_for_inspection(&no_chdir) {
                 return cat_file_with_tolerant_store(
                     &paths,
                     &object_dir,

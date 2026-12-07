@@ -14,7 +14,7 @@
 
 use crate::cli_util::CliError;
 use rgit_hash_zlib::{crc32, InflateStream, Sha1};
-use rgit_object::{ObjectId, ObjectKind};
+use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{apply_delta, parse_delta_header, LooseStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -1389,6 +1389,8 @@ pub fn format_chain_stats<W: Write>(stats: &PackChainStats, out: &mut W) -> io::
 pub struct RawPackEntry {
     pub oid: ObjectId,
     pub offset: u64,
+    /// Full packed entry byte length (header + optional delta base + zlib stream).
+    pub entry_len: u64,
     /// Pack type code: 1=commit, 2=tree, 3=blob, 4=tag, 6=OFS_DELTA, 7=REF_DELTA.
     pub obj_type: u8,
     pub uncompressed_size: u64,
@@ -1396,10 +1398,30 @@ pub struct RawPackEntry {
     pub data_offset: u64,
     /// Byte length of the raw zlib stream inside the `.pack` file.
     pub data_len: u64,
-    /// Full entry CRC32 (header + base ref + zlib stream).
+    /// Full entry CRC32 (from `.idx` v2 when present, or computed for `.idx` v1).
     pub crc: u32,
+    /// Stored `.idx` CRC32 (`Some(crc)` for `.idx` v2, `None` for `.idx` v1).
+    pub stored_crc: Option<u32>,
     /// Base object OID if this entry is an `OFS_DELTA` or `REF_DELTA`.
     pub delta_base: Option<ObjectId>,
+}
+
+/// Verifies the on-disk CRC32 of a raw pack entry against its stored `.idx` v2 CRC32.
+///
+/// For `.idx` v1 entries (`stored_crc == None`), returns `Ok(())` because v1 stores no CRCs.
+pub fn verify_raw_entry_crc(pack_path: &Path, entry: &RawPackEntry) -> Result<(), CliError> {
+    let Some(expected_crc) = entry.stored_crc else {
+        return Ok(());
+    };
+    let raw = read_raw_slice(pack_path, entry.offset, entry.entry_len)?;
+    let actual_crc = crc32(&raw);
+    if actual_crc != expected_crc {
+        return Err(CliError::fatal(format!(
+            "CRC32 mismatch for packed object {} at offset {}: expected {:08x}, got {:08x}",
+            entry.oid, entry.offset, expected_crc, actual_crc
+        )));
+    }
+    Ok(())
 }
 
 /// Extracts metadata for every entry in `pack_path` using `idx` (supports both `.idx` v1 and v2).
@@ -1467,12 +1489,13 @@ pub fn extract_pack_entries(
             EntryKind::RefDelta { base_oid } => Some(base_oid),
         };
 
-        let crc = if let Some(c) = idx.crc_at(slot)? {
+        let stored_crc = idx.crc_at(slot)?;
+        let entry_len = next_off - off;
+        let crc = if let Some(c) = stored_crc {
             c
         } else {
             // v1 index has no stored CRC: compute entry CRC over `off..next_off`.
-            let entry_len = (next_off - off) as usize;
-            let mut buf = vec![0u8; entry_len];
+            let mut buf = vec![0u8; entry_len as usize];
             read_exact_at(&pack_file, &mut buf, off)?;
             crc32(&buf)
         };
@@ -1480,11 +1503,13 @@ pub fn extract_pack_entries(
         out.push(RawPackEntry {
             oid,
             offset: off,
+            entry_len,
             obj_type: hdr.obj_type,
             uncompressed_size: hdr.uncompressed_size,
             data_offset: hdr.zlib_offset,
             data_len,
             crc,
+            stored_crc,
             delta_base,
         });
     }
@@ -1530,16 +1555,43 @@ pub fn pack_chain_stats(pack_path: &Path, idx: &CliPackIndex) -> Result<PackChai
     Ok(stats)
 }
 
+/// Verified per-object metadata returned by [`verify_pack_and_index_detailed`].
+#[derive(Clone, Debug)]
+pub struct VerifiedPackEntry {
+    pub oid: ObjectId,
+    pub kind: ObjectKind,
+    pub inflated_size: u64,
+    pub size_in_pack: u64,
+    pub offset: u64,
+    pub depth: usize,
+    pub base_oid: Option<ObjectId>,
+}
+
+/// Complete verification summary returned by [`verify_pack_and_index_detailed`].
+#[derive(Clone, Debug)]
+pub struct VerifiedPackInfo {
+    pub stats: PackChainStats,
+    pub entries: Vec<VerifiedPackEntry>,
+}
+
+/// Fully verifies a `.pack` and `.idx` pair (v1 or v2) and returns chain stats.
+pub fn verify_pack_and_index(
+    pack_path: &Path,
+    idx_path: &Path,
+) -> Result<PackChainStats, CliError> {
+    Ok(verify_pack_and_index_detailed(pack_path, idx_path)?.stats)
+}
+
 /// Fully verifies a `.pack` and `.idx` pair (v1 or v2):
 /// - Validates `.idx` header, fanout, table sizes, 64-bit offsets, and `.idx` SHA-1 checksum.
 /// - Validates `.pack` header (`PACK`, v2, matching object count) and `.pack` SHA-1 checksum.
 /// - Walks every pack entry, verifies exact offset alignment, entry CRC32 (for v2 `.idx`),
 ///   zlib decompression, delta chain reconstruction, and object SHA-1 parity against `.idx`.
-/// - Returns exact [`PackChainStats`] for `--verify-stat-only` / `verify-pack`.
-pub fn verify_pack_and_index(
+/// - Returns both [`PackChainStats`] and offset-ordered [`VerifiedPackEntry`] details.
+pub fn verify_pack_and_index_detailed(
     pack_path: &Path,
     idx_path: &Path,
-) -> Result<PackChainStats, CliError> {
+) -> Result<VerifiedPackInfo, CliError> {
     let idx = CliPackIndex::open(idx_path)?;
     idx.verify_checksum()?;
 
@@ -1623,12 +1675,14 @@ pub fn verify_pack_and_index(
     enum Pending {
         Ofs {
             offset: u64,
+            size_in_pack: u64,
             expected_oid: ObjectId,
             base_offset: u64,
             delta: Vec<u8>,
         },
         Ref {
             offset: u64,
+            size_in_pack: u64,
             expected_oid: ObjectId,
             base_oid: ObjectId,
             delta: Vec<u8>,
@@ -1642,6 +1696,7 @@ pub fn verify_pack_and_index(
         HashMap::with_capacity(pack_count as usize);
     let mut pending: Vec<Pending> = Vec::new();
     let mut stats = PackChainStats::default();
+    let mut verified_entries: Vec<VerifiedPackEntry> = Vec::with_capacity(pack_count as usize);
 
     for _ in 0..pack_count {
         let Some(&(expected_oid, expected_crc)) = idx_by_offset.get(&cur_off) else {
@@ -1654,10 +1709,11 @@ pub fn verify_pack_and_index(
         let (inflated, consumed) =
             inflate_entry_at(&pack_file, pack_len, eh.zlib_offset, eh.uncompressed_size)?;
         let entry_end = eh.zlib_offset + consumed;
+        let size_in_pack = entry_end - cur_off;
 
         // Verify v2 entry CRC32 when present in index.
         if let Some(exp_crc) = expected_crc {
-            let entry_len = (entry_end - cur_off) as usize;
+            let entry_len = size_in_pack as usize;
             let mut raw = vec![0u8; entry_len];
             read_exact_at(&pack_file, &mut raw, cur_off)?;
             let actual_crc = crc32(&raw);
@@ -1679,8 +1735,19 @@ pub fn verify_pack_and_index(
                     )));
                 }
                 stats.non_delta += 1;
+                verified_entries.push(VerifiedPackEntry {
+                    oid: expected_oid,
+                    kind,
+                    inflated_size: inflated.len() as u64,
+                    size_in_pack,
+                    offset: cur_off,
+                    depth: 0,
+                    base_oid: None,
+                });
                 resolved_by_off.insert(cur_off, (kind, inflated.clone(), 0));
-                resolved_by_oid.entry(actual_oid).or_insert((kind, inflated, 0));
+                resolved_by_oid
+                    .entry(actual_oid)
+                    .or_insert((kind, inflated, 0));
             }
             EntryKind::OfsDelta { base_offset } => {
                 if !idx_by_offset.contains_key(&base_offset) {
@@ -1691,6 +1758,7 @@ pub fn verify_pack_and_index(
                 }
                 pending.push(Pending::Ofs {
                     offset: cur_off,
+                    size_in_pack,
                     expected_oid,
                     base_offset,
                     delta: inflated,
@@ -1699,6 +1767,7 @@ pub fn verify_pack_and_index(
             EntryKind::RefDelta { base_oid } => {
                 pending.push(Pending::Ref {
                     offset: cur_off,
+                    size_in_pack,
                     expected_oid,
                     base_oid,
                     delta: inflated,
@@ -1724,6 +1793,7 @@ pub fn verify_pack_and_index(
             match item {
                 Pending::Ofs {
                     offset,
+                    size_in_pack,
                     expected_oid,
                     base_offset,
                     delta,
@@ -1743,7 +1813,17 @@ pub fn verify_pack_and_index(
                                 offset, expected_oid, actual_oid
                             )));
                         }
+                        let base_oid = idx_by_offset.get(&base_offset).map(|&(id, _)| id);
                         *stats.chains.entry(depth).or_insert(0) += 1;
+                        verified_entries.push(VerifiedPackEntry {
+                            oid: expected_oid,
+                            kind,
+                            inflated_size: resolved.len() as u64,
+                            size_in_pack,
+                            offset,
+                            depth,
+                            base_oid,
+                        });
                         resolved_by_off.insert(offset, (kind, resolved.clone(), depth));
                         resolved_by_oid
                             .entry(actual_oid)
@@ -1752,6 +1832,7 @@ pub fn verify_pack_and_index(
                     } else {
                         next_pending.push(Pending::Ofs {
                             offset,
+                            size_in_pack,
                             expected_oid,
                             base_offset,
                             delta,
@@ -1760,6 +1841,7 @@ pub fn verify_pack_and_index(
                 }
                 Pending::Ref {
                     offset,
+                    size_in_pack,
                     expected_oid,
                     base_oid,
                     delta,
@@ -1780,6 +1862,15 @@ pub fn verify_pack_and_index(
                             )));
                         }
                         *stats.chains.entry(depth).or_insert(0) += 1;
+                        verified_entries.push(VerifiedPackEntry {
+                            oid: expected_oid,
+                            kind,
+                            inflated_size: resolved.len() as u64,
+                            size_in_pack,
+                            offset,
+                            depth,
+                            base_oid: Some(base_oid),
+                        });
                         resolved_by_off.insert(offset, (kind, resolved.clone(), depth));
                         resolved_by_oid
                             .entry(actual_oid)
@@ -1788,6 +1879,7 @@ pub fn verify_pack_and_index(
                     } else {
                         next_pending.push(Pending::Ref {
                             offset,
+                            size_in_pack,
                             expected_oid,
                             base_oid,
                             delta,
@@ -1804,7 +1896,335 @@ pub fn verify_pack_and_index(
         pending = next_pending;
     }
 
-    Ok(stats)
+    verified_entries.sort_unstable_by_key(|e| e.offset);
+    Ok(VerifiedPackInfo {
+        stats,
+        entries: verified_entries,
+    })
+}
+
+/// Output of [`index_pack_file_to_entries`].
+#[derive(Clone, Debug)]
+pub struct IndexPackResult {
+    pub entries: Vec<IdxEntry>,
+    pub pack_checksum: [u8; 20],
+    pub delta_count: u32,
+    pub warnings: Vec<String>,
+}
+
+/// Computes the canonical 20-byte pack name hash (SHA-1 of sorted OIDs).
+pub fn pack_name_hash_from_entries(entries: &[IdxEntry]) -> ObjectId {
+    let mut sorted: Vec<IdxEntry> = entries.to_vec();
+    sorted.sort_by(|a, b| a.oid.cmp(&b.oid).then_with(|| a.offset.cmp(&b.offset)));
+    let mut sha = Sha1::new();
+    for e in &sorted {
+        sha.update(e.oid.as_bytes());
+    }
+    ObjectId::from_bytes(sha.finish())
+}
+
+/// Validates and indexes a `.pack` v2 file without touching any `.idx` file on disk.
+///
+/// Supports optional duplicate tolerance (`allow_duplicates`), strict object structural checks
+/// including `missingTaggerEntry` warnings (`strict`), and self-contained connectivity checks
+/// (`check_self_contained`).
+pub fn index_pack_file_to_entries(
+    pack_path: &Path,
+    allow_duplicates: bool,
+    strict: bool,
+    check_self_contained: bool,
+) -> Result<IndexPackResult, CliError> {
+    let pack_file = File::open(pack_path).map_err(|e| {
+        CliError::fatal(format!("cannot open packfile '{}': {}", pack_path.display(), e))
+    })?;
+    let pack_len = pack_file.metadata()?.len();
+    if pack_len < PACK_HEADER_BYTES + PACK_TRAILER_BYTES {
+        return Err(CliError::fatal(format!(
+            "packfile '{}' is too short ({} bytes)",
+            pack_path.display(),
+            pack_len
+        )));
+    }
+    let data_end = pack_len - PACK_TRAILER_BYTES;
+
+    let mut hdr = [0u8; 12];
+    read_exact_at(&pack_file, &mut hdr, 0)?;
+    if &hdr[0..4] != b"PACK" {
+        return Err(CliError::fatal("invalid packfile header"));
+    }
+    let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != 2 {
+        return Err(CliError::fatal(format!(
+            "unsupported pack version {}",
+            version
+        )));
+    }
+    let count = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+
+    let mut pack_checksum = [0u8; 20];
+    read_exact_at(&pack_file, &mut pack_checksum, data_end)?;
+    let mut sha = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut pos = 0u64;
+    while pos < data_end {
+        let want = ((data_end - pos) as usize).min(buf.len());
+        read_exact_at(&pack_file, &mut buf[..want], pos)?;
+        sha.update(&buf[..want]);
+        pos += want as u64;
+    }
+    if sha.finish() != pack_checksum {
+        return Err(CliError::fatal("packfile checksum mismatch"));
+    }
+
+    enum PendingDelta {
+        Ofs {
+            offset: u64,
+            crc: u32,
+            base_offset: u64,
+            delta: Vec<u8>,
+        },
+        Ref {
+            offset: u64,
+            crc: u32,
+            base_oid: ObjectId,
+            delta: Vec<u8>,
+        },
+    }
+
+    let mut cur_off = PACK_HEADER_BYTES;
+    let mut entries: Vec<IdxEntry> = Vec::with_capacity(count as usize);
+    let mut seen_oids: HashSet<ObjectId> = HashSet::with_capacity(count as usize);
+    let mut resolved_by_off: HashMap<u64, (ObjectKind, Vec<u8>, usize)> =
+        HashMap::with_capacity(count as usize);
+    let mut resolved_by_oid: HashMap<ObjectId, (ObjectKind, Vec<u8>, usize)> =
+        HashMap::with_capacity(count as usize);
+    let mut pending: Vec<PendingDelta> = Vec::new();
+    let mut delta_count: u32 = 0;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut refs_to_check: Vec<(ObjectId, ObjectKind, Vec<ObjectId>)> = Vec::new();
+
+    let mut check_object = |oid: ObjectId, kind: ObjectKind, payload: &[u8]| -> Result<(), CliError> {
+        if !strict && !check_self_contained {
+            return Ok(());
+        }
+        match kind {
+            ObjectKind::Blob => {}
+            ObjectKind::Commit => {
+                let commit = Commit::parse(payload).map_err(|e| {
+                    CliError::fatal(format!("fsck error in commit {}: {}", oid, e))
+                })?;
+                if check_self_contained {
+                    let mut refs = Vec::with_capacity(1 + commit.parents().len());
+                    refs.push(*commit.tree());
+                    refs.extend_from_slice(commit.parents());
+                    refs_to_check.push((oid, ObjectKind::Commit, refs));
+                }
+            }
+            ObjectKind::Tree => {
+                let tree = Tree::parse(payload)
+                    .map_err(|e| CliError::fatal(format!("fsck error in tree {}: {}", oid, e)))?;
+                if strict {
+                    for w in tree.entries().windows(2) {
+                        if w[0].name() == w[1].name() {
+                            return Err(CliError::fatal(format!(
+                                "duplicate entry in tree {}",
+                                oid
+                            )));
+                        }
+                    }
+                }
+                if check_self_contained {
+                    let refs: Vec<ObjectId> = tree
+                        .entries()
+                        .iter()
+                        .filter(|e| e.mode() != FileMode::Gitlink)
+                        .map(|e| *e.id())
+                        .collect();
+                    refs_to_check.push((oid, ObjectKind::Tree, refs));
+                }
+            }
+            ObjectKind::Tag => {
+                let tag = Tag::parse(payload)
+                    .map_err(|e| CliError::fatal(format!("fsck error in tag {}: {}", oid, e)))?;
+                if strict && tag.tagger().is_none() {
+                    warnings.push(format!(
+                        "warning: object {}: missingTaggerEntry: invalid format - expected 'tagger' line",
+                        oid
+                    ));
+                }
+                if check_self_contained {
+                    refs_to_check.push((oid, ObjectKind::Tag, vec![*tag.object()]));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for _ in 0..count {
+        let eh = parse_entry_header_at(&pack_file, pack_len, cur_off)?;
+        let (inflated, consumed) =
+            inflate_entry_at(&pack_file, pack_len, eh.zlib_offset, eh.uncompressed_size)?;
+        let entry_end = eh.zlib_offset + consumed;
+        let entry_len = (entry_end - cur_off) as usize;
+        let mut raw = vec![0u8; entry_len];
+        read_exact_at(&pack_file, &mut raw, cur_off)?;
+        let entry_crc = crc32(&raw);
+
+        match eh.kind {
+            EntryKind::Obj(kind) => {
+                let oid = rgit_object::hash_object(kind, &inflated);
+                if !seen_oids.insert(oid) && !allow_duplicates {
+                    return Err(CliError::fatal(format!(
+                        "duplicate object {} in packfile",
+                        oid
+                    )));
+                }
+                check_object(oid, kind, &inflated)?;
+                entries.push(IdxEntry {
+                    oid,
+                    offset: cur_off,
+                    crc: entry_crc,
+                });
+                resolved_by_off.insert(cur_off, (kind, inflated.clone(), 0));
+                resolved_by_oid.entry(oid).or_insert((kind, inflated, 0));
+            }
+            EntryKind::OfsDelta { base_offset } => {
+                delta_count += 1;
+                pending.push(PendingDelta::Ofs {
+                    offset: cur_off,
+                    crc: entry_crc,
+                    base_offset,
+                    delta: inflated,
+                });
+            }
+            EntryKind::RefDelta { base_oid } => {
+                delta_count += 1;
+                pending.push(PendingDelta::Ref {
+                    offset: cur_off,
+                    crc: entry_crc,
+                    base_oid,
+                    delta: inflated,
+                });
+            }
+        }
+
+        cur_off = entry_end;
+    }
+
+    if cur_off != data_end {
+        return Err(CliError::fatal(format!(
+            "trailing garbage in packfile: ended at {}, expected {}",
+            cur_off, data_end
+        )));
+    }
+
+    while !pending.is_empty() {
+        let mut next_pending = Vec::new();
+        let mut progressed = false;
+        for d in pending {
+            match d {
+                PendingDelta::Ofs {
+                    offset,
+                    crc,
+                    base_offset,
+                    delta,
+                } => {
+                    if let Some((kind, base_data, base_depth)) = resolved_by_off.get(&base_offset) {
+                        let kind = *kind;
+                        let depth = base_depth + 1;
+                        if depth > MAX_DELTA_DEPTH {
+                            return Err(CliError::fatal("delta chain depth exceeded"));
+                        }
+                        let resolved = apply_delta(base_data, &delta)
+                            .map_err(|e| CliError::fatal(format!("delta apply failed: {}", e)))?;
+                        let oid = rgit_object::hash_object(kind, &resolved);
+                        if !seen_oids.insert(oid) && !allow_duplicates {
+                            return Err(CliError::fatal(format!(
+                                "duplicate object {} in packfile",
+                                oid
+                            )));
+                        }
+                        check_object(oid, kind, &resolved)?;
+                        entries.push(IdxEntry { oid, offset, crc });
+                        resolved_by_off.insert(offset, (kind, resolved.clone(), depth));
+                        resolved_by_oid.entry(oid).or_insert((kind, resolved, depth));
+                        progressed = true;
+                    } else {
+                        next_pending.push(PendingDelta::Ofs {
+                            offset,
+                            crc,
+                            base_offset,
+                            delta,
+                        });
+                    }
+                }
+                PendingDelta::Ref {
+                    offset,
+                    crc,
+                    base_oid,
+                    delta,
+                } => {
+                    if let Some((kind, base_data, base_depth)) = resolved_by_oid.get(&base_oid) {
+                        let kind = *kind;
+                        let depth = base_depth + 1;
+                        if depth > MAX_DELTA_DEPTH {
+                            return Err(CliError::fatal("delta chain depth exceeded"));
+                        }
+                        let resolved = apply_delta(base_data, &delta)
+                            .map_err(|e| CliError::fatal(format!("delta apply failed: {}", e)))?;
+                        let oid = rgit_object::hash_object(kind, &resolved);
+                        if !seen_oids.insert(oid) && !allow_duplicates {
+                            return Err(CliError::fatal(format!(
+                                "duplicate object {} in packfile",
+                                oid
+                            )));
+                        }
+                        check_object(oid, kind, &resolved)?;
+                        entries.push(IdxEntry { oid, offset, crc });
+                        resolved_by_off.insert(offset, (kind, resolved.clone(), depth));
+                        resolved_by_oid.entry(oid).or_insert((kind, resolved, depth));
+                        progressed = true;
+                    } else {
+                        next_pending.push(PendingDelta::Ref {
+                            offset,
+                            crc,
+                            base_oid,
+                            delta,
+                        });
+                    }
+                }
+            }
+        }
+        if !progressed {
+            return Err(CliError::fatal(
+                "unresolved delta or delta cycle in packfile",
+            ));
+        }
+        pending = next_pending;
+    }
+
+    if check_self_contained {
+        for (oid, kind, refs) in &refs_to_check {
+            for target in refs {
+                if !seen_oids.contains(target) {
+                    return Err(CliError::fatal(format!(
+                        "pack is not self-contained: {} {} references missing object {}",
+                        kind.as_str(),
+                        oid,
+                        target
+                    )));
+                }
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| a.oid.cmp(&b.oid).then_with(|| a.offset.cmp(&b.offset)));
+    Ok(IndexPackResult {
+        entries,
+        pack_checksum,
+        delta_count,
+        warnings,
+    })
 }
 
 /// Encodes a positive `OFS_DELTA` negative distance (`entry_offset - base_offset`).
@@ -2155,5 +2575,98 @@ mod tests {
             assert_eq!(pos, enc.len());
             assert_eq!(dec, dist);
         }
+    }
+
+    #[test]
+    fn index_version_spec_parses_and_rejects_malformed() {
+        assert_eq!(IndexVersionSpec::parse("1").unwrap(), IndexVersionSpec::V1);
+        assert_eq!(
+            IndexVersionSpec::parse("2").unwrap(),
+            IndexVersionSpec::V2 { off64_limit: None }
+        );
+        assert_eq!(
+            IndexVersionSpec::parse("2,0x40000").unwrap(),
+            IndexVersionSpec::V2 {
+                off64_limit: Some(0x40000)
+            }
+        );
+        assert_eq!(
+            IndexVersionSpec::parse("2,1024").unwrap(),
+            IndexVersionSpec::V2 {
+                off64_limit: Some(1024)
+            }
+        );
+        assert!(IndexVersionSpec::parse("2,").is_err());
+        assert!(IndexVersionSpec::parse("1,0x10").is_err());
+        assert!(IndexVersionSpec::parse("3").is_err());
+        assert!(IndexVersionSpec::parse("").is_err());
+    }
+
+    #[test]
+    fn crc32_mismatch_detected_by_verify_and_raw_reuse() {
+        let dir = temp_dir("crc_mismatch");
+        let (pack_bytes, mut entries, pack_checksum) =
+            build_minimal_pack(&[(ObjectKind::Blob, b"crc verification payload\n")]);
+        let pack_path = dir.join("crc.pack");
+        let idx_path = dir.join("crc.idx");
+        fs::write(&pack_path, &pack_bytes).unwrap();
+
+        // Corrupt the stored CRC32 in `.idx` v2 while keeping valid pack/idx SHA-1 trailers.
+        entries[0].crc ^= 0x0000_00ff;
+        let bad_crc_idx = write_idx_v2_with_limit(&entries, pack_checksum, None).unwrap();
+        fs::write(&idx_path, &bad_crc_idx).unwrap();
+
+        let err = verify_pack_and_index_detailed(&pack_path, &idx_path)
+            .expect_err("verify_pack_and_index_detailed must reject CRC32 mismatch");
+        assert!(
+            err.message.contains("CRC"),
+            "expected CRC mismatch error, got: {}",
+            err.message
+        );
+
+        let idx = CliPackIndex::open(&idx_path).unwrap();
+        let raw_entries = extract_pack_entries(&pack_path, &idx).unwrap();
+        assert_eq!(raw_entries.len(), 1);
+        let reuse_err = verify_raw_entry_crc(&pack_path, &raw_entries[0])
+            .expect_err("verify_raw_entry_crc must reject CRC32 mismatch");
+        assert!(
+            reuse_err.message.contains("CRC"),
+            "expected CRC error on raw reuse, got: {}",
+            reuse_err.message
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_pack_file_to_entries_warns_on_missing_tagger_under_strict() {
+        let dir = temp_dir("missing_tagger");
+        let blob_data = b"tagged blob\n";
+        let blob_oid = rgit_object::hash_object(ObjectKind::Blob, blob_data);
+        let tag_body = format!(
+            "object {}\ntype blob\ntag v0\n\nmissing tagger line\n",
+            blob_oid
+        );
+        let tag_oid = rgit_object::hash_object(ObjectKind::Tag, tag_body.as_bytes());
+
+        let (pack_bytes, _, _) = build_minimal_pack(&[
+            (ObjectKind::Blob, blob_data),
+            (ObjectKind::Tag, tag_body.as_bytes()),
+        ]);
+        let pack_path = dir.join("tag.pack");
+        fs::write(&pack_path, &pack_bytes).unwrap();
+
+        let non_strict = index_pack_file_to_entries(&pack_path, false, false, false).unwrap();
+        assert!(non_strict.warnings.is_empty());
+
+        let strict_res = index_pack_file_to_entries(&pack_path, false, true, false).unwrap();
+        assert_eq!(strict_res.warnings.len(), 1);
+        let w = &strict_res.warnings[0];
+        assert!(w.starts_with("warning: object "), "unexpected warning: {}", w);
+        assert!(w.contains(&tag_oid.to_hex()), "missing oid in warning: {}", w);
+        assert!(w.contains("missingTaggerEntry"), "missing tagger code: {}", w);
+        assert!(w.contains("expected 'tagger' line"), "missing detail: {}", w);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

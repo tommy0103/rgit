@@ -247,7 +247,20 @@ fn hash_object_with_io<R: BufRead, W: Write>(
     let repo = if write_obj {
         Some(Repo::open(opts)?)
     } else {
-        Repo::discover_optional(opts)?
+        match Repo::discover_optional(opts) {
+            Ok(r) => r,
+            Err(e) => {
+                // If repository paths exist (e.g., ODB contains a v1 or corrupt `.idx`), still
+                // allow read-only hashing without opening the ODB.
+                let mut no_chdir = opts.clone();
+                no_chdir.chdirs.clear();
+                if Repo::open_paths_for_inspection(&no_chdir).is_ok() {
+                    None
+                } else {
+                    return Err(e);
+                }
+            }
+        }
     };
 
     let process_bytes =
@@ -1709,6 +1722,7 @@ fn count_objects_with_io<W: Write>(
                     if p.extension().and_then(|e| e.to_str()) != Some("pack") {
                         continue;
                     }
+                    let idx_p = p.with_extension("idx");
                     if let Ok(pack) = PackFile::open(&p) {
                         pack_count += 1;
                         let idx = pack.index();
@@ -1723,6 +1737,21 @@ fn count_objects_with_io<W: Write>(
                             pack_bytes += m.len();
                         }
                         if let Ok(m) = fs::metadata(idx.path()) {
+                            pack_bytes += m.len();
+                        }
+                    } else if let Ok(idx) = crate::cmd::pack_idx::CliPackIndex::open(&idx_p) {
+                        pack_count += 1;
+                        let n = idx.object_count();
+                        in_pack += n as u64;
+                        for j in 0..n {
+                            if let Ok(id) = idx.id_at(j) {
+                                packed_oids.insert(id);
+                            }
+                        }
+                        if let Ok(m) = fs::metadata(&p) {
+                            pack_bytes += m.len();
+                        }
+                        if let Ok(m) = fs::metadata(&idx_p) {
                             pack_bytes += m.len();
                         }
                     }
