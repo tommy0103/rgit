@@ -11,7 +11,10 @@ use rgit_object::{
     hash_object, sanitize_ident_field, FileMode, ObjectId, ObjectKind, Signature, Timestamp, Tree,
 };
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName, RefStore, ReflogEntry};
+use rgit_refs_config::{
+    AttributeStack, AttributeValue, Config, Head, IgnoreStack, Pathspec, RefName, RefStore,
+    ReflogEntry,
+};
 use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{peel, resolve_single_object, IndexView};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -3764,6 +3767,72 @@ pub fn is_foreign_nested_git_repo(dir: &Path, our_git_dir: &Path) -> bool {
     let canon_nested = fs::canonicalize(&nested_git_dir).unwrap_or(nested_git_dir);
     let canon_ours = fs::canonicalize(our_git_dir).unwrap_or_else(|_| our_git_dir.to_path_buf());
     canon_nested != canon_ours
+}
+
+/// Applies Git's CRLF checkin clean filter (`text`, `text=auto`, `crlf`, `eol`, `core.autocrlf`)
+/// to `data` for repository-relative `rel_path`.
+///
+/// Fast-paths immediately with `None` when `data` contains no `\r\n`. Returns `Some(normalized)`
+/// only when conversion applies and replaces `\r\n` with `\n`.
+pub fn clean_crlf_for_checkin(
+    config: &Config,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    if !data.windows(2).any(|w| w == b"\r\n") {
+        return None;
+    }
+
+    let text_attr = attrs
+        .map(|s| s.get(rel_path, "text"))
+        .unwrap_or(AttributeValue::Unspecified);
+    let crlf_attr = attrs
+        .map(|s| s.get(rel_path, "crlf"))
+        .unwrap_or(AttributeValue::Unspecified);
+    let eol_attr = attrs
+        .map(|s| s.get(rel_path, "eol"))
+        .unwrap_or(AttributeValue::Unspecified);
+
+    let is_binary = |buf: &[u8]| buf[..buf.len().min(8000)].contains(&0);
+
+    let should_convert = match (&text_attr, &crlf_attr, &eol_attr) {
+        (AttributeValue::Unset, _, _) => false,
+        (AttributeValue::Unspecified, AttributeValue::Unset, _) => false,
+        (AttributeValue::Set, _, _) | (_, AttributeValue::Set, _) => true,
+        (_, _, AttributeValue::Value(v))
+            if v.eq_ignore_ascii_case("lf") || v.eq_ignore_ascii_case("crlf") =>
+        {
+            true
+        }
+        (AttributeValue::Value(v), _, _) if v.eq_ignore_ascii_case("auto") => !is_binary(data),
+        (_, AttributeValue::Value(v), _) if v.eq_ignore_ascii_case("auto") => !is_binary(data),
+        _ => {
+            let autocrlf = config.get("core.autocrlf").unwrap_or_default();
+            if autocrlf.eq_ignore_ascii_case("true") || autocrlf.eq_ignore_ascii_case("input") {
+                !is_binary(data)
+            } else {
+                false
+            }
+        }
+    };
+
+    if !should_convert {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if i + 1 < data.len() && data[i] == b'\r' && data[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------

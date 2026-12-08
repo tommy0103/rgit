@@ -281,6 +281,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
 
     // Apply diff config (porcelain mode for `log`, plumbing-ish raw for `whatchanged`)
     w.diff_opts.apply_config(repo.config(), !whatchanged)?;
+    w.diff_opts.rotate_to_strict = false;
     if whatchanged {
         if !w.diff_opts.any_format_explicit {
             w.diff_opts.raw = true;
@@ -1440,6 +1441,7 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     diff_opts.apply_config(repo.config(), true)?;
+    diff_opts.rotate_to_strict = false;
     validate_pickaxe_opts(&diff_opts)?;
     diff_opts.root = true;
     if !diff_opts.any_format_explicit && !diff_opts.no_patch && !quiet {
@@ -3321,6 +3323,7 @@ fn cmd_format_patch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
     let mut diff_opts = DiffCliOpts::default();
     diff_opts.patch = true;
     diff_opts.root = true;
+    diff_opts.rotate_to_strict = false;
 
     let mut rev_args: Vec<String> = Vec::new();
     let mut path_args: Vec<String> = Vec::new();

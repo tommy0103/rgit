@@ -215,6 +215,13 @@ pub struct DiffCliOpts {
     pub find_object: Option<String>,
     /// Reorder diff output according to glob file (`-O<orderfile>`).
     pub order_file: Option<String>,
+    /// Rotate or skip diff output to start at the given path (`--rotate-to=<file>` / `--skip-to=<file>`).
+    pub rotate_to: Option<String>,
+    /// When true, `--skip-to` drops paths before `rotate_to`; when false, `--rotate-to` wraps them to the end.
+    pub skip_instead_of_rotate: bool,
+    /// When true (`diff*`), missing `rotate_to` path is a fatal error; when false (`log`/`show`/`format-patch`),
+    /// rotates/skips to the first path lexically `>= rotate_to` (`t4056`).
+    pub rotate_to_strict: bool,
     /// Show tree entries even when recursing (`-t`, implies `-r`).
     pub show_trees: bool,
     /// Suppress commit id header in `diff-tree` (`--no-commit-id`).
@@ -333,6 +340,9 @@ impl Default for DiffCliOpts {
             allow_textconv: true,
             find_object: None,
             order_file: None,
+            rotate_to: None,
+            skip_instead_of_rotate: false,
+            rotate_to_strict: true,
             show_trees: false,
             no_commit_id: false,
             always: false,
@@ -441,7 +451,13 @@ impl DiffCliOpts {
                 if let Some(v) = config.get("diff.context") {
                     match v.trim().parse::<i64>() {
                         Ok(n) if n >= 0 => self.context = n as usize,
-                        _ => {
+                        Ok(_) => {
+                            return Err(CliError::fatal(format!(
+                                "bad config variable 'diff.context': negative value '{}'",
+                                v
+                            )));
+                        }
+                        Err(_) => {
                             return Err(CliError::fatal(format!(
                                 "bad numeric config value '{}' for 'diff.context': invalid unit",
                                 v
@@ -454,7 +470,13 @@ impl DiffCliOpts {
                 if let Some(v) = config.get("diff.interhunkcontext") {
                     match v.trim().parse::<i64>() {
                         Ok(n) if n >= 0 => self.inter_hunk_context = n as usize,
-                        _ => {
+                        Ok(_) => {
+                            return Err(CliError::fatal(format!(
+                                "bad config variable 'diff.interhunkcontext': negative value '{}'",
+                                v
+                            )));
+                        }
+                        Err(_) => {
                             return Err(CliError::fatal(format!(
                                 "bad numeric config value '{}' for 'diff.interhunkcontext': invalid unit",
                                 v
@@ -572,6 +594,29 @@ impl DiffCliOpts {
         } else {
             (false, !self.no_patch)
         }
+    }
+
+    /// Returns whether any whitespace-ignoring diff flag is active (`-w`, `-b`,
+    /// `--ignore-space-at-eol`, `--ignore-cr-at-eol`, `--ignore-blank-lines`).
+    pub(crate) fn has_whitespace_ignore(&self) -> bool {
+        self.ignore_all_space
+            || self.ignore_space_change
+            || self.ignore_space_at_eol
+            || self.ignore_cr_at_eol
+            || self.ignore_blank_lines
+    }
+
+    /// Returns whether blob hunks must be computed for the requested formats and exit-code checks.
+    pub(crate) fn needs_hunks(&self, default_patch: bool) -> bool {
+        let (show_patch, _) = self.effective_formats(default_patch);
+        show_patch
+            || self.stat
+            || self.numstat
+            || self.shortstat
+            || self.dirstat.is_some()
+            || self.check
+            || self.pickaxe_g.is_some()
+            || (self.has_whitespace_ignore() && (self.quiet || self.exit_code))
     }
 }
 
@@ -1179,6 +1224,20 @@ pub fn parse_diff_opt(
                     opts.find_object = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--find-object=") {
                     opts.find_object = Some(val.to_string());
+                } else if arg == "--rotate-to" {
+                    let val = take_next_arg(args, idx, "--rotate-to")?;
+                    opts.rotate_to = Some(val.to_string());
+                    opts.skip_instead_of_rotate = false;
+                } else if let Some(val) = arg.strip_prefix("--rotate-to=") {
+                    opts.rotate_to = Some(val.to_string());
+                    opts.skip_instead_of_rotate = false;
+                } else if arg == "--skip-to" {
+                    let val = take_next_arg(args, idx, "--skip-to")?;
+                    opts.rotate_to = Some(val.to_string());
+                    opts.skip_instead_of_rotate = true;
+                } else if let Some(val) = arg.strip_prefix("--skip-to=") {
+                    opts.rotate_to = Some(val.to_string());
+                    opts.skip_instead_of_rotate = true;
                 } else if let Some(val) = arg.strip_prefix("--line-prefix=") {
                     opts.line_prefix = val.to_string();
                 } else if arg == "--output" {
@@ -1741,43 +1800,60 @@ pub(crate) fn apply_reverse(files: &mut [DiffFile]) {
     }
 }
 
+/// Strips a `--relative` prefix from `path`, matching upstream Git's `relative_path` behavior:
+/// - If `rel_prefix` ends with `/` (e.g. from `--relative` in `subdir/` or `--relative=subdir/`),
+///   requires exact prefix match and strips `rel_prefix`.
+/// - If `rel_prefix` does NOT end with `/` (e.g. `--relative=sub` or `--relative=subdir`),
+///   matches `path.starts_with(rel_prefix)` and strips `rel_prefix` plus at most one optional `/`,
+///   so `--relative=sub` turns `subdir/file2` into `dir/file2` while `--relative=subdir` turns
+///   `subdir/file2` into `file2` (`t4045`).
+pub(crate) fn strip_relative_prefix(path: &[u8], rel_prefix: &[u8]) -> Option<Vec<u8>> {
+    if rel_prefix.is_empty() {
+        return Some(path.to_vec());
+    }
+    if !path.starts_with(rel_prefix) {
+        return None;
+    }
+    let rest = &path[rel_prefix.len()..];
+    let rest = if !rel_prefix.ends_with(b"/") {
+        rest.strip_prefix(b"/").unwrap_or(rest)
+    } else {
+        rest
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_vec())
+}
+
 /// Filters and strips leading directory prefix for `--relative[=<dir>]`.
-pub(crate) fn apply_relative_filter(files: &mut Vec<DiffFile>, rel_dir: &str) {
-    let clean = rel_dir.trim_matches('/');
-    if clean.is_empty() {
+pub(crate) fn apply_relative_filter(files: &mut Vec<DiffFile>, rel_prefix: &str) {
+    let pb = rel_prefix.as_bytes();
+    if pb.is_empty() {
         return;
     }
-    let prefix = format!("{}/", clean);
-    let pb = prefix.as_bytes();
     files.retain_mut(|f| {
-        let old_ok = f
+        let old_stripped = f
             .old_path
             .as_deref()
-            .map_or(true, |p| p.starts_with(pb));
-        let new_ok = f
+            .and_then(|p| strip_relative_prefix(p, pb));
+        let new_stripped = f
             .new_path
             .as_deref()
-            .map_or(true, |p| p.starts_with(pb));
-        if !old_ok && !new_ok {
-            return false;
-        }
+            .and_then(|p| strip_relative_prefix(p, pb));
         // For renames/copies across the relative boundary, only keep if destination is inside.
         let primary_ok = match f.status {
-            DiffStatus::Deleted => old_ok,
-            _ => new_ok,
+            DiffStatus::Deleted => old_stripped.is_some(),
+            _ => new_stripped.is_some(),
         };
         if !primary_ok {
             return false;
         }
-        if let Some(ref mut p) = f.old_path {
-            if p.starts_with(pb) {
-                *p = p[pb.len()..].to_vec();
-            }
+        if let Some(s) = old_stripped {
+            f.old_path = Some(s);
         }
-        if let Some(ref mut p) = f.new_path {
-            if p.starts_with(pb) {
-                *p = p[pb.len()..].to_vec();
-            }
+        if let Some(s) = new_stripped {
+            f.new_path = Some(s);
         }
         true
     });
@@ -1850,40 +1926,161 @@ pub(crate) fn apply_diff_filter(
     Ok(())
 }
 
-/// Reorders `files` according to an `-O<orderfile>` pattern file.
-pub(crate) fn apply_order_file(files: &mut [DiffFile], order_path: &str) -> Result<(), CliError> {
+fn load_order_file_patterns(order_path: &str) -> Result<Vec<String>, CliError> {
     let content = fs::read_to_string(order_path).map_err(|e| {
         CliError::fatal(format!("cannot read order file '{}': {}", order_path, e))
     })?;
-    let patterns: Vec<String> = content
+    Ok(content
         .lines()
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(String::from)
-        .collect();
+        .collect())
+}
+
+fn order_bucket_for(patterns: &[String], path: &[u8]) -> usize {
+    let s = String::from_utf8_lossy(path);
+    for (i, pat) in patterns.iter().enumerate() {
+        if order_pattern_matches(pat, s.as_ref()) {
+            return i;
+        }
+    }
+    patterns.len()
+}
+
+/// Reorders `files` according to an `-O<orderfile>` pattern file.
+pub(crate) fn apply_order_file(files: &mut [DiffFile], order_path: &str) -> Result<(), CliError> {
+    let patterns = load_order_file_patterns(order_path)?;
     if patterns.is_empty() {
         return Ok(());
     }
-
-    let bucket_for = |path: &[u8]| -> usize {
-        let s = String::from_utf8_lossy(path);
-        for (i, pat) in patterns.iter().enumerate() {
-            if order_pattern_matches(pat, s.as_ref()) {
-                return i;
-            }
-        }
-        patterns.len()
-    };
-
     files.sort_by_key(|f| {
         let p = f
             .new_path
             .as_deref()
             .or(f.old_path.as_deref())
             .unwrap_or(b"");
-        bucket_for(p)
+        order_bucket_for(&patterns, p)
     });
     Ok(())
+}
+
+/// Reorders a list of raw paths according to an `-O<orderfile>` pattern file (used by combined diff).
+pub(crate) fn order_paths_by_file(
+    paths: &mut [Vec<u8>],
+    order_path: &str,
+) -> Result<(), CliError> {
+    let patterns = load_order_file_patterns(order_path)?;
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    paths.sort_by_key(|p| order_bucket_for(&patterns, p));
+    Ok(())
+}
+
+/// Applies `--rotate-to=<target>` or `--skip-to=<target>` to `files` (mirroring `diffcore-rotate.c`).
+pub(crate) fn apply_rotate_to(
+    files: &mut Vec<DiffFile>,
+    target: &str,
+    skip: bool,
+    strict: bool,
+) -> Result<(), CliError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let tb = target.as_bytes();
+    let mut found_idx: Option<usize> = None;
+    for (i, f) in files.iter().enumerate() {
+        let p = f
+            .new_path
+            .as_deref()
+            .or(f.old_path.as_deref())
+            .unwrap_or(b"");
+        match p.cmp(tb) {
+            std::cmp::Ordering::Equal => {
+                found_idx = Some(i);
+                break;
+            }
+            std::cmp::Ordering::Greater if !strict => {
+                found_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    match found_idx {
+        Some(idx) => {
+            if skip {
+                files.drain(0..idx);
+            } else {
+                files.rotate_left(idx);
+            }
+            Ok(())
+        }
+        None => {
+            if strict {
+                Err(CliError::fatal(format!(
+                    "No such path '{}' in the diff",
+                    target
+                )))
+            } else {
+                if skip {
+                    files.clear();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Applies `--rotate-to=<target>` or `--skip-to=<target>` to raw paths (used by combined diff).
+pub(crate) fn apply_rotate_paths(
+    paths: &mut Vec<Vec<u8>>,
+    target: &str,
+    skip: bool,
+    strict: bool,
+) -> Result<(), CliError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let tb = target.as_bytes();
+    let mut found_idx: Option<usize> = None;
+    for (i, p) in paths.iter().enumerate() {
+        match p.as_slice().cmp(tb) {
+            std::cmp::Ordering::Equal => {
+                found_idx = Some(i);
+                break;
+            }
+            std::cmp::Ordering::Greater if !strict => {
+                found_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    match found_idx {
+        Some(idx) => {
+            if skip {
+                paths.drain(0..idx);
+            } else {
+                paths.rotate_left(idx);
+            }
+            Ok(())
+        }
+        None => {
+            if strict {
+                Err(CliError::fatal(format!(
+                    "No such path '{}' in the diff",
+                    target
+                )))
+            } else {
+                if skip {
+                    paths.clear();
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Matches an `-O<orderfile>` glob pattern against `path` (supports `*`, `?`, `[...]` and prefix

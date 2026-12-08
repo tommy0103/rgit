@@ -5,7 +5,7 @@ use crate::cli_util::CliError;
 use crate::cmd::diff::{build_diff_file_from_payloads, split_raw_lines};
 use crate::cmd::diff_opts::{
     apply_binary_attributes, apply_diff_filter, apply_order_file, apply_relative_filter,
-    apply_reverse, is_gitlink_mode, BreakRewriteOpts, DiffCliOpts, DiffExtra,
+    apply_reverse, apply_rotate_to, is_gitlink_mode, BreakRewriteOpts, DiffCliOpts, DiffExtra,
 };
 use crate::repo::Repo;
 use rgit_object::ObjectId;
@@ -139,6 +139,16 @@ pub(crate) fn transform_diff_files(
     // 8. `-O<orderfile>`
     if let Some(ref order_path) = cli_opts.order_file {
         apply_order_file(files, order_path)?;
+    }
+
+    // 9. `--rotate-to` / `--skip-to`
+    if let Some(ref target) = cli_opts.rotate_to {
+        apply_rotate_to(
+            files,
+            target,
+            cli_opts.skip_instead_of_rotate,
+            cli_opts.rotate_to_strict,
+        )?;
     }
 
     Ok(())

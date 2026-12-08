@@ -96,6 +96,9 @@ struct AttrRequirement {
 struct CliPathspecItem {
     /// Normalized repository-relative pattern (no leading or trailing `/`; empty matches all).
     pattern: Vec<u8>,
+    /// True when the raw pattern ended with `/` (matches only directories, gitlinks, or files
+    /// beneath the matched directory — never a regular file with the exact same name, `t4010.7`).
+    dir_only: bool,
     literal: bool,
     glob: bool,
     icase: bool,
@@ -162,6 +165,7 @@ impl CliPathspec {
                 0,
                 CliPathspecItem {
                     pattern: implicit_pattern,
+                    dir_only: false,
                     literal: true,
                     glob: false,
                     icase: false,
@@ -260,6 +264,11 @@ impl CliPathspec {
     /// True when any item uses `:(attr:...)` magic.
     pub fn has_attrs(&self) -> bool {
         self.has_attrs
+    }
+
+    /// True when any item had a trailing `/` (`dir_only`), requiring `is_dir` awareness.
+    pub fn has_dir_only(&self) -> bool {
+        self.items.iter().any(|it| it.dir_only)
     }
 
     /// True when the caller supplied at least one pattern and every pattern was negative.
@@ -734,6 +743,7 @@ fn compile_cli_item(
     };
 
     let normalized = normalize_repo_rel_pattern(&combined, raw)?;
+    let dir_only = combined.ends_with('/') && !normalized.is_empty();
     let pattern = normalized.as_bytes().to_vec();
 
     // Precompile a single-item positive wildmatch helper when needed.
@@ -748,6 +758,7 @@ fn compile_cli_item(
 
     Ok(CliPathspecItem {
         pattern,
+        dir_only,
         literal,
         glob,
         icase,
@@ -1054,7 +1065,7 @@ fn cli_item_matches(
 
     // Literal exact / directory-prefix check FIRST even for non-literal items (`t6130.5`, `t6130.6`).
     if eq_bytes(path, pat, item.icase) {
-        return true;
+        return !item.dir_only || is_dir;
     }
     if path.len() > pat.len()
         && starts_with_bytes(path, pat, item.icase)
@@ -1067,7 +1078,25 @@ fn cli_item_matches(
     }
 
     match &item.wild_matcher {
-        Some(wm) => wm.matches(path, is_dir),
+        Some(wm) => {
+            if !item.dir_only {
+                wm.matches(path, is_dir)
+            } else {
+                if is_dir && wm.matches(path, true) {
+                    return true;
+                }
+                // A trailing-slash wildcard (e.g. `path*/`) matches files strictly beneath a
+                // matching ancestor directory, never a non-directory leaf with the exact match.
+                let mut cur = path;
+                while let Some(pos) = cur.iter().rposition(|&b| b == b'/') {
+                    cur = &cur[..pos];
+                    if wm.matches(cur, true) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
         None => false,
     }
 }
@@ -1364,5 +1393,37 @@ mod tests {
         assert!(is_dwim_pathspec(&repo, &lit_opts, "nested.txt"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_slash_dir_only_distinguishes_files_from_dirs_and_gitlinks() {
+        let opts = GlobalOpts::default();
+        let ps = CliPathspec::parse(
+            &opts,
+            "",
+            &["file0/".to_string()],
+            CliPathspecFlags::prefer_full(),
+        )
+        .unwrap();
+        assert!(ps.has_dir_only());
+        // Regular file `file0` must NOT match `file0/` (`t4010.7`).
+        assert!(!ps.matches(b"file0", false));
+        // Directory or gitlink (`160000`) `file0` DOES match `file0/` (`t4010.15`, `t4010.17`).
+        assert!(ps.matches(b"file0", true));
+        // Files strictly beneath `file0/` DO match `file0/` (`t4010.4`).
+        assert!(ps.matches(b"file0/child", false));
+
+        // Wildcard with trailing slash matches dirs and descendants, not regular files.
+        let ps_w = CliPathspec::parse(
+            &opts,
+            "",
+            &["path*/".to_string()],
+            CliPathspecFlags::prefer_full(),
+        )
+        .unwrap();
+        assert!(ps_w.has_dir_only());
+        assert!(!ps_w.matches(b"path1", false));
+        assert!(ps_w.matches(b"path1", true));
+        assert!(ps_w.matches(b"path1/file1", false));
     }
 }
