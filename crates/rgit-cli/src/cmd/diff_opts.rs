@@ -426,6 +426,7 @@ impl DiffCliOpts {
             .unwrap_or(true);
         self.suppress_blank_empty = config
             .get_bool("diff.suppressblankempty")
+            .or_else(|| config.get_bool("diff.suppress-blank-empty"))
             .and_then(|r| r.ok())
             .unwrap_or(false);
 
@@ -1029,6 +1030,7 @@ pub fn parse_diff_opt(
             }
             "--color-words" => {
                 opts.word_diff = Some(WordDiffMode::Color);
+                opts.color = true;
             }
             "--color" => {
                 opts.color = true;
@@ -1189,7 +1191,7 @@ pub fn parse_diff_opt(
                 } else if let Some(val) = arg.strip_prefix("--diff-filter=") {
                     opts.diff_filter = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--word-diff=") {
-                    opts.word_diff = Some(match val {
+                    let mode = match val {
                         "color" => WordDiffMode::Color,
                         "plain" => WordDiffMode::Plain,
                         "porcelain" => WordDiffMode::Porcelain,
@@ -1200,20 +1202,25 @@ pub fn parse_diff_opt(
                                 other
                             )))
                         }
-                    });
+                    };
+                    if mode == WordDiffMode::Color {
+                        opts.color = true;
+                    }
+                    opts.word_diff = Some(mode);
                 } else if arg == "--word-diff-regex" {
                     let val = take_next_arg(args, idx, "--word-diff-regex")?;
                     opts.word_diff_regex = Some(val.to_string());
-                    if opts.word_diff.is_none() {
+                    if opts.word_diff.is_none() || opts.word_diff == Some(WordDiffMode::None) {
                         opts.word_diff = Some(WordDiffMode::Plain);
                     }
                 } else if let Some(val) = arg.strip_prefix("--word-diff-regex=") {
                     opts.word_diff_regex = Some(val.to_string());
-                    if opts.word_diff.is_none() {
+                    if opts.word_diff.is_none() || opts.word_diff == Some(WordDiffMode::None) {
                         opts.word_diff = Some(WordDiffMode::Plain);
                     }
                 } else if let Some(val) = arg.strip_prefix("--color-words=") {
                     opts.word_diff = Some(WordDiffMode::Color);
+                    opts.color = true;
                     opts.word_diff_regex = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--color=") {
                     opts.color = matches!(val, "always" | "true" | "yes");

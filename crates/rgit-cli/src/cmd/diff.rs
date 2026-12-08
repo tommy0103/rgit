@@ -8,6 +8,7 @@
 //! - `cmd::diff_rename`: rename/copy detection, break-rewrite, pickaxe, and diff-filter pipeline.
 //! - `cmd::diff_userdiff`: built-in & custom userdiff drivers (`funcname`, `xfuncname`, `wordRegex`)
 //!   and POSIX ERE/BRE leftmost-longest regex engine.
+//! - `cmd::diff_word`: word-level diff engine (`--word-diff`, `--color-words`, `--word-diff-regex`).
 //! - `cmd::diff`: patch/stat/raw/check/combined formatters and CLI subcommand entry points.
 
 use crate::cli_util::{
@@ -22,8 +23,9 @@ use crate::cmd::diff_collect::{
 };
 use crate::cmd::diff_opts::{apply_rotate_paths, is_gitlink_mode, order_paths_by_file};
 use crate::cmd::diff_userdiff::{
-    resolve_funcname_matcher, resolve_word_regex, FuncnameMatcher,
+    resolve_funcname_matcher, resolve_word_regex, FuncnameMatcher, PosixRegex,
 };
+use crate::cmd::diff_word::emit_word_diff_hunk;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::{deflate_zlib, CompressionLevel};
@@ -1431,17 +1433,18 @@ impl WhitespaceRule {
     }
 }
 
-struct DiffColors {
-    meta: String,
-    frag: String,
-    old: String,
-    new: String,
-    ws: String,
-    reset: &'static str,
+pub(crate) struct DiffColors {
+    pub(crate) meta: String,
+    pub(crate) frag: String,
+    pub(crate) func: String,
+    pub(crate) old: String,
+    pub(crate) new: String,
+    pub(crate) ws: String,
+    pub(crate) reset: &'static str,
 }
 
 impl DiffColors {
-    fn from_config(config: Option<&Config>) -> Self {
+    pub(crate) fn from_config(config: Option<&Config>) -> Self {
         let get = |k1: &str, k2: &str, default: &str| -> String {
             config
                 .and_then(|c| c.get(k1).or_else(|| c.get(k2)))
@@ -1451,11 +1454,24 @@ impl DiffColors {
         DiffColors {
             meta: get("color.diff.meta", "diff.color.meta", "\x1b[1m"),
             frag: get("color.diff.frag", "diff.color.frag", "\x1b[36m"),
+            func: get("color.diff.func", "diff.color.func", ""),
             old: get("color.diff.old", "diff.color.old", "\x1b[31m"),
             new: get("color.diff.new", "diff.color.new", "\x1b[32m"),
             ws: get("color.diff.whitespace", "diff.color.whitespace", "\x1b[41m"),
             reset: "\x1b[m",
         }
+    }
+}
+
+fn emit_meta_line(out: &mut Vec<u8>, colors: Option<&DiffColors>, line: &str) {
+    if let Some(c) = colors {
+        out.extend_from_slice(c.meta.as_bytes());
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(c.reset.as_bytes());
+        out.push(b'\n');
+    } else {
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
     }
 }
 
@@ -1731,6 +1747,11 @@ fn emit_patch(
 ) -> Result<(), CliError> {
     let mut buf = Vec::new();
     let default_diff_opts = opts.to_diff_options(None);
+    let colors = if opts.color {
+        Some(DiffColors::from_config(config))
+    } else {
+        None
+    };
 
     for f in files {
         match f.status {
@@ -1766,14 +1787,24 @@ fn emit_patch(
                 let zero_hex = format_oid_for_diff(None, odb, config, opts, false);
 
                 // Part 1: Deleted old type
-                buf.extend_from_slice(
-                    format!("diff --git {} {}\n", old_a_path, old_b_path).as_bytes(),
+                emit_meta_line(
+                    &mut buf,
+                    colors.as_ref(),
+                    &format!("diff --git {} {}", old_a_path, old_b_path),
                 );
                 if let Some(om) = f.old_mode {
-                    buf.extend_from_slice(format!("deleted file mode {:06o}\n", om).as_bytes());
+                    emit_meta_line(
+                        &mut buf,
+                        colors.as_ref(),
+                        &format!("deleted file mode {:06o}", om),
+                    );
                 }
                 let old_hex = format_oid_for_diff(f.old_id.as_ref(), odb, config, opts, false);
-                buf.extend_from_slice(format!("index {}..{}\n", old_hex, zero_hex).as_bytes());
+                emit_meta_line(
+                    &mut buf,
+                    colors.as_ref(),
+                    &format!("index {}..{}", old_hex, zero_hex),
+                );
                 if !opts.irreversible_delete {
                     if let Some(old_bytes) = extra.read_payload(odb, f.old_mode, f.old_id.as_ref()) {
                         let old_bin =
@@ -1790,30 +1821,66 @@ fn emit_patch(
                                 );
                             }
                         } else if !old_bytes.is_empty() {
-                            buf.extend_from_slice(
-                                format!(
-                                    "--- {}\n+++ /dev/null\n",
+                            emit_meta_line(
+                                &mut buf,
+                                colors.as_ref(),
+                                &format!(
+                                    "--- {}",
                                     fmt_header_prefixed_path(&opts.src_prefix, old_p, opts)
-                                )
-                                .as_bytes(),
+                                ),
                             );
+                            emit_meta_line(&mut buf, colors.as_ref(), "+++ /dev/null");
                             let hunks =
                                 compute_blob_hunks(&old_bytes, b"", opts, &default_diff_opts)?;
                             let meta = line_meta_from_bytes(&old_bytes);
-                            emit_hunks(&mut buf, &hunks, Some(meta), Some((0, true)), opts);
+                            let wd_regex = if opts
+                                .word_diff
+                                .is_some_and(|m| m != WordDiffMode::None)
+                            {
+                                resolve_word_regex(
+                                    config,
+                                    extra.attrs.as_ref(),
+                                    old_p,
+                                    opts.word_diff_regex.as_deref(),
+                                )?
+                            } else {
+                                None
+                            };
+                            emit_hunks_colored(
+                                &mut buf,
+                                &hunks,
+                                Some(meta),
+                                Some((0, true)),
+                                usize::MAX,
+                                None,
+                                colors.as_ref(),
+                                None,
+                                wd_regex.as_ref(),
+                                opts,
+                            );
                         }
                     }
                 }
 
                 // Part 2: New type
-                buf.extend_from_slice(
-                    format!("diff --git {} {}\n", new_a_path, new_b_path).as_bytes(),
+                emit_meta_line(
+                    &mut buf,
+                    colors.as_ref(),
+                    &format!("diff --git {} {}", new_a_path, new_b_path),
                 );
                 if let Some(nm) = f.new_mode {
-                    buf.extend_from_slice(format!("new file mode {:06o}\n", nm).as_bytes());
+                    emit_meta_line(
+                        &mut buf,
+                        colors.as_ref(),
+                        &format!("new file mode {:06o}", nm),
+                    );
                 }
                 let new_hex = format_oid_for_diff(f.new_id.as_ref(), odb, config, opts, false);
-                buf.extend_from_slice(format!("index {}..{}\n", zero_hex, new_hex).as_bytes());
+                emit_meta_line(
+                    &mut buf,
+                    colors.as_ref(),
+                    &format!("index {}..{}", zero_hex, new_hex),
+                );
                 if let Some(new_bytes) = extra.read_payload(odb, f.new_mode, f.new_id.as_ref()) {
                     let new_bin = !opts.text && !is_gitlink_mode(f.new_mode) && is_binary_blob(&new_bytes);
                     if new_bin {
@@ -1828,16 +1895,42 @@ fn emit_patch(
                             );
                         }
                     } else if !new_bytes.is_empty() {
-                        buf.extend_from_slice(
-                            format!(
-                                "--- /dev/null\n+++ {}\n",
+                        emit_meta_line(&mut buf, colors.as_ref(), "--- /dev/null");
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!(
+                                "+++ {}",
                                 fmt_header_prefixed_path(&opts.dst_prefix, new_p, opts)
-                            )
-                            .as_bytes(),
+                            ),
                         );
                         let hunks = compute_blob_hunks(b"", &new_bytes, opts, &default_diff_opts)?;
                         let meta = line_meta_from_bytes(&new_bytes);
-                        emit_hunks(&mut buf, &hunks, Some((0, true)), Some(meta), opts);
+                        let wd_regex = if opts
+                            .word_diff
+                            .is_some_and(|m| m != WordDiffMode::None)
+                        {
+                            resolve_word_regex(
+                                config,
+                                extra.attrs.as_ref(),
+                                new_p,
+                                opts.word_diff_regex.as_deref(),
+                            )?
+                        } else {
+                            None
+                        };
+                        emit_hunks_colored(
+                            &mut buf,
+                            &hunks,
+                            Some((0, true)),
+                            Some(meta),
+                            usize::MAX,
+                            None,
+                            colors.as_ref(),
+                            None,
+                            wd_regex.as_ref(),
+                            opts,
+                        );
                     }
                 }
             }
@@ -1865,74 +1958,118 @@ fn emit_patch(
                 let a_path = fmt_prefixed_path(&opts.src_prefix, old_p, opts);
                 let b_path = fmt_prefixed_path(&opts.dst_prefix, new_p, opts);
 
-                buf.extend_from_slice(format!("diff --git {} {}\n", a_path, b_path).as_bytes());
+                emit_meta_line(
+                    &mut buf,
+                    colors.as_ref(),
+                    &format!("diff --git {} {}", a_path, b_path),
+                );
 
                 match f.status {
                     DiffStatus::Added => {
                         if let Some(nm) = f.new_mode {
-                            buf.extend_from_slice(format!("new file mode {:06o}\n", nm).as_bytes());
+                            emit_meta_line(
+                                &mut buf,
+                                colors.as_ref(),
+                                &format!("new file mode {:06o}", nm),
+                            );
                         }
                     }
                     DiffStatus::Deleted => {
                         if let Some(om) = f.old_mode {
-                            buf.extend_from_slice(
-                                format!("deleted file mode {:06o}\n", om).as_bytes(),
+                            emit_meta_line(
+                                &mut buf,
+                                colors.as_ref(),
+                                &format!("deleted file mode {:06o}", om),
                             );
                         }
                     }
                     DiffStatus::Modified => {
                         if let (Some(om), Some(nm)) = (f.old_mode, f.new_mode) {
                             if om != nm {
-                                buf.extend_from_slice(format!("old mode {:06o}\n", om).as_bytes());
-                                buf.extend_from_slice(format!("new mode {:06o}\n", nm).as_bytes());
+                                emit_meta_line(
+                                    &mut buf,
+                                    colors.as_ref(),
+                                    &format!("old mode {:06o}", om),
+                                );
+                                emit_meta_line(
+                                    &mut buf,
+                                    colors.as_ref(),
+                                    &format!("new mode {:06o}", nm),
+                                );
                             }
                         }
                         if let Some(&dissim) = extra.broken_rewrites.get(new_p) {
-                            buf.extend_from_slice(
-                                format!("dissimilarity index {}%\n", dissim).as_bytes(),
+                            emit_meta_line(
+                                &mut buf,
+                                colors.as_ref(),
+                                &format!("dissimilarity index {}%", dissim),
                             );
                         }
                     }
                     DiffStatus::Renamed => {
                         if let (Some(om), Some(nm)) = (f.old_mode, f.new_mode) {
                             if om != nm {
-                                buf.extend_from_slice(format!("old mode {:06o}\n", om).as_bytes());
-                                buf.extend_from_slice(format!("new mode {:06o}\n", nm).as_bytes());
+                                emit_meta_line(
+                                    &mut buf,
+                                    colors.as_ref(),
+                                    &format!("old mode {:06o}", om),
+                                );
+                                emit_meta_line(
+                                    &mut buf,
+                                    colors.as_ref(),
+                                    &format!("new mode {:06o}", nm),
+                                );
                             }
                         }
                         if let Some(sim) = f.similarity {
-                            buf.extend_from_slice(
-                                format!("similarity index {}%\n", sim).as_bytes(),
+                            emit_meta_line(
+                                &mut buf,
+                                colors.as_ref(),
+                                &format!("similarity index {}%", sim),
                             );
                         }
-                        buf.extend_from_slice(
-                            format!("rename from {}\n", quote_path(old_p, opts.quote_non_ascii))
-                                .as_bytes(),
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!("rename from {}", quote_path(old_p, opts.quote_non_ascii)),
                         );
-                        buf.extend_from_slice(
-                            format!("rename to {}\n", quote_path(new_p, opts.quote_non_ascii))
-                                .as_bytes(),
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!("rename to {}", quote_path(new_p, opts.quote_non_ascii)),
                         );
                     }
                     DiffStatus::Copied => {
                         if let (Some(om), Some(nm)) = (f.old_mode, f.new_mode) {
                             if om != nm {
-                                buf.extend_from_slice(format!("old mode {:06o}\n", om).as_bytes());
-                                buf.extend_from_slice(format!("new mode {:06o}\n", nm).as_bytes());
+                                emit_meta_line(
+                                    &mut buf,
+                                    colors.as_ref(),
+                                    &format!("old mode {:06o}", om),
+                                );
+                                emit_meta_line(
+                                    &mut buf,
+                                    colors.as_ref(),
+                                    &format!("new mode {:06o}", nm),
+                                );
                             }
                         }
                         if let Some(sim) = f.similarity {
-                            buf.extend_from_slice(
-                                format!("similarity index {}%\n", sim).as_bytes(),
+                            emit_meta_line(
+                                &mut buf,
+                                colors.as_ref(),
+                                &format!("similarity index {}%", sim),
                             );
                         }
-                        buf.extend_from_slice(
-                            format!("copy from {}\n", quote_path(old_p, opts.quote_non_ascii))
-                                .as_bytes(),
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!("copy from {}", quote_path(old_p, opts.quote_non_ascii)),
                         );
-                        buf.extend_from_slice(
-                            format!("copy to {}\n", quote_path(new_p, opts.quote_non_ascii))
-                                .as_bytes(),
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!("copy to {}", quote_path(new_p, opts.quote_non_ascii)),
                         );
                     }
                     DiffStatus::TypeChanged | DiffStatus::Unmerged => unreachable!(),
@@ -1948,12 +2085,16 @@ fn emit_patch(
                         _ => None,
                     };
                     if let Some(m) = same_mode {
-                        buf.extend_from_slice(
-                            format!("index {}..{} {:06o}\n", old_hex, new_hex, m).as_bytes(),
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!("index {}..{} {:06o}", old_hex, new_hex, m),
                         );
                     } else {
-                        buf.extend_from_slice(
-                            format!("index {}..{}\n", old_hex, new_hex).as_bytes(),
+                        emit_meta_line(
+                            &mut buf,
+                            colors.as_ref(),
+                            &format!("index {}..{}", old_hex, new_hex),
                         );
                     }
                 }
@@ -1993,18 +2134,19 @@ fn emit_patch(
                 } else if !f.hunks.is_empty() {
                     let funcname_matcher =
                         resolve_funcname_matcher(config, extra.attrs.as_ref(), old_p)?;
-                    let wd_active = opts
+                    let word_regex = if opts
                         .word_diff
                         .is_some_and(|m| m != WordDiffMode::None)
-                        || opts.word_diff_regex.is_some();
-                    if wd_active {
-                        let _ = resolve_word_regex(
+                    {
+                        resolve_word_regex(
                             config,
                             extra.attrs.as_ref(),
                             old_p,
                             opts.word_diff_regex.as_deref(),
-                        )?;
-                    }
+                        )?
+                    } else {
+                        None
+                    };
 
                     let left_hdr = if f.status == DiffStatus::Added {
                         "/dev/null".to_string()
@@ -2016,17 +2158,11 @@ fn emit_patch(
                     } else {
                         fmt_header_prefixed_path(&opts.dst_prefix, new_p, opts)
                     };
-                    buf.extend_from_slice(
-                        format!("--- {}\n+++ {}\n", left_hdr, right_hdr).as_bytes(),
-                    );
+                    emit_meta_line(&mut buf, colors.as_ref(), &format!("--- {}", left_hdr));
+                    emit_meta_line(&mut buf, colors.as_ref(), &format!("+++ {}", right_hdr));
 
                     let ws_rule = if opts.color {
                         Some(WhitespaceRule::for_path(config, extra.attrs.as_ref(), new_p))
-                    } else {
-                        None
-                    };
-                    let colors = if opts.color {
-                        Some(DiffColors::from_config(config))
                     } else {
                         None
                     };
@@ -2091,6 +2227,7 @@ fn emit_patch(
                                 ws_rule,
                                 colors.as_ref(),
                                 Some((&funcname_matcher, &old_ls)),
+                                word_regex.as_ref(),
                                 opts,
                             );
                         }
@@ -2116,6 +2253,7 @@ fn emit_patch(
                             ws_rule,
                             colors.as_ref(),
                             old_lines.as_deref().map(|ls| (&funcname_matcher, ls)),
+                            word_regex.as_ref(),
                             opts,
                         );
                     }
@@ -2133,26 +2271,6 @@ fn line_meta_from_bytes(bytes: &[u8]) -> (usize, bool) {
     (ls.len(), last_nl)
 }
 
-fn emit_hunks(
-    out: &mut Vec<u8>,
-    hunks: &[Hunk],
-    old_meta: Option<(usize, bool)>,
-    new_meta: Option<(usize, bool)>,
-    opts: &DiffCliOpts,
-) {
-    emit_hunks_colored(
-        out,
-        hunks,
-        old_meta,
-        new_meta,
-        usize::MAX,
-        None,
-        None,
-        None,
-        opts,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_hunks_colored(
     out: &mut Vec<u8>,
@@ -2163,6 +2281,7 @@ fn emit_hunks_colored(
     ws_rule: Option<WhitespaceRule>,
     colors: Option<&DiffColors>,
     funcname_ctx: Option<(&FuncnameMatcher, &[(&[u8], bool)])>,
+    word_regex: Option<&PosixRegex>,
     opts: &DiffCliOpts,
 ) {
     let wd_mode = opts.word_diff.filter(|&m| m != WordDiffMode::None);
@@ -2201,12 +2320,19 @@ fn emit_hunks_colored(
         };
         if let Some(f) = hunk_fn {
             out.push(b' ');
-            out.extend_from_slice(f.as_bytes());
+            if let Some(c) = colors {
+                out.extend_from_slice(c.reset.as_bytes());
+                out.extend_from_slice(c.func.as_bytes());
+                out.extend_from_slice(f.as_bytes());
+                out.extend_from_slice(c.reset.as_bytes());
+            } else {
+                out.extend_from_slice(f.as_bytes());
+            }
         }
         out.push(b'\n');
 
         if let Some(mode) = wd_mode {
-            emit_word_diff_hunk(out, h, mode);
+            emit_word_diff_hunk(out, h, mode, word_regex, colors, opts.suppress_blank_empty);
             continue;
         }
 
@@ -2357,207 +2483,6 @@ fn emit_hunks_colored(
                 }
             }
         }
-    }
-}
-
-/// Tokenizes a line into alternating whitespace/word tokens for `--word-diff`.
-fn tokenize_words(line: &[u8]) -> Vec<&[u8]> {
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < line.len() {
-        let start = i;
-        let is_ws = line[i].is_ascii_whitespace();
-        while i < line.len() && line[i].is_ascii_whitespace() == is_ws {
-            i += 1;
-        }
-        tokens.push(&line[start..i]);
-    }
-    tokens
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WordOp<'a> {
-    Same(&'a [u8]),
-    Del(&'a [u8]),
-    Add(&'a [u8]),
-}
-
-/// Computes an LCS-based word diff between two token slices.
-fn diff_word_tokens<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<WordOp<'a>> {
-    let n = old.len();
-    let m = new.len();
-    // Standard O(n*m) DP for word-level lines (lines typically have <200 words).
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            if old[i] == new[j] {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
-            } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
-            }
-        }
-    }
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n || j < m {
-        if i < n && j < m && old[i] == new[j] {
-            ops.push(WordOp::Same(old[i]));
-            i += 1;
-            j += 1;
-        } else if i < n && (j == m || dp[i + 1][j] >= dp[i][j + 1]) {
-            ops.push(WordOp::Del(old[i]));
-            i += 1;
-        } else {
-            ops.push(WordOp::Add(new[j]));
-            j += 1;
-        }
-    }
-    ops
-}
-
-fn emit_word_diff_hunk(out: &mut Vec<u8>, h: &Hunk, mode: WordDiffMode) {
-    let mut i = 0;
-    while i < h.lines.len() {
-        if h.lines[i].kind == LineKind::Context {
-            match mode {
-                WordDiffMode::Porcelain => {
-                    out.push(b' ');
-                    out.extend_from_slice(&h.lines[i].content);
-                    out.push(b'\n');
-                    out.extend_from_slice(b"~\n");
-                }
-                WordDiffMode::Plain | WordDiffMode::Color | WordDiffMode::None => {
-                    out.extend_from_slice(&h.lines[i].content);
-                    out.push(b'\n');
-                }
-            }
-            i += 1;
-            continue;
-        }
-
-        // Collect contiguous Removed + Added block.
-        let mut rems: Vec<&[u8]> = Vec::new();
-        let mut adds: Vec<&[u8]> = Vec::new();
-        while i < h.lines.len() && h.lines[i].kind != LineKind::Context {
-            match h.lines[i].kind {
-                LineKind::Removed => rems.push(&h.lines[i].content),
-                LineKind::Added => adds.push(&h.lines[i].content),
-                LineKind::Context => unreachable!(),
-            }
-            i += 1;
-        }
-
-        let pairs = rems.len().max(adds.len());
-        for pi in 0..pairs {
-            let old_l = rems.get(pi).copied().unwrap_or(b"");
-            let new_l = adds.get(pi).copied().unwrap_or(b"");
-            let ot = tokenize_words(old_l);
-            let nt = tokenize_words(new_l);
-            let ops = diff_word_tokens(&ot, &nt);
-            emit_word_ops_line(out, &ops, mode);
-        }
-    }
-}
-
-fn emit_word_ops_line(out: &mut Vec<u8>, ops: &[WordOp<'_>], mode: WordDiffMode) {
-    match mode {
-        WordDiffMode::Plain | WordDiffMode::Color => {
-            let mut idx = 0;
-            while idx < ops.len() {
-                match ops[idx] {
-                    WordOp::Same(s) => {
-                        out.extend_from_slice(s);
-                        idx += 1;
-                    }
-                    WordOp::Del(_) => {
-                        if mode == WordDiffMode::Color {
-                            out.extend_from_slice(b"\x1b[31m");
-                        } else {
-                            out.extend_from_slice(b"[-");
-                        }
-                        while idx < ops.len() {
-                            if let WordOp::Del(s) = ops[idx] {
-                                out.extend_from_slice(s);
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if mode == WordDiffMode::Color {
-                            out.extend_from_slice(b"\x1b[m");
-                        } else {
-                            out.extend_from_slice(b"-]");
-                        }
-                    }
-                    WordOp::Add(_) => {
-                        if mode == WordDiffMode::Color {
-                            out.extend_from_slice(b"\x1b[32m");
-                        } else {
-                            out.extend_from_slice(b"{+");
-                        }
-                        while idx < ops.len() {
-                            if let WordOp::Add(s) = ops[idx] {
-                                out.extend_from_slice(s);
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if mode == WordDiffMode::Color {
-                            out.extend_from_slice(b"\x1b[m");
-                        } else {
-                            out.extend_from_slice(b"+}");
-                        }
-                    }
-                }
-            }
-            out.push(b'\n');
-        }
-        WordDiffMode::Porcelain => {
-            let mut idx = 0;
-            while idx < ops.len() {
-                match ops[idx] {
-                    WordOp::Same(_) => {
-                        out.push(b' ');
-                        while idx < ops.len() {
-                            if let WordOp::Same(s) = ops[idx] {
-                                out.extend_from_slice(s);
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(b'\n');
-                    }
-                    WordOp::Del(_) => {
-                        out.push(b'-');
-                        while idx < ops.len() {
-                            if let WordOp::Del(s) = ops[idx] {
-                                out.extend_from_slice(s);
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(b'\n');
-                    }
-                    WordOp::Add(_) => {
-                        out.push(b'+');
-                        while idx < ops.len() {
-                            if let WordOp::Add(s) = ops[idx] {
-                                out.extend_from_slice(s);
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(b'\n');
-                    }
-                }
-            }
-            out.extend_from_slice(b"~\n");
-        }
-        WordDiffMode::None => {}
     }
 }
 

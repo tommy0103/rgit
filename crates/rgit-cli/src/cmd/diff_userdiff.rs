@@ -1297,7 +1297,6 @@ pub(crate) const BUILTIN_DRIVERS: &[BuiltinDriver] = &[
         funcname_icase: false,
         word_regex: concat!(
             "[a-zA-Z_][a-zA-Z0-9_]*",
-            "|\\$[a-zA-Z_][a-zA-Z0-9_]*",
             "|[-+0-9.e]+",
             "|0[xXbB]?[0-9a-fA-F]+",
             "|[-+*/.<>%&^|=!]=|--|\\+\\+|<<=?|>>=?|&&|\\|\\||::|->|=>"
@@ -1321,10 +1320,11 @@ pub(crate) const BUILTIN_DRIVERS: &[BuiltinDriver] = &[
         funcname_pattern: b"^[ \t]*((class|module|def)[ \t].*)$",
         funcname_icase: false,
         word_regex: concat!(
-            "(@|@@|\\$)?[a-zA-Z_][a-zA-Z0-9_]*[?!]?",
+            "(@|@@|\\$)?[a-zA-Z_][a-zA-Z0-9_]*",
+            "|\\?(\\\\[CM]-)*[^[:space:]]",
             "|[-+0-9.e]+",
             "|0[xXbB]?[0-9a-fA-F]+",
-            "|[-+*/<>%&^|=!~]=|--|\\+\\+|<<=?|>>=?|&&|\\|\\||::|=>|\\.\\.\\.?"
+            "|[-+*/<>%&^|=!~]=|===|=~|!~|--|\\+\\+|<<=?|>>=?|&&|\\|\\||::|=>|\\.\\.\\.?"
         )
         .as_bytes(),
     },
