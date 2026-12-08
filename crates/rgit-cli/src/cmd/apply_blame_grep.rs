@@ -495,7 +495,11 @@ fn run_apply(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         };
         validate_git_diff_headers(&preprocessed)?;
         let mut parsed = parse_patch(&preprocessed).map_err(|e| {
-            CliError::fail(format!("patch fragment without header / {}: {}", label, e))
+            if let Some(line_no) = find_corrupt_patch_line(&preprocessed) {
+                CliError::fail(format!("corrupt patch at line {}", line_no))
+            } else {
+                CliError::fail(format!("patch fragment without header / {}: {}", label, e))
+            }
         })?;
         let metas = scan_patch_extra_meta(&preprocessed, parsed.len());
 
@@ -1459,6 +1463,110 @@ fn normalize_partial_quoted_diff_headers(raw: &[u8]) -> Vec<u8> {
         out.extend_from_slice(chunk);
     }
     out
+}
+
+/// Scans raw patch bytes line-by-line (skipping `GIT binary patch` base85 payloads) to locate
+/// the 1-based line number of the first malformed hunk line when `parse_patch` fails (`t4012.7-8`).
+fn find_corrupt_patch_line(data: &[u8]) -> Option<usize> {
+    enum State {
+        Outside,
+        InHeader,
+        InBinaryPatch,
+        InHunk { rem_old: usize, rem_new: usize },
+    }
+    fn parse_hunk_counts(line: &[u8]) -> Option<(usize, usize)> {
+        let rest = line.strip_prefix(b"@@ -")?;
+        let end = rest.windows(3).position(|w| w == b" @@")?;
+        let header = std::str::from_utf8(&rest[..end]).ok()?;
+        let mut parts = header.split_whitespace();
+        let old_part = parts.next()?;
+        let new_part = parts.next()?.strip_prefix('+')?;
+        let parse_count = |s: &str| -> Option<usize> {
+            match s.split_once(',') {
+                Some((_, c)) => c.parse().ok(),
+                None => Some(1),
+            }
+        };
+        Some((parse_count(old_part)?, parse_count(new_part)?))
+    }
+
+    let mut state = State::Outside;
+    for (idx, raw_line) in data.split(|&b| b == b'\n').enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        match state {
+            State::Outside => {
+                if line.starts_with(b"diff --git ") || line.starts_with(b"--- ") {
+                    state = State::InHeader;
+                }
+            }
+            State::InHeader => {
+                if line == b"GIT binary patch" {
+                    state = State::InBinaryPatch;
+                } else if line.starts_with(b"Binary files ") {
+                    state = State::Outside;
+                } else if line.starts_with(b"@@ -") {
+                    if let Some((rem_old, rem_new)) = parse_hunk_counts(line) {
+                        state = State::InHunk { rem_old, rem_new };
+                    } else {
+                        return Some(line_no);
+                    }
+                }
+            }
+            State::InBinaryPatch => {
+                if line.starts_with(b"diff --git ") || line.starts_with(b"--- ") {
+                    state = State::InHeader;
+                }
+            }
+            State::InHunk {
+                mut rem_old,
+                mut rem_new,
+            } => {
+                if rem_old == 0 && rem_new == 0 {
+                    if line.starts_with(b"\\ ") {
+                        continue;
+                    } else if line.starts_with(b"@@ -") {
+                        if let Some((ro, rn)) = parse_hunk_counts(line) {
+                            state = State::InHunk {
+                                rem_old: ro,
+                                rem_new: rn,
+                            };
+                        } else {
+                            return Some(line_no);
+                        }
+                    } else if line.starts_with(b"diff --git ") || line.starts_with(b"--- ") {
+                        state = State::InHeader;
+                    } else {
+                        state = State::Outside;
+                    }
+                } else if line.starts_with(b"\\ ") {
+                    continue;
+                } else if line.starts_with(b" ") || line.is_empty() {
+                    if rem_old == 0 || rem_new == 0 {
+                        return Some(line_no);
+                    }
+                    rem_old -= 1;
+                    rem_new -= 1;
+                    state = State::InHunk { rem_old, rem_new };
+                } else if line.starts_with(b"-") {
+                    if rem_old == 0 {
+                        return Some(line_no);
+                    }
+                    rem_old -= 1;
+                    state = State::InHunk { rem_old, rem_new };
+                } else if line.starts_with(b"+") {
+                    if rem_new == 0 {
+                        return Some(line_no);
+                    }
+                    rem_new -= 1;
+                    state = State::InHunk { rem_old, rem_new };
+                } else {
+                    return Some(line_no);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn validate_git_diff_headers(raw: &[u8]) -> Result<(), CliError> {

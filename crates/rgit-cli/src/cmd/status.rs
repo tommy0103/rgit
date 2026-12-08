@@ -269,6 +269,10 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     // Handle symlinks replacing tracked directories (`t7515.3`); zero-cost on clean repos.
     fixup_symlink_replaced_tracked_dirs(&repo, &index, &status_opts.pathspec, &mut report)?;
 
+    // Reconcile duplicate entries in a corrupt HEAD tree against stage-0 index (`t4058.15`);
+    // zero-cost on clean and non-corrupt repos.
+    fixup_duplicate_head_tree_entries(&repo, &index, &mut report)?;
+
     if detect_copies {
         apply_staged_renames_and_copies(&repo, &index, &mut report, rename_threshold)?;
     }
@@ -392,6 +396,80 @@ pub(crate) fn resolve_status_rename_config(config: &Config) -> (bool, bool, u8) 
         Some("copy" | "copies") => (true, true, 50),
         _ => (true, false, 50),
     }
+}
+
+/// Reconciles status entries when a corrupt HEAD tree contains duplicate entries for the same
+/// path (`t4058.15`): `reset --hard` / `read-tree` keeps the final tree entry in stage-0 index,
+/// while linear tree-vs-index diffing emits spurious `Deleted` rows for the extra duplicates.
+///
+/// Strictly guarded on an entry having `index_state == Deleted` while ALSO existing as a non-ITA
+/// stage-0 entry in the index — impossible on any normal or clean repo (zero I/O, zero allocs).
+fn fixup_duplicate_head_tree_entries(
+    repo: &Repo,
+    index: &Index,
+    report: &mut StatusReport,
+) -> Result<(), CliError> {
+    let dup_paths: HashSet<Vec<u8>> = report
+        .entries
+        .iter()
+        .filter(|e| {
+            !e.is_unmerged()
+                && e.index_state == StatusState::Deleted
+                && index
+                    .get(&e.path, 0)
+                    .map_or(false, |ie| !ie.flags().intent_to_add())
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    if dup_paths.is_empty() {
+        return Ok(());
+    }
+
+    let head_map = match read_head_tree_oid(repo)? {
+        Some(tid) => flatten_tree(repo.odb(), &tid)?,
+        None => return Ok(()),
+    };
+
+    // Preserve any non-Unmodified worktree_state observed for each colliding path.
+    let mut wt_by_path: BTreeMap<Vec<u8>, StatusState> = BTreeMap::new();
+    for e in &report.entries {
+        if dup_paths.contains(&e.path) && e.worktree_state != StatusState::Unmodified {
+            wt_by_path.insert(e.path.clone(), e.worktree_state);
+        }
+    }
+
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    report.entries.retain_mut(|e| {
+        if !dup_paths.contains(&e.path) {
+            return true;
+        }
+        if !seen.insert(e.path.clone()) {
+            return false;
+        }
+        let wt_state = wt_by_path
+            .get(&e.path)
+            .copied()
+            .unwrap_or(StatusState::Unmodified);
+        let idx_state = match (head_map.get(&e.path), index.get(&e.path, 0)) {
+            (Some(&(hm, hid)), Some(ie)) => {
+                if hm == ie.mode() && hid == *ie.id() {
+                    StatusState::Unmodified
+                } else if (hm & 0o170000) != (ie.mode() & 0o170000) {
+                    StatusState::TypeChanged
+                } else {
+                    StatusState::Modified
+                }
+            }
+            (None, Some(_)) => StatusState::Added,
+            (Some(_), None) => StatusState::Deleted,
+            (None, None) => StatusState::Unmodified,
+        };
+        e.index_state = idx_state;
+        e.worktree_state = wt_state;
+        !(e.index_state == StatusState::Unmodified && e.worktree_state == StatusState::Unmodified)
+    });
+
+    Ok(())
 }
 
 /// When a symlink replaces a tracked directory in the worktree (e.g. `rm -rf copy && ln -s dir copy`),
