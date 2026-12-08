@@ -283,19 +283,38 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         BTreeMap::new()
     };
 
-    // If show_branch was requested with --no-ahead-behind, populate upstream name without ahead/behind counts.
-    if show_branch && !ahead_behind {
-        populate_upstream_name_only(&repo, &mut report);
-    }
+    // If show_branch was requested with --no-ahead-behind, populate upstream name and
+    // light OID equality check (no revwalk) so `[gone]` vs `[different]` vs up-to-date works.
+    let no_ab_state = if show_branch && !ahead_behind {
+        populate_upstream_name_only(&repo, &mut report)
+    } else {
+        None
+    };
 
     let mut out = io::BufWriter::new(io::stdout().lock());
     match format {
         StatusFormat::PorcelainV1 => {
-            let bytes = report.format_porcelain(show_branch, nul_terminated);
-            out.write_all(&bytes)?;
+            if show_branch && no_ab_state.is_some() {
+                let hdr = format_branch_header_with_no_ab(&report, no_ab_state);
+                out.write_all(hdr.as_bytes())?;
+                out.write_all(if nul_terminated { b"\0" } else { b"\n" })?;
+                let bytes = report.format_porcelain(false, nul_terminated);
+                out.write_all(&bytes)?;
+            } else {
+                let bytes = report.format_porcelain(show_branch, nul_terminated);
+                out.write_all(&bytes)?;
+            }
         }
         StatusFormat::Short => {
-            write_status_short(&mut out, &repo, &report, show_branch, nul_terminated, relative_paths)?;
+            write_status_short_with_no_ab(
+                &mut out,
+                &repo,
+                &report,
+                show_branch,
+                nul_terminated,
+                relative_paths,
+                no_ab_state,
+            )?;
         }
         StatusFormat::PorcelainV2 => {
             write_status_porcelain_v2(
@@ -311,13 +330,14 @@ pub(crate) fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             )?;
         }
         StatusFormat::Long => {
-            write_status_long(
+            write_status_long_with_no_ab(
                 &mut out,
                 &repo,
                 &report,
                 show_stash,
                 relative_paths,
                 untracked,
+                no_ab_state,
             )?;
         }
     }
@@ -1208,21 +1228,53 @@ fn apply_worktree_renames(
     Ok(scores)
 }
 
-fn populate_upstream_name_only(repo: &Repo, report: &mut StatusReport) {
-    let Some(ref branch) = report.branch else {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamNoAb {
+    Gone,
+    UpToDate,
+    Different,
+}
+
+fn populate_upstream_name_only(repo: &Repo, report: &mut StatusReport) -> Option<UpstreamNoAb> {
+    let branch = report.branch.as_ref()?;
+    let (tracking_ref, display) =
+        crate::cmd::checkout::resolve_branch_upstream_tracking_ref(repo.config(), branch)?;
+    report.upstream = Some(display);
+    report.ahead_behind = None;
+    match repo.refs().resolve(&tracking_ref).ok().flatten() {
+        None => Some(UpstreamNoAb::Gone),
+        Some(up_oid) => {
+            if report.head == Some(up_oid) {
+                Some(UpstreamNoAb::UpToDate)
+            } else {
+                Some(UpstreamNoAb::Different)
+            }
+        }
+    }
+}
+
+fn format_branch_header_with_no_ab(
+    report: &StatusReport,
+    no_ab_state: Option<UpstreamNoAb>,
+) -> String {
+    let Some(state) = no_ab_state else {
+        return report.format_branch_header();
     };
-    let remote = repo.config().get(&format!("branch.{}.remote", branch));
-    let merge = repo.config().get(&format!("branch.{}.merge", branch));
-    if let (Some(rem), Some(mrg)) = (remote, merge) {
-        let short_merge = mrg.strip_prefix("refs/heads/").unwrap_or(&mrg);
-        let upstream = if rem == "." {
-            short_merge.to_string()
-        } else {
-            format!("{}/{}", rem, short_merge)
-        };
-        report.upstream = Some(upstream);
-        report.ahead_behind = None;
+    let Some(ref branch) = report.branch else {
+        return report.format_branch_header();
+    };
+    let Some(ref up) = report.upstream else {
+        return report.format_branch_header();
+    };
+    let prefix = if report.head.is_none() {
+        "## No commits yet on "
+    } else {
+        "## "
+    };
+    match state {
+        UpstreamNoAb::Gone => format!("{}{}...{} [gone]", prefix, branch, up),
+        UpstreamNoAb::UpToDate => format!("{}{}...{}", prefix, branch, up),
+        UpstreamNoAb::Different => format!("{}{}...{} [different]", prefix, branch, up),
     }
 }
 
@@ -1241,8 +1293,21 @@ pub(crate) fn write_status_short<W: Write>(
     nul_terminated: bool,
     relative_paths: bool,
 ) -> Result<(), CliError> {
+    write_status_short_with_no_ab(out, repo, report, show_branch, nul_terminated, relative_paths, None)
+}
+
+fn write_status_short_with_no_ab<W: Write>(
+    out: &mut W,
+    repo: &Repo,
+    report: &StatusReport,
+    show_branch: bool,
+    nul_terminated: bool,
+    relative_paths: bool,
+    no_ab_state: Option<UpstreamNoAb>,
+) -> Result<(), CliError> {
     if show_branch {
-        out.write_all(report.format_branch_header().as_bytes())?;
+        let hdr = format_branch_header_with_no_ab(report, no_ab_state);
+        out.write_all(hdr.as_bytes())?;
         out.write_all(if nul_terminated { b"\0" } else { b"\n" })?;
     }
     for entry in &report.entries {
@@ -1513,6 +1578,18 @@ pub(crate) fn write_status_long<W: Write>(
     relative_paths: bool,
     untracked_mode: Option<u8>,
 ) -> Result<(), CliError> {
+    write_status_long_with_no_ab(out, repo, report, show_stash, relative_paths, untracked_mode, None)
+}
+
+fn write_status_long_with_no_ab<W: Write>(
+    out: &mut W,
+    repo: &Repo,
+    report: &StatusReport,
+    show_stash: bool,
+    relative_paths: bool,
+    untracked_mode: Option<u8>,
+    no_ab_state: Option<UpstreamNoAb>,
+) -> Result<(), CliError> {
     let display_comment_prefix = config_bool(repo.config(), "status.displaycommentprefix", false);
     if display_comment_prefix {
         let comment_char = repo
@@ -1536,6 +1613,7 @@ pub(crate) fn write_status_long<W: Write>(
             show_stash,
             relative_paths,
             untracked_mode,
+            no_ab_state,
         )?;
         let text = String::from_utf8_lossy(&body);
         for line in text.split('\n') {
@@ -1559,11 +1637,13 @@ pub(crate) fn write_status_long<W: Write>(
         show_stash,
         relative_paths,
         untracked_mode,
+        no_ab_state,
     )?;
     out.write_all(&trailer)?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_status_long_inner<W: Write>(
     out: &mut W,
     trailer: &mut Vec<u8>,
@@ -1572,6 +1652,7 @@ fn write_status_long_inner<W: Write>(
     show_stash: bool,
     relative_paths: bool,
     untracked_mode: Option<u8>,
+    no_ab_state: Option<UpstreamNoAb>,
 ) -> Result<(), CliError> {
     let advice_hints = config_bool(repo.config(), "advice.statushints", true);
 
@@ -1588,32 +1669,51 @@ fn write_status_long_inner<W: Write>(
     }
 
     if let Some(ref up) = report.upstream {
-        match report.ahead_behind {
-            None => writeln!(
+        match no_ab_state {
+            Some(UpstreamNoAb::Gone) => writeln!(
                 out,
                 "Your branch is based on '{}', but the upstream is gone.\n  (use \"git branch --unset-upstream\" to fixup)",
                 up
             )?,
-            Some((0, 0)) => writeln!(out, "Your branch is up to date with '{}'.", up)?,
-            Some((a, 0)) => writeln!(
-                out,
-                "Your branch is ahead of '{}' by {} commit{}.\n  (use \"git push\" to publish your local commits)",
-                up,
-                a,
-                if a == 1 { "" } else { "s" }
-            )?,
-            Some((0, b)) => writeln!(
-                out,
-                "Your branch is behind '{}' by {} commit{}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)",
-                up,
-                b,
-                if b == 1 { "" } else { "s" }
-            )?,
-            Some((a, b)) => writeln!(
-                out,
-                "Your branch and '{}' have diverged,\nand have {} and {} different commits each, respectively.\n  (use \"git pull\" to merge the remote branch into yours)",
-                up, a, b
-            )?,
+            Some(UpstreamNoAb::UpToDate) => {
+                writeln!(out, "Your branch is up to date with '{}'.", up)?;
+            }
+            Some(UpstreamNoAb::Different) => {
+                writeln!(out, "Your branch and '{}' refer to different commits.", up)?;
+                if advice_hints {
+                    writeln!(
+                        out,
+                        "  (use \"git status --ahead-behind\" to see the exact counts)"
+                    )?;
+                }
+            }
+            None => match report.ahead_behind {
+                None => writeln!(
+                    out,
+                    "Your branch is based on '{}', but the upstream is gone.\n  (use \"git branch --unset-upstream\" to fixup)",
+                    up
+                )?,
+                Some((0, 0)) => writeln!(out, "Your branch is up to date with '{}'.", up)?,
+                Some((a, 0)) => writeln!(
+                    out,
+                    "Your branch is ahead of '{}' by {} commit{}.\n  (use \"git push\" to publish your local commits)",
+                    up,
+                    a,
+                    if a == 1 { "" } else { "s" }
+                )?,
+                Some((0, b)) => writeln!(
+                    out,
+                    "Your branch is behind '{}' by {} commit{}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)",
+                    up,
+                    b,
+                    if b == 1 { "" } else { "s" }
+                )?,
+                Some((a, b)) => writeln!(
+                    out,
+                    "Your branch and '{}' have diverged,\nand have {} and {} different commits each, respectively.\n  (use \"git pull\" to merge the remote branch into yours)",
+                    up, a, b
+                )?,
+            },
         }
     }
 

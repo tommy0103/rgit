@@ -20,7 +20,7 @@ use rgit_index_worktree::{
 use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, ConflictStyle, MergeOptions};
 use rgit_object::{FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName};
+use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName, RefValue};
 use rgit_revwalk_diff::{merge_base_all, IndexView, RevWalk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -512,6 +512,40 @@ fn count_ahead_behind(odb: &Odb, local: &ObjectId, upstream: &ObjectId) -> (usiz
     (ahead, behind)
 }
 
+/// Resolves `branch.<name>.remote` + `branch.<name>.merge` through configured `remote.<r>.fetch`
+/// refspecs into `(full_tracking_ref, short_display_name)`.
+pub(crate) fn resolve_branch_upstream_tracking_ref(
+    config: &Config,
+    branch_name: &str,
+) -> Option<(String, String)> {
+    let remote = config.get(&format!("branch.{}.remote", branch_name))?;
+    let merge = config.get(&format!("branch.{}.merge", branch_name))?;
+    if remote == "." {
+        let full = if merge.starts_with("refs/") {
+            merge
+        } else {
+            format!("refs/heads/{}", merge)
+        };
+        let short = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
+        Some((full, short))
+    } else {
+        let full_src = if merge.starts_with("refs/") {
+            merge
+        } else {
+            format!("refs/heads/{}", merge)
+        };
+        let mapped = map_remote_ref_via_fetch_specs(config, &remote, &full_src);
+        let short_merge = full_src.strip_prefix("refs/heads/").unwrap_or(&full_src);
+        let full = mapped.unwrap_or_else(|| format!("refs/remotes/{}/{}", remote, short_merge));
+        let display = full
+            .strip_prefix("refs/remotes/")
+            .or_else(|| full.strip_prefix("refs/"))
+            .unwrap_or(&full)
+            .to_string();
+        Some((full, display))
+    }
+}
+
 /// Prints upstream ahead/behind tracking status to stdout when switching to a branch that has
 /// `branch.<name>.remote` and `branch.<name>.merge` configured.
 fn print_branch_tracking_info(
@@ -523,36 +557,10 @@ fn print_branch_tracking_info(
     if quiet {
         return;
     }
-    let Some(remote) = repo.config().get(&format!("branch.{}.remote", branch_name)) else {
+    let Some((tracking_ref, display_name)) =
+        resolve_branch_upstream_tracking_ref(repo.config(), branch_name)
+    else {
         return;
-    };
-    let Some(merge) = repo.config().get(&format!("branch.{}.merge", branch_name)) else {
-        return;
-    };
-
-    let (tracking_ref, display_name) = if remote == "." {
-        let full = if merge.starts_with("refs/") {
-            merge.clone()
-        } else {
-            format!("refs/heads/{}", merge)
-        };
-        let short = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
-        (full, short)
-    } else {
-        let full_src = if merge.starts_with("refs/") {
-            merge.clone()
-        } else {
-            format!("refs/heads/{}", merge)
-        };
-        let mapped = map_remote_ref_via_fetch_specs(repo.config(), &remote, &full_src);
-        let short_merge = full_src.strip_prefix("refs/heads/").unwrap_or(&full_src);
-        let full = mapped.unwrap_or_else(|| format!("refs/remotes/{}/{}", remote, short_merge));
-        let display = full
-            .strip_prefix("refs/remotes/")
-            .or_else(|| full.strip_prefix("refs/"))
-            .unwrap_or(&full)
-            .to_string();
-        (full, display)
     };
 
     let advice_hints = config_bool(repo.config(), "advice.statushints", true);
@@ -949,11 +957,23 @@ pub(crate) fn resolve_tracking_ref_source(
     let candidates: Vec<String> = if spec.starts_with("refs/") {
         vec![spec.to_string()]
     } else {
-        vec![format!("refs/remotes/{}", spec), format!("refs/{}", spec)]
+        vec![
+            format!("refs/remotes/{}", spec),
+            format!("refs/remotes/{}/HEAD", spec),
+            format!("refs/{}", spec),
+        ]
     };
 
     let config = repo.config();
-    for full_ref in candidates {
+    for cand in candidates {
+        // Dereference symbolic refs (e.g. `refs/remotes/origin/HEAD` -> `refs/remotes/origin/main`).
+        let mut full_ref = cand;
+        for _ in 0..10 {
+            match repo.refs().read(&full_ref).ok().flatten() {
+                Some(RefValue::Symbolic(target)) => full_ref = target,
+                _ => break,
+            }
+        }
         if repo.refs().resolve(&full_ref).ok().flatten().is_none() {
             continue;
         }

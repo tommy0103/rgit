@@ -761,6 +761,8 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
 
     // Dry-run mode: show status of what would be committed and exit 0 if committable, 1 otherwise.
     if dry_run {
+        let fmt = dry_format.unwrap_or(StatusFormat::Long);
+        let effective_show_branch = show_branch || fmt == StatusFormat::Long;
         let (detect_renames, detect_copies, rename_threshold) =
             resolve_status_rename_config(repo.config());
         let dry_untracked = untracked_opt.unwrap_or(Some(0));
@@ -771,7 +773,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             rename_threshold,
             pathspec: None,
             may_write_index: false,
-            show_branch,
+            show_branch: effective_show_branch,
             submodule_summary: false,
         };
         let mut report = status(
@@ -785,14 +787,13 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         if detect_copies {
             apply_staged_renames_and_copies(&repo, &commit_index, &mut report, rename_threshold)?;
         }
-        let fmt = dry_format.unwrap_or(StatusFormat::Long);
         let mut out = io::BufWriter::new(io::stdout().lock());
         match fmt {
             StatusFormat::PorcelainV1 => {
-                out.write_all(&report.format_porcelain(show_branch, nul_terminated))?;
+                out.write_all(&report.format_porcelain(effective_show_branch, nul_terminated))?;
             }
             StatusFormat::Short => {
-                write_status_short(&mut out, &repo, &report, show_branch, nul_terminated, true)?;
+                write_status_short(&mut out, &repo, &report, effective_show_branch, nul_terminated, true)?;
             }
             _ => {
                 write_status_long(&mut out, &repo, &report, false, true, dry_untracked)?;
