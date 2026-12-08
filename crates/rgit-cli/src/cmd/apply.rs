@@ -4,10 +4,11 @@
 
 use crate::cli_util::{quote_path_for_config, CliError};
 use crate::cmd::apply_engine::{
-    apply_resolved_patches, compute_fuzz_for_min_context, path_to_slash_bytes,
+    apply_resolved_patches, compute_fuzz_for_min_context, mode_from_meta, path_to_slash_bytes,
     path_to_slash_string, resolve_patch_paths, EngineApplyOpts, ResolvedPatch,
 };
 use crate::cmd::apply_parse::{parse_patch_stream, ParsePatchOpts, ParsedPatch, PatchLine};
+use crate::cmd::index::{core_filemode, core_symlinks, load_index_at};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
@@ -650,11 +651,13 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         allow_outside_paths: allow_outside,
         verbose: cli.verbose,
         quiet: cli.quiet,
+        core_symlinks: core_symlinks(&config),
+        core_filemode: core_filemode(&config),
     };
 
     let mut loaded_index: Option<Index> = if use_index_updates || cli.intent_to_add {
         if let Some(repo) = &repo_opt {
-            Some(repo.index()?)
+            Some(load_index_at(repo.index_path(), repo.config())?.0)
         } else {
             None
         }
@@ -904,23 +907,6 @@ fn is_patch_addition(patch: &ParsedPatch, reverse: bool) -> bool {
     } else {
         patch.new_path.is_none() || patch.is_delete
     }
-}
-
-#[cfg(unix)]
-fn mode_from_meta(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    if meta.file_type().is_symlink() {
-        0o120000
-    } else if meta.permissions().mode() & 0o111 != 0 {
-        0o100755
-    } else {
-        0o100644
-    }
-}
-
-#[cfg(not(unix))]
-fn mode_from_meta(_meta: &fs::Metadata) -> u32 {
-    0o100644
 }
 
 fn apply_index_updates(

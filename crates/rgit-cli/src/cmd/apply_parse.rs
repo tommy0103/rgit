@@ -150,9 +150,20 @@ pub fn parse_patch_stream(
             && idx + 1 < raw_lines.len()
             && strip_cr(raw_lines[idx + 1]).starts_with(b"+++ ")
         {
-            let old_p = parse_header_path(&line[4..], false, opts)?;
+            let (mut old_p, old_is_epoch) =
+                parse_header_path_with_epoch(&line[4..], false, opts)?;
             let l2 = strip_cr(raw_lines[idx + 1]);
-            let new_p = parse_header_path(&l2[4..], false, opts)?;
+            let (mut new_p, new_is_epoch) =
+                parse_header_path_with_epoch(&l2[4..], false, opts)?;
+            // GNU `diff -ruN` marks created/removed files using Unix epoch (`t == 0` UTC)
+            // timestamps on the absent side (`t4132`).
+            if old_p.is_some() && new_p.is_some() {
+                if old_is_epoch && !new_is_epoch {
+                    old_p = None;
+                } else if new_is_epoch && !old_is_epoch {
+                    new_p = None;
+                }
+            }
             idx += 2;
             let mut patch = ParsedPatch {
                 old_path: old_p.clone(),
@@ -211,21 +222,21 @@ fn parse_git_diff_section(
         if l.starts_with(b"diff --git ") {
             break;
         } else if let Some(m) = l.strip_prefix(b"old mode ") {
-            patch.old_mode = parse_octal(m);
+            patch.old_mode = Some(parse_strict_octal_mode(m, *idx + 1)?);
             saw_old_mode = true;
             *idx += 1;
         } else if let Some(m) = l.strip_prefix(b"new mode ") {
-            patch.new_mode = parse_octal(m);
+            patch.new_mode = Some(parse_strict_octal_mode(m, *idx + 1)?);
             saw_new_mode = true;
             *idx += 1;
         } else if let Some(m) = l.strip_prefix(b"new file mode ") {
-            patch.new_mode = parse_octal(m);
+            patch.new_mode = Some(parse_strict_octal_mode(m, *idx + 1)?);
             patch.old_path = None;
             patch.is_new = true;
             saw_new_file_mode = true;
             *idx += 1;
         } else if let Some(m) = l.strip_prefix(b"deleted file mode ") {
-            patch.old_mode = parse_octal(m);
+            patch.old_mode = Some(parse_strict_octal_mode(m, *idx + 1)?);
             patch.new_path = None;
             patch.is_delete = true;
             saw_deleted_file_mode = true;
@@ -437,9 +448,13 @@ fn parse_pct(bytes: &[u8]) -> Option<u8> {
         .ok()
 }
 
-fn parse_octal(bytes: &[u8]) -> Option<u32> {
-    let s = std::str::from_utf8(bytes).ok()?.trim();
-    u32::from_str_radix(s, 8).ok()
+fn parse_strict_octal_mode(bytes: &[u8], line_no: usize) -> Result<u32, CliError> {
+    let err = || CliError::fail(format!("invalid mode on line {}", line_no));
+    let s = std::str::from_utf8(bytes).map_err(|_| err())?.trim();
+    if s.is_empty() || !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(err());
+    }
+    u32::from_str_radix(s, 8).map_err(|_| err())
 }
 
 // ---------------------------------------------------------------------------
@@ -542,13 +557,21 @@ fn parse_header_path(
     is_git_diff: bool,
     opts: ParsePatchOpts,
 ) -> Result<Option<Vec<u8>>, CliError> {
+    Ok(parse_header_path_with_epoch(rest, is_git_diff, opts)?.0)
+}
+
+fn parse_header_path_with_epoch(
+    rest: &[u8],
+    is_git_diff: bool,
+    opts: ParsePatchOpts,
+) -> Result<(Option<Vec<u8>>, bool), CliError> {
     // Check `/dev/null` first (may be followed by `\t(nonexistent)` or timestamp).
     if rest == b"/dev/null"
         || rest
             .strip_prefix(b"/dev/null")
             .is_some_and(|after| after.first().is_some_and(|&b| b == b'\t' || b == b' '))
     {
-        return Ok(None);
+        return Ok((None, false));
     }
 
     if rest.starts_with(b"\"") {
@@ -594,68 +617,159 @@ fn parse_header_path(
                         .any(|seg| !seg.is_empty())
             };
             if !non_empty_after_strip {
-                let raw_name = strip_header_timestamp(rest, false);
-                return Ok(if raw_name == b"/dev/null" {
-                    None
-                } else {
-                    Some(raw_name.to_vec())
-                });
+                let (raw_name, is_epoch) = strip_header_timestamp_with_epoch(rest, false);
+                return Ok((
+                    if raw_name == b"/dev/null" {
+                        None
+                    } else {
+                        Some(raw_name.to_vec())
+                    },
+                    is_epoch,
+                ));
             }
         }
 
+        let is_epoch = is_epoch_timestamp_tail(after_quote);
         if unquoted == b"/dev/null" {
-            return Ok(None);
+            return Ok((None, false));
         }
-        return Ok(Some(unquoted));
+        return Ok((Some(unquoted), is_epoch));
     }
 
-    let name = strip_header_timestamp(rest, is_git_diff);
+    let (name, is_epoch) = strip_header_timestamp_with_epoch(rest, is_git_diff);
     if name == b"/dev/null" {
-        Ok(None)
+        Ok((None, false))
     } else {
-        Ok(Some(name.to_vec()))
+        Ok((Some(name.to_vec()), is_epoch))
     }
 }
 
 /// Strips trailing timestamp, SVN `(revision ...)` annotation, or Git trailing `\t`
 /// from an unquoted `---`/`+++` header path while preserving tabs and spaces inside
-/// the filename itself.
-fn strip_header_timestamp(rest: &[u8], is_git_diff: bool) -> &[u8] {
+/// the filename itself. Also reports whether a GNU Unix-epoch (`t == 0` UTC) ISO
+/// timestamp was detected on the header line.
+fn strip_header_timestamp_with_epoch(rest: &[u8], is_git_diff: bool) -> (&[u8], bool) {
     // 1. Git appends a single trailing `\t` when an unquoted filename contains spaces.
     if let Some(before_tab) = rest.strip_suffix(b"\t") {
-        return before_tab;
+        return (before_tab, false);
     }
 
     // 2. SVN annotation after a tab: `\t(revision 13)`, `\t(nonexistent)`, `\t(working copy)`.
     if let Some(tab_pos) = rest.iter().rposition(|&b| b == b'\t') {
         let after = &rest[tab_pos + 1..];
         if after.starts_with(b"(") && after.ends_with(b")") {
-            return &rest[..tab_pos];
+            return (&rest[..tab_pos], false);
         }
     }
 
     // 3. Trailing ISO-like timestamp (e.g. `2010-08-18 20:13:31.616002255 -0500` or
     //    `2005-04-12 02:14:06 -07:00`), preceded by `\t` or spaces (whitespace-damaged).
     if let Some(cut) = find_iso_timestamp_cut(rest) {
-        return &rest[..cut];
+        let is_epoch = is_epoch_timestamp_tail(&rest[cut..]);
+        return (&rest[..cut], is_epoch);
     }
 
     // 4. Trailing ctime/asctime timestamp (e.g. `Thu Jan  1 00:00:00 1970`).
     if let Some(cut) = find_ctime_timestamp_cut(rest) {
-        return &rest[..cut];
+        return (&rest[..cut], false);
     }
 
     // 5. Fallback: if there is a `\t`, strip from the last `\t` (or first in git-diff since
     //    git always C-quotes filenames containing tabs).
     if is_git_diff {
         if let Some(pos) = rest.iter().position(|&b| b == b'\t') {
-            return &rest[..pos];
+            return (&rest[..pos], false);
         }
     } else if let Some(pos) = rest.iter().rposition(|&b| b == b'\t') {
-        return &rest[..pos];
+        return (&rest[..pos], false);
     }
 
-    rest
+    (rest, false)
+}
+
+fn is_epoch_timestamp_tail(tail: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < tail.len() && matches!(tail[start], b' ' | b'\t') {
+        start += 1;
+    }
+    let mut end = tail.len();
+    while end > start && matches!(tail[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if start >= end {
+        return false;
+    }
+    parse_iso_timestamp_utc_epoch(&tail[start..end]) == Some(0)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses an ISO timestamp (`YYYY-MM-DD[ T]HH:MM:SS(.frac)?( ([+-]HH:?MM|Z|UTC|GMT))?`)
+/// to exact UTC epoch seconds (`i64`).
+fn parse_iso_timestamp_utc_epoch(s: &[u8]) -> Option<i64> {
+    if !is_iso_datetime_suffix(s) {
+        return None;
+    }
+    let parse_u = |slice: &[u8]| -> Option<i64> {
+        std::str::from_utf8(slice).ok()?.parse::<i64>().ok()
+    };
+    let year = parse_u(&s[0..4])?;
+    let month = parse_u(&s[5..7])?;
+    let day = parse_u(&s[8..10])?;
+    let hour = parse_u(&s[11..13])?;
+    let min = parse_u(&s[14..16])?;
+    let sec = parse_u(&s[17..19])?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    if pos < s.len() && s[pos] == b'.' {
+        pos += 1;
+        while pos < s.len() && s[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    while pos < s.len() && s[pos] == b' ' {
+        pos += 1;
+    }
+
+    let tz_secs: i64 = if pos == s.len() {
+        0
+    } else {
+        let tz = &s[pos..];
+        if tz == b"Z" || tz == b"UTC" || tz == b"GMT" {
+            0
+        } else if matches!(tz[0], b'+' | b'-') {
+            let sign: i64 = if tz[0] == b'-' { -1 } else { 1 };
+            let (tz_h, tz_m) = if tz.len() == 5 {
+                (parse_u(&tz[1..3])?, parse_u(&tz[3..5])?)
+            } else if tz.len() == 6 && tz[3] == b':' {
+                (parse_u(&tz[1..3])?, parse_u(&tz[4..6])?)
+            } else {
+                return None;
+            };
+            sign * ((tz_h * 60 + tz_m) * 60)
+        } else {
+            return None;
+        }
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_secs)
 }
 
 /// Matches a trailing ISO unified-diff timestamp of the form:
@@ -1363,5 +1477,53 @@ mod tests {
         let create_rename =
             b"diff --git a/1 b/2\nnew file mode 100644\nrename from 1\nrename to 2\n";
         assert!(parse_patch_stream(create_rename, ParsePatchOpts::default()).is_err());
+    }
+
+    #[test]
+    fn strict_octal_mode_validation() {
+        let bogus_old = b"diff --git a/f b/f\nold mode 100888\nnew mode 100755\n";
+        let err = parse_patch_stream(bogus_old, ParsePatchOpts::default()).unwrap_err();
+        assert!(
+            err.message.contains("invalid mode on line 2"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let empty_new = b"diff --git a/f b/f\nnew file mode \n";
+        let err = parse_patch_stream(empty_new, ParsePatchOpts::default()).unwrap_err();
+        assert!(
+            err.message.contains("invalid mode on line 2"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let bogus_del = b"diff --git a/f b/f\ndeleted file mode abc\n";
+        let err = parse_patch_stream(bogus_del, ParsePatchOpts::default()).unwrap_err();
+        assert!(
+            err.message.contains("invalid mode on line 2"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn gnu_epoch_timestamp_creation_and_deletion() {
+        // Epoch on `---` marks file creation (`old_path == None`)
+        let create_patch = b"--- a/new.txt\t1970-01-01 00:00:00.000000000 +0000\n\
+                             +++ b/new.txt\t2024-01-02 03:04:05.000000000 +0000\n\
+                             @@ -0,0 +1 @@\n+hello\n";
+        let parsed = parse_patch_stream(create_patch, ParsePatchOpts::default()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].old_path.is_none());
+        assert_eq!(parsed[0].new_path.as_deref(), Some(&b"b/new.txt"[..]));
+
+        // Non-UTC timezone equivalent to Unix epoch (`t == 0`) on `+++` marks deletion
+        let del_patch = b"--- a/old.txt\t2024-01-02 03:04:05.000000000 +0000\n\
+                          +++ b/old.txt\t1969-12-31 19:00:00.000000000 -0500\n\
+                          @@ -1 +0,0 @@\n-bye\n";
+        let parsed_del = parse_patch_stream(del_patch, ParsePatchOpts::default()).unwrap();
+        assert_eq!(parsed_del.len(), 1);
+        assert_eq!(parsed_del[0].old_path.as_deref(), Some(&b"a/old.txt"[..]));
+        assert!(parsed_del[0].new_path.is_none());
     }
 }

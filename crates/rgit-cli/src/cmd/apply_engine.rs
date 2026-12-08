@@ -6,12 +6,12 @@
 //! application, `--3way` fallback hooks, `--reject` `.rej` generation, and
 //! atomic all-or-nothing worktree commit.
 
-use crate::cli_util::CliError;
+use crate::cli_util::{has_symlink_leading_path, CliError};
 use crate::cmd::apply_parse::{is_null_hex, BinaryFragment, ParsedHunk, ParsedPatch, PatchLine};
 use rgit_object::{hash_object, ObjectId, ObjectKind};
 use rgit_odb_pack::{apply_delta, Odb};
 use rgit_revwalk_diff::{ApplyResult, IndexUpdate, IndexView, LineKind, ThreeWayHook};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -33,6 +33,8 @@ pub struct EngineApplyOpts {
     pub allow_outside_paths: bool,
     pub verbose: bool,
     pub quiet: bool,
+    pub core_symlinks: bool,
+    pub core_filemode: bool,
 }
 
 /// Resolved, ready-to-apply representation of a single patch with repository-relative paths.
@@ -797,6 +799,7 @@ where
 struct VirtualFile {
     bytes: Vec<u8>,
     mode: u32,
+    mode_changed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -806,56 +809,185 @@ struct PlannedReject {
     hunks: Vec<EffectiveHunk>,
 }
 
-fn check_no_symlink_ancestors(
-    work_tree: &Path,
+/// Returns `true` if any proper ancestor of `rel` has been deleted in `virtual_fs`
+/// (shadowing whatever file or symlink still sits at that ancestor path on disk until commit).
+fn has_deleted_virtual_ancestor(
     rel: &Path,
-    virtual_fs: &HashMap<PathBuf, Option<VirtualFile>>,
-    opts: &EngineApplyOpts,
-    index: Option<&dyn IndexView>,
-) -> Result<(), CliError> {
-    if opts.allow_outside_paths && !opts.index && !opts.cached {
-        return Ok(());
-    }
+    virtual_fs: &BTreeMap<PathBuf, Option<VirtualFile>>,
+) -> bool {
     let mut prefix = PathBuf::new();
     let comps: Vec<_> = rel.components().collect();
     for comp in comps.iter().take(comps.len().saturating_sub(1)) {
         prefix.push(comp);
+        if matches!(virtual_fs.get(&prefix), Some(None)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_no_symlink_ancestors(
+    work_tree: &Path,
+    rel: &Path,
+    virtual_fs: &BTreeMap<PathBuf, Option<VirtualFile>>,
+    opts: &EngineApplyOpts,
+    index: Option<&dyn IndexView>,
+    is_create: bool,
+) -> Result<(), CliError> {
+    if opts.allow_outside_paths && !opts.index && !opts.cached {
+        return Ok(());
+    }
+    let comps: Vec<_> = rel.components().collect();
+    if comps.len() <= 1 {
+        return Ok(());
+    }
+
+    let beyond_err = || {
+        CliError::fail(format!(
+            "affected file '{}' is beyond a symbolic link",
+            path_to_slash_string(rel)
+        ))
+    };
+
+    let mut prefix = PathBuf::new();
+    let mut shadowed_by_vfs = false;
+    for comp in comps.iter().take(comps.len() - 1) {
+        prefix.push(comp);
         if let Some(entry) = virtual_fs.get(&prefix) {
+            let was_shadowed = shadowed_by_vfs;
+            shadowed_by_vfs = true;
             if let Some(vf) = entry {
                 if vf.mode == 0o120000 {
-                    return Err(CliError::fail(format!(
-                        "affected file '{}' is beyond a symbolic link",
-                        rel.display()
-                    )));
+                    if is_create {
+                        return Err(beyond_err());
+                    }
+                    let existed_as_symlink = if was_shadowed {
+                        false
+                    } else if opts.cached {
+                        index.is_some_and(|iv| {
+                            iv.find(&path_to_slash_bytes(&prefix), 0)
+                                .is_some_and(|e| e.mode == 0o120000)
+                        })
+                    } else {
+                        let mut slash = path_to_slash_bytes(&prefix);
+                        slash.push(b'/');
+                        has_symlink_leading_path(work_tree, &slash)
+                    };
+                    if existed_as_symlink {
+                        return Err(beyond_err());
+                    }
                 }
             }
+            // Continue checking deeper `virtual_fs` ancestors even when this prefix
+            // was deleted or replaced; `shadowed_by_vfs` only suppresses on-disk / index
+            // lookups below the shadowed prefix.
             continue;
         }
-        if opts.cached {
+        if !shadowed_by_vfs && opts.cached {
             if let Some(idx_view) = index {
                 let git_prefix = path_to_slash_bytes(&prefix);
                 if let Some(entry) = idx_view.find(&git_prefix, 0) {
                     if entry.mode == 0o120000 {
-                        return Err(CliError::fail(format!(
-                            "affected file '{}' is beyond a symbolic link",
-                            rel.display()
-                        )));
+                        return Err(beyond_err());
                     }
-                }
-            }
-        } else {
-            let abs_prefix = work_tree.join(&prefix);
-            if let Ok(meta) = fs::symlink_metadata(&abs_prefix) {
-                if meta.file_type().is_symlink() {
-                    return Err(CliError::fail(format!(
-                        "affected file '{}' is beyond a symbolic link",
-                        rel.display()
-                    )));
                 }
             }
         }
     }
+
+    if !opts.cached && !shadowed_by_vfs {
+        let git_rel = path_to_slash_bytes(rel);
+        if has_symlink_leading_path(work_tree, &git_rel) {
+            return Err(beyond_err());
+        }
+    } else if !opts.cached && shadowed_by_vfs {
+        let mut p = PathBuf::new();
+        for comp in comps.iter().take(comps.len() - 1) {
+            p.push(comp);
+            if virtual_fs.contains_key(&p) {
+                break;
+            }
+            let mut slash = path_to_slash_bytes(&p);
+            slash.push(b'/');
+            if has_symlink_leading_path(work_tree, &slash) {
+                return Err(beyond_err());
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Verifies across the completed `virtual_fs` (and any planned `.rej` paths) that no
+/// surviving entry lies beneath a surviving symlink (`0o120000`) entry in `virtual_fs`.
+/// This catches reverse-order patch streams (e.g., create `a/b/file`, then create symlink `a/b`)
+/// before Phase 2 commits entries in `BTreeMap` ascending key order.
+fn check_virtual_fs_symlink_ancestors(
+    virtual_fs: &BTreeMap<PathBuf, Option<VirtualFile>>,
+    planned_rejects: &[PlannedReject],
+    opts: &EngineApplyOpts,
+) -> Result<(), CliError> {
+    if opts.allow_outside_paths && !opts.index && !opts.cached {
+        return Ok(());
+    }
+
+    let check_path = |rel: &Path| -> Result<(), CliError> {
+        let comps: Vec<_> = rel.components().collect();
+        if comps.len() <= 1 {
+            return Ok(());
+        }
+        let mut prefix = PathBuf::new();
+        for comp in comps.iter().take(comps.len() - 1) {
+            prefix.push(comp);
+            if let Some(Some(vf)) = virtual_fs.get(&prefix) {
+                if vf.mode == 0o120000 {
+                    return Err(CliError::fail(format!(
+                        "affected file '{}' is beyond a symbolic link",
+                        path_to_slash_string(rel)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for (rel, entry) in virtual_fs {
+        if entry.is_some() {
+            check_path(rel)?;
+        }
+    }
+    for rej in planned_rejects {
+        check_path(&rej.rej_path)?;
+    }
+    Ok(())
+}
+
+/// Returns `true` if any later patch in `remaining` vacates `dst` via rename or delete.
+fn later_patch_vacates_path(
+    dst: &Path,
+    resolved: &[ResolvedPatch],
+    remaining_indices: &[usize],
+    reverse: bool,
+) -> bool {
+    for &idx in remaining_indices {
+        let rp = &resolved[idx];
+        let is_copy = rp.patch.is_copy;
+        let (j_old, j_new) = if !reverse {
+            (rp.old_rel.as_deref(), rp.new_rel.as_deref())
+        } else {
+            (rp.new_rel.as_deref(), rp.old_rel.as_deref())
+        };
+        if j_old != Some(dst) {
+            continue;
+        }
+        let j_is_delete = j_new.is_none() || (is_copy && reverse);
+        let j_is_rename =
+            rp.patch.is_git_diff && !is_copy && j_old.is_some() && j_new.is_some() && j_old != j_new;
+        if j_is_delete || j_is_rename {
+            return true;
+        }
+    }
+    false
 }
 
 /// Applies all `resolved` patches atomically (or partially with `.rej` under `--reject`).
@@ -868,13 +1000,21 @@ pub fn apply_resolved_patches(
     three_way: Option<ThreeWayHook<'_>>,
 ) -> Result<ApplyResult, CliError> {
     let mut result = ApplyResult::default();
-    let mut virtual_fs: HashMap<PathBuf, Option<VirtualFile>> = HashMap::new();
+    let mut virtual_fs: BTreeMap<PathBuf, Option<VirtualFile>> = BTreeMap::new();
     let mut original_files: HashMap<PathBuf, Option<VirtualFile>> = HashMap::new();
+    let mut stashed_original: HashMap<PathBuf, VirtualFile> = HashMap::new();
     let mut planned_rejects: Vec<PlannedReject> = Vec::new();
     let mut pending_updates: Vec<IndexUpdate> = Vec::new();
     let mut pending_applied: Vec<PathBuf> = Vec::new();
 
-    for rp in resolved {
+    let ordered_indices: Vec<usize> = if opts.reverse {
+        (0..resolved.len()).rev().collect()
+    } else {
+        (0..resolved.len()).collect()
+    };
+
+    for (step_pos, &rp_idx) in ordered_indices.iter().enumerate() {
+        let rp = &resolved[rp_idx];
         let patch = &rp.patch;
         let is_copy = patch.is_copy;
 
@@ -901,13 +1041,6 @@ pub fn apply_resolved_patches(
                 )
             };
 
-        if let Some(ref p) = old_rel {
-            check_no_symlink_ancestors(work_tree, p, &virtual_fs, opts, index)?;
-        }
-        if let Some(ref p) = new_rel {
-            check_no_symlink_ancestors(work_tree, p, &virtual_fs, opts, index)?;
-        }
-
         let target_rel = new_rel
             .clone()
             .or_else(|| old_rel.clone())
@@ -918,10 +1051,13 @@ pub fn apply_resolved_patches(
         }
 
         let read_source = |rel: &Path,
-                           vfs: &HashMap<PathBuf, Option<VirtualFile>>|
+                           vfs: &BTreeMap<PathBuf, Option<VirtualFile>>|
          -> Result<Option<VirtualFile>, CliError> {
             if let Some(entry) = vfs.get(rel) {
                 return Ok(entry.clone());
+            }
+            if has_deleted_virtual_ancestor(rel, vfs) {
+                return Ok(None);
             }
             read_from_disk_or_index(work_tree, rel, opts, index, odb)
         };
@@ -931,6 +1067,20 @@ pub fn apply_resolved_patches(
         let mut is_delete = new_rel.is_none() || (is_copy && opts.reverse);
         let is_rename =
             patch.is_git_diff && !is_copy && old_rel.is_some() && new_rel.is_some() && old_rel != new_rel;
+
+        if let Some(ref p) = old_rel {
+            check_no_symlink_ancestors(work_tree, p, &virtual_fs, opts, index, false)?;
+        }
+        if let Some(ref p) = new_rel {
+            check_no_symlink_ancestors(
+                work_tree,
+                p,
+                &virtual_fs,
+                opts,
+                index,
+                is_create || is_rename,
+            )?;
+        }
 
         // Traditional patch implicit creation (`t4126.6`, `t4126.7`, `t4135` `add-*.diff`):
         // A traditional patch whose sole hunk has `old_start == 0 && old_count == 0` can either
@@ -952,6 +1102,7 @@ pub fn apply_resolved_patches(
             };
             if !exists_wt_or_vfs && !exists_idx {
                 is_create = true;
+                check_no_symlink_ancestors(work_tree, &target_rel, &virtual_fs, opts, index, true)?;
             }
         }
         // Reverse of a traditional creation (`@@ -0,0 +1,N @@` reversed deletes all lines):
@@ -966,30 +1117,74 @@ pub fn apply_resolved_patches(
             is_delete = true;
         }
 
-        // For `--index` (without `--cached`), verify index matches worktree before modifying.
+        // Check if `old_rel` was stashed earlier by a criss-cross / cyclic rename (`t4130`).
+        let stashed_src = if is_rename || is_delete {
+            old_rel.as_ref().and_then(|src| stashed_original.remove(src))
+        } else {
+            None
+        };
+        let src_was_stashed = stashed_src.is_some();
+
+        // For `--index` (without `--cached`), verify index existence & worktree parity.
         if opts.index && !opts.cached {
             if let Some(idx_view) = index {
                 if !is_create {
                     if let Some(src_rel) = old_rel.as_deref() {
                         let git_path = path_to_slash_bytes(src_rel);
-                        if let Some(entry) = idx_view.find(&git_path, 0) {
-                            // Only verify worktree vs index if not already updated in virtual_fs.
-                            if !virtual_fs.contains_key(src_rel) {
-                                if let Some(wt_file) =
-                                    read_from_disk_or_index(work_tree, src_rel, opts, index, odb)?
-                                {
-                                    let wt_id = hash_object(ObjectKind::Blob, &wt_file.bytes);
-                                    if &wt_id != entry.id {
-                                        let msg = format!(
-                                            "{}: does not match index",
-                                            path_to_slash_string(src_rel)
-                                        );
-                                        result.rejected.push((target_rel.clone(), msg));
-                                        if !opts.reject {
-                                            return Ok(result);
-                                        }
-                                        continue;
+                        if src_was_stashed {
+                            if let (Some(entry), Some(stashed)) =
+                                (idx_view.find(&git_path, 0), stashed_src.as_ref())
+                            {
+                                let wt_id = hash_object(ObjectKind::Blob, &stashed.bytes);
+                                if &wt_id != entry.id {
+                                    let msg = format!(
+                                        "{}: does not match index",
+                                        path_to_slash_string(src_rel)
+                                    );
+                                    result.rejected.push((target_rel.clone(), msg));
+                                    if !opts.reject {
+                                        return Ok(result);
                                     }
+                                    continue;
+                                }
+                            } else {
+                                let msg = format!(
+                                    "{}: does not exist in index",
+                                    path_to_slash_string(src_rel)
+                                );
+                                result.rejected.push((target_rel.clone(), msg));
+                                if !opts.reject {
+                                    return Ok(result);
+                                }
+                                continue;
+                            }
+                        } else if let Some(vfs_entry) = virtual_fs.get(src_rel) {
+                            if vfs_entry.is_none() {
+                                let msg = format!(
+                                    "{}: does not exist in index",
+                                    path_to_slash_string(src_rel)
+                                );
+                                result.rejected.push((target_rel.clone(), msg));
+                                if !opts.reject {
+                                    return Ok(result);
+                                }
+                                continue;
+                            }
+                        } else if let Some(entry) = idx_view.find(&git_path, 0) {
+                            if let Some(wt_file) =
+                                read_source(src_rel, &virtual_fs)?
+                            {
+                                let wt_id = hash_object(ObjectKind::Blob, &wt_file.bytes);
+                                if &wt_id != entry.id {
+                                    let msg = format!(
+                                        "{}: does not match index",
+                                        path_to_slash_string(src_rel)
+                                    );
+                                    result.rejected.push((target_rel.clone(), msg));
+                                    if !opts.reject {
+                                        return Ok(result);
+                                    }
+                                    continue;
                                 }
                             }
                         } else {
@@ -1006,9 +1201,12 @@ pub fn apply_resolved_patches(
                     }
                 } else if !is_copy {
                     let git_path = path_to_slash_bytes(&target_rel);
-                    if idx_view.find(&git_path, 0).is_some()
-                        && !matches!(virtual_fs.get(&target_rel), Some(None))
-                    {
+                    let exists_in_virtual_index = match virtual_fs.get(&target_rel) {
+                        Some(Some(_)) => true,
+                        Some(None) => false,
+                        None => idx_view.find(&git_path, 0).is_some(),
+                    };
+                    if exists_in_virtual_index {
                         let msg = format!(
                             "{}: already exists in index",
                             path_to_slash_string(&target_rel)
@@ -1027,8 +1225,13 @@ pub fn apply_resolved_patches(
         if is_create && !is_copy {
             if read_source(&target_rel, &virtual_fs)?.is_some() {
                 let msg = format!(
-                    "{}: already exists in working directory",
-                    path_to_slash_string(&target_rel)
+                    "{}: already exists in {}",
+                    path_to_slash_string(&target_rel),
+                    if opts.cached {
+                        "index"
+                    } else {
+                        "working directory"
+                    }
                 );
                 result.rejected.push((target_rel.clone(), msg));
                 if !opts.reject {
@@ -1039,10 +1242,19 @@ pub fn apply_resolved_patches(
         }
         if is_copy && !opts.reverse {
             if let Some(dst) = &new_rel {
-                if read_source(dst, &virtual_fs)?.is_some() {
+                let dst_in_index = opts.index
+                    && !opts.cached
+                    && !virtual_fs.contains_key(dst)
+                    && index.is_some_and(|iv| iv.find(&path_to_slash_bytes(dst), 0).is_some());
+                if dst_in_index || read_source(dst, &virtual_fs)?.is_some() {
                     let msg = format!(
-                        "{}: already exists in working directory",
-                        path_to_slash_string(dst)
+                        "{}: already exists in {}",
+                        path_to_slash_string(dst),
+                        if opts.cached || dst_in_index {
+                            "index"
+                        } else {
+                            "working directory"
+                        }
                     );
                     result.rejected.push((dst.clone(), msg));
                     if !opts.reject {
@@ -1053,9 +1265,72 @@ pub fn apply_resolved_patches(
             }
         }
 
+        // Rename destination guard & criss-cross/cyclic rename stashing (`t4130`):
+        if is_rename {
+            if let Some(dst) = &new_rel {
+                match virtual_fs.get(dst) {
+                    Some(None) => {
+                        // Already vacated by an earlier delete/rename in this patch stream.
+                    }
+                    Some(Some(_)) => {
+                        let msg = format!(
+                            "{}: already exists in {}",
+                            path_to_slash_string(dst),
+                            if opts.cached {
+                                "index"
+                            } else {
+                                "working directory"
+                            }
+                        );
+                        result.rejected.push((dst.clone(), msg));
+                        if !opts.reject {
+                            return Ok(result);
+                        }
+                        continue;
+                    }
+                    None => {
+                        let existing_dst = read_source(dst, &virtual_fs)?;
+                        let exists_in_idx = opts.index
+                            && !opts.cached
+                            && index
+                                .is_some_and(|iv| iv.find(&path_to_slash_bytes(dst), 0).is_some());
+                        if existing_dst.is_some() || exists_in_idx {
+                            let vacated_later = later_patch_vacates_path(
+                                dst,
+                                resolved,
+                                &ordered_indices[step_pos + 1..],
+                                opts.reverse,
+                            );
+                            if !vacated_later {
+                                let msg = format!(
+                                    "{}: already exists in {}",
+                                    path_to_slash_string(dst),
+                                    if opts.cached || exists_in_idx {
+                                        "index"
+                                    } else {
+                                        "working directory"
+                                    }
+                                );
+                                result.rejected.push((dst.clone(), msg));
+                                if !opts.reject {
+                                    return Ok(result);
+                                }
+                                continue;
+                            }
+                            if let Some(orig_dst) = existing_dst {
+                                stashed_original.insert(dst.clone(), orig_dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Load source file (for copies, prefer pre-patch snapshot if the source was modified
-        // earlier in the same patch stream and the original snapshot matches `eff_old_id`).
-        let src_file = if let Some(src) = &old_rel {
+        // earlier in the same patch stream; for criss-cross renames, use `stashed_src`).
+        let src_file = if let Some(stashed) = stashed_src {
+            Some(stashed)
+        } else if let Some(src) = &old_rel {
             if is_copy && !opts.reverse {
                 if let Some(orig) = original_files.get(src) {
                     orig.clone()
@@ -1085,11 +1360,14 @@ pub fn apply_resolved_patches(
             continue;
         }
 
-        // Symlink vs regular-file type mismatch guard.
-        if let Some(ref sf) = src_file {
+        // Symlink vs regular-file type mismatch guard: only enforce when `eff_old_mode`
+        // is explicitly specified (`t4115.5-7` pure 100% renames have `eff_old_mode == None`).
+        if let (Some(ref sf), Some(expected_old_mode)) = (&src_file, eff_old_mode) {
             let target_is_symlink = sf.mode == 0o120000;
-            let patch_expects_symlink = eff_old_mode == Some(0o120000);
-            if target_is_symlink != patch_expects_symlink {
+            let patch_expects_symlink = expected_old_mode == 0o120000;
+            let allow_no_symlinks_compat =
+                !opts.core_symlinks && !opts.cached && patch_expects_symlink && !target_is_symlink;
+            if target_is_symlink != patch_expects_symlink && !allow_no_symlinks_compat {
                 let msg = format!(
                     "{}: file type mismatch (expected {}, found {})",
                     path_to_slash_string(&target_rel),
@@ -1120,7 +1398,7 @@ pub fn apply_resolved_patches(
             .unwrap_or(0o100644);
 
         // Compute new file bytes (binary vs text).
-        let mut rejected_hunks: Vec<EffectiveHunk> = Vec::new();
+        let mut rejected_hunks: Vec<(usize, EffectiveHunk)> = Vec::new();
         let new_bytes: Vec<u8> = if patch.is_binary {
             match apply_binary_patch(
                 patch,
@@ -1162,7 +1440,7 @@ pub fn apply_resolved_patches(
                             offset = new_off;
                         }
                         Err(_) => {
-                            rejected_hunks.push(h.clone());
+                            rejected_hunks.push((hi + 1, h.clone()));
                         }
                     }
                 }
@@ -1208,6 +1486,11 @@ pub fn apply_resolved_patches(
                         rejected_hunks.clear();
                         merged
                     } else if opts.reject {
+                        if !opts.quiet {
+                            for &(hunk_no, _) in &rejected_hunks {
+                                eprintln!("Rejected hunk #{}.", hunk_no);
+                            }
+                        }
                         result.rejected.push((
                             target_rel.clone(),
                             format!(
@@ -1220,7 +1503,7 @@ pub fn apply_resolved_patches(
                         planned_rejects.push(PlannedReject {
                             rej_path,
                             display_path: path_to_slash_string(&target_rel),
-                            hunks: rejected_hunks,
+                            hunks: rejected_hunks.into_iter().map(|(_, h)| h).collect(),
                         });
                         doc.to_bytes()
                     } else {
@@ -1229,7 +1512,7 @@ pub fn apply_resolved_patches(
                             format!(
                                 "patch failed: {}:{}",
                                 path_to_slash_string(&target_rel),
-                                rejected_hunks[0].old_start
+                                rejected_hunks[0].1.old_start
                             ),
                         ));
                         return Ok(result);
@@ -1255,25 +1538,21 @@ pub fn apply_resolved_patches(
             continue;
         }
 
-        let final_mode = eff_new_mode.unwrap_or(current_mode);
+        // Preserve existing file mode on same-mode patches (`eff_old_mode == eff_new_mode`, `t4129.2-4`).
+        let mode_changed = old_rel.is_none()
+            || (eff_old_mode.is_some() && eff_new_mode.is_some() && eff_old_mode != eff_new_mode);
+        let final_mode = if old_rel.is_none() {
+            eff_new_mode.unwrap_or(0o100644)
+        } else if eff_old_mode == eff_new_mode {
+            current_mode
+        } else {
+            eff_new_mode.unwrap_or(current_mode)
+        };
 
         // Update virtual filesystem & planned index updates.
         if is_delete {
             if let Some(old_p) = &old_rel {
-                virtual_fs.insert(old_p.clone(), None);
-                if opts.cached || opts.index {
-                    pending_updates.push(IndexUpdate {
-                        path: path_to_slash_bytes(old_p),
-                        mode: None,
-                        id: None,
-                        remove: true,
-                    });
-                }
-                pending_applied.push(old_p.clone());
-            }
-        } else {
-            if is_rename {
-                if let Some(old_p) = &old_rel {
+                if !src_was_stashed {
                     virtual_fs.insert(old_p.clone(), None);
                     if opts.cached || opts.index {
                         pending_updates.push(IndexUpdate {
@@ -1282,6 +1561,23 @@ pub fn apply_resolved_patches(
                             id: None,
                             remove: true,
                         });
+                    }
+                }
+                pending_applied.push(old_p.clone());
+            }
+        } else {
+            if is_rename {
+                if let Some(old_p) = &old_rel {
+                    if !src_was_stashed {
+                        virtual_fs.insert(old_p.clone(), None);
+                        if opts.cached || opts.index {
+                            pending_updates.push(IndexUpdate {
+                                path: path_to_slash_bytes(old_p),
+                                mode: None,
+                                id: None,
+                                remove: true,
+                            });
+                        }
                     }
                 }
             }
@@ -1304,6 +1600,7 @@ pub fn apply_resolved_patches(
                 Some(VirtualFile {
                     bytes: new_bytes,
                     mode: final_mode,
+                    mode_changed,
                 }),
             );
             if opts.cached || opts.index {
@@ -1318,10 +1615,16 @@ pub fn apply_resolved_patches(
         }
     }
 
-    // Commit phase (skipped under `--check`).
+    // Verify across the complete virtual image that no surviving file or `.rej` path
+    // lies beneath a surviving virtual symlink (handles out-of-order symlink creation
+    // before BTreeMap ascending Phase 2 commit, and under `--check` / `--cached`).
+    check_virtual_fs_symlink_ancestors(&virtual_fs, &planned_rejects, opts)?;
+
+    // Commit phase (skipped under `--check` and `--cached`).
     if !opts.check_only && !opts.cached {
-        // Apply deletions first so delete-then-create transitions succeed cleanly.
-        for (rel, entry) in &virtual_fs {
+        // Phase 1: commit deletions deepest-first with empty parent directory pruning
+        // so file<->directory and symlink<->directory transitions succeed cleanly (`t4114`, `t4122`).
+        for (rel, entry) in virtual_fs.iter().rev() {
             if entry.is_none() {
                 let abs = work_tree.join(rel);
                 match fs::remove_file(&abs) {
@@ -1329,24 +1632,32 @@ pub fn apply_resolved_patches(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(CliError::from(e)),
                 }
+                prune_empty_parent_dirs(work_tree, &abs);
             }
         }
+        // Phase 2: commit creations/modifications in deterministic order.
         for (rel, entry) in &virtual_fs {
             if let Some(vf) = entry {
                 let abs = work_tree.join(rel);
                 if let Some(parent) = abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                if vf.mode == 0o120000 {
+                if vf.mode == 0o120000 && opts.core_symlinks {
                     write_symlink(&abs, &vf.bytes)?;
                 } else {
-                    if let Ok(m) = fs::symlink_metadata(&abs) {
-                        if m.file_type().is_symlink() {
-                            fs::remove_file(&abs)?;
+                    let must_recreate = match fs::symlink_metadata(&abs) {
+                        Ok(m) => {
+                            m.file_type().is_symlink()
+                                || vf.mode_changed
+                                || (opts.core_filemode && mode_from_meta(&m) != vf.mode)
                         }
+                        Err(_) => true,
+                    };
+                    if must_recreate {
+                        write_new_file_with_umask(&abs, &vf.bytes, vf.mode)?;
+                    } else {
+                        fs::write(&abs, &vf.bytes)?;
                     }
-                    fs::write(&abs, &vf.bytes)?;
-                    apply_file_mode(&abs, vf.mode)?;
                 }
             }
         }
@@ -1356,6 +1667,8 @@ pub fn apply_resolved_patches(
             if let Some(parent) = abs_rej.parent() {
                 fs::create_dir_all(parent)?;
             }
+            // Unlink any pre-existing `.rej` path (including symlinks) before writing (`t4115.8`).
+            let _ = fs::remove_file(&abs_rej);
             let mut content = Vec::new();
             content.extend_from_slice(
                 format!(
@@ -1376,6 +1689,21 @@ pub fn apply_resolved_patches(
     Ok(result)
 }
 
+fn prune_empty_parent_dirs(work_tree: &Path, file_abs: &Path) {
+    let mut cur = file_abs.parent();
+    while let Some(dir) = cur {
+        if dir == work_tree || !dir.starts_with(work_tree) {
+            break;
+        }
+        match fs::remove_dir(dir) {
+            Ok(()) => {
+                cur = dir.parent();
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_binary_patch(
     patch: &ParsedPatch,
@@ -1389,6 +1717,23 @@ fn apply_binary_patch(
     target_rel: &Path,
 ) -> std::result::Result<Vec<u8>, String> {
     if let Some(bin_data) = &patch.binary_data {
+        // Validate binary preimage OID whenever an `index` line accompanies `GIT binary patch`.
+        if !is_create {
+            if let Some(old_hex) = eff_old_hex {
+                if !old_hex.is_empty() && !is_null_hex(old_hex) {
+                    let cur_hex = hash_object(ObjectKind::Blob, current_bytes).to_hex();
+                    let old_lower = old_hex.to_ascii_lowercase();
+                    if !cur_hex.starts_with(&old_lower) {
+                        return Err(format!(
+                            "the patch applies to '{}' ({}), which does not match the current contents",
+                            path_to_slash_string(target_rel),
+                            old_hex
+                        ));
+                    }
+                }
+            }
+        }
+
         let chosen = if reverse {
             bin_data.reverse.as_ref()
         } else {
@@ -1519,8 +1864,15 @@ fn read_from_disk_or_index(
             return Ok(Some(VirtualFile {
                 bytes: obj.into_data(),
                 mode: entry.mode,
+                mode_changed: false,
             }));
         }
+        return Ok(None);
+    }
+
+    if !opts.allow_outside_paths
+        && has_symlink_leading_path(work_tree, &path_to_slash_bytes(rel))
+    {
         return Ok(None);
     }
 
@@ -1532,16 +1884,30 @@ fn read_from_disk_or_index(
                 Ok(Some(VirtualFile {
                     bytes: target.to_string_lossy().as_bytes().to_vec(),
                     mode: 0o120000,
+                    mode_changed: false,
                 }))
             } else if meta.is_file() {
                 let bytes = fs::read(&abs)?;
-                let mode = read_file_mode(&meta);
-                Ok(Some(VirtualFile { bytes, mode }))
+                let mode = if opts.core_filemode {
+                    mode_from_meta(&meta)
+                } else {
+                    index
+                        .and_then(|iv| iv.find(&path_to_slash_bytes(rel), 0))
+                        .map(|e| e.mode)
+                        .unwrap_or(0o100644)
+                };
+                Ok(Some(VirtualFile {
+                    bytes,
+                    mode,
+                    mode_changed: false,
+                }))
             } else {
                 Ok(None)
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(20) => {
+            Ok(None)
+        }
         Err(e) => Err(CliError::from(e)),
     }
 }
@@ -1552,31 +1918,44 @@ fn append_rej_extension(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Derives the canonical Git mode (`0o120000`, `0o100755`, or `0o100644`) from filesystem metadata.
 #[cfg(unix)]
-fn read_file_mode(meta: &fs::Metadata) -> u32 {
+pub(crate) fn mode_from_meta(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    if meta.permissions().mode() & 0o111 != 0 {
+    if meta.file_type().is_symlink() {
+        0o120000
+    } else if meta.permissions().mode() & 0o111 != 0 {
         0o100755
     } else {
         0o100644
     }
 }
 
+/// Derives the canonical Git mode (`0o100644`) on non-Unix platforms.
 #[cfg(not(unix))]
-fn read_file_mode(_meta: &fs::Metadata) -> u32 {
+pub(crate) fn mode_from_meta(_meta: &fs::Metadata) -> u32 {
     0o100644
 }
 
 #[cfg(unix)]
-fn apply_file_mode(path: &Path, mode: u32) -> Result<(), CliError> {
-    use std::os::unix::fs::PermissionsExt;
-    let unix_mode = if mode == 0o100755 { 0o755 } else { 0o644 };
-    fs::set_permissions(path, fs::Permissions::from_mode(unix_mode))?;
+fn write_new_file_with_umask(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::remove_file(path);
+    let perm = if mode == 0o100755 { 0o777 } else { 0o666 };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(perm)
+        .open(path)?;
+    file.write_all(bytes)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn apply_file_mode(_path: &Path, _mode: u32) -> Result<(), CliError> {
+fn write_new_file_with_umask(path: &Path, bytes: &[u8], _mode: u32) -> Result<(), CliError> {
+    let _ = fs::remove_file(path);
+    fs::write(path, bytes)?;
     Ok(())
 }
 
@@ -1618,6 +1997,8 @@ mod tests {
             allow_outside_paths: false,
             verbose: false,
             quiet: true,
+            core_symlinks: true,
+            core_filemode: true,
         }
     }
 
@@ -1637,5 +2018,283 @@ mod tests {
         let h2 = EffectiveHunk::from_parsed(&parsed2[0].hunks[0], false);
         let mut doc2 = TextDoc::from_bytes(b"bbb\n");
         assert!(apply_single_hunk(&mut doc2, &h2, 0, true, &make_engine_opts(false)).is_err());
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_apply_engine_test_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn resolve_all(parsed: &[ParsedPatch], opts: &EngineApplyOpts) -> Vec<ResolvedPatch> {
+        parsed
+            .iter()
+            .filter_map(|p| {
+                resolve_patch_paths(
+                    p,
+                    opts.strip,
+                    opts.p_value_known,
+                    &opts.repo_prefix,
+                    opts.cli_directory.as_deref(),
+                    false,
+                    opts.allow_outside_paths,
+                    false,
+                )
+                .unwrap()
+                .map(|(old_rel, new_rel)| ResolvedPatch {
+                    patch: p.clone(),
+                    old_rel,
+                    new_rel,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn criss_cross_rename_stashing_and_non_vacated_rejection() {
+        let dir = make_temp_dir("crisscross");
+        fs::write(dir.join("a"), b"alpha\n").unwrap();
+        fs::write(dir.join("b"), b"beta\n").unwrap();
+
+        // Cyclic swap: a -> b, b -> a
+        let swap_patch = b"diff --git a/a b/b\nrename from a\nrename to b\n\
+                           diff --git a/b b/a\nrename from b\nrename to a\n";
+        let opts = make_engine_opts(false);
+        let parsed = parse_patch_stream(swap_patch, ParsePatchOpts::default()).unwrap();
+        let resolved = resolve_all(&parsed, &opts);
+        let res = apply_resolved_patches(&dir, &resolved, &opts, None, None, None).unwrap();
+        assert!(res.rejected.is_empty(), "unexpected rejections: {:?}", res.rejected);
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"beta\n");
+        assert_eq!(fs::read(dir.join("b")).unwrap(), b"alpha\n");
+
+        // Non-vacated destination rename (a -> b when b is never renamed/deleted) must reject.
+        let overwrite_patch = b"diff --git a/a b/b\nrename from a\nrename to b\n";
+        let parsed2 = parse_patch_stream(overwrite_patch, ParsePatchOpts::default()).unwrap();
+        let resolved2 = resolve_all(&parsed2, &opts);
+        let res2 = apply_resolved_patches(&dir, &resolved2, &opts, None, None, None).unwrap();
+        assert!(!res2.rejected.is_empty());
+        assert!(res2.rejected[0].1.contains("already exists"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverse_patch_ordering_and_dir_pruning() {
+        let dir = make_temp_dir("reverse_order");
+        fs::create_dir_all(dir.join("foo")).unwrap();
+        fs::write(dir.join("foo/bar"), b"inside\n").unwrap();
+
+        // Forward patch: delete file `foo`, create `foo/bar`. Reversed: delete `foo/bar` (pruning `foo/`), create file `foo`.
+        let patch = b"diff --git a/foo b/foo\ndeleted file mode 100644\n\
+                      --- a/foo\n+++ /dev/null\n@@ -1 +0,0 @@\n-file\n\
+                      diff --git a/foo/bar b/foo/bar\nnew file mode 100644\n\
+                      --- /dev/null\n+++ b/foo/bar\n@@ -0,0 +1 @@\n+inside\n";
+        let mut opts = make_engine_opts(false);
+        opts.reverse = true;
+        let parsed = parse_patch_stream(patch, ParsePatchOpts::default()).unwrap();
+        let resolved = resolve_all(&parsed, &opts);
+        let res = apply_resolved_patches(&dir, &resolved, &opts, None, None, None).unwrap();
+        assert!(res.rejected.is_empty(), "unexpected rejections: {:?}", res.rejected);
+        assert_eq!(fs::read(dir.join("foo")).unwrap(), b"file\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_mode_patch_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = make_temp_dir("same_mode");
+        let f = dir.join("script.sh");
+        fs::write(&f, b"old\n").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Patch specifies 100644 on index line (same mode old==new) without mode change.
+        let patch = b"diff --git a/script.sh b/script.sh\nindex 1111111..2222222 100644\n\
+                      --- a/script.sh\n+++ b/script.sh\n@@ -1 +1 @@\n-old\n+new\n";
+        let opts = make_engine_opts(false);
+        let parsed = parse_patch_stream(patch, ParsePatchOpts::default()).unwrap();
+        let resolved = resolve_all(&parsed, &opts);
+        let res = apply_resolved_patches(&dir, &resolved, &opts, None, None, None).unwrap();
+        assert!(res.rejected.is_empty());
+        assert_eq!(fs::read(&f).unwrap(), b"new\n");
+        let mode = fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "executable bit should be preserved on same-mode patch");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_preimage_oid_validation_rejects_mismatch_and_accepts_match() {
+        use crate::cmd::apply_parse::BinaryPatchData;
+        let dir = make_temp_dir("bin_oid");
+        let pre = b"actual-content";
+        let post = b"updated-binary\x00data";
+        fs::write(dir.join("bin.dat"), pre).unwrap();
+
+        let make_bin_resolved = |old_hex: &str| {
+            vec![ResolvedPatch {
+                patch: ParsedPatch {
+                    old_path: Some(b"a/bin.dat".to_vec()),
+                    new_path: Some(b"b/bin.dat".to_vec()),
+                    old_mode: Some(0o100644),
+                    new_mode: Some(0o100644),
+                    old_id: None,
+                    new_id: Some(hash_object(ObjectKind::Blob, post)),
+                    old_hex: Some(old_hex.to_string()),
+                    new_hex: Some(hash_object(ObjectKind::Blob, post).to_hex()),
+                    is_git_diff: true,
+                    is_binary: true,
+                    is_new: false,
+                    is_delete: false,
+                    is_rename: false,
+                    is_copy: false,
+                    similarity_pct: None,
+                    dissimilarity_pct: None,
+                    hunks: Vec::new(),
+                    binary_data: Some(BinaryPatchData {
+                        forward: Some(BinaryFragment::Literal {
+                            expected_len: post.len(),
+                            data: post.to_vec(),
+                        }),
+                        reverse: None,
+                    }),
+                },
+                old_rel: Some(PathBuf::from("bin.dat")),
+                new_rel: Some(PathBuf::from("bin.dat")),
+            }]
+        };
+
+        let opts = make_engine_opts(false);
+        // Mismatched preimage OID must be rejected.
+        let bad = make_bin_resolved("1111111111111111111111111111111111111111");
+        let res_bad = apply_resolved_patches(&dir, &bad, &opts, None, None, None).unwrap();
+        assert!(!res_bad.rejected.is_empty());
+        assert!(
+            res_bad.rejected[0]
+                .1
+                .contains("does not match the current contents"),
+            "unexpected message: {}",
+            res_bad.rejected[0].1
+        );
+        assert_eq!(fs::read(dir.join("bin.dat")).unwrap(), pre);
+
+        // Matching preimage OID succeeds and writes postimage.
+        let real_old = hash_object(ObjectKind::Blob, pre).to_hex();
+        let good = make_bin_resolved(&real_old[..12]);
+        let res_good = apply_resolved_patches(&dir, &good, &opts, None, None, None).unwrap();
+        assert!(
+            res_good.rejected.is_empty(),
+            "unexpected rejections: {:?}",
+            res_good.rejected
+        );
+        assert_eq!(fs::read(dir.join("bin.dat")).unwrap(), post);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_ancestor_guard_blocks_deleted_ancestor_then_symlink_then_child() {
+        let dir = make_temp_dir("sym_del_anc");
+        let outside = make_temp_dir("sym_del_anc_outside");
+        fs::write(dir.join("a"), b"old\n").unwrap();
+
+        let patch = format!(
+            "diff --git a/a b/a\ndeleted file mode 100644\n\
+             --- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n\
+             diff --git a/a/b b/a/b\nnew file mode 120000\n\
+             --- /dev/null\n+++ b/a/b\n@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n\
+             diff --git a/a/b/pwned b/a/b/pwned\nnew file mode 100644\n\
+             --- /dev/null\n+++ b/a/b/pwned\n@@ -0,0 +1 @@\n+evil\n",
+            outside.display()
+        );
+        let opts = make_engine_opts(false);
+        let parsed = parse_patch_stream(patch.as_bytes(), ParsePatchOpts::default()).unwrap();
+        let resolved = resolve_all(&parsed, &opts);
+        let err = apply_resolved_patches(&dir, &resolved, &opts, None, None, None)
+            .expect_err("must reject write beyond virtual symlink under deleted ancestor");
+        assert!(
+            err.to_string().contains("beyond a symbolic link"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !outside.join("pwned").exists(),
+            "must not write beyond symlink outside worktree"
+        );
+        assert_eq!(
+            fs::read(dir.join("a")).unwrap(),
+            b"old\n",
+            "worktree must remain untouched on symlink rejection"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_ancestor_guard_blocks_child_created_before_symlink() {
+        let dir = make_temp_dir("sym_rev_order");
+        let outside = make_temp_dir("sym_rev_order_outside");
+
+        // Create `a/b/pwned` BEFORE creating symlink `a/b -> outside`.
+        // Phase 2 iterates `BTreeMap` in ascending key order (`a/b` before `a/b/pwned`),
+        // so the virtual-image invariant check must reject this before committing.
+        let patch = format!(
+            "diff --git a/a/b/pwned b/a/b/pwned\nnew file mode 100644\n\
+             --- /dev/null\n+++ b/a/b/pwned\n@@ -0,0 +1 @@\n+evil\n\
+             diff --git a/a/b b/a/b\nnew file mode 120000\n\
+             --- /dev/null\n+++ b/a/b\n@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n",
+            outside.display()
+        );
+        let parsed = parse_patch_stream(patch.as_bytes(), ParsePatchOpts::default()).unwrap();
+
+        for check_only in [true, false] {
+            let mut opts = make_engine_opts(false);
+            opts.check_only = check_only;
+            let resolved = resolve_all(&parsed, &opts);
+            let err = apply_resolved_patches(&dir, &resolved, &opts, None, None, None)
+                .expect_err("must reject child created before symlink ancestor");
+            assert!(
+                err.to_string().contains("beyond a symbolic link"),
+                "unexpected error (check_only={check_only}): {err}"
+            );
+            assert!(
+                !outside.join("pwned").exists(),
+                "must not write beyond symlink outside worktree"
+            );
+            assert!(
+                !dir.join("a").exists(),
+                "worktree must remain untouched on symlink rejection"
+            );
+        }
+
+        // Control: deleting `d/f` then creating symlink `d -> outside` is a valid dir->symlink
+        // transition because `d/f` does not survive in `virtual_fs`.
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(dir.join("d/f"), b"orig\n").unwrap();
+        let valid_patch = format!(
+            "diff --git a/d/f b/d/f\ndeleted file mode 100644\n\
+             --- a/d/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-orig\n\
+             diff --git a/d b/d\nnew file mode 120000\n\
+             --- /dev/null\n+++ b/d\n@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n",
+            outside.display()
+        );
+        let opts = make_engine_opts(false);
+        let parsed_valid =
+            parse_patch_stream(valid_patch.as_bytes(), ParsePatchOpts::default()).unwrap();
+        let resolved_valid = resolve_all(&parsed_valid, &opts);
+        let res = apply_resolved_patches(&dir, &resolved_valid, &opts, None, None, None).unwrap();
+        assert!(res.rejected.is_empty(), "unexpected rejections: {:?}", res.rejected);
+        assert!(fs::symlink_metadata(dir.join("d")).unwrap().file_type().is_symlink());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
