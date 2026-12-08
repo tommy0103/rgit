@@ -11,6 +11,7 @@ use crate::cmd::diff::{parse_diff_opt, render_tree_diff, DiffCliOpts};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::Sha1;
+use rgit_index_worktree::cache_tree::{CacheTree, CacheTreeEntry};
 use rgit_index_worktree::{
     status, CheckoutTreeOptions, EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData,
     StatusOptions, StatusState, WorktreeOps,
@@ -4727,9 +4728,26 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         Some(label),
     )?;
 
-    // Full non-soft resets clear any recorded `REUC` resolve-undo entries (`t2030.3`).
+    // Full non-soft resets clear any recorded `REUC` resolve-undo entries (`t2030.3`) and prime
+    // `CACHE_TREE` from the target commit tree (read-only from ODB) so `rev-list --indexed-objects`
+    // and `--not --indexed-objects` see the valid root & subtree OIDs (`t6000.12`).
     if !is_pathspec_mode && effective_kind != ResetKind::Soft {
-        if crate::cmd::index::clear_reuc_extension(&mut index) {
+        let mut dirty_index = crate::cmd::index::clear_reuc_extension(&mut index);
+        let resolved_commit = match target_oid {
+            Some(oid) => Some(oid),
+            None => repo.refs().resolve("HEAD")?,
+        };
+        if let Some(cid) = resolved_commit {
+            if let Ok(target_tree) = peel_to_tree(repo.odb(), &cid) {
+                if let Some((root_ct, _)) =
+                    build_cache_tree_from_odb_tree(repo.odb(), b"", target_tree)
+                {
+                    index.set_cache_tree(Some(CacheTree::from_root(root_ct)));
+                    dirty_index = true;
+                }
+            }
+        }
+        if dirty_index {
             index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
         }
     }
@@ -4885,6 +4903,33 @@ fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     Ok(0)
+}
+
+fn build_cache_tree_from_odb_tree(
+    odb: &Odb,
+    name: &[u8],
+    tree_oid: ObjectId,
+) -> Option<(CacheTreeEntry, i32)> {
+    let obj = odb.read(&tree_oid).ok()??;
+    if obj.kind() != ObjectKind::Tree {
+        return None;
+    }
+    let tree = Tree::parse(obj.data()).ok()?;
+    let mut entry_count: i32 = 0;
+    let mut subtrees = Vec::new();
+    for ent in tree.entries() {
+        if ent.mode() == FileMode::Tree {
+            let (sub, sub_count) = build_cache_tree_from_odb_tree(odb, ent.name(), *ent.id())?;
+            entry_count += sub_count;
+            subtrees.push(sub);
+        } else {
+            entry_count += 1;
+        }
+    }
+    Some((
+        CacheTreeEntry::valid(name.to_vec(), entry_count, tree_oid, subtrees),
+        entry_count,
+    ))
 }
 
 fn set_reset_kind(slot: &mut Option<ResetKind>, new_kind: ResetKind) -> Result<(), CliError> {

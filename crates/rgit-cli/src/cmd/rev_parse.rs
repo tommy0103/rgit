@@ -14,9 +14,10 @@ use crate::cli_util::{
     abbrev_oid, empty_tree_oid, parse_git_date_now, resolve_rev_with_index, CliError,
     EMPTY_TREE_HEX,
 };
-use crate::cmd::rev::{
+use crate::cmd::rev::load_index_view_if_needed;
+use crate::cmd::rev_list::{
     collect_all_refs, collect_refs_for_glob, collect_refs_for_prefix, hidden_ref_excludes,
-    load_index_view_if_needed, resolve_ref_entry,
+    resolve_ref_entry, HiddenRefFilter,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -2270,6 +2271,7 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
     let mut arg_prefix: Option<String> = None;
     let mut path_format_absolute: Option<bool> = None;
     let mut excludes: Vec<String> = Vec::new();
+    let mut pending_hidden: Option<HiddenRefFilter> = None;
     let mut end_of_options = false;
     let mut seen_dashdash = false;
     let mut seen_filename = false;
@@ -2735,7 +2737,8 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                 }
                 "--all" => {
                     let repo = get_repo(&mut repo_cache)?;
-                    let list = collect_all_refs(repo.refs(), &excludes, None)?;
+                    let hidden = pending_hidden.take();
+                    let list = collect_all_refs(repo.refs(), &excludes, hidden.as_ref(), false)?;
                     excludes.clear();
                     for (name, oid) in list {
                         out_lines.push(format_rev_parse_item(
@@ -2755,6 +2758,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 "--branches" => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::new(
+                            128,
+                            "error: --exclude-hidden cannot be used together with --branches",
+                        ));
+                    }
                     let repo = get_repo(&mut repo_cache)?;
                     let list = collect_refs_for_prefix(repo.refs(), "refs/heads/", None, &excludes)?;
                     excludes.clear();
@@ -2776,6 +2785,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 s if s.starts_with("--branches=") => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::new(
+                            128,
+                            "error: --exclude-hidden cannot be used together with --branches",
+                        ));
+                    }
                     let pat = &s["--branches=".len()..];
                     let repo = get_repo(&mut repo_cache)?;
                     let list =
@@ -2799,6 +2814,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 "--tags" => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::new(
+                            128,
+                            "error: --exclude-hidden cannot be used together with --tags",
+                        ));
+                    }
                     let repo = get_repo(&mut repo_cache)?;
                     let list = collect_refs_for_prefix(repo.refs(), "refs/tags/", None, &excludes)?;
                     excludes.clear();
@@ -2820,6 +2841,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 s if s.starts_with("--tags=") => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::new(
+                            128,
+                            "error: --exclude-hidden cannot be used together with --tags",
+                        ));
+                    }
                     let pat = &s["--tags=".len()..];
                     let repo = get_repo(&mut repo_cache)?;
                     let list =
@@ -2843,6 +2870,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 "--remotes" => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::new(
+                            128,
+                            "error: --exclude-hidden cannot be used together with --remotes",
+                        ));
+                    }
                     let repo = get_repo(&mut repo_cache)?;
                     let list =
                         collect_refs_for_prefix(repo.refs(), "refs/remotes/", None, &excludes)?;
@@ -2865,6 +2898,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 s if s.starts_with("--remotes=") => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::new(
+                            128,
+                            "error: --exclude-hidden cannot be used together with --remotes",
+                        ));
+                    }
                     let pat = &s["--remotes=".len()..];
                     let repo = get_repo(&mut repo_cache)?;
                     let list = collect_refs_for_prefix(
@@ -2894,7 +2933,8 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                 s if s.starts_with("--glob=") => {
                     let pat = &s["--glob=".len()..];
                     let repo = get_repo(&mut repo_cache)?;
-                    let list = collect_refs_for_glob(repo.refs(), pat, &excludes, None)?;
+                    let hidden = pending_hidden.take();
+                    let list = collect_refs_for_glob(repo.refs(), pat, &excludes, hidden.as_ref())?;
                     excludes.clear();
                     for (name, oid) in list {
                         out_lines.push(format_rev_parse_item(
@@ -2941,12 +2981,12 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     continue;
                 }
                 s if s.starts_with("--exclude-hidden=") => {
+                    if pending_hidden.is_some() {
+                        return Err(CliError::fatal("--exclude-hidden= passed more than once"));
+                    }
                     let sec = &s["--exclude-hidden=".len()..];
                     let repo = get_repo(&mut repo_cache)?;
-                    let filt = hidden_ref_excludes(repo.config(), sec)?;
-                    for pat in filt.non_negated_patterns() {
-                        excludes.push(pat);
-                    }
+                    pending_hidden = Some(hidden_ref_excludes(repo.config(), sec)?);
                     i += 1;
                     continue;
                 }

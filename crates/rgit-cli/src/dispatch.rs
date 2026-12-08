@@ -95,6 +95,7 @@ pub const COMMANDS: &[&str] = &[
     "rm",
     "send-pack",
     "shell",
+    "shortlog",
     "show",
     "show-branch",
     "show-index",
@@ -511,8 +512,8 @@ pub fn route_builtin(
         }
 
         // Revision walk, log, show & history
-        "rev-parse" | "rev-list" | "merge-base" | "log" | "whatchanged" | "show" | "name-rev"
-        | "describe" | "show-branch" | "cherry" | "patch-id" | "format-patch" => {
+        "rev-parse" | "rev-list" | "merge-base" | "log" | "whatchanged" | "shortlog" | "show"
+        | "name-rev" | "describe" | "show-branch" | "cherry" | "patch-id" | "format-patch" => {
             Some(cmd::rev::run(opts, command, args))
         }
 
