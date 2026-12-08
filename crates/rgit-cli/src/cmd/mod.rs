@@ -5,6 +5,7 @@ pub mod apply;
 pub mod apply_blame_grep;
 pub mod apply_engine;
 pub mod apply_parse;
+pub mod apply_ws;
 pub mod cat_file;
 pub mod checkout;
 pub mod commit;

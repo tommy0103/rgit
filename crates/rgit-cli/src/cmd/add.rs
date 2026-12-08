@@ -2,10 +2,11 @@
 //! tracked-entry updater (`update_tracked_entries`, reused by `git commit -a`).
 
 use crate::cli_util::{
-    adjust_shared_perm_repo, canonicalize_dir_case_for_index, clean_crlf_for_checkin,
-    core_ignorecase, emit_odb_permission_denied, freshen_object, has_symlink_leading_path,
-    is_foreign_nested_git_repo, is_odb_permission_denied_odb, load_repo_ignore_defaults,
-    unquote_c_style, write_object_and_freshen, CliError,
+    adjust_shared_perm_repo, canonicalize_dir_case_for_index,
+    clean_crlf_for_checkin_with_cr_check, core_ignorecase, emit_odb_permission_denied,
+    freshen_object, has_symlink_leading_path, is_foreign_nested_git_repo,
+    is_odb_permission_denied_odb, load_repo_ignore_defaults, unquote_c_style,
+    write_object_and_freshen, CliError,
 };
 use crate::cmd::diff_opts::load_worktree_attrs;
 use crate::cmd::index::{
@@ -1526,7 +1527,27 @@ fn stage_single_file(
         let raw = fs::read(fs_path).map_err(StageError::WorktreeRead)?;
         if raw.windows(2).any(|w| w == b"\r\n") {
             let attrs = ctx.attrs.get_or_init(|| load_worktree_attrs(ctx.repo));
-            clean_crlf_for_checkin(ctx.repo.config(), attrs.as_ref(), rel, &raw).unwrap_or(raw)
+            let existing_idx_oid = index
+                .get(rel, 0)
+                .filter(|e| !e.flags().intent_to_add())
+                .map(|e| *e.id());
+            clean_crlf_for_checkin_with_cr_check(
+                ctx.repo.config(),
+                attrs.as_ref(),
+                rel,
+                &raw,
+                || {
+                    existing_idx_oid.is_some_and(|oid| {
+                        ctx.repo
+                            .odb()
+                            .read(&oid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|obj| obj.data().contains(&b'\r'))
+                    })
+                },
+            )
+            .unwrap_or(raw)
         } else {
             raw
         }

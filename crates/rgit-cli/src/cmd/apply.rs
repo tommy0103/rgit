@@ -7,7 +7,11 @@ use crate::cmd::apply_engine::{
     apply_resolved_patches, compute_fuzz_for_min_context, mode_from_meta, path_to_slash_bytes,
     path_to_slash_string, resolve_patch_paths, ApplyThreeWayFn, EngineApplyOpts, ResolvedPatch,
 };
-use crate::cmd::apply_parse::{parse_patch_stream, ParsePatchOpts, ParsedPatch, PatchLine};
+use crate::cmd::apply_parse::{parse_patch_stream, ParsePatchOpts, ParsedPatch};
+use crate::cmd::apply_ws::{
+    apply_inaccurate_eof_fixup, inspect_and_fix_patch_whitespace, ApplyWsContext,
+    WhitespaceAction, WsReport,
+};
 use crate::cmd::index::{core_filemode, core_symlinks, load_index_at};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -20,31 +24,6 @@ use rgit_revwalk_diff::{format_rename_path, IndexUpdate, LineKind};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WhitespaceAction {
-    Nowarn,
-    Warn,
-    Fix,
-    Error,
-    ErrorAll,
-}
-
-impl WhitespaceAction {
-    fn parse(s: &str) -> Result<Self, CliError> {
-        match s {
-            "nowarn" => Ok(WhitespaceAction::Nowarn),
-            "warn" => Ok(WhitespaceAction::Warn),
-            "fix" | "strip" => Ok(WhitespaceAction::Fix),
-            "error" => Ok(WhitespaceAction::Error),
-            "error-all" => Ok(WhitespaceAction::ErrorAll),
-            other => Err(CliError::fatal(format!(
-                "unrecognized whitespace option '{}'",
-                other
-            ))),
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ApplyCliOpts {
@@ -553,24 +532,32 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         });
     }
 
-    // Enforce or fix whitespace rules on added lines (and context lines for `--whitespace=fix`).
-    if ws_action != WhitespaceAction::Nowarn {
-        let ws_rule = WsRule::from_config(&config);
-        let ws_errors =
-            inspect_and_fix_whitespace(&mut resolved_patches, &cli, ws_action, &ws_rule)?;
-        if ws_errors > 0 && matches!(ws_action, WhitespaceAction::Error | WhitespaceAction::ErrorAll)
-        {
-            return Err(CliError::fail(format!(
-                "{} line{} add{} whitespace errors.",
-                ws_errors,
-                if ws_errors == 1 { "" } else { "s" },
-                if ws_errors == 1 { "s" } else { "" }
-            )));
+    let use_index_updates = cli.index || cli.cached || (cli.three_way && repo_opt.is_some());
+    let mut loaded_index: Option<Index> = if use_index_updates || cli.intent_to_add {
+        if let Some(repo) = &repo_opt {
+            Some(load_index_at(repo.index_path(), repo.config())?.0)
+        } else {
+            None
         }
-        if ws_action == WhitespaceAction::Fix {
-            fix_context_lines_for_ws_fix(&mut resolved_patches, &work_tree, cli.reverse, &ws_rule);
-        }
-    }
+    } else if let Some(repo) = &repo_opt {
+        load_index_at(repo.index_path(), repo.config())
+            .ok()
+            .map(|(idx, _)| idx)
+    } else {
+        None
+    };
+
+    let ws_ctx = ApplyWsContext::new(
+        repo_opt.as_ref(),
+        &config,
+        loaded_index.as_ref(),
+        ws_action,
+        cli.quiet,
+    );
+    let mut ws_report = WsReport::default();
+
+    // Enforce or fix per-line whitespace rules on added lines of non-excluded patches.
+    inspect_and_fix_patch_whitespace(&mut resolved_patches, cli.reverse, &ws_ctx, &mut ws_report);
 
     // Handle `--inaccurate-eof`.
     if cli.inaccurate_eof {
@@ -599,6 +586,8 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     if info_only {
+        ws_report.finish_summary(cli.quiet);
+        ws_report.into_error_if_fatal(ws_action)?;
         return Ok(0);
     }
 
@@ -624,7 +613,6 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     };
 
     let check_only = cli.check && !cli.apply;
-    let use_index_updates = cli.index || cli.cached || (cli.three_way && repo_opt.is_some());
 
     let engine_opts = EngineApplyOpts {
         check_only,
@@ -644,16 +632,6 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         quiet: cli.quiet,
         core_symlinks: core_symlinks(&config),
         core_filemode: core_filemode(&config),
-    };
-
-    let mut loaded_index: Option<Index> = if use_index_updates || cli.intent_to_add {
-        if let Some(repo) = &repo_opt {
-            Some(load_index_at(repo.index_path(), repo.config())?.0)
-        } else {
-            None
-        }
-    } else {
-        None
     };
 
     let conflict_style = match config
@@ -699,6 +677,8 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         loaded_index.as_ref(),
         odb_ref,
         three_way_hook,
+        &ws_ctx,
+        &mut ws_report,
     )?;
 
     let conflicts = &res.three_way_conflicts;
@@ -1065,406 +1045,6 @@ fn apply_glob_match(pattern: &str, text: &str) -> bool {
     }
 
     match_bytes(pattern.as_bytes(), text.as_bytes())
-}
-
-// ---------------------------------------------------------------------------
-// Whitespace rules & `--inaccurate-eof` helpers (expanded into apply_ws.rs in Child 3)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct WsRule {
-    blank_at_eol: bool,
-    space_before_tab: bool,
-    tab_in_indent: bool,
-    indent_with_non_tab: bool,
-    tab_width: usize,
-}
-
-impl Default for WsRule {
-    fn default() -> Self {
-        WsRule {
-            blank_at_eol: true,
-            space_before_tab: true,
-            tab_in_indent: false,
-            indent_with_non_tab: false,
-            tab_width: 8,
-        }
-    }
-}
-
-impl WsRule {
-    fn from_config(config: &Config) -> Self {
-        let mut rule = WsRule::default();
-        let Some(raw) = config.get("core.whitespace") else {
-            return rule;
-        };
-        for tok in raw.split(',') {
-            let t = tok.trim();
-            if t.is_empty() {
-                continue;
-            }
-            let (neg, name) = match t.strip_prefix('-') {
-                Some(rest) => (true, rest.trim()),
-                None => (false, t),
-            };
-            if let Some(tw) = name.strip_prefix("tabwidth=") {
-                if let Ok(n) = tw.parse::<usize>() {
-                    if (1..=64).contains(&n) {
-                        rule.tab_width = n;
-                    }
-                }
-                continue;
-            }
-            match name {
-                "blank-at-eol" | "trailing-space" => rule.blank_at_eol = !neg,
-                "space-before-tab" => rule.space_before_tab = !neg,
-                "tab-in-indent" => rule.tab_in_indent = !neg,
-                "indent-with-non-tab" => rule.indent_with_non_tab = !neg,
-                _ => {}
-            }
-        }
-        rule
-    }
-}
-
-fn split_lines_no_nl(raw: &[u8]) -> Vec<Vec<u8>> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    for (i, &b) in raw.iter().enumerate() {
-        if b == b'\n' {
-            lines.push(raw[start..i].to_vec());
-            start = i + 1;
-        }
-    }
-    if start < raw.len() {
-        lines.push(raw[start..].to_vec());
-    }
-    lines
-}
-
-fn fix_line_ws(line: &[u8], rule: &WsRule) -> Vec<u8> {
-    let mut work = if rule.blank_at_eol {
-        strip_trailing_ws(line)
-    } else {
-        line.to_vec()
-    };
-
-    let mut indent_end = 0usize;
-    while indent_end < work.len() && matches!(work[indent_end], b' ' | b'\t') {
-        indent_end += 1;
-    }
-    if indent_end == 0 {
-        return work;
-    }
-
-    if rule.tab_in_indent && work[..indent_end].contains(&b'\t') {
-        let tw = rule.tab_width.max(1);
-        let mut out = Vec::with_capacity(work.len() + tw);
-        let mut col = 0usize;
-        for &b in &work[..indent_end] {
-            if b == b'\t' {
-                let n = tw - (col % tw);
-                out.resize(out.len() + n, b' ');
-                col += n;
-            } else {
-                out.push(b' ');
-                col += 1;
-            }
-        }
-        out.extend_from_slice(&work[indent_end..]);
-        work = out;
-    } else if (rule.space_before_tab && has_leading_space_before_tab(&work))
-        || (rule.indent_with_non_tab && work[..indent_end].len() >= rule.tab_width)
-    {
-        work = fix_space_before_tab_with_width(&work, rule.tab_width);
-    }
-
-    work
-}
-
-fn strip_trailing_ws(line: &[u8]) -> Vec<u8> {
-    let mut end = line.len();
-    while end > 0 && (line[end - 1] == b' ' || line[end - 1] == b'\t') {
-        end -= 1;
-    }
-    line[..end].to_vec()
-}
-
-fn has_leading_space_before_tab(line: &[u8]) -> bool {
-    let mut saw_space = false;
-    for &b in line {
-        match b {
-            b' ' => saw_space = true,
-            b'\t' => {
-                if saw_space {
-                    return true;
-                }
-            }
-            _ => break,
-        }
-    }
-    false
-}
-
-fn fix_space_before_tab_with_width(line: &[u8], tab_width: usize) -> Vec<u8> {
-    let tw = tab_width.max(1);
-    let mut indent_end = 0;
-    while indent_end < line.len() && matches!(line[indent_end], b' ' | b'\t') {
-        indent_end += 1;
-    }
-    let indent = &line[..indent_end];
-    let mut col = 0usize;
-    let mut tabs = 0usize;
-    let mut spaces = 0usize;
-    for &b in indent {
-        if b == b'\t' {
-            tabs += 1;
-            spaces = 0;
-            col = ((col / tw) + 1) * tw;
-        } else {
-            spaces += 1;
-            col += 1;
-            if col % tw == 0 {
-                tabs += 1;
-                spaces = 0;
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(line.len());
-    out.resize(tabs, b'\t');
-    out.resize(tabs + spaces, b' ');
-    out.extend_from_slice(&line[indent_end..]);
-    out
-}
-
-fn inspect_and_fix_whitespace(
-    patches: &mut [ResolvedPatch],
-    cli: &ApplyCliOpts,
-    action: WhitespaceAction,
-    ws_rule: &WsRule,
-) -> Result<usize, CliError> {
-    let mut total_errors = 0usize;
-    let added_kind = if cli.reverse {
-        LineKind::Removed
-    } else {
-        LineKind::Added
-    };
-
-    for rp in patches.iter_mut() {
-        if rp.patch.is_binary {
-            continue;
-        }
-        let path_disp = rp
-            .new_rel
-            .as_deref()
-            .or(rp.old_rel.as_deref())
-            .map(path_to_slash_string)
-            .unwrap_or_default();
-
-        for hunk in &mut rp.patch.hunks {
-            let mut line_no = if cli.reverse {
-                hunk.old_start
-            } else {
-                hunk.new_start
-            };
-            for line in &mut hunk.lines {
-                if line.kind == added_kind {
-                    let has_trailing_ws = ws_rule.blank_at_eol
-                        && line
-                            .content
-                            .last()
-                            .is_some_and(|&b| b == b' ' || b == b'\t');
-                    let has_space_before_tab =
-                        ws_rule.space_before_tab && has_leading_space_before_tab(&line.content);
-                    let has_tab_in_indent = ws_rule.tab_in_indent
-                        && line
-                            .content
-                            .iter()
-                            .take_while(|&&b| b == b' ' || b == b'\t')
-                            .any(|&b| b == b'\t');
-
-                    if has_trailing_ws || has_space_before_tab || has_tab_in_indent {
-                        total_errors += 1;
-                        if action == WhitespaceAction::Fix {
-                            line.content = fix_line_ws(&line.content, ws_rule);
-                        } else if !cli.quiet
-                            && (total_errors <= 5 || action == WhitespaceAction::ErrorAll)
-                        {
-                            let kind_msg = if has_trailing_ws {
-                                "trailing whitespace"
-                            } else if has_tab_in_indent {
-                                "tab in indent"
-                            } else {
-                                "space before tab in indent"
-                            };
-                            eprintln!("{}:{}: {}.", path_disp, line_no, kind_msg);
-                        }
-                    }
-                    line_no += 1;
-                } else if line.kind == LineKind::Context {
-                    line_no += 1;
-                }
-            }
-        }
-    }
-    Ok(total_errors)
-}
-
-fn fix_context_lines_for_ws_fix(
-    patches: &mut [ResolvedPatch],
-    work_tree: &Path,
-    reverse: bool,
-    ws_rule: &WsRule,
-) {
-    for rp in patches.iter_mut() {
-        if rp.patch.is_binary {
-            continue;
-        }
-        let target_rel = if reverse {
-            rp.new_rel.as_deref().or(rp.old_rel.as_deref())
-        } else {
-            rp.old_rel.as_deref().or(rp.new_rel.as_deref())
-        };
-        let Some(rel) = target_rel else {
-            continue;
-        };
-        let Ok(file_bytes) = fs::read(work_tree.join(rel)) else {
-            continue;
-        };
-        let file_lines = split_lines_no_nl(&file_bytes);
-
-        for hunk in &mut rp.patch.hunks {
-            let orig_leading_ctx = hunk
-                .lines
-                .iter()
-                .take_while(|l| l.kind == LineKind::Context)
-                .count();
-            let orig_trailing_ctx = hunk
-                .lines
-                .iter()
-                .rev()
-                .take_while(|l| l.kind == LineKind::Context)
-                .count();
-            let base = hunk.old_start.saturating_sub(1);
-            let mut old_cursor = base;
-            let mut new_lines = Vec::with_capacity(hunk.lines.len());
-            let mut changed = false;
-
-            for line in &hunk.lines {
-                match line.kind {
-                    LineKind::Context => {
-                        let fixed_ctx = fix_line_ws(&line.content, ws_rule);
-                        if let Some(disk_line) = file_lines.get(old_cursor) {
-                            let fixed_disk = fix_line_ws(disk_line, ws_rule);
-                            if fixed_disk == fixed_ctx {
-                                if disk_line.as_slice() == fixed_ctx.as_slice() {
-                                    new_lines.push(PatchLine {
-                                        kind: LineKind::Context,
-                                        content: fixed_ctx,
-                                    });
-                                } else {
-                                    new_lines.push(PatchLine {
-                                        kind: LineKind::Removed,
-                                        content: disk_line.clone(),
-                                    });
-                                    new_lines.push(PatchLine {
-                                        kind: LineKind::Added,
-                                        content: fixed_ctx,
-                                    });
-                                    changed = true;
-                                }
-                                old_cursor += 1;
-                                continue;
-                            }
-                        }
-                        new_lines.push(line.clone());
-                        old_cursor += 1;
-                    }
-                    LineKind::Removed => {
-                        let fixed_rem = fix_line_ws(&line.content, ws_rule);
-                        if let Some(disk_line) = file_lines.get(old_cursor) {
-                            if fix_line_ws(disk_line, ws_rule) == fixed_rem
-                                && disk_line != &line.content
-                            {
-                                new_lines.push(PatchLine {
-                                    kind: LineKind::Removed,
-                                    content: disk_line.clone(),
-                                });
-                                old_cursor += 1;
-                                changed = true;
-                                continue;
-                            }
-                        }
-                        new_lines.push(line.clone());
-                        old_cursor += 1;
-                    }
-                    LineKind::Added => {
-                        new_lines.push(line.clone());
-                    }
-                }
-            }
-            if changed || new_lines.len() == hunk.lines.len() {
-                let new_leading_ctx = new_lines
-                    .iter()
-                    .take_while(|l| l.kind == LineKind::Context)
-                    .count();
-                let new_trailing_ctx = new_lines
-                    .iter()
-                    .rev()
-                    .take_while(|l| l.kind == LineKind::Context)
-                    .count();
-                if orig_leading_ctx > 0 && new_leading_ctx == 0 {
-                    hunk.ws_rewrote_leading_ctx = true;
-                }
-                if orig_trailing_ctx > 0 && new_trailing_ctx == 0 {
-                    hunk.ws_rewrote_trailing_ctx = true;
-                }
-                hunk.lines = new_lines;
-            }
-        }
-    }
-}
-
-fn apply_inaccurate_eof_fixup(
-    patches: &mut [ResolvedPatch],
-    work_tree: &Path,
-    reverse: bool,
-    ignore_whitespace: bool,
-) {
-    for rp in patches.iter_mut() {
-        let Some(last_hunk) = rp.patch.hunks.last_mut() else {
-            continue;
-        };
-        let target_rel = if reverse {
-            rp.new_rel.as_deref().or(rp.old_rel.as_deref())
-        } else {
-            rp.old_rel.as_deref().or(rp.new_rel.as_deref())
-        };
-        let Some(rel) = target_rel else {
-            continue;
-        };
-        let Ok(file_bytes) = fs::read(work_tree.join(rel)) else {
-            continue;
-        };
-        let file_lines = split_lines_no_nl(&file_bytes).len();
-        let hunk_end = last_hunk.old_start.saturating_sub(1) + last_hunk.old_count;
-        if hunk_end < file_lines {
-            continue;
-        }
-        if last_hunk.no_nl_old || last_hunk.no_nl_new {
-            continue;
-        }
-        let has_nl = file_bytes.ends_with(b"\n");
-        if ignore_whitespace && has_nl {
-            last_hunk.no_nl_new = true;
-        } else {
-            last_hunk.no_nl_old = true;
-            last_hunk.no_nl_new = true;
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

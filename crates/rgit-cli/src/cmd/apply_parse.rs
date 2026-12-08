@@ -30,12 +30,6 @@ pub struct ParsedHunk {
     pub no_nl_new: bool,
     /// 1-based line number in the patch input where this hunk started.
     pub patch_line_no: usize,
-    /// True if `--whitespace=fix` rewrote leading context lines into Removed+Added
-    /// (prevents fabricating a BOF anchor where original context existed).
-    pub ws_rewrote_leading_ctx: bool,
-    /// True if `--whitespace=fix` rewrote trailing context lines into Removed+Added
-    /// (prevents fabricating an EOF anchor where original context existed).
-    pub ws_rewrote_trailing_ctx: bool,
 }
 
 /// One decoded fragment inside a `GIT binary patch` section.
@@ -197,6 +191,14 @@ fn parse_git_diff_section(
         Ok((a, b)) => (Some(a), Some(b)),
         Err(_) => (None, None),
     };
+    let same_header_names = match (&hdr_old, &hdr_new) {
+        (Some(ho), Some(hn)) => {
+            let a = ho.strip_prefix(b"a/").unwrap_or(ho);
+            let b = hn.strip_prefix(b"b/").unwrap_or(hn);
+            a == b
+        }
+        _ => false,
+    };
 
     let mut patch = ParsedPatch {
         old_path: hdr_old.clone(),
@@ -293,12 +295,21 @@ fn parse_git_diff_section(
         } else if l.starts_with(b"--- ") {
             saw_minus = true;
             let old_p = parse_header_path(&l[4..], true, opts)?;
-            if let (Some(ho), Some(m)) = (&hdr_old, &old_p) {
-                if !patch.is_rename && !patch.is_copy && !paths_consistent(ho, m, b"a/") {
-                    return Err(CliError::fail(format!(
-                        "inconsistent old filename '{}'",
-                        String::from_utf8_lossy(m)
-                    )));
+            if let Some(m) = &old_p {
+                let expected_old = if saw_rename_from || saw_copy_from {
+                    patch.old_path.as_deref()
+                } else if saw_deleted_file_mode && same_header_names {
+                    hdr_old.as_deref()
+                } else {
+                    None
+                };
+                if let Some(ho) = expected_old {
+                    if !paths_consistent(ho, m, b"a/") {
+                        return Err(CliError::fail(format!(
+                            "inconsistent old filename '{}'",
+                            String::from_utf8_lossy(m)
+                        )));
+                    }
                 }
             }
             if old_p.is_none() {
@@ -313,12 +324,21 @@ fn parse_git_diff_section(
                 if let Some(p2) = l2.strip_prefix(b"+++ ") {
                     saw_plus = true;
                     let new_p = parse_header_path(p2, true, opts)?;
-                    if let (Some(hn), Some(p)) = (&hdr_new, &new_p) {
-                        if !patch.is_rename && !patch.is_copy && !paths_consistent(hn, p, b"b/") {
-                            return Err(CliError::fail(format!(
-                                "inconsistent new filename '{}'",
-                                String::from_utf8_lossy(p)
-                            )));
+                    if let Some(p) = &new_p {
+                        let expected_new = if saw_rename_to || saw_copy_to {
+                            patch.new_path.as_deref()
+                        } else if saw_new_file_mode && same_header_names {
+                            hdr_new.as_deref()
+                        } else {
+                            None
+                        };
+                        if let Some(hn) = expected_new {
+                            if !paths_consistent(hn, p, b"b/") {
+                                return Err(CliError::fail(format!(
+                                    "inconsistent new filename '{}'",
+                                    String::from_utf8_lossy(p)
+                                )));
+                            }
                         }
                     }
                     if new_p.is_none() {
@@ -1275,8 +1295,6 @@ fn parse_hunks(
             no_nl_old,
             no_nl_new,
             patch_line_no: hunk_line_no,
-            ws_rewrote_leading_ctx: false,
-            ws_rewrote_trailing_ctx: false,
         });
     }
     Ok(())
@@ -1525,5 +1543,53 @@ mod tests {
         assert_eq!(parsed_del.len(), 1);
         assert_eq!(parsed_del[0].old_path.as_deref(), Some(&b"a/old.txt"[..]));
         assert!(parsed_del[0].new_path.is_none());
+    }
+
+    #[test]
+    fn header_filename_consistency_matches_git() {
+        // `sed 's|\([ab]\)/file|\1/target|'` (without /g) produces `diff --git a/target b/file`
+        // with `--- a/target` / `+++ b/target`: upstream git accepts it and uses `---`/`+++`.
+        let sed_patch = b"diff --git a/target b/file\n\
+                          index e69de29..1111111 100644\n\
+                          --- a/target\n\
+                          +++ b/target\n\
+                          @@ -0,0 +1 @@\n\
+                          +hi\n";
+        let parsed = parse_patch_stream(sed_patch, ParsePatchOpts::default()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].old_path.as_deref(), Some(&b"a/target"[..]));
+        assert_eq!(parsed[0].new_path.as_deref(), Some(&b"b/target"[..]));
+
+        // `new file mode` + matching `diff --git a/f b/f` enforces `+++` consistency.
+        let bad_new = b"diff --git a/f b/f\n\
+                        new file mode 100644\n\
+                        --- /dev/null\n\
+                        +++ b/f-blah\n\
+                        @@ -0,0 +1 @@\n\
+                        +1\n";
+        let err = parse_patch_stream(bad_new, ParsePatchOpts::default()).unwrap_err();
+        assert!(err.message.contains("inconsistent new filename"));
+
+        // `deleted file mode` + matching `diff --git a/f b/f` enforces `---` consistency.
+        let bad_del = b"diff --git a/f b/f\n\
+                        deleted file mode 100644\n\
+                        --- a/f-blah\n\
+                        +++ /dev/null\n\
+                        @@ -1 +0,0 @@\n\
+                        -1\n";
+        let err = parse_patch_stream(bad_del, ParsePatchOpts::default()).unwrap_err();
+        assert!(err.message.contains("inconsistent old filename"));
+
+        // `rename from`/`rename to` enforce `---`/`+++` consistency.
+        let bad_ren = b"diff --git a/a b/b\n\
+                        rename from a\n\
+                        rename to b\n\
+                        --- a/x\n\
+                        +++ b/b\n\
+                        @@ -1 +1 @@\n\
+                        -1\n\
+                        +2\n";
+        let err = parse_patch_stream(bad_ren, ParsePatchOpts::default()).unwrap_err();
+        assert!(err.message.contains("inconsistent old filename"));
     }
 }

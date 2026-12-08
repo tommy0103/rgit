@@ -3780,6 +3780,26 @@ pub fn clean_crlf_for_checkin(
     rel_path: &[u8],
     data: &[u8],
 ) -> Option<Vec<u8>> {
+    clean_crlf_for_checkin_with_cr_check(config, attrs, rel_path, data, || false)
+}
+
+/// Applies Git's CRLF checkin clean filter, invoking `has_cr_in_index` lazily only when
+/// automatic conversion (`text=auto`, `crlf=auto`, or `core.autocrlf=true|input`) would
+/// otherwise normalize `\r\n` to `\n`.
+///
+/// Matches upstream Git's `crlf_to_git`: when the existing index blob already contains `\r`,
+/// automatic conversion (`text=auto` / `core.autocrlf`) preserves CRLF rather than rewriting it,
+/// whereas explicit `text`, `crlf`, or `eol=lf|crlf` always normalizes.
+pub fn clean_crlf_for_checkin_with_cr_check<F>(
+    config: &Config,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    data: &[u8],
+    has_cr_in_index: F,
+) -> Option<Vec<u8>>
+where
+    F: FnOnce() -> bool,
+{
     if !data.windows(2).any(|w| w == b"\r\n") {
         return None;
     }
@@ -3805,12 +3825,16 @@ pub fn clean_crlf_for_checkin(
         {
             true
         }
-        (AttributeValue::Value(v), _, _) if v.eq_ignore_ascii_case("auto") => !is_binary(data),
-        (_, AttributeValue::Value(v), _) if v.eq_ignore_ascii_case("auto") => !is_binary(data),
+        (AttributeValue::Value(v), _, _) if v.eq_ignore_ascii_case("auto") => {
+            !is_binary(data) && !has_cr_in_index()
+        }
+        (_, AttributeValue::Value(v), _) if v.eq_ignore_ascii_case("auto") => {
+            !is_binary(data) && !has_cr_in_index()
+        }
         _ => {
             let autocrlf = config.get("core.autocrlf").unwrap_or_default();
             if autocrlf.eq_ignore_ascii_case("true") || autocrlf.eq_ignore_ascii_case("input") {
-                !is_binary(data)
+                !is_binary(data) && !has_cr_in_index()
             } else {
                 false
             }

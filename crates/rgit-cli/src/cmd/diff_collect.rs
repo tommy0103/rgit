@@ -10,7 +10,8 @@
 //! `cmd/rev_parse.rs` (`resolve_rev_extended`, `split_range_expr`).
 
 use crate::cli_util::{
-    clean_crlf_for_checkin, empty_tree_oid, has_symlink_leading_path, is_foreign_nested_git_repo,
+    clean_crlf_for_checkin_with_cr_check, empty_tree_oid, has_symlink_leading_path,
+    is_foreign_nested_git_repo,
     peel_to_tree, CliError,
 };
 use crate::cmd::diff_algo::{build_diff_file_from_payloads, compute_blob_hunks};
@@ -819,6 +820,7 @@ fn maybe_clean_worktree_crlf(
     rel_path: &[u8],
     wt_mode: u32,
     wt_bytes: Vec<u8>,
+    index_oid: Option<&ObjectId>,
 ) -> Vec<u8> {
     if (wt_mode & 0o170000) != 0o100000 || !wt_bytes.windows(2).any(|w| w == b"\r\n") {
         return wt_bytes;
@@ -826,8 +828,22 @@ fn maybe_clean_worktree_crlf(
     if extra.attrs.is_none() {
         extra.attrs = load_worktree_attrs(repo);
     }
-    clean_crlf_for_checkin(repo.config(), extra.attrs.as_ref(), rel_path, &wt_bytes)
-        .unwrap_or(wt_bytes)
+    clean_crlf_for_checkin_with_cr_check(
+        repo.config(),
+        extra.attrs.as_ref(),
+        rel_path,
+        &wt_bytes,
+        || {
+            index_oid.is_some_and(|oid| {
+                repo.odb()
+                    .read(oid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|obj| obj.data().contains(&b'\r'))
+            })
+        },
+    )
+    .unwrap_or(wt_bytes)
 }
 
 /// Attempts to read a submodule's HEAD OID from `<dir>/.git`.
@@ -1030,7 +1046,8 @@ pub(crate) fn collect_index_to_worktree_diff(
                 entry.mode(),
                 cli_opts.file_mode,
             )? {
-                let wt_bytes = maybe_clean_worktree_crlf(repo, &mut extra, path, wt_mode, raw_bytes);
+                let wt_bytes =
+                    maybe_clean_worktree_crlf(repo, &mut extra, path, wt_mode, raw_bytes, None);
                 let wt_id = match sub_oid {
                     Some(id) => {
                         extra.blobs.entry(id).or_insert_with(|| wt_bytes.clone());
@@ -1199,7 +1216,14 @@ fn emit_index_entry_vs_worktree(
             )?);
         }
         Some((wt_mode, raw_bytes, sub_oid)) => {
-            let wt_bytes = maybe_clean_worktree_crlf(repo, extra, path, wt_mode, raw_bytes);
+            let wt_bytes = maybe_clean_worktree_crlf(
+                repo,
+                extra,
+                path,
+                wt_mode,
+                raw_bytes,
+                Some(entry.id()),
+            );
             let wt_id = sub_oid.unwrap_or_else(|| hash_object(ObjectKind::Blob, &wt_bytes));
             if wt_mode == entry.mode() && wt_id == *entry.id() {
                 if cli_opts.plumbing && stat_state == WorktreeStatState::StatDirty {
@@ -1335,8 +1359,9 @@ pub(crate) fn collect_tree_to_worktree_diff(
                 )? {
                     None => None,
                     Some((wt_mode, raw_bytes, sub_oid)) => {
-                        let wt_bytes =
-                            maybe_clean_worktree_crlf(repo, &mut extra, &path, wt_mode, raw_bytes);
+                        let wt_bytes = maybe_clean_worktree_crlf(
+                            repo, &mut extra, &path, wt_mode, raw_bytes, None,
+                        );
                         let wt_id = sub_oid
                             .unwrap_or_else(|| hash_object(ObjectKind::Blob, &wt_bytes));
                         extra.blobs.entry(wt_id).or_insert_with(|| wt_bytes.clone());
@@ -1383,8 +1408,13 @@ pub(crate) fn collect_tree_to_worktree_diff(
                                 }
                             }
                             Some((wt_mode, raw_bytes, sub_oid)) => {
+                                let idx_oid = if entry.flags().intent_to_add() {
+                                    None
+                                } else {
+                                    Some(entry.id())
+                                };
                                 let wt_bytes = maybe_clean_worktree_crlf(
-                                    repo, &mut extra, &path, wt_mode, raw_bytes,
+                                    repo, &mut extra, &path, wt_mode, raw_bytes, idx_oid,
                                 );
                                 let wt_id = sub_oid
                                     .unwrap_or_else(|| hash_object(ObjectKind::Blob, &wt_bytes));

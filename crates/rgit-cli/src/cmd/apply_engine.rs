@@ -8,6 +8,9 @@
 
 use crate::cli_util::{has_symlink_leading_path, CliError};
 use crate::cmd::apply_parse::{is_null_hex, BinaryFragment, ParsedHunk, ParsedPatch, PatchLine};
+use crate::cmd::apply_ws::{
+    is_blank_line, ws_fix_line, ApplyWsContext, WhitespaceAction, WsReport, WsRule,
+};
 use rgit_index_worktree::Index;
 use rgit_object::{hash_object, ObjectId, ObjectKind};
 use rgit_odb_pack::{apply_delta, Odb};
@@ -169,7 +172,7 @@ pub fn resolve_patch_paths(
                 )?;
                 Ok(Some((Some(or), None)))
             }
-            (Some(_op), Some(np)) => {
+            (Some(op), Some(np)) => {
                 let nr = resolve_one_traditional_path(
                     np,
                     strip,
@@ -178,7 +181,28 @@ pub fn resolve_patch_paths(
                     cli_directory,
                     allow_outside_paths,
                 )?;
-                Ok(Some((Some(nr.clone()), Some(nr))))
+                let chosen = if let Ok(or) = resolve_one_traditional_path(
+                    op,
+                    strip,
+                    p_value_known,
+                    &norm_prefix,
+                    cli_directory,
+                    allow_outside_paths,
+                ) {
+                    let os = path_to_slash_string(&or);
+                    let ns = path_to_slash_string(&nr);
+                    // Traditional GNU diff output such as `--- file1` / `+++ file1+`
+                    // extends the original name as a prefix: select `old` (`t4119.6-11`),
+                    // whereas `--- file.orig` / `+++ file` selects `new`.
+                    if ns.starts_with(&os) && ns.len() > os.len() {
+                        or
+                    } else {
+                        nr
+                    }
+                } else {
+                    nr
+                };
+                Ok(Some((Some(chosen.clone()), Some(chosen))))
             }
             (None, None) => Err(CliError::fail("patch has neither old nor new path")),
         }
@@ -491,8 +515,6 @@ struct EffectiveHunk {
     lines: Vec<PatchLine>,
     no_nl_old: bool,
     no_nl_new: bool,
-    ws_rewrote_leading_ctx: bool,
-    ws_rewrote_trailing_ctx: bool,
 }
 
 impl EffectiveHunk {
@@ -507,8 +529,6 @@ impl EffectiveHunk {
                 lines: h.lines.clone(),
                 no_nl_old: h.no_nl_old,
                 no_nl_new: h.no_nl_new,
-                ws_rewrote_leading_ctx: h.ws_rewrote_leading_ctx,
-                ws_rewrote_trailing_ctx: h.ws_rewrote_trailing_ctx,
             }
         } else {
             let flipped = h
@@ -532,8 +552,6 @@ impl EffectiveHunk {
                 lines: flipped,
                 no_nl_old: h.no_nl_new,
                 no_nl_new: h.no_nl_old,
-                ws_rewrote_leading_ctx: h.ws_rewrote_leading_ctx,
-                ws_rewrote_trailing_ctx: h.ws_rewrote_trailing_ctx,
             }
         }
     }
@@ -589,14 +607,27 @@ impl EffectiveHunk {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkMatchMode {
+    Exact,
+    MissingBlankEof,
+    WsFix,
+}
+
 /// Applies a single hunk to `doc` with strict BOF/EOF boundary rules (`t4104`),
-/// offset search, optional `fuzz`, and trailing-newline verification.
+/// offset search, optional `fuzz`, whitespace-fix Phase 2/3 matching (`t4124`, `t4125`),
+/// blank-at-EOF checking/stripping, and trailing-newline verification.
+#[allow(clippy::too_many_arguments)]
 fn apply_single_hunk(
     doc: &mut TextDoc,
     hunk: &EffectiveHunk,
     line_offset: isize,
     is_last_hunk: bool,
     opts: &EngineApplyOpts,
+    ws_rule: &WsRule,
+    ws_action: WhitespaceAction,
+    path_disp: &str,
+    ws_report: &mut WsReport,
 ) -> std::result::Result<isize, String> {
     let leading_ctx = hunk
         .lines
@@ -641,19 +672,47 @@ fn apply_single_hunk(
             }
         };
 
-        let added: Vec<Vec<u8>> = hunk
+        let mut added: Vec<Vec<u8>> = hunk
             .lines
             .iter()
             .filter(|l| l.kind == LineKind::Added)
             .map(|l| l.content.clone())
             .collect();
+
+        let at_effective_eof = doc.lines[insert_pos..].iter().all(|l| is_blank_line(l));
+        let mut stripped_last = false;
+        if at_effective_eof && ws_rule.blank_at_eof && ws_action != WhitespaceAction::Nowarn {
+            let mut run_start = added.len();
+            while run_start > 0 && is_blank_line(&added[run_start - 1]) {
+                run_start -= 1;
+            }
+            if run_start < added.len() {
+                if ws_action == WhitespaceAction::Fix {
+                    stripped_last = true;
+                    added.truncate(run_start);
+                } else {
+                    ws_report.record(
+                        ws_action,
+                        opts.quiet,
+                        path_disp,
+                        insert_pos + run_start + 1,
+                        "new blank line at EOF",
+                    );
+                }
+            }
+        }
+
         let inserted_at_eof = insert_pos == doc.lines.len();
         let was_empty = doc.lines.is_empty();
         let new_len = added.len();
         doc.lines.splice(insert_pos..insert_pos, added);
 
         if (was_empty || inserted_at_eof) && new_len > 0 {
-            doc.trailing_nl = !hunk.no_nl_new;
+            doc.trailing_nl = if stripped_last {
+                true
+            } else {
+                !hunk.no_nl_new
+            };
         }
         return Ok(line_offset + new_len as isize);
     }
@@ -684,67 +743,159 @@ fn apply_single_hunk(
         // - If a hunk begins at line 1 with 0 leading context lines, it must anchor at BOF.
         // - If the last hunk ends with 0 trailing context lines (e.g. 3 leading ctx + `+e` at EOF),
         //   it must anchor at EOF (`t4104.24`).
-        let match_beginning = !opts.unidiff_zero
-            && fuzz == 0
-            && hunk.old_start <= 1
-            && leading_ctx == 0
-            && !hunk.ws_rewrote_leading_ctx;
-        let match_end = !opts.unidiff_zero
-            && fuzz == 0
-            && is_last_hunk
-            && trailing_ctx == 0
-            && !hunk.ws_rewrote_trailing_ctx;
+        let match_beginning =
+            !opts.unidiff_zero && fuzz == 0 && hunk.old_start <= 1 && leading_ctx == 0;
+        let match_end =
+            !opts.unidiff_zero && fuzz == 0 && is_last_hunk && trailing_ctx == 0;
 
-        let found_pos = find_match_position(
+        let check_in_bounds = |pos: usize| -> bool {
+            if match_beginning && pos != 0 {
+                return false;
+            }
+            if match_end && pos + expected_old.len() != doc.lines.len() {
+                return false;
+            }
+            if trim_trail == 0 && !expected_old.is_empty() {
+                let at_eof = pos + expected_old.len() == doc.lines.len();
+                if hunk.no_nl_old && !at_eof {
+                    return false;
+                }
+                if at_eof && doc.trailing_nl != !hunk.no_nl_old {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Phase 1: exact (or `--ignore-space-change`) in-bounds match.
+        let mut found: Option<(usize, HunkMatchMode)> = find_match_position_with(
             &doc.lines,
             &expected_old,
             base_zero,
-            opts.ignore_whitespace,
-            |pos| {
-                if match_beginning && pos != 0 {
-                    return false;
-                }
-                if match_end && pos + expected_old.len() != doc.lines.len() {
-                    return false;
-                }
-                if trim_trail == 0 && !expected_old.is_empty() {
-                    let at_eof = pos + expected_old.len() == doc.lines.len();
-                    if hunk.no_nl_old && !at_eof {
-                        return false;
-                    }
-                    if at_eof && doc.trailing_nl != !hunk.no_nl_old {
-                        return false;
-                    }
-                }
-                true
-            },
-        );
+            |file_line, pat_line| lines_equal(file_line, pat_line, opts.ignore_whitespace),
+            check_in_bounds,
+        )
+        .map(|pos| (pos, HunkMatchMode::Exact));
 
-        if let Some(pos) = found_pos {
-            let old_len = expected_old.len();
-            let mut replacement: Vec<Vec<u8>> = Vec::new();
+        // Phase 2: missing blank lines at EOF under `--whitespace=fix` + `blank-at-eof`
+        // (`t4124.63-73`), requiring >= 1 non-blank in-bounds matched line and all
+        // beyond-EOF preimage lines blank.
+        if found.is_none()
+            && ws_action == WhitespaceAction::Fix
+            && ws_rule.blank_at_eof
+            && is_last_hunk
+            && trim_trail == 0
+            && !expected_old.is_empty()
+        {
+            found = find_missing_blank_eof_position(
+                doc,
+                &expected_old,
+                base_zero,
+                match_beginning,
+                hunk.no_nl_old,
+                opts.ignore_whitespace,
+                ws_rule,
+            )
+            .map(|pos| (pos, HunkMatchMode::MissingBlankEof));
+        }
+
+        // Phase 3: ws-fixed in-bounds preimage fallback under `--whitespace=fix`
+        // (`t4124.77`, `t4125.3-4`).
+        if found.is_none() && ws_action == WhitespaceAction::Fix {
+            found = find_match_position_with(
+                &doc.lines,
+                &expected_old,
+                base_zero,
+                |file_line, pat_line| {
+                    lines_equal(file_line, pat_line, opts.ignore_whitespace)
+                        || ws_fix_line(file_line, ws_rule) == ws_fix_line(pat_line, ws_rule)
+                },
+                check_in_bounds,
+            )
+            .map(|pos| (pos, HunkMatchMode::WsFix));
+        }
+
+        if let Some((pos, match_mode)) = found {
+            let old_end = (pos + expected_old.len()).min(doc.lines.len());
+            let old_replaced = old_end - pos;
+            let mut tagged: Vec<(bool, Vec<u8>)> = Vec::new();
             let mut old_cursor = pos;
+
             for l in sub_lines {
                 match l.kind {
                     LineKind::Context => {
-                        replacement.push(doc.lines[old_cursor].clone());
+                        if old_cursor < doc.lines.len() {
+                            if match_mode == HunkMatchMode::Exact
+                                || lines_equal(
+                                    &doc.lines[old_cursor],
+                                    &l.content,
+                                    opts.ignore_whitespace,
+                                )
+                            {
+                                tagged.push((false, doc.lines[old_cursor].clone()));
+                            } else {
+                                tagged.push((false, ws_fix_line(&l.content, ws_rule)));
+                            }
+                        } else if opts.ignore_whitespace {
+                            // Beyond-EOF blank context line under `--ignore-space-change`
+                            // preserves original whitespace (`t4124.72-73`).
+                            tagged.push((false, l.content.clone()));
+                        } else {
+                            // Beyond-EOF blank context line without `--ignore-space-change`
+                            // emits the ws-fixed line (`t4124.71`).
+                            tagged.push((false, ws_fix_line(&l.content, ws_rule)));
+                        }
                         old_cursor += 1;
                     }
                     LineKind::Removed => {
                         old_cursor += 1;
                     }
                     LineKind::Added => {
-                        replacement.push(l.content.clone());
+                        tagged.push((true, l.content.clone()));
                     }
                 }
             }
 
-            let matched_to_eof = pos + old_len == doc.lines.len();
+            let matched_to_eof = old_end == doc.lines.len();
+            let at_effective_eof = doc.lines[old_end..].iter().all(|l| is_blank_line(l));
+            let mut stripped_last = false;
+
+            if at_effective_eof && ws_rule.blank_at_eof && ws_action != WhitespaceAction::Nowarn {
+                let mut run_start = tagged.len();
+                while run_start > 0 && is_blank_line(&tagged[run_start - 1].1) {
+                    run_start -= 1;
+                }
+                let first_added_blank = (run_start..tagged.len()).find(|&idx| tagged[idx].0);
+                if let Some(first_idx) = first_added_blank {
+                    if ws_action == WhitespaceAction::Fix {
+                        stripped_last = tagged.last().is_some_and(|(is_add, _)| *is_add);
+                        let mut filtered = Vec::with_capacity(tagged.len());
+                        for (idx, item) in tagged.into_iter().enumerate() {
+                            if idx < run_start || !item.0 {
+                                filtered.push(item);
+                            }
+                        }
+                        tagged = filtered;
+                    } else {
+                        ws_report.record(
+                            ws_action,
+                            opts.quiet,
+                            path_disp,
+                            pos + first_idx + 1,
+                            "new blank line at EOF",
+                        );
+                    }
+                }
+            }
+
+            let replacement: Vec<Vec<u8>> = tagged.into_iter().map(|(_, line)| line).collect();
             let new_len = replacement.len();
-            doc.lines.splice(pos..pos + old_len, replacement);
+            doc.lines.splice(pos..old_end, replacement);
 
             if matched_to_eof && trim_trail == 0 {
-                if hunk.no_nl_new {
+                if stripped_last {
+                    doc.trailing_nl = true;
+                } else if hunk.no_nl_new {
                     doc.trailing_nl = false;
                 } else if hunk.no_nl_old && !hunk.no_nl_new {
                     doc.trailing_nl = true;
@@ -753,7 +904,7 @@ fn apply_single_hunk(
                 }
             }
 
-            let delta = new_len as isize - old_len as isize;
+            let delta = new_len as isize - old_replaced as isize;
             let applied_offset = (pos as isize)
                 - (if hunk.old_start == 0 {
                     0
@@ -768,14 +919,15 @@ fn apply_single_hunk(
     Err(format!("hunk at line {} failed to apply", hunk.old_start))
 }
 
-fn find_match_position<F>(
+fn find_match_position_with<M, F>(
     file_lines: &[Vec<u8>],
     pattern: &[&[u8]],
     ideal: isize,
-    ignore_whitespace: bool,
+    line_eq: M,
     extra_check: F,
 ) -> Option<usize>
 where
+    M: Fn(&[u8], &[u8]) -> bool,
     F: Fn(usize) -> bool,
 {
     if pattern.is_empty() {
@@ -795,7 +947,7 @@ where
             return false;
         }
         for (i, pat) in pattern.iter().enumerate() {
-            if !lines_equal(&file_lines[start + i], pat, ignore_whitespace) {
+            if !line_eq(&file_lines[start + i], pat) {
                 return false;
             }
         }
@@ -826,6 +978,77 @@ where
     None
 }
 
+/// Phase 2 matcher for `--whitespace=fix` + `blank-at-eof`: matches a preimage whose tail
+/// extends past `doc.lines.len()` when every beyond-EOF preimage line is blank and at least
+/// one in-bounds matched line is non-blank (`t4124.63-73`).
+fn find_missing_blank_eof_position(
+    doc: &TextDoc,
+    pattern: &[&[u8]],
+    ideal: isize,
+    match_beginning: bool,
+    no_nl_old: bool,
+    ignore_whitespace: bool,
+    ws_rule: &WsRule,
+) -> Option<usize> {
+    if doc.lines.is_empty() || pattern.is_empty() {
+        return None;
+    }
+    if !doc.trailing_nl && !no_nl_old {
+        return None;
+    }
+
+    let max_start = doc.lines.len() - 1;
+    let matches_at = |start: usize| -> bool {
+        if start + pattern.len() <= doc.lines.len() {
+            return false;
+        }
+        if match_beginning && start != 0 {
+            return false;
+        }
+        let mut has_non_blank = false;
+        for (i, pat) in pattern.iter().enumerate() {
+            let idx = start + i;
+            if idx < doc.lines.len() {
+                let fl = &doc.lines[idx];
+                if !(lines_equal(fl, pat, ignore_whitespace)
+                    || ws_fix_line(fl, ws_rule) == ws_fix_line(pat, ws_rule))
+                {
+                    return false;
+                }
+                if !is_blank_line(fl) {
+                    has_non_blank = true;
+                }
+            } else if !is_blank_line(pat) {
+                return false;
+            }
+        }
+        has_non_blank
+    };
+
+    let clamped_ideal = ideal.clamp(0, max_start as isize) as usize;
+    if ideal >= 0 && (ideal as usize) <= max_start && matches_at(ideal as usize) {
+        return Some(ideal as usize);
+    }
+    for dist in 1..=doc.lines.len() {
+        let forward = clamped_ideal.checked_add(dist);
+        let backward = clamped_ideal.checked_sub(dist);
+        if let Some(f) = forward {
+            if f <= max_start && matches_at(f) {
+                return Some(f);
+            }
+        }
+        if let Some(b) = backward {
+            if b <= max_start && matches_at(b) {
+                return Some(b);
+            }
+        }
+        if forward.is_none_or(|f| f > max_start) && backward.is_none() {
+            break;
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Virtual filesystem overlay & atomic application
 // ---------------------------------------------------------------------------
@@ -835,6 +1058,7 @@ struct VirtualFile {
     bytes: Vec<u8>,
     mode: u32,
     mode_changed: bool,
+    is_binary: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1041,6 +1265,7 @@ fn is_unshadowed_cached_ita(
 }
 
 /// Applies all `resolved` patches atomically (or partially with `.rej` under `--reject`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_resolved_patches(
     work_tree: &Path,
     resolved: &[ResolvedPatch],
@@ -1048,6 +1273,8 @@ pub(crate) fn apply_resolved_patches(
     index: Option<&Index>,
     odb: Option<&Odb>,
     three_way: Option<ApplyThreeWayFn<'_>>,
+    ws_ctx: &ApplyWsContext,
+    ws_report: &mut WsReport,
 ) -> Result<EngineApplyResult, CliError> {
     let mut result = EngineApplyResult::default();
     let mut virtual_fs: BTreeMap<PathBuf, Option<VirtualFile>> = BTreeMap::new();
@@ -1111,7 +1338,15 @@ pub(crate) fn apply_resolved_patches(
             if has_deleted_virtual_ancestor(rel, vfs) {
                 return Ok(None);
             }
-            read_from_disk_or_index(work_tree, rel, opts, index, odb)
+            read_from_disk_or_index(
+                work_tree,
+                rel,
+                opts,
+                index,
+                odb,
+                ws_ctx,
+                patch.is_binary,
+            )
         };
 
         // Determine create / delete / rename semantics.
@@ -1573,12 +1808,26 @@ pub(crate) fn apply_resolved_patches(
             if text_hunks.is_empty() {
                 current_bytes.to_vec()
             } else {
+                let target_slash_bytes = path_to_slash_bytes(&target_rel);
+                let target_disp = path_to_slash_string(&target_rel);
+                let ws_rule = ws_ctx.rule_for_path(&target_slash_bytes);
+
                 let mut doc = TextDoc::from_bytes(current_bytes);
                 let mut offset: isize = 0;
                 let total_hunks = text_hunks.len();
                 for (hi, h) in text_hunks.iter().enumerate() {
                     let is_last = hi + 1 == total_hunks;
-                    match apply_single_hunk(&mut doc, h, offset, is_last, opts) {
+                    match apply_single_hunk(
+                        &mut doc,
+                        h,
+                        offset,
+                        is_last,
+                        opts,
+                        &ws_rule,
+                        ws_ctx.action,
+                        &target_disp,
+                        ws_report,
+                    ) {
                         Ok(new_off) => {
                             offset = new_off;
                         }
@@ -1596,9 +1845,24 @@ pub(crate) fn apply_resolved_patches(
                             let mut base_doc = TextDoc::from_bytes(&base_bytes);
                             let mut base_ok = true;
                             let mut base_off = 0isize;
+                            let mut dummy_report = WsReport::default();
                             for (hi, h) in text_hunks.iter().enumerate() {
                                 let is_last = hi + 1 == total_hunks;
-                                match apply_single_hunk(&mut base_doc, h, base_off, is_last, opts) {
+                                match apply_single_hunk(
+                                    &mut base_doc,
+                                    h,
+                                    base_off,
+                                    is_last,
+                                    opts,
+                                    &ws_rule,
+                                    if ws_ctx.action == WhitespaceAction::Fix {
+                                        WhitespaceAction::Fix
+                                    } else {
+                                        WhitespaceAction::Nowarn
+                                    },
+                                    &target_disp,
+                                    &mut dummy_report,
+                                ) {
                                     Ok(o) => base_off = o,
                                     Err(_) => {
                                         base_ok = false;
@@ -1797,6 +2061,7 @@ pub(crate) fn apply_resolved_patches(
                     bytes: final_bytes,
                     mode: final_mode,
                     mode_changed,
+                    is_binary: patch.is_binary,
                 }),
             );
             if (opts.cached || opts.index) && !had_3way_conflict {
@@ -1815,6 +2080,12 @@ pub(crate) fn apply_resolved_patches(
     // lies beneath a surviving virtual symlink (handles out-of-order symlink creation
     // before BTreeMap ascending Phase 2 commit, and under `--check` / `--cached`).
     check_virtual_fs_symlink_ancestors(&virtual_fs, &planned_rejects, opts)?;
+
+    // Enforce fatal whitespace errors (`--whitespace=error` / `--whitespace=error-all`,
+    // including `blank-at-eof` errors discovered during hunk application) BEFORE touching
+    // the worktree or index (`t4124.3`, `t4124.61`).
+    ws_report.finish_summary(ws_ctx.quiet);
+    ws_report.into_error_if_fatal(ws_ctx.action)?;
 
     // Commit phase (skipped under `--check` and `--cached`).
     if !opts.check_only && !opts.cached {
@@ -1841,6 +2112,11 @@ pub(crate) fn apply_resolved_patches(
                 if vf.mode == 0o120000 && opts.core_symlinks {
                     write_symlink(&abs, &vf.bytes)?;
                 } else {
+                    let write_bytes = if vf.is_binary || vf.mode == 0o120000 {
+                        vf.bytes.clone()
+                    } else {
+                        ws_ctx.convert_git_to_worktree(&path_to_slash_bytes(rel), &vf.bytes)
+                    };
                     let must_recreate = match fs::symlink_metadata(&abs) {
                         Ok(m) => {
                             m.file_type().is_symlink()
@@ -1850,9 +2126,9 @@ pub(crate) fn apply_resolved_patches(
                         Err(_) => true,
                     };
                     if must_recreate {
-                        write_new_file_with_umask(&abs, &vf.bytes, vf.mode)?;
+                        write_new_file_with_umask(&abs, &write_bytes, vf.mode)?;
                     } else {
-                        fs::write(&abs, &vf.bytes)?;
+                        fs::write(&abs, &write_bytes)?;
                     }
                 }
             }
@@ -2036,12 +2312,15 @@ fn apply_binary_patch(
     Ok(obj.into_data())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_from_disk_or_index(
     work_tree: &Path,
     rel: &Path,
     opts: &EngineApplyOpts,
     index: Option<&Index>,
     odb: Option<&Odb>,
+    ws_ctx: &ApplyWsContext,
+    is_binary: bool,
 ) -> Result<Option<VirtualFile>, CliError> {
     if opts.cached {
         let Some(idx) = index else {
@@ -2054,6 +2333,7 @@ fn read_from_disk_or_index(
                     bytes: Vec::new(),
                     mode: entry.mode(),
                     mode_changed: false,
+                    is_binary,
                 }));
             }
             let Some(store) = odb else {
@@ -2070,14 +2350,14 @@ fn read_from_disk_or_index(
                 bytes: obj.into_data(),
                 mode: entry.mode(),
                 mode_changed: false,
+                is_binary,
             }));
         }
         return Ok(None);
     }
 
-    if !opts.allow_outside_paths
-        && has_symlink_leading_path(work_tree, &path_to_slash_bytes(rel))
-    {
+    let git_path = path_to_slash_bytes(rel);
+    if !opts.allow_outside_paths && has_symlink_leading_path(work_tree, &git_path) {
         return Ok(None);
     }
 
@@ -2090,14 +2370,20 @@ fn read_from_disk_or_index(
                     bytes: target.to_string_lossy().as_bytes().to_vec(),
                     mode: 0o120000,
                     mode_changed: false,
+                    is_binary: true,
                 }))
             } else if meta.is_file() {
-                let bytes = fs::read(&abs)?;
+                let raw_bytes = fs::read(&abs)?;
+                let bytes = if is_binary {
+                    raw_bytes
+                } else {
+                    ws_ctx.convert_worktree_to_git(&git_path, &raw_bytes, index, odb)
+                };
                 let mode = if opts.core_filemode {
                     mode_from_meta(&meta)
                 } else {
                     index
-                        .and_then(|idx| idx.get(&path_to_slash_bytes(rel), 0))
+                        .and_then(|idx| idx.get(&git_path, 0))
                         .map(|e| e.mode())
                         .unwrap_or(0o100644)
                 };
@@ -2105,6 +2391,7 @@ fn read_from_disk_or_index(
                     bytes,
                     mode,
                     mode_changed: false,
+                    is_binary,
                 }))
             } else {
                 Ok(None)
@@ -2207,6 +2494,20 @@ mod tests {
         }
     }
 
+    fn run_apply_test(
+        dir: &Path,
+        resolved: &[ResolvedPatch],
+        opts: &EngineApplyOpts,
+        index: Option<&Index>,
+        odb: Option<&Odb>,
+        three_way: Option<ApplyThreeWayFn<'_>>,
+    ) -> Result<EngineApplyResult, CliError> {
+        let cfg = rgit_refs_config::Config::new();
+        let ws_ctx = ApplyWsContext::new(None, &cfg, None, WhitespaceAction::Warn, true);
+        let mut ws_report = WsReport::default();
+        apply_resolved_patches(dir, resolved, opts, index, odb, three_way, &ws_ctx, &mut ws_report)
+    }
+
     #[test]
     fn boundary_unidiff_zero_insert_after_line_and_nonempty_reject() {
         // `@@ -1,0 +2 @@` inserts after line 1 (index 1), not before line 1.
@@ -2214,7 +2515,20 @@ mod tests {
         let parsed = parse_patch_stream(p, ParsePatchOpts::default()).unwrap();
         let h = EffectiveHunk::from_parsed(&parsed[0].hunks[0], false);
         let mut doc = TextDoc::from_bytes(b"b\nc\ny\n");
-        apply_single_hunk(&mut doc, &h, 0, true, &make_engine_opts(true)).unwrap();
+        let rule = WsRule::default();
+        let mut rep = WsReport::default();
+        apply_single_hunk(
+            &mut doc,
+            &h,
+            0,
+            true,
+            &make_engine_opts(true),
+            &rule,
+            WhitespaceAction::Warn,
+            "v",
+            &mut rep,
+        )
+        .unwrap();
         assert_eq!(doc.to_bytes(), b"b\na\nc\ny\n");
 
         // `@@ -0,0 +1 @@` without --unidiff-zero rejects a non-empty file.
@@ -2222,7 +2536,18 @@ mod tests {
         let parsed2 = parse_patch_stream(p2, ParsePatchOpts::default()).unwrap();
         let h2 = EffectiveHunk::from_parsed(&parsed2[0].hunks[0], false);
         let mut doc2 = TextDoc::from_bytes(b"bbb\n");
-        assert!(apply_single_hunk(&mut doc2, &h2, 0, true, &make_engine_opts(false)).is_err());
+        assert!(apply_single_hunk(
+            &mut doc2,
+            &h2,
+            0,
+            true,
+            &make_engine_opts(false),
+            &rule,
+            WhitespaceAction::Warn,
+            "f",
+            &mut rep,
+        )
+        .is_err());
     }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
@@ -2272,7 +2597,7 @@ mod tests {
         let opts = make_engine_opts(false);
         let parsed = parse_patch_stream(swap_patch, ParsePatchOpts::default()).unwrap();
         let resolved = resolve_all(&parsed, &opts);
-        let res = apply_resolved_patches(&dir, &resolved, &opts, None, None, None).unwrap();
+        let res = run_apply_test(&dir, &resolved, &opts, None, None, None).unwrap();
         assert!(res.rejected.is_empty(), "unexpected rejections: {:?}", res.rejected);
         assert_eq!(fs::read(dir.join("a")).unwrap(), b"beta\n");
         assert_eq!(fs::read(dir.join("b")).unwrap(), b"alpha\n");
@@ -2281,7 +2606,7 @@ mod tests {
         let overwrite_patch = b"diff --git a/a b/b\nrename from a\nrename to b\n";
         let parsed2 = parse_patch_stream(overwrite_patch, ParsePatchOpts::default()).unwrap();
         let resolved2 = resolve_all(&parsed2, &opts);
-        let res2 = apply_resolved_patches(&dir, &resolved2, &opts, None, None, None).unwrap();
+        let res2 = run_apply_test(&dir, &resolved2, &opts, None, None, None).unwrap();
         assert!(!res2.rejected.is_empty());
         assert!(res2.rejected[0].1.contains("already exists"));
 
@@ -2303,7 +2628,7 @@ mod tests {
         opts.reverse = true;
         let parsed = parse_patch_stream(patch, ParsePatchOpts::default()).unwrap();
         let resolved = resolve_all(&parsed, &opts);
-        let res = apply_resolved_patches(&dir, &resolved, &opts, None, None, None).unwrap();
+        let res = run_apply_test(&dir, &resolved, &opts, None, None, None).unwrap();
         assert!(res.rejected.is_empty(), "unexpected rejections: {:?}", res.rejected);
         assert_eq!(fs::read(dir.join("foo")).unwrap(), b"file\n");
 
@@ -2325,7 +2650,7 @@ mod tests {
         let opts = make_engine_opts(false);
         let parsed = parse_patch_stream(patch, ParsePatchOpts::default()).unwrap();
         let resolved = resolve_all(&parsed, &opts);
-        let res = apply_resolved_patches(&dir, &resolved, &opts, None, None, None).unwrap();
+        let res = run_apply_test(&dir, &resolved, &opts, None, None, None).unwrap();
         assert!(res.rejected.is_empty());
         assert_eq!(fs::read(&f).unwrap(), b"new\n");
         let mode = fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o777;
@@ -2378,7 +2703,7 @@ mod tests {
         let opts = make_engine_opts(false);
         // Mismatched preimage OID must be rejected.
         let bad = make_bin_resolved("1111111111111111111111111111111111111111");
-        let res_bad = apply_resolved_patches(&dir, &bad, &opts, None, None, None).unwrap();
+        let res_bad = run_apply_test(&dir, &bad, &opts, None, None, None).unwrap();
         assert!(!res_bad.rejected.is_empty());
         assert!(
             res_bad.rejected[0]
@@ -2392,7 +2717,7 @@ mod tests {
         // Matching preimage OID succeeds and writes postimage.
         let real_old = hash_object(ObjectKind::Blob, pre).to_hex();
         let good = make_bin_resolved(&real_old[..12]);
-        let res_good = apply_resolved_patches(&dir, &good, &opts, None, None, None).unwrap();
+        let res_good = run_apply_test(&dir, &good, &opts, None, None, None).unwrap();
         assert!(
             res_good.rejected.is_empty(),
             "unexpected rejections: {:?}",
@@ -2422,7 +2747,7 @@ mod tests {
         let opts = make_engine_opts(false);
         let parsed = parse_patch_stream(patch.as_bytes(), ParsePatchOpts::default()).unwrap();
         let resolved = resolve_all(&parsed, &opts);
-        let err = apply_resolved_patches(&dir, &resolved, &opts, None, None, None)
+        let err = run_apply_test(&dir, &resolved, &opts, None, None, None)
             .expect_err("must reject write beyond virtual symlink under deleted ancestor");
         assert!(
             err.to_string().contains("beyond a symbolic link"),
@@ -2464,7 +2789,7 @@ mod tests {
             let mut opts = make_engine_opts(false);
             opts.check_only = check_only;
             let resolved = resolve_all(&parsed, &opts);
-            let err = apply_resolved_patches(&dir, &resolved, &opts, None, None, None)
+            let err = run_apply_test(&dir, &resolved, &opts, None, None, None)
                 .expect_err("must reject child created before symlink ancestor");
             assert!(
                 err.to_string().contains("beyond a symbolic link"),
@@ -2495,7 +2820,7 @@ mod tests {
         let parsed_valid =
             parse_patch_stream(valid_patch.as_bytes(), ParsePatchOpts::default()).unwrap();
         let resolved_valid = resolve_all(&parsed_valid, &opts);
-        let res = apply_resolved_patches(&dir, &resolved_valid, &opts, None, None, None).unwrap();
+        let res = run_apply_test(&dir, &resolved_valid, &opts, None, None, None).unwrap();
         assert!(res.rejected.is_empty(), "unexpected rejections: {:?}", res.rejected);
         assert!(fs::symlink_metadata(dir.join("d")).unwrap().file_type().is_symlink());
 
@@ -2559,7 +2884,7 @@ mod tests {
         //    conflicts/updates.
         fs::write(dir.join("b"), b"1\n2\n3\n4\n5\ndirty\n").unwrap();
         let abort_res =
-            apply_resolved_patches(&dir, &resolved, &opts, Some(&idx), None, Some(&hook)).unwrap();
+            run_apply_test(&dir, &resolved, &opts, Some(&idx), None, Some(&hook)).unwrap();
         assert!(!abort_res.is_clean());
         assert!(abort_res.applied.is_empty());
         assert!(abort_res.index_updates.is_empty());
@@ -2571,7 +2896,7 @@ mod tests {
         //    and `b` merges cleanly.
         fs::write(dir.join("b"), b_orig).unwrap();
         let ok_res =
-            apply_resolved_patches(&dir, &resolved, &opts, Some(&idx), None, Some(&hook)).unwrap();
+            run_apply_test(&dir, &resolved, &opts, Some(&idx), None, Some(&hook)).unwrap();
         assert_eq!(ok_res.three_way_conflicts.len(), 1);
         assert_eq!(ok_res.three_way_conflicts[0].path, b"a");
         assert!(ok_res.three_way_conflicts[0].base_bytes.is_none());
@@ -2613,7 +2938,7 @@ mod tests {
             &cached_opts,
         );
         let res_c =
-            apply_resolved_patches(&dir, &create_resolved, &cached_opts, Some(&idx), None, None)
+            run_apply_test(&dir, &create_resolved, &cached_opts, Some(&idx), None, None)
                 .unwrap();
         assert!(res_c.is_clean(), "unexpected rejections: {:?}", res_c.rejected);
         assert_eq!(res_c.index_updates.len(), 1);
@@ -2629,7 +2954,7 @@ mod tests {
             &cached_opts,
         );
         let res_d =
-            apply_resolved_patches(&dir, &delete_resolved, &cached_opts, Some(&idx), None, None)
+            run_apply_test(&dir, &delete_resolved, &cached_opts, Some(&idx), None, None)
                 .unwrap();
         assert!(res_d.is_clean(), "unexpected rejections: {:?}", res_d.rejected);
         assert_eq!(res_d.index_updates.len(), 1);
@@ -2639,13 +2964,13 @@ mod tests {
         let mut index_opts = make_engine_opts(false);
         index_opts.index = true;
         let res_ic =
-            apply_resolved_patches(&dir, &create_resolved, &index_opts, Some(&idx), None, None)
+            run_apply_test(&dir, &create_resolved, &index_opts, Some(&idx), None, None)
                 .unwrap();
         assert!(!res_ic.is_clean());
         assert!(res_ic.rejected[0].1.contains("does not match index"));
 
         let res_id =
-            apply_resolved_patches(&dir, &delete_resolved, &index_opts, Some(&idx), None, None)
+            run_apply_test(&dir, &delete_resolved, &index_opts, Some(&idx), None, None)
                 .unwrap();
         assert!(!res_id.is_clean());
         assert!(res_id.rejected[0].1.contains("does not match index"));
