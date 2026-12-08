@@ -6,6 +6,7 @@ pub mod cat_file;
 pub mod checkout;
 pub mod commit;
 pub mod diff;
+pub mod diff_algo;
 pub mod diff_collect;
 pub mod diff_opts;
 pub mod diff_rename;

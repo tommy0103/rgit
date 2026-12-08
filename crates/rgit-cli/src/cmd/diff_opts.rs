@@ -531,10 +531,11 @@ impl DiffCliOpts {
                     self.ws_error_highlight = Some(v);
                 }
             }
-            if !self.indent_heuristic_explicit {
-                if let Some(Ok(b)) = config.get_bool("diff.indentheuristic") {
-                    self.indent_heuristic = b;
-                }
+        }
+
+        if !self.indent_heuristic_explicit {
+            if let Some(Ok(b)) = config.get_bool("diff.indentheuristic") {
+                self.indent_heuristic = b;
             }
         }
 
@@ -915,18 +916,22 @@ pub fn parse_diff_opt(
             "--patience" => {
                 opts.algorithm = DiffAlgorithm::Patience;
                 opts.algorithm_explicit = true;
+                opts.anchored.clear();
             }
             "--histogram" => {
                 opts.algorithm = DiffAlgorithm::Histogram;
                 opts.algorithm_explicit = true;
+                opts.anchored.clear();
             }
             "--minimal" => {
                 opts.algorithm = DiffAlgorithm::Minimal;
                 opts.algorithm_explicit = true;
+                opts.anchored.clear();
             }
             "--myers" => {
                 opts.algorithm = DiffAlgorithm::Myers;
                 opts.algorithm_explicit = true;
+                opts.anchored.clear();
             }
             "--indent-heuristic" => {
                 opts.indent_heuristic = true;
@@ -1124,14 +1129,18 @@ pub fn parse_diff_opt(
                     let val = take_next_arg(args, idx, "--diff-algorithm")?;
                     opts.algorithm = parse_diff_algorithm(val)?;
                     opts.algorithm_explicit = true;
+                    opts.anchored.clear();
                 } else if let Some(val) = arg.strip_prefix("--diff-algorithm=") {
                     opts.algorithm = parse_diff_algorithm(val)?;
                     opts.algorithm_explicit = true;
+                    opts.anchored.clear();
                 } else if arg == "--anchored" {
                     let val = take_next_arg(args, idx, "--anchored")?;
                     opts.anchored.push(val.to_string());
+                    opts.algorithm_explicit = true;
                 } else if let Some(val) = arg.strip_prefix("--anchored=") {
                     opts.anchored.push(val.to_string());
+                    opts.algorithm_explicit = true;
                 } else if let Some(val) = arg.strip_prefix("--find-renames=") {
                     opts.no_renames = false;
                     opts.detect_renames = Some(parse_similarity_score(val, 50)?);

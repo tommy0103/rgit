@@ -2,7 +2,7 @@
 //! recombination (`-B`), and Git-2.39.5-accurate rename/copy detection (`-M`, `-C`, `-CC`, `-l`).
 
 use crate::cli_util::CliError;
-use crate::cmd::diff::{build_diff_file_from_payloads, split_raw_lines};
+use crate::cmd::diff_algo::{build_diff_file_from_payloads, split_raw_lines};
 use crate::cmd::diff_opts::{
     apply_binary_attributes, apply_diff_filter, apply_order_file, apply_relative_filter,
     apply_reverse, apply_rotate_to, is_gitlink_mode, BreakRewriteOpts, DiffCliOpts, DiffExtra,

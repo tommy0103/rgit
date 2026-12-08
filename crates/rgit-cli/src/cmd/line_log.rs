@@ -10,7 +10,8 @@
 //!   unified hunk rendering.
 
 use crate::cli_util::{peel_to_commit, peel_to_tree, CliError};
-use crate::cmd::diff::{compute_blob_hunks, DiffCliOpts, DiffExtra};
+use crate::cmd::diff::{DiffCliOpts, DiffExtra};
+use crate::cmd::diff_algo::compute_blob_hunks;
 use crate::cmd::diff_opts::load_worktree_attrs;
 use crate::cmd::diff_userdiff::{resolve_funcname_matcher, FuncnameMatcher};
 use crate::cmd::pretty::{

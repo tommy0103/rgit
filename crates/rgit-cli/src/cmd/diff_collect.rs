@@ -13,7 +13,7 @@ use crate::cli_util::{
     clean_crlf_for_checkin, empty_tree_oid, has_symlink_leading_path, is_foreign_nested_git_repo,
     peel_to_tree, CliError,
 };
-use crate::cmd::diff::{build_diff_file_from_payloads, compute_blob_hunks};
+use crate::cmd::diff_algo::{build_diff_file_from_payloads, compute_blob_hunks};
 use crate::cmd::diff_opts::{
     is_gitlink_mode, is_tree_mode, load_worktree_attrs, DiffCliOpts, DiffExtra,
 };
@@ -627,11 +627,12 @@ pub(crate) fn collect_tree_diff(
         out
     };
 
-    // Recompute hunks if extended whitespace/anchor flags were set.
+    // Recompute hunks if extended whitespace/anchor/indent-heuristic flags were set.
     if need_hunks
         && (cli_opts.ignore_space_at_eol
             || cli_opts.ignore_cr_at_eol
-            || !cli_opts.anchored.is_empty())
+            || !cli_opts.anchored.is_empty()
+            || !cli_opts.indent_heuristic)
     {
         recompute_hunks_for_extended_flags(&mut files, Some(odb), &extra, cli_opts, &diff_opts)?;
     }
@@ -1547,7 +1548,8 @@ pub(crate) fn collect_tree_to_index_diff(
     if need_hunks
         && (cli_opts.ignore_space_at_eol
             || cli_opts.ignore_cr_at_eol
-            || !cli_opts.anchored.is_empty())
+            || !cli_opts.anchored.is_empty()
+            || !cli_opts.indent_heuristic)
     {
         recompute_hunks_for_extended_flags(&mut files, Some(odb), &extra, cli_opts, &diff_opts)?;
     }

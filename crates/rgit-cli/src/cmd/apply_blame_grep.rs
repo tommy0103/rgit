@@ -5,6 +5,8 @@ use crate::cli_util::{
     abbrev_oid, build_pathspec, peel_to_commit, peel_to_tree, quote_path, quote_path_for_config,
     resolve_rev, resolve_rev_with_index, CliError,
 };
+use crate::cmd::diff_algo::compute_blob_hunks;
+use crate::cmd::diff_opts::DiffCliOpts;
 use crate::cmd::pathspec::{
     load_repo_attributes_for_pathspec, CliPathspec, CliPathspecFlags,
 };
@@ -16,18 +18,21 @@ use rgit_index_worktree::{
 use rgit_merge_rebase::{merge_blobs, BlobMergeOptions, ConflictStyle};
 use rgit_object::{hash_object, Commit, ObjectId, ObjectKind, Signature, Timestamp, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{AttributeStack, AttributeValue, Config, IgnoreStack, RefName};
+use rgit_refs_config::{AttributeStack, AttributeValue, Config, IgnoreStack, RefName, RefStore};
 use rgit_revwalk_diff::{
     apply_patch_with_index, blame_range_detailed, format_line_porcelain, format_porcelain,
     format_rename_path, grep_bytes, is_binary_blob, parse_patch, timestamp_to_civil, ApplyOptions,
-    Bisect, BisectStep, BlameLine, BlameOptions, DetailedBlameResult, GrepOptions, Hunk,
-    IndexUpdate, IndexView, LineKind, Patch, ThreeWayHook,
+    Bisect, BisectStep, BlameCommitMeta, BlameLine, BlameOptions, BlameResult,
+    DetailedBlameResult, DiffAlgorithm, DiffOptions, GrepOptions, Hunk, IndexUpdate, IndexView,
+    LineKind, Patch, ThreeWayHook,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Dispatches `apply`, `blame`, `annotate`, `grep`, and `bisect`.
 pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, CliError> {
@@ -2459,6 +2464,7 @@ struct BlameCliOpts {
     abbrev: Option<usize>,
     date_format: Option<BlameDateFormat>,
     compat_annotate: bool,
+    indent_heuristic: Option<bool>,
     positional_before_dash: Vec<String>,
     positional_after_dash: Vec<String>,
     saw_dashdash: bool,
@@ -2558,6 +2564,14 @@ fn parse_blame_args(args: &[String], is_annotate: bool) -> Result<BlameCliOpts, 
             "-C" => {
                 cli.detect_copies = true;
                 cli.follow_renames = true;
+                i += 1;
+            }
+            "--indent-heuristic" => {
+                cli.indent_heuristic = Some(true);
+                i += 1;
+            }
+            "--no-indent-heuristic" => {
+                cli.indent_heuristic = Some(false);
                 i += 1;
             }
             "--score-debug"
@@ -2891,6 +2905,13 @@ fn run_blame(opts: &GlobalOpts, args: &[String], is_annotate: bool) -> Result<i3
         ranges
     };
 
+    let indent_heuristic = cli.indent_heuristic.unwrap_or_else(|| {
+        repo.config()
+            .get_bool("diff.indentheuristic")
+            .and_then(|r| r.ok())
+            .unwrap_or(true)
+    });
+
     // Execute blame for each requested range and merge results.
     let mut combined = DetailedBlameResult::default();
     let run_result: Result<(), CliError> = (|| {
@@ -2903,14 +2924,26 @@ fn run_blame(opts: &GlobalOpts, args: &[String], is_annotate: bool) -> Result<i3
                 ignore_whitespace: cli.ignore_whitespace,
                 reverse,
             };
-            let part = blame_range_detailed(
-                repo.odb(),
-                &effective_paths,
-                Path::new(&rel_path),
-                start_rev.as_ref(),
-                end_rev.as_ref(),
-                &blame_opts,
-            )?;
+            let part = if indent_heuristic || reverse {
+                blame_range_detailed(
+                    repo.odb(),
+                    &effective_paths,
+                    Path::new(&rel_path),
+                    start_rev.as_ref(),
+                    end_rev.as_ref(),
+                    &blame_opts,
+                )?
+            } else {
+                blame_range_no_indent(
+                    repo.odb(),
+                    &effective_paths,
+                    rel_path.as_bytes(),
+                    start_rev.as_ref(),
+                    end_rev.as_ref(),
+                    &blame_opts,
+                    cli.first_parent,
+                )?
+            };
             combined.result.lines.extend(part.result.lines);
             combined.commit_meta.extend(part.commit_meta);
             combined.origin_previous.extend(part.origin_previous);
@@ -3113,6 +3146,586 @@ fn split_lines_no_nl(raw: &[u8]) -> Vec<Vec<u8>> {
         lines.push(raw[start..].to_vec());
     }
     lines
+}
+
+#[derive(Clone, Debug)]
+struct NoIndentBlameEntry {
+    lno: usize,
+    num_lines: usize,
+    s_lno: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NoIndentOriginKey {
+    commit: ObjectId,
+    path: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoIndentQueueItem {
+    commit_time: i64,
+    seq: u64,
+    key: NoIndentOriginKey,
+}
+
+impl Ord for NoIndentQueueItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.commit_time
+            .cmp(&other.commit_time)
+            .then_with(|| other.seq.cmp(&self.seq))
+            .then_with(|| self.key.commit.cmp(&other.key.commit))
+            .then_with(|| self.key.path.cmp(&other.key.path))
+    }
+}
+
+impl PartialOrd for NoIndentQueueItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct NoIndentCommitInfo {
+    tree: ObjectId,
+    parents: Vec<ObjectId>,
+    commit_time: i64,
+    author: Signature,
+    committer: Signature,
+    summary: String,
+}
+
+struct NoIndentBlamedSpan {
+    lno: usize,
+    num_lines: usize,
+    s_lno: usize,
+    commit: ObjectId,
+    path: Vec<u8>,
+}
+
+fn format_no_indent_blame_summary(oid: &ObjectId, message: &str) -> String {
+    for line in message.split('\n') {
+        let trimmed = line.strip_suffix('\r').unwrap_or(line);
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!("({})", oid)
+}
+
+fn merge_no_indent_entries(slot: &mut Vec<NoIndentBlameEntry>, incoming: Vec<NoIndentBlameEntry>) {
+    slot.extend(incoming);
+    slot.sort_by_key(|e| (e.s_lno, e.lno));
+    let mut merged: Vec<NoIndentBlameEntry> = Vec::with_capacity(slot.len());
+    for e in slot.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if last.lno + last.num_lines == e.lno && last.s_lno + last.num_lines == e.s_lno {
+                last.num_lines += e.num_lines;
+                continue;
+            }
+        }
+        merged.push(e);
+    }
+    *slot = merged;
+}
+
+fn split_no_indent_entries(
+    entries: Vec<NoIndentBlameEntry>,
+    target_line_count: usize,
+    parent_line_count: usize,
+    hunks: &[Hunk],
+    is_ignored: bool,
+) -> (Vec<NoIndentBlameEntry>, Vec<NoIndentBlameEntry>) {
+    let mut pass_segments: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur_old = 0usize;
+    let mut cur_new = 0usize;
+
+    for h in hunks {
+        let old_start = if h.old_count == 0 {
+            h.old_start
+        } else {
+            h.old_start - 1
+        };
+        let new_start = if h.new_count == 0 {
+            h.new_start
+        } else {
+            h.new_start - 1
+        };
+        if new_start > cur_new {
+            let len = new_start - cur_new;
+            pass_segments.push((cur_new, cur_new + len, cur_old));
+        }
+        if is_ignored && h.old_count > 0 && h.new_count > 0 {
+            let mapped = h.old_count.min(h.new_count);
+            pass_segments.push((new_start, new_start + mapped, old_start));
+        }
+        cur_old = old_start + h.old_count;
+        cur_new = new_start + h.new_count;
+    }
+
+    if cur_new < target_line_count {
+        let len = (target_line_count - cur_new).min(parent_line_count.saturating_sub(cur_old));
+        if len > 0 {
+            pass_segments.push((cur_new, cur_new + len, cur_old));
+        }
+    }
+
+    let mut passed = Vec::new();
+    let mut remaining = Vec::new();
+    let mut seg_idx = 0usize;
+
+    for entry in entries {
+        let mut cur_s = entry.s_lno;
+        let mut cur_l = entry.lno;
+        let end_s = entry.s_lno + entry.num_lines;
+
+        while cur_s < end_s {
+            while seg_idx < pass_segments.len() && pass_segments[seg_idx].1 <= cur_s {
+                seg_idx += 1;
+            }
+            if seg_idx >= pass_segments.len() || pass_segments[seg_idx].0 >= end_s {
+                remaining.push(NoIndentBlameEntry {
+                    lno: cur_l,
+                    num_lines: end_s - cur_s,
+                    s_lno: cur_s,
+                });
+                break;
+            }
+
+            let (seg_start, seg_end, parent_start) = pass_segments[seg_idx];
+            if cur_s < seg_start {
+                let len = seg_start - cur_s;
+                remaining.push(NoIndentBlameEntry {
+                    lno: cur_l,
+                    num_lines: len,
+                    s_lno: cur_s,
+                });
+                cur_s += len;
+                cur_l += len;
+            }
+
+            let ov_end = end_s.min(seg_end);
+            let ov_len = ov_end - cur_s;
+            if ov_len > 0 {
+                passed.push(NoIndentBlameEntry {
+                    lno: cur_l,
+                    num_lines: ov_len,
+                    s_lno: parent_start + (cur_s - seg_start),
+                });
+                cur_s += ov_len;
+                cur_l += ov_len;
+            }
+        }
+    }
+
+    (passed, remaining)
+}
+
+/// CLI-side blame engine used when `--no-indent-heuristic` or `diff.indentHeuristic=false`
+/// is active, computing parent-to-child `-U0` hunks via `cmd::diff_algo::compute_blob_hunks`
+/// with `indent_heuristic = false`.
+fn blame_range_no_indent(
+    odb: &Odb,
+    paths: &rgit_refs_config::RepoPaths,
+    rel_path: &[u8],
+    rev: Option<&ObjectId>,
+    bottom_boundary: Option<&ObjectId>,
+    options: &BlameOptions,
+    first_parent: bool,
+) -> Result<DetailedBlameResult, CliError> {
+    let mut commits: HashMap<ObjectId, NoIndentCommitInfo> = HashMap::new();
+    let mut blobs: HashMap<ObjectId, (Vec<u8>, usize)> = HashMap::new();
+    let mut commits_loaded = 0usize;
+    let mut blobs_loaded = 0usize;
+
+    let load_commit = |commits: &mut HashMap<ObjectId, NoIndentCommitInfo>,
+                       commits_loaded: &mut usize,
+                       oid: &ObjectId|
+     -> Result<(), CliError> {
+        if commits.contains_key(oid) {
+            return Ok(());
+        }
+        let obj = odb
+            .read(oid)?
+            .ok_or_else(|| CliError::fatal(format!("commit {} not found", oid)))?;
+        if obj.kind() != ObjectKind::Commit {
+            return Err(CliError::fatal(format!("object {} is not a commit", oid)));
+        }
+        let c = Commit::parse(obj.data())?;
+        let info = NoIndentCommitInfo {
+            tree: *c.tree(),
+            parents: c.parents().to_vec(),
+            commit_time: c.committer().when().seconds(),
+            author: c.author().clone(),
+            committer: c.committer().clone(),
+            summary: format_no_indent_blame_summary(oid, c.message()),
+        };
+        commits.insert(*oid, info);
+        *commits_loaded += 1;
+        Ok(())
+    };
+
+    let load_blob = |blobs: &mut HashMap<ObjectId, (Vec<u8>, usize)>,
+                     blobs_loaded: &mut usize,
+                     oid: &ObjectId|
+     -> Result<(), CliError> {
+        if blobs.contains_key(oid) {
+            return Ok(());
+        }
+        let obj = odb
+            .read(oid)?
+            .ok_or_else(|| CliError::fatal(format!("blob {} not found", oid)))?;
+        let raw = obj.into_data();
+        let line_count = split_lines_no_nl(&raw).len();
+        blobs.insert(*oid, (raw, line_count));
+        *blobs_loaded += 1;
+        Ok(())
+    };
+
+    let (start_commit, target_lines) = match rev {
+        Some(oid) => {
+            let cid = peel_to_commit(odb, oid)?;
+            load_commit(&mut commits, &mut commits_loaded, &cid)?;
+            let tree_id = commits[&cid].tree;
+            let blob_id = lookup_blob_in_tree_path(odb, &tree_id, rel_path)?.ok_or_else(|| {
+                CliError::fatal(format!(
+                    "no such path '{}' in {}",
+                    String::from_utf8_lossy(rel_path),
+                    cid
+                ))
+            })?;
+            load_blob(&mut blobs, &mut blobs_loaded, &blob_id)?;
+            let lines = split_lines_no_nl(&blobs[&blob_id].0);
+            (cid, lines)
+        }
+        None => {
+            let wt = paths.work_tree().ok_or_else(|| {
+                CliError::fatal("cannot blame working tree file in a bare repository")
+            })?;
+            let fs_path = wt.join(String::from_utf8_lossy(rel_path).as_ref());
+            let raw = fs::read(&fs_path)?;
+            let lines = split_lines_no_nl(&raw);
+            let head_commit = RefStore::open(paths)?
+                .resolve("HEAD")?
+                .map(|id| peel_to_commit(odb, &id))
+                .transpose()?;
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let sig = Signature::new(
+                "Not Committed Yet",
+                "not.committed.yet",
+                Timestamp::new(secs, 0),
+            );
+            let summary = format!(
+                "Version of {} from {}",
+                String::from_utf8_lossy(rel_path),
+                String::from_utf8_lossy(rel_path)
+            );
+            commits.insert(
+                ObjectId::null(),
+                NoIndentCommitInfo {
+                    tree: ObjectId::null(),
+                    parents: head_commit.into_iter().collect(),
+                    commit_time: i64::MAX,
+                    author: sig.clone(),
+                    committer: sig,
+                    summary,
+                },
+            );
+            blobs.insert(ObjectId::null(), (raw, lines.len()));
+            (ObjectId::null(), lines)
+        }
+    };
+
+    let total_lines = target_lines.len();
+    let (range_start, range_end) = match options.line_range {
+        None => (0, total_lines),
+        Some((s1, e1)) => {
+            if total_lines == 0 {
+                if s1 == 0 && e1 == 0 {
+                    (0, 0)
+                } else {
+                    return Err(CliError::fatal(format!(
+                        "file has only 0 lines (requested -L {},{})",
+                        s1, e1
+                    )));
+                }
+            } else if s1 == 0 || e1 == 0 || s1 > e1 || s1 > total_lines {
+                return Err(CliError::fatal(format!("invalid -L range {},{}", s1, e1)));
+            } else {
+                (s1 - 1, e1.min(total_lines))
+            }
+        }
+    };
+
+    if range_start == range_end {
+        return Ok(DetailedBlameResult {
+            result: BlameResult { lines: Vec::new() },
+            commit_meta: HashMap::new(),
+            origin_previous: HashMap::new(),
+            commits_loaded,
+            blobs_loaded,
+        });
+    }
+
+    let boundary_commit = match bottom_boundary {
+        Some(b) => Some(peel_to_commit(odb, b)?),
+        None => None,
+    };
+    let ignore_set: HashSet<ObjectId> = options.ignore_revs.iter().copied().collect();
+
+    let mut no_indent_cli = DiffCliOpts::default();
+    no_indent_cli.indent_heuristic = false;
+    let diff_opts = DiffOptions {
+        algorithm: DiffAlgorithm::Myers,
+        context: 0,
+        inter_hunk_context: 0,
+        function_context: false,
+        text: true,
+        ignore_all_space: options.ignore_whitespace,
+        ..Default::default()
+    };
+
+    let mut suspects: HashMap<NoIndentOriginKey, Vec<NoIndentBlameEntry>> = HashMap::new();
+    let mut heap: BinaryHeap<NoIndentQueueItem> = BinaryHeap::new();
+    let mut seq = 0u64;
+
+    let start_key = NoIndentOriginKey {
+        commit: start_commit,
+        path: rel_path.to_vec(),
+    };
+    let start_time = commits[&start_commit].commit_time;
+    suspects.insert(
+        start_key.clone(),
+        vec![NoIndentBlameEntry {
+            lno: range_start,
+            num_lines: range_end - range_start,
+            s_lno: range_start,
+        }],
+    );
+    heap.push(NoIndentQueueItem {
+        commit_time: start_time,
+        seq,
+        key: start_key,
+    });
+    seq += 1;
+
+    let mut blamed_spans: Vec<NoIndentBlamedSpan> = Vec::new();
+    let mut commit_meta: HashMap<ObjectId, BlameCommitMeta> = HashMap::new();
+    let mut origin_previous: HashMap<(ObjectId, Vec<u8>), (ObjectId, Vec<u8>)> = HashMap::new();
+    let mut unblamed_lines = range_end - range_start;
+
+    while unblamed_lines > 0 {
+        let Some(item) = heap.pop() else {
+            break;
+        };
+        let Some(mut entries) = suspects.remove(&item.key) else {
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
+
+        let commit_id = item.key.commit;
+        let path = item.key.path;
+
+        if boundary_commit == Some(commit_id) {
+            commit_meta.entry(commit_id).or_insert(BlameCommitMeta {
+                is_boundary: true,
+                previous: None,
+            });
+            for e in entries {
+                unblamed_lines -= e.num_lines;
+                blamed_spans.push(NoIndentBlamedSpan {
+                    lno: e.lno,
+                    num_lines: e.num_lines,
+                    s_lno: e.s_lno,
+                    commit: commit_id,
+                    path: path.clone(),
+                });
+            }
+            continue;
+        }
+
+        load_commit(&mut commits, &mut commits_loaded, &commit_id)?;
+        let commit_tree = commits[&commit_id].tree;
+        let all_parents = commits[&commit_id].parents.clone();
+        let parents: Vec<ObjectId> = if first_parent && !all_parents.is_empty() {
+            vec![all_parents[0]]
+        } else {
+            all_parents
+        };
+
+        if parents.is_empty() {
+            commit_meta.entry(commit_id).or_insert(BlameCommitMeta {
+                is_boundary: true,
+                previous: None,
+            });
+            for e in entries {
+                unblamed_lines -= e.num_lines;
+                blamed_spans.push(NoIndentBlamedSpan {
+                    lno: e.lno,
+                    num_lines: e.num_lines,
+                    s_lno: e.s_lno,
+                    commit: commit_id,
+                    path: path.clone(),
+                });
+            }
+            continue;
+        }
+
+        let target_blob_id = if commit_id.is_null() {
+            ObjectId::null()
+        } else {
+            match lookup_blob_in_tree_path(odb, &commit_tree, &path)? {
+                Some(bid) => bid,
+                None => {
+                    for e in entries {
+                        unblamed_lines -= e.num_lines;
+                        blamed_spans.push(NoIndentBlamedSpan {
+                            lno: e.lno,
+                            num_lines: e.num_lines,
+                            s_lno: e.s_lno,
+                            commit: commit_id,
+                            path: path.clone(),
+                        });
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let is_ignored = ignore_set.contains(&commit_id);
+        let mut first_parent_prev: Option<(ObjectId, Vec<u8>)> = None;
+        let mut exact_same_parent: Option<(ObjectId, i64)> = None;
+        let mut parent_blobs: Vec<(ObjectId, i64, Option<ObjectId>)> =
+            Vec::with_capacity(parents.len());
+
+        for &pid in &parents {
+            load_commit(&mut commits, &mut commits_loaded, &pid)?;
+            let p_tree = commits[&pid].tree;
+            let p_time = commits[&pid].commit_time;
+            if p_tree == commit_tree && !commit_id.is_null() {
+                exact_same_parent = Some((pid, p_time));
+                break;
+            }
+            let p_blob = lookup_blob_in_tree_path(odb, &p_tree, &path)?;
+            if p_blob == Some(target_blob_id) && !commit_id.is_null() {
+                exact_same_parent = Some((pid, p_time));
+                break;
+            }
+            parent_blobs.push((pid, p_time, p_blob));
+        }
+
+        if let Some((pid, p_time)) = exact_same_parent {
+            let pkey = NoIndentOriginKey {
+                commit: pid,
+                path: path.clone(),
+            };
+            let already = suspects.contains_key(&pkey);
+            merge_no_indent_entries(suspects.entry(pkey.clone()).or_default(), entries);
+            if !already {
+                heap.push(NoIndentQueueItem {
+                    commit_time: p_time,
+                    seq,
+                    key: pkey,
+                });
+                seq += 1;
+            }
+            continue;
+        }
+
+        load_blob(&mut blobs, &mut blobs_loaded, &target_blob_id)?;
+        let (target_raw, target_line_count) = blobs[&target_blob_id].clone();
+
+        for (idx, (pid, p_time, p_blob)) in parent_blobs.into_iter().enumerate() {
+            if entries.is_empty() {
+                break;
+            }
+            let Some(p_bid) = p_blob else {
+                continue;
+            };
+            if idx == 0 {
+                first_parent_prev = Some((pid, path.clone()));
+            }
+            load_blob(&mut blobs, &mut blobs_loaded, &p_bid)?;
+            let (parent_raw, parent_line_count) = blobs[&p_bid].clone();
+            let hunks = compute_blob_hunks(&parent_raw, &target_raw, &no_indent_cli, &diff_opts)?;
+            let (passed, remaining) = split_no_indent_entries(
+                entries,
+                target_line_count,
+                parent_line_count,
+                &hunks,
+                is_ignored,
+            );
+            entries = remaining;
+            if !passed.is_empty() {
+                let pkey = NoIndentOriginKey {
+                    commit: pid,
+                    path: path.clone(),
+                };
+                let already = suspects.contains_key(&pkey);
+                merge_no_indent_entries(suspects.entry(pkey.clone()).or_default(), passed);
+                if !already {
+                    heap.push(NoIndentQueueItem {
+                        commit_time: p_time,
+                        seq,
+                        key: pkey,
+                    });
+                    seq += 1;
+                }
+            }
+        }
+
+        if !entries.is_empty() {
+            if let Some(prev) = first_parent_prev.clone() {
+                origin_previous
+                    .entry((commit_id, path.clone()))
+                    .or_insert(prev);
+            }
+            commit_meta.entry(commit_id).or_insert(BlameCommitMeta {
+                is_boundary: false,
+                previous: first_parent_prev,
+            });
+            for e in entries {
+                unblamed_lines -= e.num_lines;
+                blamed_spans.push(NoIndentBlamedSpan {
+                    lno: e.lno,
+                    num_lines: e.num_lines,
+                    s_lno: e.s_lno,
+                    commit: commit_id,
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+
+    blamed_spans.sort_by_key(|s| s.lno);
+    let mut lines = Vec::with_capacity(range_end - range_start);
+    for span in blamed_spans {
+        let info = &commits[&span.commit];
+        for offset in 0..span.num_lines {
+            let lno = span.lno + offset;
+            lines.push(BlameLine {
+                commit: span.commit,
+                line_number: lno + 1,
+                original_line_number: span.s_lno + offset + 1,
+                original_path: span.path.clone(),
+                author: info.author.clone(),
+                committer: info.committer.clone(),
+                summary: info.summary.clone(),
+                content: target_lines[lno].clone(),
+            });
+        }
+    }
+
+    Ok(DetailedBlameResult {
+        result: BlameResult { lines },
+        commit_meta,
+        origin_previous,
+        commits_loaded,
+        blobs_loaded,
+    })
 }
 
 /// Parses `-L` specs: `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>`, `/regex/,/regex/`,
