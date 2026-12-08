@@ -71,14 +71,31 @@ fn emit_binary_literal_hunk(data: &[u8], out: &mut Vec<u8>) -> Result<(), CliErr
     Ok(())
 }
 
+fn git_print_sha1_ellipsis() -> bool {
+    std::env::var("GIT_PRINT_SHA1_ELLIPSIS")
+        .map(|v| v.eq_ignore_ascii_case("yes"))
+        .unwrap_or(false)
+}
+
 /// Formats an OID for diff headers (`index a..b`) or `--raw`, honouring `--full-index`,
-/// `--no-abbrev`, `--abbrev=<n>`, and ODB unique abbreviation.
+/// `--no-abbrev`, `--abbrev=<n>`, `GIT_PRINT_SHA1_ELLIPSIS=yes`, and ODB unique abbreviation.
 pub(crate) fn format_oid_for_diff(
     id: Option<&ObjectId>,
     odb: Option<&Odb>,
     config: Option<&Config>,
     opts: &DiffCliOpts,
     is_raw: bool,
+) -> String {
+    format_oid_for_diff_inner(id, odb, config, opts, is_raw, git_print_sha1_ellipsis())
+}
+
+fn format_oid_for_diff_inner(
+    id: Option<&ObjectId>,
+    odb: Option<&Odb>,
+    config: Option<&Config>,
+    opts: &DiffCliOpts,
+    is_raw: bool,
+    print_ellipsis: bool,
 ) -> String {
     let full_len = if opts.full_index {
         true
@@ -90,51 +107,57 @@ pub(crate) fn format_oid_for_diff(
         false
     };
 
-    let Some(oid) = id else {
-        if full_len {
-            return "0".repeat(40);
+    let mut out = match id {
+        None => {
+            if full_len {
+                return "0".repeat(40);
+            }
+            let n = opts.abbrev.unwrap_or_else(|| {
+                config
+                    .and_then(|c| c.get("core.abbrev"))
+                    .and_then(|v| {
+                        let l = v.trim().to_ascii_lowercase();
+                        if l == "no" || l == "false" {
+                            Some(40)
+                        } else {
+                            l.parse::<usize>().ok().map(|x| x.clamp(4, 40))
+                        }
+                    })
+                    .unwrap_or(7)
+            });
+            "0".repeat(n.min(40))
         }
-        let n = opts.abbrev.unwrap_or_else(|| {
-            config
-                .and_then(|c| c.get("core.abbrev"))
-                .and_then(|v| {
-                    let l = v.trim().to_ascii_lowercase();
-                    if l == "no" || l == "false" {
-                        Some(40)
-                    } else {
-                        l.parse::<usize>().ok().map(|x| x.clamp(4, 40))
-                    }
-                })
-                .unwrap_or(7)
-        });
-        return "0".repeat(n.min(40));
+        Some(oid) => {
+            if full_len {
+                return oid.to_hex();
+            }
+            if let (Some(odb), Some(cfg)) = (odb, config) {
+                abbrev_oid(odb, cfg, oid, opts.abbrev)
+            } else {
+                let n = opts
+                    .abbrev
+                    .unwrap_or_else(|| {
+                        config
+                            .and_then(|c| c.get("core.abbrev"))
+                            .and_then(|v| {
+                                let l = v.trim().to_ascii_lowercase();
+                                if l == "no" || l == "false" {
+                                    Some(40)
+                                } else {
+                                    l.parse::<usize>().ok().map(|x| x.clamp(4, 40))
+                                }
+                            })
+                            .unwrap_or(7)
+                    })
+                    .min(40);
+                oid.to_hex()[..n].to_string()
+            }
+        }
     };
-
-    if full_len {
-        return oid.to_hex();
+    if is_raw && !full_len && out.len() < 40 && print_ellipsis {
+        out.push_str("...");
     }
-
-    if let (Some(odb), Some(cfg)) = (odb, config) {
-        return abbrev_oid(odb, cfg, oid, opts.abbrev);
-    }
-
-    let n = opts
-        .abbrev
-        .unwrap_or_else(|| {
-            config
-                .and_then(|c| c.get("core.abbrev"))
-                .and_then(|v| {
-                    let l = v.trim().to_ascii_lowercase();
-                    if l == "no" || l == "false" {
-                        Some(40)
-                    } else {
-                        l.parse::<usize>().ok().map(|x| x.clamp(4, 40))
-                    }
-                })
-                .unwrap_or(7)
-        })
-        .min(40);
-    oid.to_hex()[..n].to_string()
+    out
 }
 
 pub(crate) fn fmt_path(path: &[u8], opts: &DiffCliOpts) -> String {
@@ -215,6 +238,28 @@ pub fn render_diff_files(
     render_diff_files_internal(files, odb, config, &extra, opts, !opts.plumbing, out)
 }
 
+fn is_ignored_empty_modification(f: &DiffFile, extra: &DiffExtra, opts: &DiffCliOpts) -> bool {
+    if !opts.has_hunk_ignore() {
+        return false;
+    }
+    let old_p = f
+        .old_path
+        .as_deref()
+        .or(f.new_path.as_deref())
+        .unwrap_or(b"");
+    let new_p = f
+        .new_path
+        .as_deref()
+        .or(f.old_path.as_deref())
+        .unwrap_or(b"");
+    f.status == DiffStatus::Modified
+        && !f.binary
+        && f.hunks.is_empty()
+        && f.old_mode == f.new_mode
+        && !extra.broken_rewrites.contains_key(new_p)
+        && !extra.remerge_headers.contains_key(old_p)
+}
+
 pub(crate) fn render_diff_files_internal(
     files: &[DiffFile],
     odb: Option<&Odb>,
@@ -225,7 +270,7 @@ pub(crate) fn render_diff_files_internal(
     out: &mut dyn Write,
 ) -> Result<bool, CliError> {
     let (show_patch, show_raw) = opts.effective_formats(default_patch);
-    let has_diff = if opts.has_whitespace_ignore() && (opts.quiet || show_patch || opts.exit_code) {
+    let has_diff = if opts.has_hunk_ignore() && (opts.quiet || show_patch || opts.exit_code) {
         files.iter().any(|f| {
             f.status != DiffStatus::Modified
                 || f.old_mode != f.new_mode
@@ -250,6 +295,19 @@ pub(crate) fn render_diff_files_internal(
     }
 
     let mut emitted_pre_patch = false;
+    let filtered_stat_owned;
+    let stat_files: &[DiffFile] = if opts.has_hunk_ignore()
+        && (opts.numstat || opts.stat || opts.shortstat)
+    {
+        filtered_stat_owned = files
+            .iter()
+            .filter(|f| !is_ignored_empty_modification(f, extra, opts))
+            .cloned()
+            .collect::<Vec<_>>();
+        &filtered_stat_owned
+    } else {
+        files
+    };
 
     if show_raw {
         emit_raw(files, odb, config, extra, opts, out)?;
@@ -267,13 +325,13 @@ pub(crate) fn render_diff_files_internal(
     }
 
     if opts.numstat {
-        emit_numstat(files, opts, out)?;
-        emitted_pre_patch = !files.is_empty();
+        emit_numstat(stat_files, opts, out)?;
+        emitted_pre_patch = !stat_files.is_empty();
     }
 
     if opts.stat {
-        emit_stat(files, odb, extra, opts, out)?;
-        emitted_pre_patch = !files.is_empty();
+        emit_stat(stat_files, odb, extra, opts, out)?;
+        emitted_pre_patch = !stat_files.is_empty();
     }
 
     if let Some(ds) = opts.dirstat {
@@ -282,7 +340,7 @@ pub(crate) fn render_diff_files_internal(
     }
 
     if opts.shortstat && !opts.stat {
-        let s = format_shortstat(files);
+        let s = format_shortstat(stat_files);
         if !s.is_empty() {
             write_line_prefixed(out, &opts.line_prefix, s.as_bytes())?;
             emitted_pre_patch = true;
@@ -295,10 +353,15 @@ pub(crate) fn render_diff_files_internal(
     }
 
     if show_patch && !files.is_empty() {
-        if emitted_pre_patch {
-            write_line_prefixed(out, &opts.line_prefix, b"\n")?;
+        let any_patch = files
+            .iter()
+            .any(|f| !is_ignored_empty_modification(f, extra, opts));
+        if any_patch {
+            if emitted_pre_patch {
+                write_line_prefixed(out, &opts.line_prefix, b"\n")?;
+            }
+            emit_patch(files, odb, config, extra, opts, out)?;
         }
-        emit_patch(files, odb, config, extra, opts, out)?;
     }
 
     Ok(has_diff)
@@ -319,13 +382,18 @@ fn emit_raw(
     for f in files {
         let old_mode = f.old_mode.unwrap_or(0);
         let new_mode = f.new_mode.unwrap_or(0);
-        let old_hex = format_oid_for_diff(f.old_id.as_ref(), odb, config, opts, true);
+        let raw_old_id = if extra.no_index {
+            None
+        } else {
+            f.old_id.as_ref()
+        };
+        let old_hex = format_oid_for_diff(raw_old_id, odb, config, opts, true);
         let p_key = f
             .new_path
             .as_deref()
             .or(f.old_path.as_deref())
             .unwrap_or(b"");
-        let raw_new_id = if extra.dirty_worktree_new.contains(p_key) {
+        let raw_new_id = if extra.no_index || extra.dirty_worktree_new.contains(p_key) {
             None
         } else {
             f.new_id.as_ref()
@@ -2344,5 +2412,156 @@ mod tests {
         assert_eq!(merged.permille, 0);
         assert!(merged.by_files);
         assert!(merged.cumulative);
+    }
+
+    #[test]
+    fn ignore_matching_lines_option_validation_and_bare_u_flag() {
+        let args: Vec<String> = [
+            "-IA",
+            "-I",
+            "B+",
+            "--ignore-matching-lines=^C",
+            "--ignore-matching-lines",
+            "D$",
+            "-U",
+            "initial..side",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (opts, rem) = parse_diff_cli_opts(&args).unwrap();
+        assert_eq!(
+            opts.ignore_matching_lines,
+            vec!["A", "B+", "^C", "D$"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        // Bare `-U` sets default context=3 without swallowing `initial..side`.
+        assert_eq!(opts.context, 3);
+        assert!(opts.patch);
+        assert_eq!(rem, vec!["initial..side".to_string()]);
+
+        // Invalid ERE fails eagerly with usage exit code 129 and Git's exact diagnostic prefix.
+        let err = parse_diff_cli_opts(&["-I*".to_string()]).unwrap_err();
+        assert_eq!(err.code, 129);
+        assert!(err.to_string().contains("invalid regex given to -I: "));
+
+        let err2 = parse_diff_cli_opts(&["--ignore-matching-lines=[unterminated".to_string()])
+            .unwrap_err();
+        assert_eq!(err2.code, 129);
+        assert!(err2.to_string().contains("invalid regex given to -I: "));
+    }
+
+    #[test]
+    fn ignore_matching_lines_suppresses_empty_modified_but_keeps_added_and_mode_change() {
+        let oid1 = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let oid2 = ObjectId::from_hex("2222222222222222222222222222222222222222").unwrap();
+        let files = vec![
+            // Same-mode Modified whose hunks were all filtered out by `-I` -> suppressed.
+            DiffFile {
+                old_path: Some(b"ignored_mod.txt".to_vec()),
+                new_path: Some(b"ignored_mod.txt".to_vec()),
+                old_mode: Some(0o100644),
+                new_mode: Some(0o100644),
+                old_id: Some(oid1),
+                new_id: Some(oid2),
+                status: DiffStatus::Modified,
+                similarity: None,
+                hunks: Vec::new(),
+                binary: false,
+            },
+            // Added file whose hunks were filtered out by `-I` -> header retained.
+            DiffFile {
+                old_path: None,
+                new_path: Some(b"added_ignored.txt".to_vec()),
+                old_mode: None,
+                new_mode: Some(0o100644),
+                old_id: None,
+                new_id: Some(oid2),
+                status: DiffStatus::Added,
+                similarity: None,
+                hunks: Vec::new(),
+                binary: false,
+            },
+            // Mode-changed Modified file with no hunks -> header retained.
+            DiffFile {
+                old_path: Some(b"chmod_only.txt".to_vec()),
+                new_path: Some(b"chmod_only.txt".to_vec()),
+                old_mode: Some(0o100644),
+                new_mode: Some(0o100755),
+                old_id: Some(oid1),
+                new_id: Some(oid2),
+                status: DiffStatus::Modified,
+                similarity: None,
+                hunks: Vec::new(),
+                binary: false,
+            },
+        ];
+
+        let mut opts = DiffCliOpts::default();
+        opts.ignore_matching_lines = vec!["^ignored".to_string()];
+        opts.patch = true;
+        opts.stat = true;
+        opts.any_format_explicit = true;
+
+        let extra = DiffExtra::default();
+        let mut out = Vec::new();
+        let has_diff = render_diff_files_internal(&files, None, None, &extra, &opts, true, &mut out)
+            .unwrap();
+        assert!(has_diff);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("ignored_mod.txt"));
+        assert!(text.contains("added_ignored.txt"));
+        assert!(text.contains("new file mode 100644"));
+        assert!(text.contains("chmod_only.txt"));
+        assert!(text.contains("old mode 100644\nnew mode 100755\n"));
+        assert!(text.contains("2 files changed, 0 insertions(+), 0 deletions(-)"));
+
+        // `--numstat` also omits `ignored_mod.txt` while keeping the other two.
+        let mut opts_num = DiffCliOpts::default();
+        opts_num.ignore_matching_lines = vec!["^ignored".to_string()];
+        opts_num.numstat = true;
+        opts_num.any_format_explicit = true;
+        let mut out_num = Vec::new();
+        render_diff_files_internal(&files, None, None, &extra, &opts_num, false, &mut out_num)
+            .unwrap();
+        let num_text = String::from_utf8(out_num).unwrap();
+        assert!(!num_text.contains("ignored_mod.txt"));
+        assert!(num_text.contains("0\t0\tadded_ignored.txt\n"));
+        assert!(num_text.contains("0\t0\tchmod_only.txt\n"));
+    }
+
+    #[test]
+    fn sha1_ellipsis_appends_only_to_abbreviated_raw_oids() {
+        let oid = ObjectId::from_hex("abcdef0123456789abcdef0123456789abcdef01").unwrap();
+        let mut opts = DiffCliOpts::default();
+        opts.abbrev = Some(4);
+
+        // Abbreviated `--raw` with ellipsis enabled appends `...` (both non-zero and zero OIDs).
+        assert_eq!(
+            format_oid_for_diff_inner(Some(&oid), None, None, &opts, true, true),
+            "abcd..."
+        );
+        assert_eq!(
+            format_oid_for_diff_inner(None, None, None, &opts, true, true),
+            "0000..."
+        );
+        // Without ellipsis (`noellipses`), no suffix is appended.
+        assert_eq!(
+            format_oid_for_diff_inner(Some(&oid), None, None, &opts, true, false),
+            "abcd"
+        );
+        // Patch `index a..b` (`is_raw = false`) never appends `...`.
+        assert_eq!(
+            format_oid_for_diff_inner(Some(&oid), None, None, &opts, false, true),
+            "abcd"
+        );
+        // Full 40-char OIDs (`--no-abbrev`) never append `...`.
+        opts.no_abbrev = true;
+        assert_eq!(
+            format_oid_for_diff_inner(Some(&oid), None, None, &opts, true, true),
+            oid.to_hex()
+        );
     }
 }

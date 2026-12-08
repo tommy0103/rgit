@@ -6,7 +6,7 @@
 //! 5. Filesystem `--no-index` (`collect_no_index_diff`)
 //! 6. Blob-to-blob / blob-to-file (`resolve_blob_spec`, `collect_blob_diff`)
 //!
-//! Reuses `cmd/pathspec.rs` (`CliPathspec`, `build_lib_pathspec`, `is_dwim_pathspec`) and
+//! Reuses `cmd/pathspec.rs` (`CliPathspec`, `is_dwim_pathspec`) and
 //! `cmd/rev_parse.rs` (`resolve_rev_extended`, `split_range_expr`).
 
 use crate::cli_util::{
@@ -18,9 +18,7 @@ use crate::cmd::diff_opts::{
     is_gitlink_mode, is_tree_mode, load_worktree_attrs, DiffCliOpts, DiffExtra,
 };
 use crate::cmd::diff_rename::transform_diff_files;
-use crate::cmd::pathspec::{
-    build_lib_pathspec, is_dwim_pathspec, CliPathspec, CliPathspecFlags,
-};
+use crate::cmd::pathspec::{is_dwim_pathspec, CliPathspec, CliPathspecFlags};
 use crate::cmd::rev_parse::{resolve_rev_extended, split_range_expr as rev_split_range_expr};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -126,21 +124,6 @@ pub(crate) fn make_cli_pathspec(
     Ok(Some(ps))
 }
 
-/// Builds a library [`Pathspec`] via `cmd::pathspec::build_lib_pathspec` for callers needing a
-/// standalone `rgit_refs_config::Pathspec`.
-#[allow(dead_code)]
-pub(crate) fn make_lib_pathspec(
-    global: &GlobalOpts,
-    repo: &Repo,
-    paths: &[String],
-) -> Result<Option<Pathspec>, CliError> {
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    let ps = build_lib_pathspec(global, repo.prefix(), paths, None, false)?;
-    Ok(Some(ps))
-}
-
 /// Checks whether `arg` is a diff range expression (`A..B` or `A...B`), returning
 /// `Some((left, right, symmetric))`.
 ///
@@ -227,7 +210,6 @@ pub(crate) fn classify_diff_args<'a>(
         {
             rev_exprs.push(arg.clone());
         } else {
-            let _dwim = is_dwim_pathspec(repo, global, arg);
             saw_path = true;
             path_args.push(arg.clone());
         }
@@ -652,12 +634,13 @@ pub(crate) fn collect_tree_diff(
         out
     };
 
-    // Recompute hunks if extended whitespace/anchor/indent-heuristic flags were set.
+    // Recompute hunks if extended whitespace/anchor/indent-heuristic/`-I` flags were set.
     if need_hunks
         && (cli_opts.ignore_space_at_eol
             || cli_opts.ignore_cr_at_eol
             || !cli_opts.anchored.is_empty()
-            || !cli_opts.indent_heuristic)
+            || !cli_opts.indent_heuristic
+            || !cli_opts.ignore_matching_lines.is_empty())
     {
         recompute_hunks_for_extended_flags(&mut files, Some(odb), &extra, cli_opts, &diff_opts)?;
     }
@@ -1365,7 +1348,13 @@ pub(crate) fn collect_tree_to_worktree_diff(
                             entry.mode(),
                             cli_opts.file_mode,
                         )? {
-                            None => None,
+                            None => {
+                                if cli_opts.match_missing {
+                                    Some((entry.mode(), *entry.id(), None, false, false))
+                                } else {
+                                    None
+                                }
+                            }
                             Some((wt_mode, raw_bytes, sub_oid)) => {
                                 let wt_bytes = maybe_clean_worktree_crlf(
                                     repo, &mut extra, &path, wt_mode, raw_bytes,
@@ -1582,7 +1571,8 @@ pub(crate) fn collect_tree_to_index_diff(
         && (cli_opts.ignore_space_at_eol
             || cli_opts.ignore_cr_at_eol
             || !cli_opts.anchored.is_empty()
-            || !cli_opts.indent_heuristic)
+            || !cli_opts.indent_heuristic
+            || !cli_opts.ignore_matching_lines.is_empty())
     {
         recompute_hunks_for_extended_flags(&mut files, Some(odb), &extra, cli_opts, &diff_opts)?;
     }
@@ -1790,6 +1780,7 @@ pub(crate) fn collect_no_index_diff(
     let both_dirs = p1 != "-" && p2 != "-" && Path::new(&p1).is_dir() && Path::new(&p2).is_dir();
     let diff_opts = opts.to_diff_options(None);
     let mut extra = DiffExtra {
+        no_index: true,
         attrs: crate::cmd::diff_userdiff::load_no_index_attrs(global, config_ref),
         ..DiffExtra::default()
     };

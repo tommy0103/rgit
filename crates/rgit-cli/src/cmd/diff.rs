@@ -2,20 +2,24 @@
 //! option parsing / rendering hooks consumed by `cmd::rev` (`log`, `show`, `format-patch`).
 //!
 //! Modular layout:
-//! - `cmd::diff_opts`: option parsing, config precedence, `--relative`, `-O`/`--rotate-to`/`--skip-to`.
-//! - `cmd::diff_algo`: blob-level hunk computation, EOL normalization, anchored diff, and
-//!   non-indent-heuristic compaction.
-//! - `cmd::diff_collect`: tree-to-tree (0-byte worktree I/O), tree-to-index, tree-to-worktree,
-//!   index-to-worktree, `--no-index`, and blob diff collection reusing `cmd::pathspec` & `cmd::rev_parse`.
+//! - `cmd::diff_opts`: option parsing (`-I<regex>`, `--notes`, `--abbrev-commit`, etc.),
+//!   config precedence, `--relative`, `-O`/`--rotate-to`/`--skip-to`.
+//! - `cmd::diff_algo`: blob-level hunk computation, EOL normalization, anchored diff,
+//!   `-I<regex>` / `--ignore-matching-lines` region filtering, and non-indent-heuristic compaction.
+//! - `cmd::diff_collect`: tree-to-tree (0-byte worktree I/O), tree-to-index, tree-to-worktree
+//!   (including `diff-index -m` `match_missing`), index-to-worktree, `--no-index`, and blob diff
+//!   collection reusing `cmd::pathspec` & `cmd::rev_parse`.
 //! - `cmd::diff_rename`: rename/copy detection, break-rewrite, pickaxe, and diff-filter pipeline.
 //! - `cmd::diff_userdiff`: built-in & custom userdiff drivers (`funcname`, `xfuncname`, `wordRegex`)
 //!   and POSIX ERE/BRE leftmost-longest regex engine.
 //! - `cmd::diff_word`: word-level diff engine (`--word-diff`, `--color-words`, `--word-diff-regex`).
-//! - `cmd::diff_format`: patch/stat/raw/numstat/dirstat/summary/check/binary/color formatters.
+//! - `cmd::diff_format`: patch/stat/raw/numstat/dirstat/summary/check/binary/color formatters
+//!   (including `GIT_PRINT_SHA1_ELLIPSIS=yes` and `-I` empty-hunk filtering).
 //! - `cmd::diff_combined`: combined merge diffs (`-c`, `--cc`, `--combined-all-paths`),
 //!   diff-based lost-line coalescing, first-parent merge stat coordination, unmerged worktree
 //!   combined patches, and `--remerge-diff`.
-//! - `cmd::diff`: tree/commit diff renderers and CLI subcommand entry points.
+//! - `cmd::diff`: tree/commit diff renderers, `diff-tree` pretty/notes commit headers via
+//!   `cmd::pretty`, and CLI subcommand entry points.
 
 use crate::cli_util::{
     abbrev_oid, peel_to_commit, peel_to_tree, resolve_rev, resolve_rev_with_index, CliError,
@@ -35,7 +39,7 @@ use crate::repo::Repo;
 use rgit_object::{hash_object, Commit, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, Pathspec};
-use rgit_revwalk_diff::{format_commit, merge_base_all, peel, PrettyOptions};
+use rgit_revwalk_diff::{merge_base_all, peel, PrettyOptions};
 use std::fs;
 use std::io::{self, BufRead, Write};
 
@@ -775,43 +779,127 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 // `git diff-tree` (plumbing)
 // ---------------------------------------------------------------------------
 
-fn format_diff_tree_commit_header(
+fn emit_diff_tree_commit_record(
     repo: &Repo,
     commit_id: &ObjectId,
+    diff_buf: &[u8],
+    is_combined: bool,
     opts: &DiffCliOpts,
-) -> Result<String, CliError> {
-    if opts.no_commit_id && opts.pretty.is_none() {
-        return Ok(String::new());
-    }
+    first: &mut bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let emitted_diff: &[u8] = if opts.quiet { &[] } else { diff_buf };
     if let Some(ref fmt) = opts.pretty {
         let obj = repo
             .odb()
             .read(commit_id)?
             .ok_or_else(|| CliError::fatal(format!("unable to read commit {}", commit_id)))?;
-        let commit = Commit::parse(obj.data())?;
+        let resolved = crate::cmd::pretty::resolve_pretty_alias_checked(repo.config(), fmt)?;
+        let is_builtin = crate::cmd::pretty::is_builtin_pretty_name(&resolved);
+        let notes_opt: Option<Option<&str>> = match &opts.notes {
+            Some(None) => Some(None),
+            Some(Some(r)) if r.is_empty() => None,
+            Some(Some(r)) => Some(Some(r.as_str())),
+            None => {
+                if is_builtin {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+        };
         let po = PrettyOptions {
             abbrev: opts.abbrev.unwrap_or(7),
             ..PrettyOptions::default()
         };
-        let rendered = format_commit(&commit, fmt, &po, Some(commit_id))?;
-        let mut header = rendered;
-        if opts.nul_terminated {
-            while header.ends_with('\n') {
-                header.pop();
+        let fctx = crate::cmd::pretty::CliFormatContext {
+            pretty_opts: &po,
+            abbrev_commit: opts.abbrev_commit.unwrap_or(false),
+            abbrev_req: opts.abbrev,
+            decorations: None,
+            decorate_mode: crate::cmd::pretty::DecorateMode::No,
+            source_name: None,
+            show_source_in_header: false,
+            mark: None,
+            expand_tabs: None,
+            show_parents: false,
+            rewritten_parents: None,
+            children_map: None,
+            notes_opt,
+            color_enabled: opts.color,
+            explicit_cli_date: false,
+            graph_prefix_width: 0,
+        };
+        let (formatted_bytes, is_tformat) =
+            crate::cmd::pretty::format_raw_commit_cli_bytes(repo, obj.data(), commit_id, fmt, &fctx)?;
+        let (show_patch, _) = opts.effective_formats(false);
+        let stat_sep =
+            show_patch && opts.stat && !is_combined && is_builtin && resolved != "oneline";
+        if opts.line_prefix.is_empty() {
+            crate::cmd::pretty::write_pretty_commit_record_with_sep(
+                out,
+                &formatted_bytes,
+                &resolved,
+                is_tformat,
+                opts.nul_terminated,
+                emitted_diff,
+                stat_sep,
+                first,
+            )?;
+        } else {
+            let mut hdr_buf = Vec::new();
+            let mut first_copy = *first;
+            if emitted_diff.is_empty() {
+                crate::cmd::pretty::write_pretty_commit_record_with_sep(
+                    &mut hdr_buf,
+                    &formatted_bytes,
+                    &resolved,
+                    is_tformat,
+                    opts.nul_terminated,
+                    &[],
+                    stat_sep,
+                    &mut first_copy,
+                )?;
+            } else {
+                const SENTINEL: &[u8] = b"\x01";
+                crate::cmd::pretty::write_pretty_commit_record_with_sep(
+                    &mut hdr_buf,
+                    &formatted_bytes,
+                    &resolved,
+                    is_tformat,
+                    opts.nul_terminated,
+                    SENTINEL,
+                    stat_sep,
+                    &mut first_copy,
+                )?;
+                hdr_buf.pop();
             }
-            header.push('\0');
-        } else if !header.ends_with('\n') {
-            header.push('\n');
+            *first = first_copy;
+            if !hdr_buf.is_empty() {
+                write_line_prefixed(out, &opts.line_prefix, &hdr_buf)?;
+            }
+            if !emitted_diff.is_empty() {
+                out.write_all(emitted_diff)?;
+            }
         }
-        return Ok(header);
+        return Ok(());
     }
-    let hex = if opts.abbrev.is_some() && !opts.no_abbrev {
-        abbrev_oid(repo.odb(), repo.config(), commit_id, opts.abbrev)
-    } else {
-        commit_id.to_hex()
-    };
-    let term = if opts.nul_terminated { '\0' } else { '\n' };
-    Ok(format!("{}{}", hex, term))
+
+    if !opts.no_commit_id {
+        let hex = if opts.abbrev_commit == Some(true) && !opts.no_abbrev {
+            abbrev_oid(repo.odb(), repo.config(), commit_id, opts.abbrev)
+        } else {
+            commit_id.to_hex()
+        };
+        let term = if opts.nul_terminated { '\0' } else { '\n' };
+        let hdr = format!("{}{}", hex, term);
+        write_line_prefixed(out, &opts.line_prefix, hdr.as_bytes())?;
+    }
+    if !emitted_diff.is_empty() {
+        out.write_all(emitted_diff)?;
+    }
+    *first = false;
+    Ok(())
 }
 
 fn emit_diff_tree_entry(
@@ -819,6 +907,7 @@ fn emit_diff_tree_entry(
     tree_specs: &[String],
     ps: Option<DiffPathspec<'_>>,
     opts: &DiffCliOpts,
+    first: &mut bool,
     out: &mut dyn Write,
 ) -> Result<bool, CliError> {
     if tree_specs.is_empty() {
@@ -838,15 +927,9 @@ fn emit_diff_tree_entry(
         // For `-m` on a merge commit, emit one commit header per parent with a diff.
         if let Some(parent_diffs) = render_commit_per_parent_diffs_ps(repo, &oid, ps, opts)? {
             let mut any = false;
-            let header = format_diff_tree_commit_header(repo, &oid, opts)?;
             for (_parent_id, has_diff, diff_buf) in parent_diffs {
                 if has_diff || opts.always {
-                    if !header.is_empty() {
-                        write_line_prefixed(out, &opts.line_prefix, header.as_bytes())?;
-                    }
-                    if !opts.quiet && !diff_buf.is_empty() {
-                        out.write_all(&diff_buf)?;
-                    }
+                    emit_diff_tree_commit_record(repo, &oid, &diff_buf, false, opts, first, out)?;
                     if has_diff {
                         any = true;
                     }
@@ -854,16 +937,19 @@ fn emit_diff_tree_entry(
             }
             return Ok(any);
         }
+        let is_merge = match Commit::parse(obj.data()) {
+            Ok(c) => c.parents().len() >= 2,
+            Err(_) => crate::cmd::pretty::LenientCommit::parse(obj.data()).parents.len() >= 2,
+        };
+        let is_combined = is_merge
+            && matches!(
+                opts.first_parent_or_combined.as_deref(),
+                Some("c") | Some("cc")
+            );
         let mut diff_buf = Vec::new();
         let has_diff = render_commit_diff_ps(repo, &oid, ps, opts, &mut diff_buf)?;
         if has_diff || opts.always {
-            let header = format_diff_tree_commit_header(repo, &oid, opts)?;
-            if !header.is_empty() {
-                write_line_prefixed(out, &opts.line_prefix, header.as_bytes())?;
-            }
-            if !opts.quiet && !diff_buf.is_empty() {
-                out.write_all(&diff_buf)?;
-            }
+            emit_diff_tree_commit_record(repo, &oid, &diff_buf, is_combined, opts, first, out)?;
         }
         return Ok(has_diff);
     }
@@ -887,13 +973,7 @@ fn emit_diff_tree_entry(
                     &mut diff_buf,
                 )?;
                 if has_diff || opts.always {
-                    let header = format_diff_tree_commit_header(repo, &o1, opts)?;
-                    if !header.is_empty() {
-                        write_line_prefixed(out, &opts.line_prefix, header.as_bytes())?;
-                    }
-                    if !opts.quiet && !diff_buf.is_empty() {
-                        out.write_all(&diff_buf)?;
-                    }
+                    emit_diff_tree_commit_record(repo, &o1, &diff_buf, false, opts, first, out)?;
                 }
                 return Ok(has_diff);
             }
@@ -908,6 +988,7 @@ fn emit_diff_tree_entry(
                 if !opts.quiet && !diff_buf.is_empty() {
                     out.write_all(&diff_buf)?;
                 }
+                *first = false;
             }
             return Ok(has_diff);
         }
@@ -933,13 +1014,7 @@ fn emit_diff_tree_entry(
     let dense = opts.first_parent_or_combined.as_deref() != Some("c");
     let has_diff = render_combined_diff(repo, &p_trees, &res_tree, ps, opts, dense, &mut diff_buf)?;
     if has_diff || opts.always {
-        let header = format_diff_tree_commit_header(repo, &res_oid, opts)?;
-        if !header.is_empty() {
-            write_line_prefixed(out, &opts.line_prefix, header.as_bytes())?;
-        }
-        if !opts.quiet && !diff_buf.is_empty() {
-            out.write_all(&diff_buf)?;
-        }
+        emit_diff_tree_commit_record(repo, &res_oid, &diff_buf, true, opts, first, out)?;
     }
     Ok(has_diff)
 }
@@ -961,7 +1036,8 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
         opts.any_format_explicit = true;
     }
 
-    // In `diff-tree`, `-p`/`--stat`/`--numstat`/`--shortstat`/`--summary`/`--dirstat` imply `-r`.
+    // In `diff-tree`, `-p`/`--stat`/`--numstat`/`--shortstat`/`--summary`/`--dirstat`/`-c`/`--cc`
+    // imply `-r`.
     if opts.patch
         || opts.stat
         || opts.numstat
@@ -971,6 +1047,10 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
         || opts.detect_renames.is_some()
         || opts.detect_copies.is_some()
         || opts.break_rewrites.is_some()
+        || matches!(
+            opts.first_parent_or_combined.as_deref(),
+            Some("c") | Some("cc")
+        )
     {
         opts.recursive = true;
     }
@@ -1000,6 +1080,7 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
     if opts.stdin {
         let stdin = io::stdin();
         let mut any_diff = false;
+        let mut first = true;
         let has_diff = with_output_sink(&opts, |out| {
             for line in stdin.lock().lines() {
                 let line = line?;
@@ -1008,7 +1089,7 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
                     continue;
                 }
                 let toks: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
-                if emit_diff_tree_entry(&repo, &toks, ps_ref, &opts, out)? {
+                if emit_diff_tree_entry(&repo, &toks, ps_ref, &opts, &mut first, out)? {
                     any_diff = true;
                 }
             }
@@ -1027,8 +1108,9 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
         return Err(CliError::fatal("--merge-base only works with two commits"));
     }
 
+    let mut first = true;
     let has_diff = with_output_sink(&opts, |out| {
-        emit_diff_tree_entry(&repo, &tree_specs, ps_ref, &opts, out)
+        emit_diff_tree_entry(&repo, &tree_specs, ps_ref, &opts, &mut first, out)
     })?;
     Ok(if has_diff && opts.exit_code { 1 } else { 0 })
 }
@@ -1043,6 +1125,7 @@ fn run_diff_index(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
     let repo = Repo::open(global)?;
     opts.apply_config(repo.config(), false)?;
     opts.recursive = true;
+    opts.match_missing = opts.flag_m;
     finalize_relative_opt(&mut opts, repo.prefix());
 
     let (before_dd, after_dd, had_dd) = split_at_double_dash(&rem);
@@ -2435,5 +2518,276 @@ mod tests {
         let text_u = String::from_utf8(out_u).unwrap();
         // Modified file still survives --diff-filter=u and keeps its attached conflict header
         assert!(text_u.contains("remerge CONFLICT (content): Merge conflict in conflict.txt\n"));
+    }
+
+    #[test]
+    fn diff_no_index_raw_emits_zero_oids_while_patch_keeps_content_oids() {
+        let tr = TestRepo::new("no-index-raw");
+        let d1 = tr.root.join("d1");
+        let d2 = tr.root.join("d2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d1.join("a.txt"), b"hello\n").unwrap();
+        fs::write(d2.join("a.txt"), b"world\n").unwrap();
+
+        let (opts, _) = parse_diff_cli_opts(&[
+            "--raw".to_string(),
+            "--no-abbrev".to_string(),
+            "-p".to_string(),
+        ])
+        .unwrap();
+        let paths = vec![
+            d1.to_str().unwrap().to_string(),
+            d2.to_str().unwrap().to_string(),
+        ];
+        let (files, extra, mut opts, _) =
+            collect_no_index_diff(&tr.global_opts(), opts, &paths, None, true).unwrap();
+        assert!(extra.no_index);
+        let mut out = Vec::new();
+        render_diff_files_internal(&files, None, None, &extra, &opts, true, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let zero40 = "0".repeat(40);
+        // `--raw` emits zero old and new OIDs for `--no-index`.
+        assert!(text.contains(&format!(":100644 100644 {} {} M\t", zero40, zero40)));
+        // `-p` still emits non-zero content blob OIDs in `index a..b`.
+        assert!(text.contains("index ce013625030ba8dba906f756967f9e9ca394464a..cc628ccd10742baea8241c5924df992b5c019f71 100644"));
+
+        // With `--abbrev=4`, `--raw` emits `0000` (or `0000...` if ellipsis enabled).
+        opts.no_abbrev = false;
+        opts.abbrev = Some(4);
+        opts.patch = false;
+        let mut out_abbrev = Vec::new();
+        render_diff_files_internal(&files, None, None, &extra, &opts, false, &mut out_abbrev)
+            .unwrap();
+        let abbrev_text = String::from_utf8(out_abbrev).unwrap();
+        assert!(abbrev_text.starts_with(":100644 100644 0000"));
+    }
+
+    #[test]
+    fn diff_index_match_missing_treats_missing_worktree_as_unchanged() {
+        let tr = TestRepo::new("diff-index-m");
+        tr.write_worktree("kept.txt", b"one\n");
+        tr.write_worktree("gone.txt", b"two\n");
+        let (c1, _) = tr.commit_files(
+            &[
+                ("kept.txt", 0o100644, b"one\n"),
+                ("gone.txt", 0o100644, b"two\n"),
+            ],
+            vec![],
+            "initial\n",
+            Some("main"),
+        );
+        // Remove `gone.txt` from worktree only (still present in index and HEAD).
+        fs::remove_file(tr.root.join("gone.txt")).unwrap();
+
+        let repo = Repo::open(&tr.global_opts()).unwrap();
+        let tree_id = peel_to_tree(repo.odb(), &c1).unwrap();
+        let index = repo.index().unwrap();
+
+        // Without `-m`, missing worktree file is reported as Deleted.
+        let mut opts_default = DiffCliOpts::default();
+        opts_default.plumbing = true;
+        opts_default.recursive = true;
+        let (files_default, _) = collect_tree_to_worktree_diff(
+            &repo,
+            Some(&tree_id),
+            &index,
+            None,
+            &opts_default,
+            false,
+        )
+        .unwrap();
+        assert_eq!(files_default.len(), 1);
+        assert_eq!(files_default[0].status, rgit_revwalk_diff::DiffStatus::Deleted);
+        assert_eq!(files_default[0].old_path.as_deref(), Some(&b"gone.txt"[..]));
+
+        // With `-m` (`match_missing`), missing worktree file matches index -> no diff.
+        let mut opts_m = opts_default.clone();
+        opts_m.match_missing = true;
+        let (files_m, _) =
+            collect_tree_to_worktree_diff(&repo, Some(&tree_id), &index, None, &opts_m, false)
+                .unwrap();
+        assert!(files_m.is_empty());
+    }
+
+    #[test]
+    fn diff_tree_abbrev_combined_notes_and_pretty_separators() {
+        let tr = TestRepo::new("diff-tree-fixes");
+        let (base, _) = tr.commit_files(
+            &[("sub/a.txt", 0o100644, b"line1\n")],
+            vec![],
+            "base\n",
+            Some("main"),
+        );
+        let (p1, _) = tr.commit_files(
+            &[("sub/a.txt", 0o100644, b"line1\np1\n")],
+            vec![base],
+            "p1\n",
+            Some("main"),
+        );
+        let (p2, _) = tr.commit_files(
+            &[("sub/a.txt", 0o100644, b"line1\np2\n")],
+            vec![base],
+            "p2\n",
+            Some("side"),
+        );
+        let (merge_id, _) = tr.commit_files(
+            &[("sub/a.txt", 0o100644, b"line1\np1\np2\n")],
+            vec![p1, p2],
+            "merge commit\n",
+            Some("main"),
+        );
+
+        // Attach a commit note to `p1` under `refs/notes/commits`.
+        let odb = tr.open_odb();
+        let note_blob = odb.write(ObjectKind::Blob, b"my note\n").unwrap();
+        let note_tree_entry = rgit_object::TreeEntry::new(
+            rgit_object::FileMode::Regular,
+            p1.to_hex().into_bytes(),
+            note_blob,
+        );
+        let mut note_tree = rgit_object::Tree::new();
+        note_tree.insert(note_tree_entry);
+        let note_tree_id = odb.write(ObjectKind::Tree, &note_tree.serialize()).unwrap();
+        let sig = Signature::new("A U Thor", "author@example.com", Timestamp::new(1_700_000_000, 0));
+        let note_commit = Commit::new(
+            note_tree_id,
+            vec![],
+            sig.clone(),
+            sig,
+            Vec::new(),
+            "Notes added\n".to_string(),
+        );
+        let note_commit_id = odb
+            .write(ObjectKind::Commit, &note_commit.serialize())
+            .unwrap();
+        fs::create_dir_all(tr.git_dir().join("refs/notes")).unwrap();
+        fs::write(
+            tr.git_dir().join("refs/notes/commits"),
+            format!("{}\n", note_commit_id.to_hex()),
+        )
+        .unwrap();
+
+        let repo = Repo::open(&tr.global_opts()).unwrap();
+
+        // 1. `--abbrev=4` must NOT abbreviate commit OID header unless `--abbrev-commit` is set.
+        let (mut opts_abbrev, _) =
+            parse_diff_cli_opts(&["--abbrev=4".to_string(), "-r".to_string()]).unwrap();
+        opts_abbrev.plumbing = true;
+        let mut out1 = Vec::new();
+        let mut first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_abbrev, &mut first, &mut out1)
+            .unwrap();
+        let s1 = String::from_utf8(out1).unwrap();
+        assert!(s1.starts_with(&format!("{}\n", p1.to_hex())));
+
+        // With `--abbrev-commit`, commit OID header IS abbreviated.
+        opts_abbrev.abbrev_commit = Some(true);
+        let mut out1b = Vec::new();
+        first = true;
+        emit_diff_tree_entry(
+            &repo,
+            &[p1.to_hex()],
+            None,
+            &opts_abbrev,
+            &mut first,
+            &mut out1b,
+        )
+        .unwrap();
+        let s1b = String::from_utf8(out1b).unwrap();
+        assert!(s1b.starts_with(&p1.to_hex()[..4]));
+        assert!(!s1b.starts_with(&p1.to_hex()));
+
+        // 2. `-c` and `--cc` imply `-r` in `run_diff_tree` (nested `sub/a.txt` shown without `-r`).
+        let out_c_file = tr.root.join("diff-tree-c.out");
+        run_diff_tree(
+            &tr.global_opts(),
+            &[
+                "-c".to_string(),
+                format!("--output={}", out_c_file.display()),
+                merge_id.to_hex(),
+            ],
+        )
+        .unwrap();
+        let s_c = fs::read_to_string(&out_c_file).unwrap();
+        assert!(s_c.contains("::100644 100644 100644") && s_c.contains("\tsub/a.txt\n"));
+
+        let out_cc_file = tr.root.join("diff-tree-cc.out");
+        run_diff_tree(
+            &tr.global_opts(),
+            &[
+                "--cc".to_string(),
+                format!("--output={}", out_cc_file.display()),
+                merge_id.to_hex(),
+            ],
+        )
+        .unwrap();
+        let s_cc = fs::read_to_string(&out_cc_file).unwrap();
+        assert!(s_cc.contains("diff --cc sub/a.txt\n"));
+
+        // 3. `--pretty` hides notes by default, `--pretty --notes` shows them,
+        //    `--format=%N` shows them unless `--no-notes`.
+        let (mut opts_pretty, _) = parse_diff_cli_opts(&["--pretty".to_string()]).unwrap();
+        opts_pretty.plumbing = true;
+        opts_pretty.recursive = true;
+        let mut out_p = Vec::new();
+        first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_pretty, &mut first, &mut out_p)
+            .unwrap();
+        let sp = String::from_utf8(out_p).unwrap();
+        assert!(!sp.contains("Notes:"));
+        assert!(sp.contains("    p1\n\n:100644"));
+
+        let (mut opts_notes, _) =
+            parse_diff_cli_opts(&["--pretty".to_string(), "--notes".to_string()]).unwrap();
+        opts_notes.plumbing = true;
+        opts_notes.recursive = true;
+        let mut out_n = Vec::new();
+        first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_notes, &mut first, &mut out_n)
+            .unwrap();
+        let sn = String::from_utf8(out_n).unwrap();
+        assert!(sn.contains("Notes:\n    my note\n"));
+
+        let (mut opts_fmt_n, _) =
+            parse_diff_cli_opts(&["--format=%N".to_string(), "-s".to_string()]).unwrap();
+        opts_fmt_n.plumbing = true;
+        opts_fmt_n.always = true;
+        let mut out_fn = Vec::new();
+        first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_fmt_n, &mut first, &mut out_fn)
+            .unwrap();
+        assert_eq!(String::from_utf8(out_fn).unwrap(), "my note\n\n");
+
+        opts_fmt_n.notes = Some(None);
+        let mut out_non = Vec::new();
+        first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_fmt_n, &mut first, &mut out_non)
+            .unwrap();
+        assert_eq!(String::from_utf8(out_non).unwrap(), "\n");
+
+        // 4. Exact separators: `--pretty --patch-with-stat` uses `---\n`, `--pretty=oneline` uses none.
+        let (mut opts_pws, _) =
+            parse_diff_cli_opts(&["--pretty".to_string(), "--patch-with-stat".to_string()])
+                .unwrap();
+        opts_pws.plumbing = true;
+        opts_pws.recursive = true;
+        let mut out_pws = Vec::new();
+        first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_pws, &mut first, &mut out_pws)
+            .unwrap();
+        let spws = String::from_utf8(out_pws).unwrap();
+        assert!(spws.contains("    p1\n---\n sub/a.txt | 1 +\n"));
+
+        let (mut opts_one, _) =
+            parse_diff_cli_opts(&["--pretty=oneline".to_string(), "-p".to_string()]).unwrap();
+        opts_one.plumbing = true;
+        opts_one.recursive = true;
+        let mut out_one = Vec::new();
+        first = true;
+        emit_diff_tree_entry(&repo, &[p1.to_hex()], None, &opts_one, &mut first, &mut out_one)
+            .unwrap();
+        let sone = String::from_utf8(out_one).unwrap();
+        assert!(sone.starts_with(&format!("{} p1\ndiff --git a/sub/a.txt", p1.to_hex())));
     }
 }

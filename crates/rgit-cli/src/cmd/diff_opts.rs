@@ -139,6 +139,9 @@ pub struct DiffCliOpts {
     pub ignore_space_change: bool,
     /// Ignore blank line changes (`--ignore-blank-lines`).
     pub ignore_blank_lines: bool,
+    /// Ignore changes whose all lines match any of these POSIX ERE patterns (`-I<regex>` /
+    /// `--ignore-matching-lines=<regex>`).
+    pub ignore_matching_lines: Vec<String>,
     /// Detect renames (`-M[<n>]` / `--find-renames`).
     pub detect_renames: Option<u8>,
     /// Detect copies (`-C[<n>]` / `--find-copies`).
@@ -264,6 +267,13 @@ pub struct DiffCliOpts {
     pub diff_files_quiet: bool,
     /// `-m` flag (in `diff-tree`: show merge diffs per parent; in `diff-index`: match missing).
     pub flag_m: bool,
+    /// Treat files missing from the working tree as matching the index (`diff-index -m`).
+    pub match_missing: bool,
+    /// Explicit notes setting for commit headers (`--notes[=<ref>]` -> `Some(Some(ref))`,
+    /// `--no-notes` -> `Some(None)`, unspecified -> `None`).
+    pub notes: Option<Option<String>>,
+    /// Explicit commit OID abbreviation toggle (`--abbrev-commit` / `--no-abbrev-commit`).
+    pub abbrev_commit: Option<bool>,
     /// Treat intent-to-add entries as invisible in index (`--ita-invisible-in-index`).
     pub ita_invisible_in_index: bool,
     /// Explicit `--context` / `-U` flag set on CLI.
@@ -314,6 +324,7 @@ impl Default for DiffCliOpts {
             ignore_all_space: false,
             ignore_space_change: false,
             ignore_blank_lines: false,
+            ignore_matching_lines: Vec::new(),
             detect_renames: None,
             detect_copies: None,
             no_renames: false,
@@ -375,6 +386,9 @@ impl Default for DiffCliOpts {
             stage_filter: None,
             diff_files_quiet: false,
             flag_m: false,
+            match_missing: false,
+            notes: None,
+            abbrev_commit: None,
             ita_invisible_in_index: false,
             context_explicit: false,
             inter_hunk_context_explicit: false,
@@ -655,6 +669,12 @@ impl DiffCliOpts {
             || self.ignore_blank_lines
     }
 
+    /// Returns whether any hunk-ignoring diff flag is active (whitespace/blank-line ignore
+    /// flags or `-I<regex>` / `--ignore-matching-lines`).
+    pub(crate) fn has_hunk_ignore(&self) -> bool {
+        self.has_whitespace_ignore() || !self.ignore_matching_lines.is_empty()
+    }
+
     /// Returns whether blob hunks must be computed for the requested formats and exit-code checks.
     pub(crate) fn needs_hunks(&self, default_patch: bool) -> bool {
         let (show_patch, _) = self.effective_formats(default_patch);
@@ -665,7 +685,7 @@ impl DiffCliOpts {
             || self.dirstat.is_some()
             || self.check
             || self.pickaxe_g.is_some()
-            || (self.has_whitespace_ignore() && (self.quiet || self.exit_code))
+            || (self.has_hunk_ignore() && (self.quiet || self.exit_code))
     }
 }
 
@@ -1175,6 +1195,18 @@ pub fn parse_diff_opt(
             "--pretty" => {
                 opts.pretty = Some("medium".to_string());
             }
+            "--notes" => {
+                opts.notes = Some(Some(String::new()));
+            }
+            "--no-notes" => {
+                opts.notes = Some(None);
+            }
+            "--abbrev-commit" => {
+                opts.abbrev_commit = Some(true);
+            }
+            "--no-abbrev-commit" => {
+                opts.abbrev_commit = Some(false);
+            }
             "--base" => {
                 opts.stage_filter = Some(1);
             }
@@ -1389,10 +1421,25 @@ pub fn parse_diff_opt(
                     opts.output_file = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--output=") {
                     opts.output_file = Some(val.to_string());
+                } else if arg == "--ignore-matching-lines" {
+                    let val = take_next_arg(args, idx, "--ignore-matching-lines")?;
+                    crate::cmd::diff_userdiff::PosixRegex::compile(val.as_bytes(), true, false)
+                        .map_err(|e| {
+                            CliError::usage(format!("invalid regex given to -I: '{}': {}", val, e))
+                        })?;
+                    opts.ignore_matching_lines.push(val.to_string());
+                } else if let Some(val) = arg.strip_prefix("--ignore-matching-lines=") {
+                    crate::cmd::diff_userdiff::PosixRegex::compile(val.as_bytes(), true, false)
+                        .map_err(|e| {
+                            CliError::usage(format!("invalid regex given to -I: '{}': {}", val, e))
+                        })?;
+                    opts.ignore_matching_lines.push(val.to_string());
+                } else if let Some(val) = arg.strip_prefix("--notes=") {
+                    opts.notes = Some(Some(val.to_string()));
                 } else if let Some(val) = arg.strip_prefix("--pretty=") {
                     opts.pretty = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--format=") {
-                    opts.pretty = Some(format!("format:{}", val));
+                    opts.pretty = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--ignore-submodules=") {
                     opts.ignore_submodules = Some(val.to_string());
                 } else if arg.starts_with("--submodule=") || arg == "--submodule" {
@@ -1509,16 +1556,28 @@ pub fn parse_diff_opt(
                 ci += 1;
             }
             'U' => {
-                let val_str = if !rest.is_empty() {
-                    rest
+                if !rest.is_empty() {
+                    opts.context = parse_usize_opt("-U", &rest)?;
                 } else {
-                    take_next_arg(args, idx, "-U")?.to_string()
-                };
-                opts.context = parse_usize_opt("-U", &val_str)?;
+                    opts.context = 3;
+                }
                 opts.context_explicit = true;
                 opts.patch = true;
                 opts.no_patch = false;
                 opts.any_format_explicit = true;
+                break;
+            }
+            'I' => {
+                let val_str = if !rest.is_empty() {
+                    rest
+                } else {
+                    take_next_arg(args, idx, "-I")?.to_string()
+                };
+                crate::cmd::diff_userdiff::PosixRegex::compile(val_str.as_bytes(), true, false)
+                    .map_err(|e| {
+                        CliError::usage(format!("invalid regex given to -I: '{}': {}", val_str, e))
+                    })?;
+                opts.ignore_matching_lines.push(val_str);
                 break;
             }
             'M' => {
@@ -1662,6 +1721,7 @@ fn is_short_diff_flag(c: char) -> bool {
             | '2'
             | '3'
             | 'U'
+            | 'I'
             | 'M'
             | 'C'
             | 'B'
@@ -1721,6 +1781,8 @@ pub(crate) struct DiffExtra {
     pub(crate) blobs: HashMap<ObjectId, Vec<u8>>,
     /// Paths whose new side is a dirty worktree file (`--raw` prints zero dst OID).
     pub(crate) dirty_worktree_new: HashSet<Vec<u8>>,
+    /// True for `--no-index` diffs (`--raw` prints zero old and new OIDs while `-p` prints real OIDs).
+    pub(crate) no_index: bool,
     /// Paths that were broken by `-B` (`rewrite` in `--summary` / `B` in `--diff-filter`).
     pub(crate) broken_rewrites: HashMap<Vec<u8>, u8>,
     /// Optional `.gitattributes` stack. Loaded for worktree/index diffs, and for tree-to-tree

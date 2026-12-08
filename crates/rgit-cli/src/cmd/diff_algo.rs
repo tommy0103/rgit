@@ -7,11 +7,14 @@
 //! - Non-indent-heuristic change compaction (`compact_changes_no_indent`) for
 //!   `--no-indent-heuristic` / `diff.indentHeuristic=false`, mirroring Git's
 //!   `xdl_change_compact` without `XDF_INDENT_HEURISTIC`.
+//! - `-I<regex>` / `--ignore-matching-lines` region filtering using `diff_userdiff::PosixRegex`
+//!   with Git's exact `xdl_mark_ignorable_regex` / `xdl_get_hunk` merging rules.
 //! - Unified hunk reconstruction from `(old_changed, new_changed)` masks and `DiffFile`
 //!   construction from raw payloads (`build_diff_file_from_payloads`).
 
 use crate::cli_util::CliError;
 use crate::cmd::diff_opts::{is_gitlink_mode, DiffCliOpts};
+use crate::cmd::diff_userdiff::PosixRegex;
 use rgit_object::ObjectId;
 use rgit_revwalk_diff::{
     diff_blobs, is_binary_blob, DiffFile, DiffOptions, DiffStatus, Hunk, Line, LineKind,
@@ -329,9 +332,20 @@ fn extract_change_masks_from_hunks(
     (old_changed, new_changed)
 }
 
+fn compile_ignore_regexes(patterns: &[String]) -> Result<Vec<PosixRegex>, CliError> {
+    let mut out = Vec::with_capacity(patterns.len());
+    for pat in patterns {
+        let re = PosixRegex::compile(pat.as_bytes(), true, false).map_err(|e| {
+            CliError::usage(format!("invalid regex given to -I: '{}': {}", pat, e))
+        })?;
+        out.push(re);
+    }
+    Ok(out)
+}
+
 /// Computes hunks between two byte buffers, supporting `--ignore-space-at-eol`,
-/// `--ignore-cr-at-eol`, `--anchored=<text>`, and `--no-indent-heuristic` in addition
-/// to `rgit_revwalk_diff::diff_blobs`.
+/// `--ignore-cr-at-eol`, `--anchored=<text>`, `-I<regex>` / `--ignore-matching-lines`,
+/// and `--no-indent-heuristic` in addition to `rgit_revwalk_diff::diff_blobs`.
 pub(crate) fn compute_blob_hunks(
     old: &[u8],
     new: &[u8],
@@ -339,9 +353,14 @@ pub(crate) fn compute_blob_hunks(
     diff_opts: &DiffOptions,
 ) -> Result<Vec<Hunk>, CliError> {
     let has_eol_flags = cli_opts.ignore_space_at_eol || cli_opts.ignore_cr_at_eol;
+    let has_ignore_regex = !cli_opts.ignore_matching_lines.is_empty();
 
     // Fast path: delegate directly to rgit_revwalk_diff::diff_blobs when no extra flags apply.
-    if cli_opts.indent_heuristic && !has_eol_flags && cli_opts.anchored.is_empty() {
+    if cli_opts.indent_heuristic
+        && !has_eol_flags
+        && cli_opts.anchored.is_empty()
+        && !has_ignore_regex
+    {
         return diff_blobs(old, new, diff_opts).map_err(CliError::from);
     }
 
@@ -359,6 +378,7 @@ pub(crate) fn compute_blob_hunks(
 
     let old_lines = split_raw_lines(old);
     let new_lines = split_raw_lines(new);
+    let ignore_regexes = compile_ignore_regexes(&cli_opts.ignore_matching_lines)?;
 
     // Non-indent-heuristic path: obtain `-U0` change masks from `diff_blobs`, run Git's
     // non-indent `xdl_change_compact` on both sides using normalized line equality, and
@@ -428,6 +448,53 @@ pub(crate) fn compute_blob_hunks(
             diff_opts.context,
             diff_opts.inter_hunk_context,
             diff_opts.ignore_blank_lines,
+            &ignore_regexes,
+            diff_opts,
+        ));
+    }
+
+    // `-I<regex>` / `--ignore-matching-lines` with indent heuristic enabled: obtain `-U0`
+    // change masks from `diff_blobs` (which already applies indent compaction), then filter
+    // regions and rebuild hunks using exact `xdl_get_hunk` rules.
+    if has_ignore_regex {
+        let mut zero_opts = diff_opts.clone();
+        zero_opts.context = 0;
+        zero_opts.inter_hunk_context = 0;
+        zero_opts.function_context = false;
+        zero_opts.ignore_blank_lines = false;
+
+        let zero_hunks = if has_eol_flags {
+            let norm_old = build_eol_normalized_blob(
+                &old_lines,
+                cli_opts.ignore_space_at_eol,
+                cli_opts.ignore_cr_at_eol,
+            );
+            let norm_new = build_eol_normalized_blob(
+                &new_lines,
+                cli_opts.ignore_space_at_eol,
+                cli_opts.ignore_cr_at_eol,
+            );
+            diff_blobs(&norm_old, &norm_new, &zero_opts)?
+        } else {
+            diff_blobs(old, new, &zero_opts)?
+        };
+
+        if zero_hunks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (old_changed, new_changed) =
+            extract_change_masks_from_hunks(old_lines.len(), new_lines.len(), &zero_hunks);
+
+        return Ok(build_hunks_from_change_masks(
+            &old_lines,
+            &new_lines,
+            &old_changed,
+            &new_changed,
+            diff_opts.context,
+            diff_opts.inter_hunk_context,
+            diff_opts.ignore_blank_lines,
+            &ignore_regexes,
             diff_opts,
         ));
     }
@@ -536,6 +603,7 @@ fn compute_anchored_hunks(
     let mut new_changed = vec![false; new_lines.len()];
     let mut seg_cli = cli_opts.clone();
     seg_cli.anchored.clear();
+    seg_cli.ignore_matching_lines.clear();
     let mut seg_opts = diff_opts.clone();
     seg_opts.context = 0;
     seg_opts.inter_hunk_context = 0;
@@ -590,6 +658,7 @@ fn compute_anchored_hunks(
         }
     }
 
+    let ignore_regexes = compile_ignore_regexes(&cli_opts.ignore_matching_lines)?;
     Ok(build_hunks_from_change_masks(
         &old_lines,
         &new_lines,
@@ -598,6 +667,7 @@ fn compute_anchored_hunks(
         diff_opts.context,
         diff_opts.inter_hunk_context,
         diff_opts.ignore_blank_lines,
+        &ignore_regexes,
         diff_opts,
     ))
 }
@@ -623,6 +693,7 @@ fn build_hunks_from_change_masks(
     context: usize,
     inter_hunk_context: usize,
     ignore_blank_lines: bool,
+    ignore_regexes: &[PosixRegex],
     diff_opts: &DiffOptions,
 ) -> Vec<Hunk> {
     // Collect maximal change regions `(o_start, o_end, n_start, n_end, is_ignored)`.
@@ -647,40 +718,74 @@ fn build_hunks_from_change_masks(
         while ni < new_lines.len() && new_changed[ni] {
             ni += 1;
         }
-        let ignored = ignore_blank_lines
+        let blank_ignored = ignore_blank_lines
             && old_lines[o0..oi]
                 .iter()
                 .all(|(c, _)| is_blank_line_for_ignore(c, diff_opts))
             && new_lines[n0..ni]
                 .iter()
                 .all(|(c, _)| is_blank_line_for_ignore(c, diff_opts));
-        regions.push((o0, oi, n0, ni, ignored));
+        let regex_ignored = !ignore_regexes.is_empty()
+            && old_lines[o0..oi]
+                .iter()
+                .all(|(c, _)| ignore_regexes.iter().any(|re| re.find(c).is_some()))
+            && new_lines[n0..ni]
+                .iter()
+                .all(|(c, _)| ignore_regexes.iter().any(|re| re.find(c).is_some()));
+        regions.push((o0, oi, n0, ni, blank_ignored || regex_ignored));
     }
 
     if regions.is_empty() {
         return Vec::new();
     }
 
-    // Group adjacent regions separated by `<= 2 * context + inter_hunk_context` unchanged lines.
-    let merge_gap = context.saturating_mul(2).saturating_add(inter_hunk_context);
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut g_start = 0;
+    // Mark regions that are non-ignored, then propagate inclusion to adjacent ignored regions
+    // strictly inside `context` (matching Git's `xdl_get_hunk`).
+    let mut included: Vec<bool> = regions.iter().map(|r| !r.4).collect();
+    if !included.iter().any(|&inc| inc) {
+        return Vec::new();
+    }
     for i in 1..regions.len() {
-        let gap = regions[i].0 - regions[i - 1].1;
-        if gap > merge_gap {
-            groups.push((g_start, i));
-            g_start = i;
+        if included[i - 1] && !included[i] && regions[i].0 - regions[i - 1].1 < context {
+            included[i] = true;
         }
     }
-    groups.push((g_start, regions.len()));
+    for i in (0..regions.len().saturating_sub(1)).rev() {
+        if included[i + 1] && !included[i] && regions[i + 1].0 - regions[i].1 < context {
+            included[i] = true;
+        }
+    }
+
+    // Group included regions separated by `max(old_gap, new_gap) <= 2 * context + inter_hunk_context`.
+    let merge_gap = context.saturating_mul(2).saturating_add(inter_hunk_context);
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut cur_group: Option<(usize, usize)> = None;
+    for (i, &inc) in included.iter().enumerate() {
+        if !inc {
+            continue;
+        }
+        match cur_group {
+            None => cur_group = Some((i, i)),
+            Some((gs, ge)) => {
+                let old_gap = regions[i].0 - regions[ge].1;
+                let new_gap = regions[i].2 - regions[ge].3;
+                if old_gap.max(new_gap) <= merge_gap {
+                    cur_group = Some((gs, i));
+                } else {
+                    groups.push((gs, ge));
+                    cur_group = Some((i, i));
+                }
+            }
+        }
+    }
+    if let Some(g) = cur_group {
+        groups.push(g);
+    }
 
     let mut hunks = Vec::new();
     for (gs, ge) in groups {
-        if ignore_blank_lines && regions[gs..ge].iter().all(|r| r.4) {
-            continue;
-        }
         let first = regions[gs];
-        let last = regions[ge - 1];
+        let last = regions[ge];
         let o_begin = first.0.saturating_sub(context);
         let n_begin = first.2.saturating_sub(context);
         let o_end = (last.1 + context).min(old_lines.len());
@@ -689,7 +794,7 @@ fn build_hunks_from_change_masks(
         let mut lines = Vec::new();
         let mut co = o_begin;
         let mut cn = n_begin;
-        for &(ro0, ro1, rn0, rn1, _) in &regions[gs..ge] {
+        for &(ro0, ro1, rn0, rn1, _) in &regions[gs..=ge] {
             while co < ro0 && cn < rn0 {
                 lines.push(Line {
                     kind: LineKind::Context,
@@ -924,5 +1029,53 @@ mod tests {
         let (mut overridden, _) = parse_diff_cli_opts(&args4).unwrap();
         overridden.apply_config(&cfg, false).unwrap();
         assert!(overridden.indent_heuristic);
+    }
+
+    #[test]
+    fn ignore_matching_lines_filters_regions_and_merges_adjacent_context() {
+        let mut cli = DiffCliOpts::default();
+        cli.ignore_matching_lines = vec!["^A".to_string(), "^B".to_string()];
+        let diff_opts = cli.to_diff_options(None);
+
+        // All changed lines match `-I`: produces zero hunks.
+        let old_all = b"keep1\nA1\nB1\nkeep2\n";
+        let new_all = b"keep1\nA2\nB2\nkeep2\n";
+        let hunks_all = compute_blob_hunks(old_all, new_all, &cli, &diff_opts).unwrap();
+        assert!(hunks_all.is_empty());
+
+        // Ignored region at distance == context (3) is omitted, while non-ignored regions survive.
+        let old_sep = b"X\nc1\nc2\nc3\nc4\nc5\nc6\nZ\n";
+        let new_sep = b"Y\nc1\nc2\nc3\nA1\nc4\nc5\nc6\nW\n";
+        let hunks_sep = compute_blob_hunks(old_sep, new_sep, &cli, &diff_opts).unwrap();
+        assert_eq!(hunks_sep.len(), 2);
+        assert_eq!((hunks_sep[0].old_start, hunks_sep[0].old_count), (1, 4));
+        assert_eq!((hunks_sep[1].old_start, hunks_sep[1].old_count), (5, 4));
+
+        // Ignored region within `< context` (2) of a non-ignored region is pulled in and merged.
+        let old_pull = b"X\nc1\nc2\nc3\nc4\nc5\nZ\n";
+        let new_pull = b"Y\nc1\nc2\nc3\nA1\nc4\nc5\nW\n";
+        let hunks_pull = compute_blob_hunks(old_pull, new_pull, &cli, &diff_opts).unwrap();
+        assert_eq!(hunks_pull.len(), 1);
+        assert_eq!(
+            (
+                hunks_pull[0].old_start,
+                hunks_pull[0].old_count,
+                hunks_pull[0].new_start,
+                hunks_pull[0].new_count
+            ),
+            (1, 7, 1, 8)
+        );
+        assert!(hunks_pull[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == LineKind::Added && l.content == b"A1"));
+
+        // Also works with `--no-indent-heuristic`.
+        cli.indent_heuristic = false;
+        let hunks_no_indent = compute_blob_hunks(old_all, new_all, &cli, &diff_opts).unwrap();
+        assert!(hunks_no_indent.is_empty());
+        let hunks_pull_no_indent =
+            compute_blob_hunks(old_pull, new_pull, &cli, &diff_opts).unwrap();
+        assert_eq!(hunks_pull_no_indent.len(), 1);
     }
 }
