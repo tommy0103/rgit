@@ -8,6 +8,10 @@ use crate::cli_util::{
 };
 use crate::cmd::diff::{parse_diff_opt, DiffCliOpts};
 use crate::cmd::rev::{format_commit_cli_with_parents, DecorateMode, DecorationMap};
+use crate::cmd::rev_objects::{
+    map_walk_error, parse_disk_usage_arg, run_rev_list_objects, validate_tag_tips, MissingMode,
+    ObjectFilter,
+};
 use crate::cmd::rev_parse::{parse_rev_spec_with_hint, resolve_rev_with_hint, DisambiguateHint};
 use crate::cmd::rev_simplify::{needs_history_simplification, run_simplified_walk, SortMode};
 use crate::global::GlobalOpts;
@@ -23,7 +27,6 @@ use rgit_revwalk_diff::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 
 // ===========================================================================
@@ -970,97 +973,6 @@ pub(crate) fn compute_symmetric_side_info(
 // Shared WalkOpts & revision argument parser for rev-list / log / shortlog
 // ===========================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MissingMode {
-    Error,
-    AllowAny,
-    Print,
-    AllowPromisor,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum ObjectFilter {
-    BlobNone,
-    BlobLimit(u64),
-    TreeDepth(usize),
-    ObjectType(ObjectKind),
-    Combine(Vec<ObjectFilter>),
-}
-
-impl ObjectFilter {
-    fn parse(spec: &str) -> Result<Self, CliError> {
-        if spec == "blob:none" {
-            return Ok(ObjectFilter::BlobNone);
-        }
-        if let Some(lim) = spec.strip_prefix("blob:limit=") {
-            let bytes = parse_size_unit(lim)?;
-            return Ok(ObjectFilter::BlobLimit(bytes));
-        }
-        if let Some(depth_str) = spec.strip_prefix("tree:") {
-            let d = depth_str
-                .parse::<usize>()
-                .map_err(|_| CliError::fatal(format!("invalid tree filter depth '{}'", spec)))?;
-            return Ok(ObjectFilter::TreeDepth(d));
-        }
-        if let Some(kind_str) = spec.strip_prefix("object:type=") {
-            let kind = match kind_str {
-                "blob" => ObjectKind::Blob,
-                "tree" => ObjectKind::Tree,
-                "commit" => ObjectKind::Commit,
-                "tag" => ObjectKind::Tag,
-                _ => {
-                    return Err(CliError::fatal(format!(
-                        "invalid object type in filter '{}'",
-                        spec
-                    )));
-                }
-            };
-            return Ok(ObjectFilter::ObjectType(kind));
-        }
-        if let Some(rest) = spec.strip_prefix("combine:") {
-            let mut sub = Vec::new();
-            for part in rest.split('+') {
-                sub.push(ObjectFilter::parse(part)?);
-            }
-            return Ok(ObjectFilter::Combine(sub));
-        }
-        Err(CliError::fatal(format!("invalid filter-spec '{}'", spec)))
-    }
-
-    fn allows(&self, kind: ObjectKind, size: u64, tree_depth: usize) -> bool {
-        match self {
-            ObjectFilter::BlobNone => kind != ObjectKind::Blob,
-            ObjectFilter::BlobLimit(limit) => kind != ObjectKind::Blob || size < *limit,
-            ObjectFilter::TreeDepth(max_d) => match kind {
-                ObjectKind::Commit | ObjectKind::Tag => true,
-                ObjectKind::Tree | ObjectKind::Blob => tree_depth < *max_d,
-            },
-            ObjectFilter::ObjectType(req) => kind == *req,
-            ObjectFilter::Combine(filters) => {
-                filters.iter().all(|f| f.allows(kind, size, tree_depth))
-            }
-        }
-    }
-}
-
-fn parse_size_unit(raw: &str) -> Result<u64, CliError> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err(CliError::fatal("empty size value"));
-    }
-    let last = s.as_bytes()[s.len() - 1];
-    let (num_str, mult) = match last {
-        b'k' | b'K' => (&s[..s.len() - 1], 1024u64),
-        b'm' | b'M' => (&s[..s.len() - 1], 1024u64 * 1024),
-        b'g' | b'G' => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
-        _ => (s, 1u64),
-    };
-    let n = num_str
-        .parse::<u64>()
-        .map_err(|_| CliError::fatal(format!("invalid size value '{}'", raw)))?;
-    Ok(n.saturating_mul(mult))
-}
-
 pub(crate) struct WalkOpts {
     pub(crate) include: Vec<ObjectId>,
     pub(crate) exclude: Vec<ObjectId>,
@@ -1134,6 +1046,7 @@ pub(crate) struct WalkOpts {
 
     // rev-list specific
     pub(crate) count: bool,
+    pub(crate) quiet: bool,
     pub(crate) objects: bool,
     pub(crate) objects_edge: bool,
     pub(crate) objects_edge_aggressive: bool,
@@ -1142,7 +1055,10 @@ pub(crate) struct WalkOpts {
     pub(crate) in_commit_order: bool,
     pub(crate) missing_mode: MissingMode,
     pub(crate) filter_spec: Option<ObjectFilter>,
+    pub(crate) filter_raw_specs: Vec<String>,
     pub(crate) filter_print_omitted: bool,
+    pub(crate) filter_provided_objects: bool,
+    pub(crate) use_bitmap_index: bool,
     pub(crate) disk_usage: Option<bool>, // Some(human)
     pub(crate) verify_objects: bool,
     pub(crate) bisect: bool,
@@ -1229,6 +1145,7 @@ impl Default for WalkOpts {
             source: false,
             graph: false,
             count: false,
+            quiet: false,
             objects: false,
             objects_edge: false,
             objects_edge_aggressive: false,
@@ -1237,7 +1154,10 @@ impl Default for WalkOpts {
             in_commit_order: false,
             missing_mode: MissingMode::Error,
             filter_spec: None,
+            filter_raw_specs: Vec::new(),
             filter_print_omitted: false,
+            filter_provided_objects: false,
+            use_bitmap_index: false,
             disk_usage: None,
             verify_objects: false,
             bisect: false,
@@ -1484,9 +1404,15 @@ pub(crate) fn parse_walk_args(
                 w.objects = true;
                 w.verify_objects = true;
             }
+            "--quiet" => w.quiet = true,
             "--filter-print-omitted" => w.filter_print_omitted = true,
-            "--disk-usage" => w.disk_usage = Some(false),
-            "--disk-usage=human" => w.disk_usage = Some(true),
+            "--filter-provided-objects" => w.filter_provided_objects = true,
+            "--no-filter" => {
+                w.filter_spec = None;
+                w.filter_raw_specs.clear();
+            }
+            "--use-bitmap-index" => w.use_bitmap_index = true,
+            "--no-use-bitmap-index" => w.use_bitmap_index = false,
             "--ancestry-path" => {
                 w.ancestry_path = true;
                 w.ancestry_path_implicit_bottoms = true;
@@ -1732,7 +1658,12 @@ pub(crate) fn parse_walk_args(
                 let spec = args
                     .get(i)
                     .ok_or_else(|| CliError::usage("--filter requires a filter spec"))?;
-                w.filter_spec = Some(ObjectFilter::parse(spec)?);
+                ObjectFilter::add_to_slot(
+                    &mut w.filter_spec,
+                    &mut w.filter_raw_specs,
+                    repo,
+                    spec,
+                )?;
             }
             _ => {
                 consumed = false;
@@ -2000,7 +1931,17 @@ pub(crate) fn parse_walk_args(
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--filter=") {
-            w.filter_spec = Some(ObjectFilter::parse(rest)?);
+            ObjectFilter::add_to_slot(
+                &mut w.filter_spec,
+                &mut w.filter_raw_specs,
+                repo,
+                rest,
+            )?;
+            i += 1;
+            continue;
+        }
+        if let Some(human) = parse_disk_usage_arg(arg)? {
+            w.disk_usage = Some(human);
             i += 1;
             continue;
         }
@@ -2303,6 +2244,23 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     if w.graph && w.no_walk.is_some() {
         return Err(CliError::fatal("cannot combine --no-walk with --graph"));
     }
+    if w.disk_usage.is_some() {
+        if w.count {
+            return Err(CliError::fatal("options '--disk-usage' and '--count' cannot be used together"));
+        }
+        if w.header {
+            return Err(CliError::fatal("options '--disk-usage' and '--header' cannot be used together"));
+        }
+        if w.pretty.is_some() {
+            return Err(CliError::fatal("options '--disk-usage' and '--pretty' cannot be used together"));
+        }
+        if w.graph {
+            return Err(CliError::fatal("options '--disk-usage' and '--graph' cannot be used together"));
+        }
+        if w.bisect {
+            return Err(CliError::fatal("options '--disk-usage' and '--bisect' cannot be used together"));
+        }
+    }
 
     if w.walk_reflogs {
         return crate::cmd::reflog::run_rev_list_walk_reflogs(&repo, opts, &w);
@@ -2357,6 +2315,7 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         && !w.objects
         && !w.children
         && w.disk_usage.is_none()
+        && !w.quiet
         && !w.boundary
         && w.indexed_include.is_empty()
         && w.indexed_exclude.is_empty()
@@ -2385,7 +2344,7 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         }
         if w.count {
             let mut n = 0usize;
-            while walk.next()?.is_some() {
+            while walk.next().map_err(map_walk_error)?.is_some() {
                 n += 1;
             }
             println!("{}", n);
@@ -2394,11 +2353,15 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         let stdout = io::stdout();
         let mut out = BufWriter::new(stdout.lock());
         let mut first = true;
-        while let Some(cid) = walk.next()? {
+        while let Some(cid) = walk.next().map_err(map_walk_error)? {
             emit_rev_list_commit(&repo, &w, &cid, None, None, &mut first, &mut out)?;
         }
         out.flush()?;
         return Ok(0);
+    }
+
+    if w.objects || w.disk_usage.is_some() {
+        validate_tag_tips(repo.odb(), &w.include)?;
     }
 
     // Materialize commits via `--no-walk`, exact history-simplification engine, or `RevWalk`.
@@ -2447,7 +2410,7 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         walk.set_first_parent(w.first_parent);
         walk.set_boundary(w.boundary);
         walk.set_symmetric(w.symmetric);
-        let list = walk.collect_all()?;
+        let list = walk.collect_all().map_err(map_walk_error)?;
         let bounds = if w.boundary {
             walk.boundary_commits().to_vec()
         } else {
@@ -2540,6 +2503,10 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     // `--objects` / `--disk-usage` / `--verify-objects`
     if w.objects || w.disk_usage.is_some() {
         return run_rev_list_objects(&repo, &w, &filtered, &boundaries, pathspec.as_ref());
+    }
+
+    if w.quiet {
+        return Ok(0);
     }
 
     // `--count`
@@ -2950,578 +2917,6 @@ fn run_rev_list_bisect(repo: &Repo, w: &WalkOpts) -> Result<i32, CliError> {
         println!("{}", scored[0].0);
     }
     Ok(0)
-}
-
-// ===========================================================================
-// `--objects` / `--indexed-objects` / `--disk-usage` / `--verify-objects`
-// ===========================================================================
-
-#[allow(clippy::too_many_arguments)]
-fn emit_indexed_objects(
-    odb: &Odb,
-    w: &WalkOpts,
-    excluded_objs: &HashSet<ObjectId>,
-    seen: &mut HashSet<ObjectId>,
-    pathspec: Option<&Pathspec>,
-    emitted: &mut Vec<(ObjectId, Option<String>, u64)>,
-    omitted: &mut Vec<ObjectId>,
-    missing: &mut Vec<ObjectId>,
-    total_du: &mut u64,
-) -> Result<(), CliError> {
-    for (oid, path, is_tree) in &w.indexed_include {
-        if *is_tree {
-            if let Some(ps) = pathspec {
-                if !path.is_empty()
-                    && !ps.matches_prefix(path.as_bytes())
-                    && !ps.matches(path.as_bytes(), true)
-                {
-                    continue;
-                }
-            }
-            collect_tree_objects(
-                odb,
-                oid,
-                path,
-                0,
-                excluded_objs,
-                seen,
-                w,
-                pathspec,
-                emitted,
-                omitted,
-                missing,
-                total_du,
-            )?;
-        } else {
-            if let Some(ps) = pathspec {
-                if !ps.matches(path.as_bytes(), false) {
-                    continue;
-                }
-            }
-            if excluded_objs.contains(oid) || !seen.insert(*oid) {
-                continue;
-            }
-            match odb.read(oid)? {
-                Some(bobj) => {
-                    let blen = bobj.data().len() as u64;
-                    let bsz = object_disk_size(odb, oid, blen);
-                    if filter_allows(w.filter_spec.as_ref(), bobj.kind(), blen, 0) {
-                        *total_du = total_du.saturating_add(bsz);
-                        emitted.push((*oid, Some(path.clone()), bsz));
-                    } else {
-                        omitted.push(*oid);
-                    }
-                }
-                None => handle_missing_obj(w.missing_mode, oid, missing)?,
-            }
-        }
-    }
-    Ok(())
-}
-
-fn run_rev_list_objects(
-    repo: &Repo,
-    w: &WalkOpts,
-    commits: &[ObjectId],
-    boundaries: &[ObjectId],
-    pathspec: Option<&Pathspec>,
-) -> Result<i32, CliError> {
-    let odb = repo.odb();
-
-    // Collect excluded objects from negative tips, boundary commits, and `--not --indexed-objects`.
-    let mut excluded_objs: HashSet<ObjectId> = HashSet::new();
-    let mut exclude_trees: Vec<ObjectId> = Vec::new();
-    for &ex in &w.exclude {
-        if let Ok(Some(obj)) = odb.read(&ex) {
-            match obj.kind() {
-                ObjectKind::Commit => {
-                    if let Ok(c) = Commit::parse(obj.data()) {
-                        exclude_trees.push(*c.tree());
-                    }
-                }
-                ObjectKind::Tree => exclude_trees.push(ex),
-                ObjectKind::Tag => {
-                    if let Ok(Some(cid)) = peel(odb, &ex, ObjectKind::Commit) {
-                        if let Ok(Some(co)) = odb.read(&cid) {
-                            if let Ok(c) = Commit::parse(co.data()) {
-                                exclude_trees.push(*c.tree());
-                            }
-                        }
-                    }
-                }
-                ObjectKind::Blob => {
-                    excluded_objs.insert(ex);
-                }
-            }
-        } else if ex == empty_tree_oid() {
-            excluded_objs.insert(ex);
-        }
-    }
-    for &(oid, is_tree) in &w.indexed_exclude {
-        if is_tree {
-            exclude_trees.push(oid);
-        } else {
-            excluded_objs.insert(oid);
-        }
-    }
-    for &b in boundaries {
-        if let Ok(Some(co)) = odb.read(&b) {
-            if co.kind() == ObjectKind::Commit {
-                if let Ok(c) = Commit::parse(co.data()) {
-                    exclude_trees.push(*c.tree());
-                }
-            }
-        }
-    }
-    for t in exclude_trees {
-        mark_tree_excluded(odb, &t, &mut excluded_objs);
-    }
-
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut emitted: Vec<(ObjectId, Option<String>, u64)> = Vec::new();
-    let mut omitted: Vec<ObjectId> = Vec::new();
-    let mut missing: Vec<ObjectId> = Vec::new();
-    let mut total_du: u64 = 0;
-
-    if w.in_commit_order {
-        for &tip in &w.include {
-            emit_non_commit_tip(
-                odb,
-                &tip,
-                &excluded_objs,
-                &mut seen,
-                w,
-                pathspec,
-                &mut emitted,
-                &mut omitted,
-                &mut missing,
-                &mut total_du,
-            )?;
-        }
-        emit_indexed_objects(
-            odb,
-            w,
-            &excluded_objs,
-            &mut seen,
-            pathspec,
-            &mut emitted,
-            &mut omitted,
-            &mut missing,
-            &mut total_du,
-        )?;
-        for &cid in commits {
-            match odb.read(&cid)? {
-                Some(obj) => {
-                    if seen.insert(cid) {
-                        let sz = object_disk_size(odb, &cid, obj.data().len() as u64);
-                        if filter_allows(
-                            w.filter_spec.as_ref(),
-                            ObjectKind::Commit,
-                            obj.data().len() as u64,
-                            0,
-                        ) {
-                            total_du = total_du.saturating_add(sz);
-                            emitted.push((cid, None, sz));
-                        } else {
-                            omitted.push(cid);
-                        }
-                    }
-                    if obj.kind() == ObjectKind::Commit {
-                        let commit = Commit::parse(obj.data())?;
-                        collect_tree_objects(
-                            odb,
-                            commit.tree(),
-                            "",
-                            0,
-                            &excluded_objs,
-                            &mut seen,
-                            w,
-                            pathspec,
-                            &mut emitted,
-                            &mut omitted,
-                            &mut missing,
-                            &mut total_du,
-                        )?;
-                    }
-                }
-                None => handle_missing_obj(w.missing_mode, &cid, &mut missing)?,
-            }
-        }
-    } else {
-        // Default Git ordering: emit ALL commits first, then non-commit tips, indexed objects & trees/blobs.
-        let mut commit_trees: Vec<ObjectId> = Vec::with_capacity(commits.len());
-        for &cid in commits {
-            match odb.read(&cid)? {
-                Some(obj) => {
-                    if seen.insert(cid) {
-                        let sz = object_disk_size(odb, &cid, obj.data().len() as u64);
-                        if filter_allows(
-                            w.filter_spec.as_ref(),
-                            ObjectKind::Commit,
-                            obj.data().len() as u64,
-                            0,
-                        ) {
-                            total_du = total_du.saturating_add(sz);
-                            emitted.push((cid, None, sz));
-                        } else {
-                            omitted.push(cid);
-                        }
-                    }
-                    if obj.kind() == ObjectKind::Commit {
-                        let commit = Commit::parse(obj.data())?;
-                        commit_trees.push(*commit.tree());
-                    }
-                }
-                None => handle_missing_obj(w.missing_mode, &cid, &mut missing)?,
-            }
-        }
-        for &tip in &w.include {
-            emit_non_commit_tip(
-                odb,
-                &tip,
-                &excluded_objs,
-                &mut seen,
-                w,
-                pathspec,
-                &mut emitted,
-                &mut omitted,
-                &mut missing,
-                &mut total_du,
-            )?;
-        }
-        emit_indexed_objects(
-            odb,
-            w,
-            &excluded_objs,
-            &mut seen,
-            pathspec,
-            &mut emitted,
-            &mut omitted,
-            &mut missing,
-            &mut total_du,
-        )?;
-        for tree_id in commit_trees {
-            collect_tree_objects(
-                odb,
-                &tree_id,
-                "",
-                0,
-                &excluded_objs,
-                &mut seen,
-                w,
-                pathspec,
-                &mut emitted,
-                &mut omitted,
-                &mut missing,
-                &mut total_du,
-            )?;
-        }
-    }
-
-    if w.verify_objects {
-        return Ok(0);
-    }
-    if let Some(human) = w.disk_usage {
-        if human {
-            println!("{}", format_human_bytes(total_du));
-        } else {
-            println!("{}", total_du);
-        }
-        return Ok(0);
-    }
-    if w.count {
-        println!("{}", emitted.len());
-        return Ok(0);
-    }
-
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    for (oid, path, _) in &emitted {
-        if w.no_object_names {
-            writeln!(out, "{}", oid)?;
-        } else if let Some(p) = path {
-            writeln!(out, "{} {}", oid, p)?;
-        } else {
-            writeln!(out, "{}", oid)?;
-        }
-    }
-    if w.filter_print_omitted {
-        for oid in &omitted {
-            writeln!(out, "~{}", oid)?;
-        }
-    }
-    for oid in &missing {
-        writeln!(out, "?{}", oid)?;
-    }
-    out.flush()?;
-    Ok(0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_non_commit_tip(
-    odb: &Odb,
-    tip: &ObjectId,
-    excluded_objs: &HashSet<ObjectId>,
-    seen: &mut HashSet<ObjectId>,
-    w: &WalkOpts,
-    pathspec: Option<&Pathspec>,
-    emitted: &mut Vec<(ObjectId, Option<String>, u64)>,
-    omitted: &mut Vec<ObjectId>,
-    missing: &mut Vec<ObjectId>,
-    total_du: &mut u64,
-) -> Result<(), CliError> {
-    match odb.read(tip)? {
-        Some(obj) => match obj.kind() {
-            ObjectKind::Tag => {
-                if seen.insert(*tip) && !excluded_objs.contains(tip) {
-                    let sz = object_disk_size(odb, tip, obj.data().len() as u64);
-                    if filter_allows(w.filter_spec.as_ref(), ObjectKind::Tag, sz, 0) {
-                        *total_du = total_du.saturating_add(sz);
-                        emitted.push((*tip, None, sz));
-                    } else {
-                        omitted.push(*tip);
-                    }
-                }
-            }
-            ObjectKind::Tree => {
-                collect_tree_objects(
-                    odb,
-                    tip,
-                    "",
-                    0,
-                    excluded_objs,
-                    seen,
-                    w,
-                    pathspec,
-                    emitted,
-                    omitted,
-                    missing,
-                    total_du,
-                )?;
-            }
-            ObjectKind::Blob => {
-                if seen.insert(*tip) && !excluded_objs.contains(tip) {
-                    let sz = object_disk_size(odb, tip, obj.data().len() as u64);
-                    if filter_allows(
-                        w.filter_spec.as_ref(),
-                        ObjectKind::Blob,
-                        obj.data().len() as u64,
-                        0,
-                    ) {
-                        *total_du = total_du.saturating_add(sz);
-                        emitted.push((*tip, None, sz));
-                    } else {
-                        omitted.push(*tip);
-                    }
-                }
-            }
-            ObjectKind::Commit => {}
-        },
-        None if *tip == empty_tree_oid() => {
-            collect_tree_objects(
-                odb,
-                tip,
-                "",
-                0,
-                excluded_objs,
-                seen,
-                w,
-                pathspec,
-                emitted,
-                omitted,
-                missing,
-                total_du,
-            )?;
-        }
-        None => handle_missing_obj(w.missing_mode, tip, missing)?,
-    }
-    Ok(())
-}
-
-fn filter_allows(
-    filter: Option<&ObjectFilter>,
-    kind: ObjectKind,
-    raw_size: u64,
-    depth: usize,
-) -> bool {
-    match filter {
-        Some(f) => f.allows(kind, raw_size, depth),
-        None => true,
-    }
-}
-
-fn handle_missing_obj(
-    mode: MissingMode,
-    oid: &ObjectId,
-    missing: &mut Vec<ObjectId>,
-) -> Result<(), CliError> {
-    match mode {
-        MissingMode::Error => Err(CliError::fatal(format!("missing object {}", oid))),
-        MissingMode::AllowAny | MissingMode::AllowPromisor => Ok(()),
-        MissingMode::Print => {
-            if !missing.contains(oid) {
-                missing.push(*oid);
-            }
-            Ok(())
-        }
-    }
-}
-
-fn object_disk_size(odb: &Odb, oid: &ObjectId, raw_len: u64) -> u64 {
-    let hex = oid.to_hex();
-    let loose = odb.objects_dir().join(&hex[..2]).join(&hex[2..]);
-    if let Ok(meta) = fs::metadata(&loose) {
-        return meta.len();
-    }
-    raw_len
-}
-
-fn format_human_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{} bytes", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.2} KiB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
-}
-
-fn mark_tree_excluded(odb: &Odb, tree_id: &ObjectId, excluded: &mut HashSet<ObjectId>) {
-    if !excluded.insert(*tree_id) {
-        return;
-    }
-    let Ok(Some(obj)) = odb.read(tree_id) else {
-        return;
-    };
-    if obj.kind() != ObjectKind::Tree {
-        return;
-    }
-    let Ok(tree) = Tree::parse(obj.data()) else {
-        return;
-    };
-    for ent in tree.entries() {
-        if ent.mode() == FileMode::Gitlink {
-            continue;
-        }
-        if ent.mode() == FileMode::Tree {
-            mark_tree_excluded(odb, ent.id(), excluded);
-        } else {
-            excluded.insert(*ent.id());
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_tree_objects(
-    odb: &Odb,
-    tree_id: &ObjectId,
-    prefix: &str,
-    depth: usize,
-    excluded: &HashSet<ObjectId>,
-    seen: &mut HashSet<ObjectId>,
-    w: &WalkOpts,
-    pathspec: Option<&Pathspec>,
-    emitted: &mut Vec<(ObjectId, Option<String>, u64)>,
-    omitted: &mut Vec<ObjectId>,
-    missing: &mut Vec<ObjectId>,
-    total_du: &mut u64,
-) -> Result<(), CliError> {
-    if excluded.contains(tree_id) || !seen.insert(*tree_id) {
-        return Ok(());
-    }
-    let (raw_len, tree_obj) = match odb.read(tree_id)? {
-        Some(obj) => {
-            if obj.kind() != ObjectKind::Tree {
-                return Err(CliError::fatal(format!(
-                    "object {} is {}, expected tree",
-                    tree_id,
-                    obj.kind()
-                )));
-            }
-            (obj.data().len() as u64, Some(obj))
-        }
-        None if *tree_id == empty_tree_oid() => (0, None),
-        None => return handle_missing_obj(w.missing_mode, tree_id, missing),
-    };
-    let sz = if tree_obj.is_some() {
-        object_disk_size(odb, tree_id, raw_len)
-    } else {
-        0
-    };
-    if filter_allows(w.filter_spec.as_ref(), ObjectKind::Tree, raw_len, depth) {
-        *total_du = total_du.saturating_add(sz);
-        emitted.push((*tree_id, Some(prefix.to_string()), sz));
-    } else {
-        omitted.push(*tree_id);
-        if matches!(w.filter_spec, Some(ObjectFilter::TreeDepth(_))) {
-            return Ok(());
-        }
-    }
-
-    let Some(obj) = tree_obj else {
-        return Ok(());
-    };
-    let tree = Tree::parse(obj.data())?;
-    for ent in tree.entries() {
-        if ent.mode() == FileMode::Gitlink {
-            continue;
-        }
-        let name = String::from_utf8_lossy(ent.name());
-        let child_path = if prefix.is_empty() {
-            name.into_owned()
-        } else {
-            format!("{}/{}", prefix, name)
-        };
-        if ent.mode() == FileMode::Tree {
-            if let Some(ps) = pathspec {
-                if !ps.matches_prefix(child_path.as_bytes())
-                    && !ps.matches(child_path.as_bytes(), true)
-                {
-                    continue;
-                }
-            }
-            collect_tree_objects(
-                odb,
-                ent.id(),
-                &child_path,
-                depth + 1,
-                excluded,
-                seen,
-                w,
-                pathspec,
-                emitted,
-                omitted,
-                missing,
-                total_du,
-            )?;
-        } else {
-            if let Some(ps) = pathspec {
-                if !ps.matches(child_path.as_bytes(), false) {
-                    continue;
-                }
-            }
-            let blob_id = *ent.id();
-            if excluded.contains(&blob_id) || !seen.insert(blob_id) {
-                continue;
-            }
-            match odb.read(&blob_id)? {
-                Some(bobj) => {
-                    let blen = bobj.data().len() as u64;
-                    let bsz = object_disk_size(odb, &blob_id, blen);
-                    if filter_allows(w.filter_spec.as_ref(), bobj.kind(), blen, depth + 1) {
-                        *total_du = total_du.saturating_add(bsz);
-                        emitted.push((blob_id, Some(child_path), bsz));
-                    } else {
-                        omitted.push(blob_id);
-                    }
-                }
-                None => handle_missing_obj(w.missing_mode, &blob_id, missing)?,
-            }
-        }
-    }
-    Ok(())
 }
 
 // ===========================================================================
