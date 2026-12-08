@@ -2,11 +2,15 @@
 //!
 //! Hidden invariants:
 //! - Standard forward/reverse blame (default indent heuristic, no `--first-parent`, no grafts,
-//!   at most one boundary commit) delegates directly to `rgit_revwalk_diff::blame_range_detailed`,
-//!   preserving the bounded-I/O real-repo fast path (`fftools/ffmpeg.c`, `Objects/dictobject.c`).
+//!   at most one boundary commit, no `-M`/`-C` copy/move flags, no CRLF/contents worktree
+//!   override, and tracked in `HEAD` without `MERGE_HEAD`) delegates directly to
+//!   `rgit_revwalk_diff::blame_range_detailed`, preserving the bounded-I/O real-repo fast path
+//!   (`fftools/ffmpeg.c`, `Objects/dictobject.c`).
 //! - When `--first-parent`, `--no-indent-heuristic` / `diff.indentHeuristic=false`, `.git/info/grafts`
-//!   (`$GIT_GRAFT_FILE`), or multiple boundary commits are active, this module runs the CLI
-//!   forward or reverse blame engine directly using `cmd::diff_algo::compute_blob_hunks`.
+//!   (`$GIT_GRAFT_FILE`), multiple boundary commits, `-M[<num>]` / `-C[<num>]` (levels 1/2/3),
+//!   CRLF-normalized / `--contents` worktree overrides, newly staged/renamed index files, or
+//!   `MERGE_HEAD` are active, this module runs the CLI forward or reverse blame engine directly
+//!   using `cmd::diff_algo::compute_blob_hunks`.
 //! - Commit summaries follow Git's `get_commit_info` rule: the first non-blank line (skipping
 //!   lines containing only whitespace, preserving leading spaces on the chosen line, stripping
 //!   only trailing `\r`), with `(<40-hex-oid>)` fallback.
@@ -14,12 +18,13 @@
 use crate::cli_util::{peel_to_commit, CliError};
 use crate::cmd::diff_algo::compute_blob_hunks;
 use crate::cmd::diff_opts::DiffCliOpts;
-use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Timestamp, Tree};
+use rgit_index_worktree::Index;
+use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Signature, Timestamp, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{RefStore, RepoPaths};
 use rgit_revwalk_diff::{
-    blame_range_detailed, BlameCommitMeta, BlameLine, BlameOptions, BlameResult,
-    DetailedBlameResult, DiffAlgorithm, DiffOptions, Hunk,
+    blame_range_detailed, diff_trees, similarity_score, BlameCommitMeta, BlameLine, BlameOptions,
+    BlameResult, DetailedBlameResult, DiffAlgorithm, DiffOptions, DiffStatus, Hunk,
 };
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -33,6 +38,8 @@ pub(crate) struct BlameEngineRequest<'a> {
     pub(crate) paths: &'a RepoPaths,
     pub(crate) rel_path: &'a [u8],
     pub(crate) start_rev: Option<&'a ObjectId>,
+    /// Optional explicit parent commit for synthetic `--contents` blame (overrides `HEAD`).
+    pub(crate) fake_parent: Option<&'a ObjectId>,
     pub(crate) boundary_revs: &'a [ObjectId],
     /// Sorted, disjoint, non-adjacent 1-based inclusive line ranges. Empty slice means full file.
     pub(crate) line_ranges: &'a [(usize, usize)],
@@ -40,6 +47,20 @@ pub(crate) struct BlameEngineRequest<'a> {
     pub(crate) first_parent: bool,
     pub(crate) indent_heuristic: bool,
     pub(crate) grafts: &'a HashMap<ObjectId, Vec<ObjectId>>,
+    /// Whether intra-file line movement detection (`-M`) is enabled.
+    pub(crate) detect_moves: bool,
+    /// Minimum alphanumeric character score for `-M[<num>]` (default 20).
+    pub(crate) move_score: usize,
+    /// Copy detection aggressiveness: `0` = off, `1` = `-C`, `2` = `-C -C`, `3` = `-C -C -C`.
+    pub(crate) copy_level: u8,
+    /// Minimum alphanumeric character score for `-C[<num>]` (default 40).
+    pub(crate) copy_score: usize,
+    /// Optional pre-loaded / CRLF-cleaned worktree or `--contents` bytes.
+    pub(crate) worktree_override: Option<&'a [u8]>,
+    /// True when blaming a worktree file absent from `HEAD` (e.g. newly staged or renamed in index).
+    pub(crate) worktree_not_in_head: bool,
+    /// True when `.git/MERGE_HEAD` exists during worktree blame.
+    pub(crate) has_merge_head: bool,
 }
 
 /// Runs blame using either the bounded-I/O library fast path or the full CLI engine.
@@ -47,7 +68,13 @@ pub(crate) fn run_blame_engine(req: &BlameEngineRequest<'_>) -> Result<DetailedB
     let use_fast_path = req.indent_heuristic
         && !req.first_parent
         && req.grafts.is_empty()
-        && req.boundary_revs.len() <= 1;
+        && req.boundary_revs.len() <= 1
+        && !req.detect_moves
+        && req.copy_level == 0
+        && req.worktree_override.is_none()
+        && !req.worktree_not_in_head
+        && !req.has_merge_head
+        && req.fake_parent.is_none();
 
     if use_fast_path {
         let end_rev = req.boundary_revs.first();
@@ -235,11 +262,17 @@ struct CliBlamedSpan {
     path: Vec<u8>,
 }
 
+struct CliLoadedBlob {
+    raw: Vec<u8>,
+    lines: Vec<Vec<u8>>,
+}
+
 struct CliBlameCaches<'a> {
     odb: &'a Odb,
     grafts: &'a HashMap<ObjectId, Vec<ObjectId>>,
     commits: HashMap<ObjectId, CliCommitInfo>,
-    blobs: HashMap<ObjectId, (Vec<u8>, usize)>,
+    blobs: HashMap<ObjectId, CliLoadedBlob>,
+    trees: HashMap<ObjectId, Tree>,
     commits_loaded: usize,
     blobs_loaded: usize,
 }
@@ -251,6 +284,7 @@ impl<'a> CliBlameCaches<'a> {
             grafts,
             commits: HashMap::new(),
             blobs: HashMap::new(),
+            trees: HashMap::new(),
             commits_loaded: 0,
             blobs_loaded: 0,
         }
@@ -284,19 +318,399 @@ impl<'a> CliBlameCaches<'a> {
         Ok(&self.commits[oid])
     }
 
-    fn load_blob(&mut self, oid: &ObjectId) -> Result<&(Vec<u8>, usize), CliError> {
+    fn load_blob(&mut self, oid: &ObjectId) -> Result<&CliLoadedBlob, CliError> {
         if !self.blobs.contains_key(oid) {
             let obj = self
                 .odb
                 .read(oid)?
                 .ok_or_else(|| CliError::fatal(format!("blob {} not found", oid)))?;
             let raw = obj.into_data();
-            let line_count = split_lines_no_nl(&raw).len();
-            self.blobs.insert(*oid, (raw, line_count));
+            let lines = split_lines_no_nl(&raw);
+            self.blobs.insert(*oid, CliLoadedBlob { raw, lines });
             self.blobs_loaded += 1;
         }
         Ok(&self.blobs[oid])
     }
+
+    fn load_tree(&mut self, oid: &ObjectId) -> Result<&Tree, CliError> {
+        if !self.trees.contains_key(oid) {
+            let obj = self
+                .odb
+                .read(oid)?
+                .ok_or_else(|| CliError::fatal(format!("tree {} not found", oid)))?;
+            if obj.kind() != ObjectKind::Tree {
+                return Err(CliError::fatal(format!("object {} is not a tree", oid)));
+            }
+            let tree = Tree::parse(obj.data())?;
+            self.trees.insert(*oid, tree);
+        }
+        Ok(&self.trees[oid])
+    }
+
+    /// Recursively collects all non-tree, non-gitlink `(path, blob_oid)` entries in `tree_id`.
+    fn collect_tree_blobs(&mut self, tree_id: &ObjectId) -> Result<Vec<(Vec<u8>, ObjectId)>, CliError> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(ObjectId, Vec<u8>)> = vec![(*tree_id, Vec::new())];
+        while let Some((tid, prefix)) = stack.pop() {
+            let entries: Vec<(FileMode, Vec<u8>, ObjectId)> = {
+                let tree = self.load_tree(&tid)?;
+                tree.entries()
+                    .iter()
+                    .map(|e| (e.mode(), e.name().to_vec(), *e.id()))
+                    .collect()
+            };
+            for (mode, name, oid) in entries {
+                let mut full = prefix.clone();
+                if !full.is_empty() {
+                    full.push(b'/');
+                }
+                full.extend_from_slice(&name);
+                if mode.is_tree() {
+                    stack.push((oid, full));
+                } else if !mode.is_gitlink() {
+                    out.push((full, oid));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+}
+
+fn path_basename(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &path[pos + 1..],
+        None => path,
+    }
+}
+
+fn normalize_line_for_blame(line: &[u8], ignore_whitespace: bool) -> Vec<u8> {
+    if !ignore_whitespace {
+        return line.to_vec();
+    }
+    line.iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect()
+}
+
+fn alnum_score(line: &[u8]) -> usize {
+    line.iter().filter(|b| b.is_ascii_alphanumeric()).count()
+}
+
+/// Finds contiguous moved/copied line blocks from `remaining` (in `target_lines`) inside
+/// `src_lines`, requiring each matched block's alphanumeric character count to be `>= min_score`.
+///
+/// Returns `(passed_entries, still_remaining, total_matched_score, total_matched_lines)`.
+fn find_moved_or_copied_lines(
+    remaining: &[CliBlameEntry],
+    target_lines: &[Vec<u8>],
+    src_lines: &[Vec<u8>],
+    ignore_whitespace: bool,
+    min_score: usize,
+) -> (Vec<CliBlameEntry>, Vec<CliBlameEntry>, usize, usize) {
+    let min_alnum = min_score.max(1);
+    if remaining.is_empty() || src_lines.is_empty() {
+        return (Vec::new(), remaining.to_vec(), 0, 0);
+    }
+
+    let norm_src: Vec<Vec<u8>> = src_lines
+        .iter()
+        .map(|l| normalize_line_for_blame(l, ignore_whitespace))
+        .collect();
+    let mut src_index: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (idx, line) in norm_src.iter().enumerate() {
+        src_index.entry(line.as_slice()).or_default().push(idx);
+    }
+
+    let mut passed = Vec::new();
+    let mut still_remaining = Vec::new();
+    let mut total_score = 0usize;
+    let mut total_lines = 0usize;
+
+    for entry in remaining {
+        let mut work = vec![entry.clone()];
+        while let Some(cur) = work.pop() {
+            let mut best_match: Option<(usize, usize, usize, usize)> = None; // (t_off, s_pos, len, score)
+            let start = cur.s_lno;
+            let end = cur.s_lno + cur.num_lines;
+
+            let mut t_pos = start;
+            while t_pos < end {
+                let norm_t = normalize_line_for_blame(&target_lines[t_pos], ignore_whitespace);
+                if let Some(candidates) = src_index.get(norm_t.as_slice()) {
+                    for &s_pos in candidates {
+                        let mut run_len = 1usize;
+                        let mut score = alnum_score(&target_lines[t_pos]);
+                        while t_pos + run_len < end && s_pos + run_len < src_lines.len() {
+                            let nt = normalize_line_for_blame(
+                                &target_lines[t_pos + run_len],
+                                ignore_whitespace,
+                            );
+                            if nt == norm_src[s_pos + run_len] {
+                                score += alnum_score(&target_lines[t_pos + run_len]);
+                                run_len += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if score >= min_alnum {
+                            let better = match best_match {
+                                None => true,
+                                Some((_, _, best_len, best_score)) => {
+                                    score > best_score || (score == best_score && run_len > best_len)
+                                }
+                            };
+                            if better {
+                                best_match = Some((t_pos - start, s_pos, run_len, score));
+                            }
+                        }
+                    }
+                }
+                t_pos += 1;
+            }
+
+            if let Some((t_off, s_pos, run_len, score)) = best_match {
+                let prefix_len = t_off;
+                let suffix_start = t_off + run_len;
+                let suffix_len = cur.num_lines - suffix_start;
+
+                total_score += score;
+                total_lines += run_len;
+                passed.push(CliBlameEntry {
+                    lno: cur.lno + t_off,
+                    num_lines: run_len,
+                    s_lno: s_pos,
+                });
+
+                if suffix_len > 0 {
+                    work.push(CliBlameEntry {
+                        lno: cur.lno + suffix_start,
+                        num_lines: suffix_len,
+                        s_lno: cur.s_lno + suffix_start,
+                    });
+                }
+                if prefix_len > 0 {
+                    work.push(CliBlameEntry {
+                        lno: cur.lno,
+                        num_lines: prefix_len,
+                        s_lno: cur.s_lno,
+                    });
+                }
+            } else {
+                still_remaining.push(cur);
+            }
+        }
+    }
+
+    still_remaining.sort_by_key(|e| (e.s_lno, e.lno));
+    (passed, still_remaining, total_score, total_lines)
+}
+
+/// Reads `.git/index` into a map of `path -> Option<ObjectId>`:
+/// - `Some(oid)` for a clean stage-0 non-ITA blob entry,
+/// - `None` for conflicted (stage 1/2/3) or intent-to-add entries (present in index, modified).
+fn load_index_blob_map(paths: &RepoPaths) -> HashMap<Vec<u8>, Option<ObjectId>> {
+    let mut map: HashMap<Vec<u8>, Option<ObjectId>> = HashMap::new();
+    let idx_path = paths.index_path();
+    let Ok(index) = Index::read(&idx_path) else {
+        return map;
+    };
+    for e in index.entries() {
+        let p = e.path().to_vec();
+        if e.stage() != 0 || e.flags().intent_to_add() {
+            map.insert(p, None);
+        } else {
+            map.entry(p).or_insert_with(|| Some(*e.id()));
+        }
+    }
+    map
+}
+
+/// Finds a whole-file rename predecessor in `parent_tree` for a newly-introduced `target_path`.
+///
+/// Works for both real commits (diffing `parent_tree -> commit_tree`) and the synthetic worktree
+/// commit (`commit_id.is_null()`, diffing `parent_tree` against `.git/index`).
+fn find_rename_in_parent(
+    caches: &mut CliBlameCaches<'_>,
+    parent_tree: &ObjectId,
+    commit_tree: &ObjectId,
+    is_worktree: bool,
+    worktree_index_map: Option<&HashMap<Vec<u8>, Option<ObjectId>>>,
+    target_path: &[u8],
+    target_blob_id: &ObjectId,
+    target_raw: &[u8],
+) -> Result<Option<(Vec<u8>, ObjectId)>, CliError> {
+    let deleted: Vec<(Vec<u8>, ObjectId)> = if is_worktree {
+        let all_parent = caches.collect_tree_blobs(parent_tree)?;
+        match worktree_index_map {
+            Some(imap) => all_parent
+                .into_iter()
+                .filter(|(p, _)| p.as_slice() != target_path && !imap.contains_key(p))
+                .collect(),
+            None => Vec::new(),
+        }
+    } else {
+        let raw_diff_opts = DiffOptions {
+            context: 0,
+            detect_renames: false,
+            detect_copies: false,
+            ..Default::default()
+        };
+        let diffs = diff_trees(caches.odb, Some(parent_tree), Some(commit_tree), &raw_diff_opts)?;
+        diffs
+            .into_iter()
+            .filter(|d| {
+                d.status == DiffStatus::Deleted
+                    && !d
+                        .old_mode
+                        .is_some_and(|m| matches!(m & 0o170000, 0o160000 | 0o040000))
+            })
+            .filter_map(|d| Some((d.old_path?, d.old_id?)))
+            .collect()
+    };
+
+    if deleted.is_empty() {
+        return Ok(None);
+    }
+
+    let target_base = path_basename(target_path);
+
+    // Pass 1: exact OID (or exact content for synthetic worktree commit) match.
+    let mut exact_matches: Vec<(Vec<u8>, ObjectId)> = Vec::new();
+    for &(ref old_path, old_oid) in &deleted {
+        let exact = if is_worktree {
+            caches.load_blob(&old_oid)?.raw == target_raw
+        } else {
+            &old_oid == target_blob_id
+        };
+        if exact {
+            exact_matches.push((old_path.clone(), old_oid));
+        }
+    }
+    if !exact_matches.is_empty() {
+        exact_matches.sort_by(|a, b| {
+            let a_base = path_basename(&a.0) == target_base;
+            let b_base = path_basename(&b.0) == target_base;
+            b_base.cmp(&a_base).then_with(|| a.0.cmp(&b.0))
+        });
+        return Ok(Some(exact_matches.into_iter().next().unwrap()));
+    }
+
+    // Pass 2: inexact `diffcore-delta` similarity scoring (`>= 50%`).
+    let mut best: Option<(u8, bool, Vec<u8>, ObjectId)> = None;
+    for (old_path, old_oid) in deleted {
+        let old_raw = caches.load_blob(&old_oid)?.raw.clone();
+        let score = similarity_score(&old_raw, target_raw);
+        if score >= 50 {
+            let same_base = path_basename(&old_path) == target_base;
+            let better = match &best {
+                None => true,
+                Some((best_score, best_same, best_path, _)) => {
+                    score > *best_score
+                        || (score == *best_score && same_base && !*best_same)
+                        || (score == *best_score
+                            && same_base == *best_same
+                            && old_path < *best_path)
+                }
+            };
+            if better {
+                best = Some((score, same_base, old_path, old_oid));
+            }
+        }
+    }
+
+    Ok(best.map(|(_, _, p, oid)| (p, oid)))
+}
+
+/// Collects candidate copy sources in `parent_tree` according to Git's `-C` level:
+/// - Level 1 (`-C`): files modified or deleted between `parent_tree` and `commit_tree` (or index).
+/// - Level 2 (`-C -C`): level 1 + all files in `parent_tree` when `target_path` was created here.
+/// - Level 3 (`-C -C -C`): all files in `parent_tree` at every commit.
+fn find_copy_candidates_in_parent(
+    caches: &mut CliBlameCaches<'_>,
+    parent_tree: &ObjectId,
+    commit_tree: &ObjectId,
+    is_worktree: bool,
+    worktree_index_map: Option<&HashMap<Vec<u8>, Option<ObjectId>>>,
+    target_path: &[u8],
+    path_existed_in_parent: bool,
+    copy_level: u8,
+) -> Result<Vec<(Vec<u8>, ObjectId)>, CliError> {
+    let include_unmodified = copy_level >= 3 || (copy_level == 2 && !path_existed_in_parent);
+
+    if is_worktree {
+        let all_parent = caches.collect_tree_blobs(parent_tree)?;
+        if include_unmodified {
+            return Ok(all_parent
+                .into_iter()
+                .filter(|(p, _)| p.as_slice() != target_path)
+                .collect());
+        }
+        return Ok(match worktree_index_map {
+            Some(imap) => all_parent
+                .into_iter()
+                .filter(|(p, oid)| {
+                    p.as_slice() != target_path && imap.get(p) != Some(&Some(*oid))
+                })
+                .collect(),
+            None => Vec::new(),
+        });
+    }
+
+    if include_unmodified {
+        let all_parent = caches.collect_tree_blobs(parent_tree)?;
+        return Ok(all_parent
+            .into_iter()
+            .filter(|(p, _)| p.as_slice() != target_path)
+            .collect());
+    }
+
+    let raw_diff_opts = DiffOptions {
+        context: 0,
+        detect_renames: false,
+        detect_copies: false,
+        ..Default::default()
+    };
+    let diffs = diff_trees(caches.odb, Some(parent_tree), Some(commit_tree), &raw_diff_opts)?;
+    let mut candidates: Vec<(Vec<u8>, ObjectId)> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    for d in diffs {
+        if d.old_mode
+            .is_some_and(|m| matches!(m & 0o170000, 0o160000 | 0o040000))
+        {
+            continue;
+        }
+        if let (Some(old_path), Some(old_oid)) = (d.old_path, d.old_id) {
+            if old_path.as_slice() != target_path && seen.insert(old_path.clone()) {
+                candidates.push((old_path, old_oid));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(candidates)
+}
+
+/// Reads commit OIDs from `.git/MERGE_HEAD` when present during worktree blame.
+fn read_merge_head_commits(odb: &Odb, paths: &RepoPaths) -> Vec<ObjectId> {
+    let merge_head = paths.git_dir().join("MERGE_HEAD");
+    let Ok(text) = fs::read_to_string(&merge_head) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let tok = line.trim();
+        if tok.len() >= 40 {
+            if let Ok(oid) = ObjectId::from_hex(&tok[..40]) {
+                if let Ok(cid) = peel_to_commit(odb, &oid) {
+                    if !out.contains(&cid) {
+                        out.push(cid);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn merge_entries(slot: &mut Vec<CliBlameEntry>, incoming: Vec<CliBlameEntry>) {
@@ -470,11 +884,13 @@ fn make_diff_configs(indent_heuristic: bool, ignore_whitespace: bool) -> (DiffCl
 }
 
 // ===========================================================================
-// Forward CLI Blame Engine (`--first-parent`, `--no-indent-heuristic`, grafts)
+// Forward CLI Blame Engine (`--first-parent`, `--no-indent-heuristic`, grafts,
+// `-M`/`-C` copy & move detection, CRLF/worktree overrides, rename conflicts)
 // ===========================================================================
 
 fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult, CliError> {
     let mut caches = CliBlameCaches::new(req.odb, req.grafts);
+    let mut worktree_index_map: Option<HashMap<Vec<u8>, Option<ObjectId>>> = None;
 
     let (start_commit, target_lines) = match req.start_rev {
         Some(oid) => {
@@ -488,21 +904,35 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                         cid
                     ))
                 })?;
-            let raw = caches.load_blob(&blob_id)?.0.clone();
-            let lines = split_lines_no_nl(&raw);
+            let lines = caches.load_blob(&blob_id)?.lines.clone();
             (cid, lines)
         }
         None => {
-            let wt = req.paths.work_tree().ok_or_else(|| {
-                CliError::fatal("cannot blame working tree file in a bare repository")
-            })?;
-            let fs_path = wt.join(String::from_utf8_lossy(req.rel_path).as_ref());
-            let raw = fs::read(&fs_path)?;
+            let raw = if let Some(override_bytes) = req.worktree_override {
+                override_bytes.to_vec()
+            } else {
+                let wt = req.paths.work_tree().ok_or_else(|| {
+                    CliError::fatal("cannot blame working tree file in a bare repository")
+                })?;
+                let fs_path = wt.join(String::from_utf8_lossy(req.rel_path).as_ref());
+                fs::read(&fs_path)?
+            };
             let lines = split_lines_no_nl(&raw);
-            let head_commit = RefStore::open(req.paths)?
-                .resolve("HEAD")?
-                .map(|id| peel_to_commit(req.odb, &id))
-                .transpose()?;
+            let primary_parent = match req.fake_parent {
+                Some(fp) => Some(peel_to_commit(req.odb, fp)?),
+                None => RefStore::open(req.paths)?
+                    .resolve("HEAD")?
+                    .map(|id| peel_to_commit(req.odb, &id))
+                    .transpose()?,
+            };
+            let mut parents: Vec<ObjectId> = primary_parent.into_iter().collect();
+            if req.fake_parent.is_none() && req.has_merge_head {
+                for mh in read_merge_head_commits(req.odb, req.paths) {
+                    if !parents.contains(&mh) {
+                        parents.push(mh);
+                    }
+                }
+            }
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -518,14 +948,20 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                 ObjectId::null(),
                 CliCommitInfo {
                     tree: ObjectId::null(),
-                    parents: head_commit.into_iter().collect(),
+                    parents,
                     commit_time: i64::MAX,
                     author: sig.clone(),
                     committer: sig,
                     summary,
                 },
             );
-            caches.blobs.insert(ObjectId::null(), (raw, lines.len()));
+            caches.blobs.insert(
+                ObjectId::null(),
+                CliLoadedBlob {
+                    raw,
+                    lines: lines.clone(),
+                },
+            );
             (ObjectId::null(), lines)
         }
     };
@@ -571,6 +1007,27 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
     let mut commit_meta: HashMap<ObjectId, BlameCommitMeta> = HashMap::new();
     let mut origin_previous: HashMap<(ObjectId, Vec<u8>), (ObjectId, Vec<u8>)> = HashMap::new();
 
+    let enqueue_parent = |heap: &mut BinaryHeap<CliQueueItem>,
+                          suspects: &mut HashMap<CliOriginKey, Vec<CliBlameEntry>>,
+                          seq: &mut u64,
+                          pkey: CliOriginKey,
+                          p_time: i64,
+                          passed: Vec<CliBlameEntry>| {
+        if passed.is_empty() {
+            return;
+        }
+        let already = suspects.contains_key(&pkey);
+        merge_entries(suspects.entry(pkey.clone()).or_default(), passed);
+        if !already {
+            heap.push(CliQueueItem {
+                priority_time: p_time,
+                seq: *seq,
+                key: pkey,
+            });
+            *seq += 1;
+        }
+    };
+
     while unblamed_lines > 0 {
         let Some(item) = heap.pop() else {
             break;
@@ -584,9 +1041,10 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
 
         let commit_id = item.key.commit;
         let path = item.key.path;
+        let is_worktree = commit_id.is_null();
 
         if boundary_set.contains(&commit_id) {
-            if !commit_id.is_null() {
+            if !is_worktree {
                 caches.load_commit(&commit_id)?;
             }
             commit_meta.entry(commit_id).or_insert(BlameCommitMeta {
@@ -607,7 +1065,7 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
         }
 
         let (commit_tree, all_parents) = {
-            if !commit_id.is_null() {
+            if !is_worktree {
                 let info = caches.load_commit(&commit_id)?;
                 (info.tree, info.parents.clone())
             } else {
@@ -639,7 +1097,7 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             continue;
         }
 
-        let target_blob_id = if commit_id.is_null() {
+        let target_blob_id = if is_worktree {
             ObjectId::null()
         } else {
             match lookup_blob_in_tree_path(req.odb, &commit_tree, &path)? {
@@ -663,7 +1121,7 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
         let is_ignored = ignore_set.contains(&commit_id);
         let mut first_parent_prev: Option<(ObjectId, Vec<u8>)> = None;
         let mut exact_same_parent: Option<(ObjectId, i64)> = None;
-        let mut parent_blobs: Vec<(ObjectId, i64, Option<ObjectId>)> =
+        let mut parent_blobs: Vec<(ObjectId, ObjectId, i64, Option<ObjectId>)> =
             Vec::with_capacity(parents.len());
 
         for &pid in &parents {
@@ -671,72 +1129,243 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                 let p_info = caches.load_commit(&pid)?;
                 (p_info.tree, p_info.commit_time)
             };
-            if p_tree == commit_tree && !commit_id.is_null() {
+            if p_tree == commit_tree && !is_worktree {
                 exact_same_parent = Some((pid, p_time));
                 break;
             }
             let p_blob = lookup_blob_in_tree_path(req.odb, &p_tree, &path)?;
-            if p_blob == Some(target_blob_id) && !commit_id.is_null() {
+            if p_blob == Some(target_blob_id) && !is_worktree {
                 exact_same_parent = Some((pid, p_time));
                 break;
             }
-            parent_blobs.push((pid, p_time, p_blob));
+            parent_blobs.push((pid, p_tree, p_time, p_blob));
         }
 
         if let Some((pid, p_time)) = exact_same_parent {
-            let pkey = CliOriginKey {
-                commit: pid,
-                path: path.clone(),
-            };
-            let already = suspects.contains_key(&pkey);
-            merge_entries(suspects.entry(pkey.clone()).or_default(), entries);
-            if !already {
-                heap.push(CliQueueItem {
-                    priority_time: p_time,
-                    seq,
-                    key: pkey,
-                });
-                seq += 1;
-            }
+            enqueue_parent(
+                &mut heap,
+                &mut suspects,
+                &mut seq,
+                CliOriginKey { commit: pid, path },
+                p_time,
+                entries,
+            );
             continue;
         }
 
-        let (target_raw, target_line_count) = caches.load_blob(&target_blob_id)?.clone();
+        let (target_raw, target_file_lines) = {
+            let loaded = caches.load_blob(&target_blob_id)?;
+            (loaded.raw.clone(), loaded.lines.clone())
+        };
+        let target_line_count = target_file_lines.len();
 
-        for (idx, (pid, p_time, p_blob)) in parent_blobs.into_iter().enumerate() {
+        // Lazily read `.git/index` once when worktree blame needs rename or copy candidates.
+        if is_worktree
+            && worktree_index_map.is_none()
+            && (req.copy_level >= 1 || parent_blobs.iter().any(|(_, _, _, b)| b.is_none()))
+        {
+            worktree_index_map = Some(load_index_blob_map(req.paths));
+        }
+
+        // Remember same-path / renamed parent sources per parent for Pass 2 (`-M`).
+        let mut pass1_parent_sources: Vec<(ObjectId, i64, Vec<u8>, ObjectId)> = Vec::new();
+
+        // Pass 1: Same-path comparison + whole-file rename detection against each parent.
+        for (idx, &(pid, p_tree, p_time, p_blob)) in parent_blobs.iter().enumerate() {
             if entries.is_empty() {
                 break;
             }
-            let Some(p_bid) = p_blob else {
-                continue;
-            };
-            if idx == 0 {
-                first_parent_prev = Some((pid, path.clone()));
-            }
-            let (parent_raw, parent_line_count) = caches.load_blob(&p_bid)?.clone();
-            let hunks = compute_blob_hunks(&parent_raw, &target_raw, &diff_cli, &diff_opts)?;
-            let (passed, remaining) = split_entries_by_hunks(
-                entries,
-                target_line_count,
-                parent_line_count,
-                &hunks,
-                is_ignored,
-            );
-            entries = remaining;
-            if !passed.is_empty() {
-                let pkey = CliOriginKey {
-                    commit: pid,
-                    path: path.clone(),
+            if let Some(p_bid) = p_blob {
+                if idx == 0 && first_parent_prev.is_none() {
+                    first_parent_prev = Some((pid, path.clone()));
+                }
+                pass1_parent_sources.push((pid, p_time, path.clone(), p_bid));
+                let (parent_raw, parent_line_count) = {
+                    let pf = caches.load_blob(&p_bid)?;
+                    (pf.raw.clone(), pf.lines.len())
                 };
-                let already = suspects.contains_key(&pkey);
-                merge_entries(suspects.entry(pkey.clone()).or_default(), passed);
-                if !already {
-                    heap.push(CliQueueItem {
-                        priority_time: p_time,
-                        seq,
-                        key: pkey,
-                    });
-                    seq += 1;
+                if parent_raw == target_raw {
+                    enqueue_parent(
+                        &mut heap,
+                        &mut suspects,
+                        &mut seq,
+                        CliOriginKey {
+                            commit: pid,
+                            path: path.clone(),
+                        },
+                        p_time,
+                        entries,
+                    );
+                    entries = Vec::new();
+                    break;
+                }
+                let hunks = compute_blob_hunks(&parent_raw, &target_raw, &diff_cli, &diff_opts)?;
+                let (passed, remaining) = split_entries_by_hunks(
+                    entries,
+                    target_line_count,
+                    parent_line_count,
+                    &hunks,
+                    is_ignored,
+                );
+                entries = remaining;
+                enqueue_parent(
+                    &mut heap,
+                    &mut suspects,
+                    &mut seq,
+                    CliOriginKey {
+                        commit: pid,
+                        path: path.clone(),
+                    },
+                    p_time,
+                    passed,
+                );
+            } else if let Some((old_path, old_bid)) = find_rename_in_parent(
+                &mut caches,
+                &p_tree,
+                &commit_tree,
+                is_worktree,
+                worktree_index_map.as_ref(),
+                &path,
+                &target_blob_id,
+                &target_raw,
+            )? {
+                if idx == 0 && first_parent_prev.is_none() {
+                    first_parent_prev = Some((pid, old_path.clone()));
+                }
+                pass1_parent_sources.push((pid, p_time, old_path.clone(), old_bid));
+                let (parent_raw, parent_line_count) = {
+                    let pf = caches.load_blob(&old_bid)?;
+                    (pf.raw.clone(), pf.lines.len())
+                };
+                if parent_raw == target_raw {
+                    enqueue_parent(
+                        &mut heap,
+                        &mut suspects,
+                        &mut seq,
+                        CliOriginKey {
+                            commit: pid,
+                            path: old_path,
+                        },
+                        p_time,
+                        entries,
+                    );
+                    entries = Vec::new();
+                    break;
+                }
+                let hunks = compute_blob_hunks(&parent_raw, &target_raw, &diff_cli, &diff_opts)?;
+                let (passed, remaining) = split_entries_by_hunks(
+                    entries,
+                    target_line_count,
+                    parent_line_count,
+                    &hunks,
+                    is_ignored,
+                );
+                entries = remaining;
+                enqueue_parent(
+                    &mut heap,
+                    &mut suspects,
+                    &mut seq,
+                    CliOriginKey {
+                        commit: pid,
+                        path: old_path,
+                    },
+                    p_time,
+                    passed,
+                );
+            }
+        }
+
+        // Pass 2 (`-M[<num>]`): intra-file moved/copied lines within the same (or renamed) file.
+        if req.detect_moves && !entries.is_empty() {
+            for (pid, p_time, src_path, src_bid) in pass1_parent_sources {
+                if entries.is_empty() {
+                    break;
+                }
+                let src_lines = caches.load_blob(&src_bid)?.lines.clone();
+                let (passed, remaining, _, _) = find_moved_or_copied_lines(
+                    &entries,
+                    &target_file_lines,
+                    &src_lines,
+                    req.blame_opts.ignore_whitespace,
+                    req.move_score,
+                );
+                entries = remaining;
+                enqueue_parent(
+                    &mut heap,
+                    &mut suspects,
+                    &mut seq,
+                    CliOriginKey {
+                        commit: pid,
+                        path: src_path,
+                    },
+                    p_time,
+                    passed,
+                );
+            }
+        }
+
+        // Pass 3 (`-C[<num>]` / `-C -C` / `-C -C -C`): cross-file copy detection, iteratively
+        // selecting the highest-scoring candidate file in each parent.
+        if req.copy_level >= 1 && !entries.is_empty() {
+            for &(pid, p_tree, p_time, p_blob) in &parent_blobs {
+                if entries.is_empty() {
+                    break;
+                }
+                let mut candidates = find_copy_candidates_in_parent(
+                    &mut caches,
+                    &p_tree,
+                    &commit_tree,
+                    is_worktree,
+                    worktree_index_map.as_ref(),
+                    &path,
+                    p_blob.is_some(),
+                    req.copy_level,
+                )?;
+
+                while !entries.is_empty() && !candidates.is_empty() {
+                    let mut best_idx: Option<usize> = None;
+                    let mut best_score = 0usize;
+                    let mut best_lines = 0usize;
+                    let mut best_passed: Vec<CliBlameEntry> = Vec::new();
+                    let mut best_rem: Vec<CliBlameEntry> = Vec::new();
+
+                    for (ci, (_, cand_oid)) in candidates.iter().enumerate() {
+                        let cand_lines = caches.load_blob(cand_oid)?.lines.clone();
+                        let (passed, rem, score, mlines) = find_moved_or_copied_lines(
+                            &entries,
+                            &target_file_lines,
+                            &cand_lines,
+                            req.blame_opts.ignore_whitespace,
+                            req.copy_score,
+                        );
+                        if score > 0
+                            && (score > best_score
+                                || (score == best_score && mlines > best_lines))
+                        {
+                            best_idx = Some(ci);
+                            best_score = score;
+                            best_lines = mlines;
+                            best_passed = passed;
+                            best_rem = rem;
+                        }
+                    }
+
+                    let Some(win_idx) = best_idx else {
+                        break;
+                    };
+                    let (win_path, _) = candidates.remove(win_idx);
+                    entries = best_rem;
+                    enqueue_parent(
+                        &mut heap,
+                        &mut suspects,
+                        &mut seq,
+                        CliOriginKey {
+                            commit: pid,
+                            path: win_path,
+                        },
+                        p_time,
+                        best_passed,
+                    );
                 }
             }
         }
@@ -804,8 +1433,7 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                 start_id
             ))
         })?;
-    let start_raw = caches.load_blob(&start_blob_id)?.0.clone();
-    let start_lines = split_lines_no_nl(&start_raw);
+    let start_lines = caches.load_blob(&start_blob_id)?.lines.clone();
 
     let (initial_entries, mut unblamed_lines) =
         build_initial_entries(start_lines.len(), req.line_ranges)?;
@@ -976,7 +1604,10 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             continue;
         }
 
-        let (cur_raw, cur_line_count) = caches.load_blob(&cur_blob_id)?.clone();
+        let (cur_raw, cur_line_count) = {
+            let f = caches.load_blob(&cur_blob_id)?;
+            (f.raw.clone(), f.lines.len())
+        };
 
         for (c_idx, (kid, k_time, k_blob_opt)) in child_blobs.into_iter().enumerate() {
             if entries.is_empty() {
@@ -988,7 +1619,10 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             if c_idx == 0 {
                 first_child_prev = Some((kid, path.clone()));
             }
-            let (k_raw, k_line_count) = caches.load_blob(&k_bid)?.clone();
+            let (k_raw, k_line_count) = {
+                let kf = caches.load_blob(&k_bid)?;
+                (kf.raw.clone(), kf.lines.len())
+            };
             // Reversed diff direction: child acts as parent in the reversed graph.
             let hunks = compute_blob_hunks(&k_raw, &cur_raw, &diff_cli, &diff_opts)?;
             let (passed, remaining) = split_entries_by_hunks(

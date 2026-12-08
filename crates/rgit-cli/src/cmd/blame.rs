@@ -3,12 +3,16 @@
 //! `--progress` reporting, and human / `-c` / `--porcelain` / `--line-porcelain` /
 //! `--incremental` formatters.
 
-use crate::cli_util::{abbrev_oid, peel_to_commit, peel_to_tree, quote_path, quote_path_for_config, resolve_rev, CliError};
+use crate::cli_util::{
+    abbrev_oid, clean_crlf_for_checkin_with_cr_check, peel_to_commit, peel_to_tree, quote_path,
+    quote_path_for_config, resolve_rev, CliError,
+};
 use crate::cmd::blame_engine::{
     lookup_blob_in_tree_path, run_blame_engine, split_lines_no_nl, BlameEngineRequest,
 };
 use crate::cmd::diff_userdiff::{resolve_funcname_matcher, FuncnameMatcher};
 use crate::cmd::line_log::RangeSet;
+use crate::cmd::pathspec::load_repo_attributes_for_pathspec;
 use crate::cmd::rev_parse::read_grafts_map;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -53,6 +57,9 @@ impl BlameDateFormat {
     }
 }
 
+const DEFAULT_MOVE_SCORE: usize = 20;
+const DEFAULT_COPY_SCORE: usize = 40;
+
 #[derive(Clone, Debug, Default)]
 struct BlameCliOpts {
     line_specs: Vec<String>,
@@ -66,8 +73,10 @@ struct BlameCliOpts {
     long_rev: bool,
     raw_timestamp: bool,
     ignore_whitespace: bool,
-    follow_renames: bool,
-    detect_copies: bool,
+    detect_moves: bool,
+    move_score: Option<usize>,
+    copy_level: u8,
+    copy_score: Option<usize>,
     blank_boundary: bool,
     show_root: bool,
     show_stats: bool,
@@ -85,6 +94,21 @@ struct BlameCliOpts {
     positional_before_dash: Vec<String>,
     positional_after_dash: Vec<String>,
     saw_dashdash: bool,
+}
+
+fn parse_opt_score(raw: &str, default_score: usize) -> Option<usize> {
+    if raw.is_empty() {
+        return None;
+    }
+    let digits_end = raw
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_end == 0 {
+        return Some(default_score);
+    }
+    let parsed = raw[..digits_end].parse::<usize>().unwrap_or(0);
+    Some(if parsed == 0 { default_score } else { parsed })
 }
 
 fn parse_blame_args(args: &[String], is_annotate: bool) -> Result<BlameCliOpts, CliError> {
@@ -183,12 +207,11 @@ fn parse_blame_args(args: &[String], is_annotate: bool) -> Result<BlameCliOpts, 
                 i += 1;
             }
             "-M" => {
-                cli.follow_renames = true;
+                cli.detect_moves = true;
                 i += 1;
             }
             "-C" => {
-                cli.detect_copies = true;
-                cli.follow_renames = true;
+                cli.copy_level = cli.copy_level.saturating_add(1).min(3);
                 i += 1;
             }
             "--indent-heuristic" => {
@@ -280,12 +303,17 @@ fn parse_blame_args(args: &[String], is_annotate: bool) -> Result<BlameCliOpts, 
                 i += 1;
             }
             other if other.starts_with("-M") && other.len() > 2 => {
-                cli.follow_renames = true;
+                cli.detect_moves = true;
+                if let Some(score) = parse_opt_score(&other[2..], DEFAULT_MOVE_SCORE) {
+                    cli.move_score = Some(score);
+                }
                 i += 1;
             }
             other if other.starts_with("-C") && other.len() > 2 => {
-                cli.detect_copies = true;
-                cli.follow_renames = true;
+                cli.copy_level = cli.copy_level.saturating_add(1).min(3);
+                if let Some(score) = parse_opt_score(&other[2..], DEFAULT_COPY_SCORE) {
+                    cli.copy_score = Some(score);
+                }
                 i += 1;
             }
             other if other.starts_with("--contents=") => {
@@ -337,15 +365,22 @@ fn parse_blame_args(args: &[String], is_annotate: bool) -> Result<BlameCliOpts, 
                         'b' => cli.blank_boundary = true,
                         'c' => cli.compat_annotate = true,
                         'M' => {
-                            cli.follow_renames = true;
-                            if ci + 1 < chars.len() && chars[ci + 1].is_ascii_digit() {
+                            cli.detect_moves = true;
+                            if ci + 1 < chars.len() {
+                                let rest: String = chars[ci + 1..].iter().collect();
+                                if let Some(score) = parse_opt_score(&rest, DEFAULT_MOVE_SCORE) {
+                                    cli.move_score = Some(score);
+                                }
                                 break;
                             }
                         }
                         'C' => {
-                            cli.detect_copies = true;
-                            cli.follow_renames = true;
-                            if ci + 1 < chars.len() && chars[ci + 1].is_ascii_digit() {
+                            cli.copy_level = cli.copy_level.saturating_add(1).min(3);
+                            if ci + 1 < chars.len() {
+                                let rest: String = chars[ci + 1..].iter().collect();
+                                if let Some(score) = parse_opt_score(&rest, DEFAULT_COPY_SCORE) {
+                                    cli.copy_score = Some(score);
+                                }
                                 break;
                             }
                         }
@@ -398,10 +433,15 @@ pub(crate) fn run_blame(
     // Collect `--ignore-rev`, `--ignore-revs-file`, and config `blame.ignoreRevsFile`.
     let ignore_revs = collect_ignore_revs(&repo, &cli)?;
 
-    // Prepare optional temporary worktree overlay for `--contents <file>`.
-    let mut temp_wt_guard: Option<PathBuf> = None;
-    let effective_paths = if let Some(contents_arg) = &cli.contents_file {
-        let content_bytes = if contents_arg == "-" {
+    // Prepare optional worktree/contents bytes (with CRLF checkin normalization when needed).
+    let mut worktree_override: Option<Vec<u8>> = None;
+    let mut cached_wt_raw: Option<Vec<u8>> = None;
+    let mut fake_parent: Option<ObjectId> = None;
+    let mut worktree_not_in_head = false;
+    let mut has_merge_head = false;
+
+    if let Some(contents_arg) = &cli.contents_file {
+        let raw = if contents_arg == "-" {
             let mut buf = Vec::new();
             io::stdin().read_to_end(&mut buf)?;
             buf
@@ -415,50 +455,40 @@ pub(crate) fn run_blame(
                 CliError::fatal(format!("cannot open '{}': {}", contents_arg, e))
             })?
         };
-        let temp_dir = make_temp_dir("blame-contents")?;
-        let target_in_temp = temp_dir.join(&rel_path);
-        if let Some(parent) = target_in_temp.parent() {
-            fs::create_dir_all(parent)?;
+        let effective = normalize_worktree_crlf(&repo, rel_path.as_bytes(), &raw).unwrap_or(raw);
+        worktree_override = Some(effective);
+        fake_parent = start_rev.take();
+    } else if start_rev.is_none() {
+        // Verify HEAD exists and `rel_path` is tracked in HEAD (fast tree path lookup, zero
+        // index I/O) or staged/conflicted in `.git/index`.
+        let in_head = validate_worktree_blame_target(&repo, &rel_path)?;
+        worktree_not_in_head = !in_head;
+        has_merge_head = repo.paths().git_dir().join("MERGE_HEAD").is_file();
+
+        let wt = repo.work_tree()?;
+        let raw = fs::read(wt.join(&rel_path))
+            .map_err(|e| CliError::fatal(format!("cannot stat path '{}': {}", rel_path, e)))?;
+        if let Some(cleaned) = normalize_worktree_crlf(&repo, rel_path.as_bytes(), &raw) {
+            worktree_override = Some(cleaned);
+        } else {
+            cached_wt_raw = Some(raw);
         }
-        fs::write(&target_in_temp, &content_bytes)?;
-        temp_wt_guard = Some(temp_dir.clone());
-        start_rev = None;
-        RepoPaths::from_parts(
-            repo.paths().git_dir().to_path_buf(),
-            repo.paths().common_dir().to_path_buf(),
-            Some(temp_dir),
-            false,
-        )
-    } else {
-        // When blaming a worktree file (no revision given and not bare), verify HEAD exists and
-        // the path is tracked in HEAD (fast tree path lookup, zero index I/O) or staged in index.
-        if start_rev.is_none() {
-            validate_worktree_blame_target(&repo, &rel_path)?;
-        }
-        repo.paths().clone()
-    };
+    }
 
     // Resolve and merge `-L` specs (if any) into sorted, disjoint 1-based inclusive ranges.
     let line_ranges: Vec<(usize, usize)> = if cli.line_specs.is_empty() {
         Vec::new()
     } else {
-        let target_lines = load_blame_target_lines(
-            repo.odb(),
-            &effective_paths,
-            &rel_path,
-            start_rev.as_ref(),
-        )?;
-        match parse_and_resolve_blame_line_ranges(&repo, &rel_path, &cli.line_specs, &target_lines)
+        let target_lines = if let Some(bytes) =
+            worktree_override.as_deref().or(cached_wt_raw.as_deref())
         {
-            Ok(ranges) => ranges,
-            Err(err) => {
-                if let Some(td) = temp_wt_guard {
-                    let _ = fs::remove_dir_all(&td);
-                }
-                return Err(err);
-            }
-        }
+            split_lines_no_nl(bytes)
+        } else {
+            load_blame_target_lines(repo.odb(), repo.paths(), &rel_path, start_rev.as_ref())?
+        };
+        parse_and_resolve_blame_line_ranges(&repo, &rel_path, &cli.line_specs, &target_lines)?
     };
+    drop(cached_wt_raw);
 
     let indent_heuristic = cli.indent_heuristic.unwrap_or_else(|| {
         repo.config()
@@ -470,8 +500,8 @@ pub(crate) fn run_blame(
     let grafts = read_grafts_map(&repo);
     let blame_opts = BlameOptions {
         line_range: None,
-        follow_renames: cli.follow_renames,
-        detect_copies: cli.detect_copies,
+        follow_renames: cli.detect_moves,
+        detect_copies: cli.copy_level > 0,
         ignore_revs,
         ignore_whitespace: cli.ignore_whitespace,
         reverse: cli.reverse,
@@ -479,22 +509,26 @@ pub(crate) fn run_blame(
 
     let req = BlameEngineRequest {
         odb: repo.odb(),
-        paths: &effective_paths,
+        paths: repo.paths(),
         rel_path: rel_path.as_bytes(),
         start_rev: start_rev.as_ref(),
+        fake_parent: fake_parent.as_ref(),
         boundary_revs: &boundary_revs,
         line_ranges: &line_ranges,
         blame_opts: &blame_opts,
         first_parent: cli.first_parent,
         indent_heuristic,
         grafts: &grafts,
+        detect_moves: cli.detect_moves,
+        move_score: cli.move_score.unwrap_or(DEFAULT_MOVE_SCORE),
+        copy_level: cli.copy_level,
+        copy_score: cli.copy_score.unwrap_or(DEFAULT_COPY_SCORE),
+        worktree_override: worktree_override.as_deref(),
+        worktree_not_in_head,
+        has_merge_head,
     };
 
-    let engine_result = run_blame_engine(&req);
-    if let Some(td) = temp_wt_guard {
-        let _ = fs::remove_dir_all(&td);
-    }
-    let mut combined = engine_result?;
+    let mut combined = run_blame_engine(&req)?;
 
     if cli.progress == Some(true) {
         let total = combined.result.lines.len();
@@ -540,7 +574,7 @@ pub(crate) fn run_blame(
         let bytes = format_porcelain(&combined);
         stdout.write_all(&bytes)?;
     } else {
-        let bytes = format_blame_human(&repo, &combined, &cli);
+        let bytes = format_blame_human(&repo, &rel_path, &combined, &cli);
         stdout.write_all(&bytes)?;
     }
 
@@ -671,21 +705,24 @@ fn resolve_blame_revisions(
 /// Validates worktree blame targets when no explicit revision is passed:
 /// - `HEAD` must resolve to a commit (fails with `no such ref: HEAD` on empty repo).
 /// - `rel_path` must exist in `HEAD` tree (fast single-path tree lookup with 0 index reads)
-///   OR be staged in `.git/index`.
-fn validate_worktree_blame_target(repo: &Repo, rel_path: &str) -> Result<(), CliError> {
+///   OR be staged/conflicted in `.git/index`.
+///
+/// Returns `Ok(true)` if `rel_path` exists in `HEAD` tree, or `Ok(false)` if it is only present
+/// in `.git/index`.
+fn validate_worktree_blame_target(repo: &Repo, rel_path: &str) -> Result<bool, CliError> {
     let head_oid = repo
         .refs()
         .resolve("HEAD")?
         .ok_or_else(|| CliError::fatal("no such ref: HEAD"))?;
     let head_tree = peel_to_tree(repo.odb(), &head_oid)?;
     if lookup_blob_in_tree_path(repo.odb(), &head_tree, rel_path.as_bytes())?.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     let idx_path = repo.paths().index_path();
     if idx_path.is_file() {
         if let Ok(index) = Index::read(&idx_path) {
             if index.entries().iter().any(|e| e.path() == rel_path.as_bytes()) {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -693,6 +730,39 @@ fn validate_worktree_blame_target(repo: &Repo, rel_path: &str) -> Result<(), Cli
         "no such path '{}' in HEAD",
         rel_path
     )))
+}
+
+/// Applies Git's CRLF checkin normalization to worktree/contents bytes using the shared
+/// `load_repo_attributes_for_pathspec` and `clean_crlf_for_checkin_with_cr_check` helpers.
+///
+/// Fast-paths immediately with `None` (0 index/attribute I/O) when `raw` contains no `\r\n`.
+/// When automatic conversion (`core.autocrlf=true|input` or `text=auto`) applies, lazily checks
+/// whether the existing stage-0 index blob already contains `\r` so CRLF-in-repo files are
+/// preserved identically to `add.rs`, `diff_collect.rs`, and `apply_ws.rs`.
+fn normalize_worktree_crlf(repo: &Repo, rel_path: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if !raw.windows(2).any(|w| w == b"\r\n") {
+        return None;
+    }
+    let idx_path = repo.paths().index_path();
+    let index = if idx_path.is_file() {
+        Index::read(&idx_path).ok()
+    } else {
+        None
+    };
+    let attrs = load_repo_attributes_for_pathspec(repo, index.as_ref(), None).ok();
+    clean_crlf_for_checkin_with_cr_check(repo.config(), attrs.as_ref(), rel_path, raw, || {
+        index
+            .as_ref()
+            .and_then(|idx| idx.get(rel_path, 0))
+            .filter(|e| !e.flags().intent_to_add())
+            .is_some_and(|e| {
+                repo.odb()
+                    .read(e.id())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|obj| obj.data().contains(&b'\r'))
+            })
+    })
 }
 
 fn collect_ignore_revs(repo: &Repo, cli: &BlameCliOpts) -> Result<Vec<ObjectId>, CliError> {
@@ -1235,6 +1305,7 @@ fn format_blame_incremental(detailed: &DetailedBlameResult) -> Vec<u8> {
 
 fn format_blame_human(
     repo: &Repo,
+    rel_path: &str,
     detailed: &DetailedBlameResult,
     cli: &BlameCliOpts,
 ) -> Vec<u8> {
@@ -1250,10 +1321,13 @@ fn format_blame_human(
             .unwrap_or(false)
     });
 
-    // Determine whether filenames differ across blamed lines (Git auto-shows filename if so).
-    let first_path = lines[0].original_path.as_slice();
-    let multi_paths = lines.iter().any(|l| l.original_path.as_slice() != first_path);
-    let show_filename = cli.show_name || multi_paths;
+    // Git auto-shows the filename column whenever any blamed line originated from a path
+    // different from the queried `rel_path` (including whole-file renames where every line came
+    // from the old path).
+    let any_diff_path = lines
+        .iter()
+        .any(|l| l.original_path.as_slice() != rel_path.as_bytes());
+    let show_filename = cli.show_name || any_diff_path;
 
     // Total OID column width (including optional `^` boundary marker):
     // - `-l` / `--no-abbrev` / `--abbrev=40`: 40 chars (regular = 40 hex, boundary = `^` + 39 hex)
@@ -1321,21 +1395,9 @@ fn format_blame_human(
             let author_str = blame_author_str(l, show_email);
             let date_str = format_blame_date(l.author.when(), date_fmt);
             out.extend_from_slice(oid_str.as_bytes());
-            if show_filename {
-                let q = quote_path_for_config(&l.original_path, repo.config());
-                out.push(b'\t');
-                out.extend_from_slice(q.as_bytes());
-            }
-            if cli.show_number {
-                out.extend_from_slice(format!("\t{}", l.original_line_number).as_bytes());
-            }
-            if cli.suppress_author_time {
-                out.extend_from_slice(format!("\t{})", l.line_number).as_bytes());
-            } else {
-                out.extend_from_slice(
-                    format!("\t({:>10}\t{}\t{})", author_str, date_str, l.line_number).as_bytes(),
-                );
-            }
+            out.extend_from_slice(
+                format!("\t({:>10}\t{}\t{})", author_str, date_str, l.line_number).as_bytes(),
+            );
             out.extend_from_slice(&l.content);
             out.push(b'\n');
         } else {
@@ -1585,21 +1647,6 @@ impl Mailmap {
         let new_email = entry.proper_email.as_deref().unwrap_or_else(|| sig.email());
         Signature::new(new_name, new_email, *sig.when())
     }
-}
-
-fn make_temp_dir(tag: &str) -> Result<PathBuf, CliError> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "rgit-cli-{}-{}-{}",
-        tag,
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
 }
 
 #[cfg(test)]
@@ -1977,15 +2024,356 @@ mod tests {
             paths: repo.paths(),
             rel_path: b"file.t",
             start_rev: Some(&a0),
+            fake_parent: None,
             boundary_revs: &[a3],
             line_ranges: &[],
             blame_opts: &blame_opts,
             first_parent: true,
             indent_heuristic: true,
             grafts: &grafts,
+            detect_moves: false,
+            move_score: DEFAULT_MOVE_SCORE,
+            copy_level: 0,
+            copy_score: DEFAULT_COPY_SCORE,
+            worktree_override: None,
+            worktree_not_in_head: false,
+            has_merge_head: false,
         })
         .unwrap();
         assert_eq!(res.result.lines.len(), 1);
         assert_eq!(res.result.lines[0].commit, a1);
+    }
+
+    #[test]
+    fn copy_levels_score_thresholds_and_human_filename_column() {
+        let tr = TestRepo::new("blame_copy_levels");
+        let long_line = b"alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+        let short_line = b"short copy\n";
+
+        // c1 introduces `src.txt` (unmodified in c2/c3) and `mod.txt`.
+        let mut src_content = Vec::new();
+        src_content.extend_from_slice(long_line);
+        src_content.extend_from_slice(short_line);
+        let c1 = tr.commit_files(
+            &[
+                ("src.txt", 0o100644, &src_content),
+                ("mod.txt", 0o100644, b"modified source line one two three four five six\n"),
+            ],
+            vec![],
+            "Alice",
+            "alice@example.com",
+            1_700_000_000,
+            "c1\n",
+        );
+
+        // c2 creates `existing.txt` (without touching `src.txt`) and modifies `mod.txt`.
+        let c2 = tr.commit_files(
+            &[
+                ("src.txt", 0o100644, &src_content),
+                ("mod.txt", 0o100644, b"modified source line one two three four five six\nextra\n"),
+                ("existing.txt", 0o100644, b"own line\n"),
+            ],
+            vec![c1],
+            "Bob",
+            "bob@example.com",
+            1_700_000_100,
+            "c2\n",
+        );
+
+        // c3 copies `long_line` and `short_line` from unmodified `src.txt`:
+        // - into newly created `fresh.txt` with a separating line so `short_line` is scored
+        //   independently (requires `-C -C`, level 2, plus low score threshold for `short_line`)
+        // - into newly created `whole_copy.txt` (every line from `src.txt`)
+        // - into pre-existing `existing.txt` (requires `-C -C -C`, level 3)
+        // - plus copies from modified `mod.txt` (level 1 `-C` suffices)
+        let mut fresh_content = Vec::new();
+        fresh_content.extend_from_slice(long_line);
+        fresh_content.extend_from_slice(b"brand new separator\n");
+        fresh_content.extend_from_slice(short_line);
+        let mut existing_content = b"own line\n".to_vec();
+        existing_content.extend_from_slice(long_line);
+        existing_content.extend_from_slice(b"modified source line one two three four five six\n");
+        let c3 = tr.commit_files(
+            &[
+                ("src.txt", 0o100644, &src_content),
+                ("mod.txt", 0o100644, b"mod.txt changed again\n"),
+                ("fresh.txt", 0o100644, &fresh_content),
+                ("whole_copy.txt", 0o100644, &src_content),
+                ("existing.txt", 0o100644, &existing_content),
+            ],
+            vec![c2],
+            "Carol",
+            "carol@example.com",
+            1_700_000_200,
+            "c3\n",
+        );
+
+        let repo = Repo::open(&tr.global_opts()).unwrap();
+        let grafts = HashMap::new();
+        let run_case = |rel: &[u8], copy_level: u8, copy_score: usize| {
+            let blame_opts = BlameOptions {
+                detect_copies: copy_level > 0,
+                ..BlameOptions::default()
+            };
+            run_blame_engine(&BlameEngineRequest {
+                odb: repo.odb(),
+                paths: repo.paths(),
+                rel_path: rel,
+                start_rev: Some(&c3),
+                fake_parent: None,
+                boundary_revs: &[],
+                line_ranges: &[],
+                blame_opts: &blame_opts,
+                first_parent: false,
+                indent_heuristic: true,
+                grafts: &grafts,
+                detect_moves: false,
+                move_score: DEFAULT_MOVE_SCORE,
+                copy_level,
+                copy_score,
+                worktree_override: None,
+                worktree_not_in_head: false,
+                has_merge_head: false,
+            })
+            .unwrap()
+        };
+
+        // Level 1 (`-C`) on `fresh.txt`: `src.txt` was unmodified in c3, so lines stay at c3.
+        let fresh_l1 = run_case(b"fresh.txt", 1, DEFAULT_COPY_SCORE);
+        assert_eq!(fresh_l1.result.lines[0].commit, c3);
+
+        // Level 2 (`-C -C`) on `fresh.txt` (created in c3): `long_line` attributes to c1:src.txt,
+        // while isolated `short_line` (alnum score 9 < 40) stays at c3 unless score threshold is lowered.
+        let fresh_l2_default = run_case(b"fresh.txt", 2, DEFAULT_COPY_SCORE);
+        assert_eq!(fresh_l2_default.result.lines[0].commit, c1);
+        assert_eq!(fresh_l2_default.result.lines[0].original_path, b"src.txt");
+        assert_eq!(fresh_l2_default.result.lines[1].commit, c3);
+        assert_eq!(fresh_l2_default.result.lines[2].commit, c3);
+
+        let fresh_l2_low = run_case(b"fresh.txt", 2, 1);
+        assert_eq!(fresh_l2_low.result.lines[0].commit, c1);
+        assert_eq!(fresh_l2_low.result.lines[1].commit, c3);
+        assert_eq!(fresh_l2_low.result.lines[2].commit, c1);
+        assert_eq!(fresh_l2_low.result.lines[2].original_path, b"src.txt");
+
+        // All lines of `whole_copy.txt` came from `src.txt != whole_copy.txt`:
+        // human formatter must display the filename column even when all lines share one origin path.
+        let whole_l2 = run_case(b"whole_copy.txt", 2, DEFAULT_COPY_SCORE);
+        assert!(whole_l2
+            .result
+            .lines
+            .iter()
+            .all(|l| l.commit == c1 && l.original_path == b"src.txt"));
+        let human = String::from_utf8(format_blame_human(
+            &repo,
+            "whole_copy.txt",
+            &whole_l2,
+            &BlameCliOpts::default(),
+        ))
+        .unwrap();
+        assert!(
+            human.lines().all(|l| l.contains(" src.txt (")),
+            "expected filename column on whole-copy output:\n{}",
+            human
+        );
+
+        // Level 1 vs 2 vs 3 on `existing.txt`:
+        // - line 3 (`mod.txt`, modified in c3) is caught at level 1 (`-C`)
+        // - line 2 (`src.txt`, unmodified in c3, existing target) is only caught at level 3 (`-C -C -C`)
+        let ex_l1 = run_case(b"existing.txt", 1, DEFAULT_COPY_SCORE);
+        assert_eq!(ex_l1.result.lines[1].commit, c3);
+        assert_eq!(ex_l1.result.lines[2].commit, c1);
+        assert_eq!(ex_l1.result.lines[2].original_path, b"mod.txt");
+
+        let ex_l2 = run_case(b"existing.txt", 2, DEFAULT_COPY_SCORE);
+        assert_eq!(ex_l2.result.lines[1].commit, c3);
+        assert_eq!(ex_l2.result.lines[2].commit, c1);
+
+        let ex_l3 = run_case(b"existing.txt", 3, DEFAULT_COPY_SCORE);
+        assert_eq!(ex_l3.result.lines[0].commit, c2);
+        assert_eq!(ex_l3.result.lines[1].commit, c1);
+        assert_eq!(ex_l3.result.lines[1].original_path, b"src.txt");
+        assert_eq!(ex_l3.result.lines[2].commit, c1);
+        assert_eq!(ex_l3.result.lines[2].original_path, b"mod.txt");
+    }
+
+    #[test]
+    fn worktree_blame_with_conflicted_rename_and_merge_head() {
+        let tr = TestRepo::new("blame_rename_conflict");
+        let base_content = b"one\ntwo\nthree\nfour\nfive\n";
+        let c_base = tr.commit_files(
+            &[("orig.txt", 0o100644, base_content)],
+            vec![],
+            "Alice",
+            "alice@example.com",
+            1_700_000_000,
+            "base\n",
+        );
+
+        // Branch commit (referenced via MERGE_HEAD) changes line 5.
+        let odb = tr.open_odb();
+        let their_content = b"one\ntwo\nthree\nfour\nfive-theirs\n";
+        let their_blob = odb.write(ObjectKind::Blob, their_content).unwrap();
+        let mut their_idx = Index::new();
+        their_idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            their_blob,
+            0,
+            b"renamed.txt",
+            EntryFlags::default(),
+        ));
+        let their_tree = their_idx.write_tree(&odb).unwrap();
+        let their_sig = Signature::new("Bob", "bob@example.com", Timestamp::new(1_700_000_050, 0));
+        let c_theirs_raw = Commit::new(
+            their_tree,
+            vec![c_base],
+            their_sig.clone(),
+            their_sig,
+            Vec::new(),
+            "theirs\n".to_string(),
+        )
+        .serialize();
+        let c_theirs = odb.write(ObjectKind::Commit, &c_theirs_raw).unwrap();
+
+        // Simulate a rename conflict in `.git/index` (stage 1+2+3 on `renamed.txt`, `orig.txt`
+        // removed from index) and a MERGE_HEAD pointing at `c_theirs`.
+        let base_blob = odb.write(ObjectKind::Blob, base_content).unwrap();
+        let mut conflict_idx = Index::new();
+        conflict_idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            base_blob,
+            1,
+            b"renamed.txt",
+            EntryFlags::default(),
+        ));
+        conflict_idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            base_blob,
+            2,
+            b"renamed.txt",
+            EntryFlags::default(),
+        ));
+        conflict_idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            their_blob,
+            3,
+            b"renamed.txt",
+            EntryFlags::default(),
+        ));
+        conflict_idx
+            .write(&tr.git_dir().join("index"), &IndexWriteOptions::default())
+            .unwrap();
+        fs::write(
+            tr.git_dir().join("MERGE_HEAD"),
+            format!("{}\n", c_theirs.to_hex()),
+        )
+        .unwrap();
+        tr.write_worktree("renamed.txt", b"one\ntwo\nthree\nfour\nfive-theirs\nlocal-edit\n");
+
+        let repo = Repo::open(&tr.global_opts()).unwrap();
+        // Validation must accept `renamed.txt` via conflicted index stages even though it's absent in HEAD.
+        assert!(!validate_worktree_blame_target(&repo, "renamed.txt").unwrap());
+
+        let grafts = HashMap::new();
+        let blame_opts = BlameOptions::default();
+        let res = run_blame_engine(&BlameEngineRequest {
+            odb: repo.odb(),
+            paths: repo.paths(),
+            rel_path: b"renamed.txt",
+            start_rev: None,
+            fake_parent: None,
+            boundary_revs: &[],
+            line_ranges: &[],
+            blame_opts: &blame_opts,
+            first_parent: false,
+            indent_heuristic: true,
+            grafts: &grafts,
+            detect_moves: false,
+            move_score: DEFAULT_MOVE_SCORE,
+            copy_level: 0,
+            copy_score: DEFAULT_COPY_SCORE,
+            worktree_override: None,
+            worktree_not_in_head: true,
+            has_merge_head: true,
+        })
+        .unwrap();
+
+        assert_eq!(res.result.lines.len(), 6);
+        // Lines 1..=4 trace through the rename from `orig.txt` to `c_base`.
+        for idx in 0..4 {
+            assert_eq!(res.result.lines[idx].commit, c_base);
+            assert_eq!(res.result.lines[idx].original_path, b"orig.txt");
+        }
+        // Line 5 traces to `c_theirs` via `MERGE_HEAD`.
+        assert_eq!(res.result.lines[4].commit, c_theirs);
+        assert_eq!(res.result.lines[4].original_path, b"renamed.txt");
+        // Line 6 is uncommitted worktree content.
+        assert!(res.result.lines[5].commit.is_null());
+    }
+
+    #[test]
+    fn normalize_worktree_crlf_autocrlf_gitattributes_and_existing_cr() {
+        let tr = TestRepo::new("blame_crlf");
+        // Commit two blobs: `lf.txt` stored with LF, `crlf.txt` already stored with CRLF in repo.
+        let _c1 = tr.commit_files(
+            &[
+                ("lf.txt", 0o100644, b"a\nb\n"),
+                ("crlf.txt", 0o100644, b"a\r\nb\r\n"),
+                ("attr.txt", 0o100644, b"a\nb\n"),
+            ],
+            vec![],
+            "Alice",
+            "alice@example.com",
+            1_700_000_000,
+            "init\n",
+        );
+
+        // 1. Default config (autocrlf unset, no .gitattributes): no conversion.
+        {
+            let repo = Repo::open(&tr.global_opts()).unwrap();
+            assert_eq!(
+                normalize_worktree_crlf(&repo, b"lf.txt", b"a\r\nb\r\n"),
+                None
+            );
+            // Fast-path when no `\r\n` is present.
+            assert_eq!(normalize_worktree_crlf(&repo, b"lf.txt", b"a\nb\n"), None);
+        }
+
+        // 2. `core.autocrlf = true`: converts `lf.txt` (index has no CR), preserves `crlf.txt`
+        // (index blob already contains `\r`).
+        let mut opts_autocrlf = tr.global_opts();
+        opts_autocrlf
+            .config_overrides
+            .push(("core.autocrlf".to_string(), Some("true".to_string())));
+        {
+            let repo = Repo::open(&opts_autocrlf).unwrap();
+            assert_eq!(
+                normalize_worktree_crlf(&repo, b"lf.txt", b"a\r\nb\r\n"),
+                Some(b"a\nb\n".to_vec())
+            );
+            assert_eq!(
+                normalize_worktree_crlf(&repo, b"crlf.txt", b"a\r\nb\r\n"),
+                None
+            );
+        }
+
+        // 3. `.gitattributes` `text`: converts even without `core.autocrlf=true`, and forces
+        // conversion even if existing index blob had `\r`.
+        tr.write_worktree(".gitattributes", b"attr.txt text\ncrlf.txt text\n");
+        {
+            let repo = Repo::open(&tr.global_opts()).unwrap();
+            assert_eq!(
+                normalize_worktree_crlf(&repo, b"attr.txt", b"a\r\nb\r\n"),
+                Some(b"a\nb\n".to_vec())
+            );
+            assert_eq!(
+                normalize_worktree_crlf(&repo, b"crlf.txt", b"a\r\nb\r\n"),
+                Some(b"a\nb\n".to_vec())
+            );
+        }
     }
 }
