@@ -17,8 +17,8 @@ use rgit_refs_config::{AttributeStack, AttributeValue, Config, Head, Pathspec};
 use rgit_revwalk_diff::{
     detect_renames_with_odb, diff_blobs, diff_tree_to_index, diff_trees_with_rename_options,
     format_commit, format_numstat, format_rename_path, format_shortstat, format_stat_width,
-    grep_bytes, is_binary_blob, merge_base, similarity_score, DiffAlgorithm, DiffFile, DiffOptions,
-    DiffStatus, GrepOptions, Hunk, Line, LineKind, PrettyOptions, RenameOptions, UnmodifiedSource,
+    is_binary_blob, merge_base, similarity_score, DiffAlgorithm, DiffFile, DiffOptions,
+    DiffStatus, Hunk, Line, LineKind, PrettyOptions, RenameOptions, UnmodifiedSource,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -218,6 +218,10 @@ pub struct DiffCliOpts {
     pub pickaxe_regex: bool,
     /// Show entire changeset when `-S`/`-G`/`--find-object` matches any file (`--pickaxe-all`).
     pub pickaxe_all: bool,
+    /// Case-insensitive matching for `-S` / `-G` (`-i` / `--regexp-ignore-case`).
+    pub pickaxe_ignore_case: bool,
+    /// Whether `diff.<driver>.textconv` filters are enabled (`--textconv` default; `--no-textconv` disables).
+    pub allow_textconv: bool,
     /// Filter to changes touching specific object id (`--find-object=<oid>`).
     pub find_object: Option<String>,
     /// Reorder diff output according to glob file (`-O<orderfile>`).
@@ -335,6 +339,8 @@ impl Default for DiffCliOpts {
             pickaxe_g: None,
             pickaxe_regex: false,
             pickaxe_all: false,
+            pickaxe_ignore_case: false,
+            allow_textconv: true,
             find_object: None,
             order_file: None,
             show_trees: false,
@@ -742,6 +748,12 @@ fn parse_usize_opt(flag: &str, val: &str) -> Result<usize, CliError> {
 
 fn take_next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, CliError> {
     if *idx + 1 >= args.len() {
+        if let Some(ch) = flag
+            .strip_prefix('-')
+            .filter(|s| s.len() == 1 && !s.starts_with('-'))
+        {
+            return Err(CliError::usage(format!("switch `{}' requires a value", ch)));
+        }
         return Err(CliError::usage(format!("option `{}` requires a value", flag)));
     }
     *idx += 1;
@@ -1046,7 +1058,13 @@ pub fn parse_diff_opt(
             "--ignore-submodules" => {
                 opts.ignore_submodules = Some("all".to_string());
             }
-            "--ext-diff" | "--no-ext-diff" | "--textconv" | "--no-textconv"
+            "--textconv" => {
+                opts.allow_textconv = true;
+            }
+            "--no-textconv" => {
+                opts.allow_textconv = false;
+            }
+            "--ext-diff" | "--no-ext-diff"
             | "--no-color-moved" | "--no-color-moved-ws" | "--no-renames-copy" => {}
             _ => {
                 if let Some(val) = arg.strip_prefix("--unified=") {
@@ -1480,7 +1498,7 @@ pub fn parse_diff_cli_opts(args: &[String]) -> Result<(DiffCliOpts, Vec<String>)
 /// than the repository ODB, plus the set of paths whose worktree side is dirty (so `--raw`
 /// emits an all-zero destination OID while `-p` emits the real blob OID).
 #[derive(Clone, Debug, Default)]
-struct DiffExtra {
+pub(crate) struct DiffExtra {
     /// Blobs keyed by their Git blob ObjectId.
     blobs: HashMap<ObjectId, Vec<u8>>,
     /// Paths whose new side is a dirty worktree file (`--raw` prints zero dst OID).
@@ -1516,7 +1534,7 @@ impl DiffExtra {
         id
     }
 
-    fn read_payload(&self, odb: Option<&Odb>, mode: Option<u32>, id: Option<&ObjectId>) -> Option<Vec<u8>> {
+    pub(crate) fn read_payload(&self, odb: Option<&Odb>, mode: Option<u32>, id: Option<&ObjectId>) -> Option<Vec<u8>> {
         let oid = id?;
         if let Some(m) = mode {
             if (m & 0o170000) == 0o160000 {
@@ -1602,7 +1620,7 @@ fn normalize_line_for_eol_flags(line: &[u8], ignore_space_at_eol: bool, ignore_c
 
 /// Computes hunks between two byte buffers, supporting `--ignore-space-at-eol`,
 /// `--ignore-cr-at-eol`, and `--anchored=<text>` in addition to `rgit_revwalk_diff::diff_blobs`.
-fn compute_blob_hunks(old: &[u8], new: &[u8], cli_opts: &DiffCliOpts, diff_opts: &DiffOptions) -> Result<Vec<Hunk>, CliError> {
+pub(crate) fn compute_blob_hunks(old: &[u8], new: &[u8], cli_opts: &DiffCliOpts, diff_opts: &DiffOptions) -> Result<Vec<Hunk>, CliError> {
     // Fast path: delegate directly to rgit_revwalk_diff::diff_blobs when no extra flags apply.
     if !cli_opts.ignore_space_at_eol && !cli_opts.ignore_cr_at_eol && cli_opts.anchored.is_empty() {
         return diff_blobs(old, new, diff_opts).map_err(CliError::from);
@@ -2232,13 +2250,14 @@ fn flatten_tree(
 
 /// Collects a tree-to-tree diff without EVER touching the index or working tree.
 fn collect_tree_diff(
-    odb: &Odb,
+    repo: &Repo,
     old_tree: Option<&ObjectId>,
     new_tree: Option<&ObjectId>,
     pathspec: Option<&Pathspec>,
     cli_opts: &DiffCliOpts,
     need_hunks: bool,
 ) -> Result<(Vec<DiffFile>, DiffExtra), CliError> {
+    let odb = repo.odb();
     let diff_opts = cli_opts.to_diff_options(pathspec.cloned());
     let mut extra = DiffExtra::default();
 
@@ -2294,6 +2313,7 @@ fn collect_tree_diff(
 
     transform_diff_files(
         &mut files,
+        Some(repo),
         Some(odb),
         &mut extra,
         &unmod,
@@ -2679,6 +2699,7 @@ fn collect_index_to_worktree_diff(
 
     transform_diff_files(
         &mut files,
+        Some(repo),
         Some(odb),
         &mut extra,
         &unmodified,
@@ -3067,6 +3088,7 @@ fn collect_tree_to_worktree_diff(
 
     transform_diff_files(
         &mut files,
+        Some(repo),
         Some(odb),
         &mut extra,
         &unmodified,
@@ -3144,6 +3166,7 @@ fn collect_tree_to_index_diff(
 
     transform_diff_files(
         &mut files,
+        Some(repo),
         Some(odb),
         &mut extra,
         &unmod,
@@ -3172,6 +3195,7 @@ fn collect_tree_to_index_diff(
 #[allow(clippy::too_many_arguments)]
 fn transform_diff_files(
     files: &mut Vec<DiffFile>,
+    repo: Option<&Repo>,
     odb: Option<&Odb>,
     extra: &mut DiffExtra,
     unmodified: &[UnmodifiedSource],
@@ -3243,7 +3267,7 @@ fn transform_diff_files(
 
     // 4. Pickaxe (`-S`, `-G`, `--find-object`)
     if cli_opts.pickaxe_s.is_some() || cli_opts.pickaxe_g.is_some() || cli_opts.find_object.is_some() {
-        apply_pickaxe(files, odb, extra, cli_opts, diff_opts)?;
+        crate::cmd::line_log::apply_pickaxe(files, repo, odb, extra, cli_opts, diff_opts)?;
     }
 
     // 5. Reverse (`-R`)
@@ -3685,140 +3709,6 @@ fn normalize_shared_rename_copy_sources(files: &mut [DiffFile]) {
 }
 
 /// Counts non-overlapping occurrences of `needle` in `haystack`.
-fn count_literal_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return 0;
-    }
-    let mut count = 0;
-    let mut i = 0;
-    while i + needle.len() <= haystack.len() {
-        if &haystack[i..i + needle.len()] == needle {
-            count += 1;
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    count
-}
-
-fn apply_pickaxe(
-    files: &mut Vec<DiffFile>,
-    odb: Option<&Odb>,
-    extra: &DiffExtra,
-    cli_opts: &DiffCliOpts,
-    diff_opts: &DiffOptions,
-) -> Result<(), CliError> {
-    let target_oid = if let Some(ref oid_str) = cli_opts.find_object {
-        if let Ok(full) = ObjectId::from_hex(oid_str) {
-            Some(full)
-        } else if let Some(odb) = odb {
-            let matches = odb.resolve_prefix(oid_str)?;
-            if matches.len() == 1 {
-                Some(matches[0])
-            } else {
-                return Err(CliError::fatal(format!(
-                    "unable to resolve '{}'",
-                    oid_str
-                )));
-            }
-        } else {
-            return Err(CliError::fatal(format!("unable to resolve '{}'", oid_str)));
-        }
-    } else {
-        None
-    };
-
-    let mut matched_flags = Vec::with_capacity(files.len());
-    for f in files.iter() {
-        let mut matched = true;
-
-        if let Some(ref oid) = target_oid {
-            matched &= f.old_id.as_ref() == Some(oid) || f.new_id.as_ref() == Some(oid);
-        }
-
-        if matched {
-            if let Some(ref needle) = cli_opts.pickaxe_s {
-                let old_b = extra
-                    .read_payload(odb, f.old_mode, f.old_id.as_ref())
-                    .unwrap_or_default();
-                let new_b = extra
-                    .read_payload(odb, f.new_mode, f.new_id.as_ref())
-                    .unwrap_or_default();
-                if cli_opts.pickaxe_regex {
-                    let gopt = GrepOptions {
-                        text: true,
-                        ..GrepOptions::default()
-                    };
-                    let oc = grep_bytes("", &old_b, needle, &gopt)?.len();
-                    let nc = grep_bytes("", &new_b, needle, &gopt)?.len();
-                    matched &= oc != nc;
-                } else {
-                    let nb = needle.as_bytes();
-                    let oc = count_literal_occurrences(&old_b, nb);
-                    let nc = count_literal_occurrences(&new_b, nb);
-                    matched &= oc != nc;
-                }
-            }
-        }
-
-        if matched {
-            if let Some(ref pat) = cli_opts.pickaxe_g {
-                let gopt = GrepOptions {
-                    text: true,
-                    ..GrepOptions::default()
-                };
-                // Check added/removed lines in hunks (recomputing hunks if needed).
-                let hunks_owned;
-                let hunks: &[Hunk] = if !f.hunks.is_empty() || f.binary {
-                    &f.hunks
-                } else {
-                    let old_b = extra
-                        .read_payload(odb, f.old_mode, f.old_id.as_ref())
-                        .unwrap_or_default();
-                    let new_b = extra
-                        .read_payload(odb, f.new_mode, f.new_id.as_ref())
-                        .unwrap_or_default();
-                    hunks_owned = compute_blob_hunks(&old_b, &new_b, cli_opts, diff_opts)?;
-                    &hunks_owned
-                };
-                let mut any_line = false;
-                for h in hunks {
-                    for l in &h.lines {
-                        if matches!(l.kind, LineKind::Added | LineKind::Removed) {
-                            if !grep_bytes("", &l.content, pat, &gopt)?.is_empty() {
-                                any_line = true;
-                                break;
-                            }
-                        }
-                    }
-                    if any_line {
-                        break;
-                    }
-                }
-                matched &= any_line;
-            }
-        }
-
-        matched_flags.push(matched);
-    }
-
-    if cli_opts.pickaxe_all {
-        if !matched_flags.iter().any(|&m| m) {
-            files.clear();
-        }
-    } else {
-        let mut kept = Vec::with_capacity(files.len());
-        for (f, m) in files.drain(..).zip(matched_flags) {
-            if m {
-                kept.push(f);
-            }
-        }
-        *files = kept;
-    }
-    Ok(())
-}
-
 fn apply_reverse(files: &mut [DiffFile]) {
     for f in files.iter_mut() {
         std::mem::swap(&mut f.old_path, &mut f.new_path);
@@ -6530,7 +6420,7 @@ pub fn render_tree_diff(
         || effective.pickaxe_g.is_some();
 
     let (files, extra) = collect_tree_diff(
-        repo.odb(),
+        repo,
         old_tree,
         new_tree,
         pathspec,
@@ -7041,6 +6931,7 @@ fn run_diff_no_index(
     transform_diff_files(
         &mut files,
         None,
+        None,
         &mut extra,
         &[],
         &opts,
@@ -7210,6 +7101,7 @@ fn run_blob_diff(
 
     transform_diff_files(
         &mut files,
+        Some(repo),
         Some(repo.odb()),
         &mut extra,
         &[],
@@ -7274,6 +7166,7 @@ fn split_range_expr(arg: &str) -> Option<(&str, &str, bool)> {
 
 fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let (mut opts, rem) = parse_diff_cli_opts(args)?;
+    crate::cmd::line_log::validate_pickaxe_opts(&opts)?;
     let (before_dd, after_dd, had_dd) = split_at_double_dash(&rem);
 
     // Explicit `--no-index` (works even outside any repository).
@@ -7798,6 +7691,7 @@ fn emit_diff_tree_entry(
 
 fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let (mut opts, rem) = parse_diff_cli_opts(args)?;
+    crate::cmd::line_log::validate_pickaxe_opts(&opts)?;
     let repo = Repo::open(global)?;
     opts.apply_config(repo.config(), false)?;
     finalize_relative_opt(&mut opts, repo.prefix());
@@ -7875,6 +7769,7 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
 
 fn run_diff_index(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let (mut opts, rem) = parse_diff_cli_opts(args)?;
+    crate::cmd::line_log::validate_pickaxe_opts(&opts)?;
     let repo = Repo::open(global)?;
     opts.apply_config(repo.config(), false)?;
     opts.recursive = true;
@@ -7930,6 +7825,7 @@ fn run_diff_index(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
 
 fn run_diff_files(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let (mut opts, rem) = parse_diff_cli_opts(args)?;
+    crate::cmd::line_log::validate_pickaxe_opts(&opts)?;
     let repo = Repo::open(global)?;
     opts.apply_config(repo.config(), false)?;
     opts.recursive = true;

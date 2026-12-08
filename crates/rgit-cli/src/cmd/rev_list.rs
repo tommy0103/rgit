@@ -1676,7 +1676,7 @@ pub(crate) fn parse_walk_args(
                 i += 1;
                 let val = args
                     .get(i)
-                    .ok_or_else(|| CliError::usage("-L requires a range:file argument"))?;
+                    .ok_or_else(|| CliError::usage("switch `L' requires a value"))?;
                 w.line_logs.push(val.clone());
             }
             "--glob" => {
@@ -2023,6 +2023,9 @@ pub(crate) fn parse_walk_args(
         }
 
         if arg.starts_with('-') && arg != "-" {
+            if allow_diff_opts {
+                return Err(CliError::fatal(format!("unrecognized argument: {}", arg)));
+            }
             return Err(CliError::usage(format!("unrecognized argument: {}", arg)));
         }
 
@@ -2278,6 +2281,7 @@ pub(crate) fn has_post_commit_filters(w: &WalkOpts) -> bool {
         || w.diff_opts.pickaxe_s.is_some()
         || w.diff_opts.pickaxe_g.is_some()
         || w.diff_opts.find_object.is_some()
+        || w.diff_opts.diff_filter.is_some()
 }
 
 pub(crate) fn read_commit_time(odb: &Odb, oid: &ObjectId) -> i64 {

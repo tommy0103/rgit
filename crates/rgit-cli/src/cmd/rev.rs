@@ -11,13 +11,14 @@ use crate::cli_util::{empty_tree_oid, resolve_rev_with_index};
 use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
 };
+use crate::cmd::line_log::{run_line_log, validate_pickaxe_opts};
 use crate::cmd::pretty::{
-    contains_decoration_placeholder, display_width, format_commit_cli, format_raw_commit_cli_bytes,
+    contains_decoration_placeholder, display_width, format_raw_commit_cli_bytes,
     lookup_tree_path_oid, resolve_pretty_alias_checked, write_pretty_commit_record,
     CliFormatContext, DecorateMode, DecorationMap, LenientCommit,
 };
 #[cfg(test)]
-use crate::cmd::pretty::expand_tabs_in_text;
+use crate::cmd::pretty::{expand_tabs_in_text, format_commit_cli};
 use crate::cmd::rev_list::{
     add_sha1_to_sum, cmd_rev_list, cmd_shortlog, commit_passes_filters, compute_commit_patch_id,
     compute_symmetric_side_info, feed_patch_id_line, glob_match, has_post_commit_filters,
@@ -44,10 +45,10 @@ use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Head, IgnoreStack, Pathspec};
 use rgit_revwalk_diff::{
-    diff_blobs, diff_trees_with_rename_options, fork_point, format_tag_with_context,
-    format_timestamp, grep_bytes, independent, is_ancestor, merge_base, merge_base_all,
-    merge_base_octopus, merge_bases_many, DiffOptions, DiffStatus, GrepOptions, IndexView,
-    LineKind, Order, PrettyContext, PrettyOptions, RevWalk,
+    diff_trees_with_rename_options, fork_point, format_tag_with_context,
+    format_timestamp, independent, is_ancestor, merge_base, merge_base_all,
+    merge_base_octopus, merge_bases_many, DiffOptions, DiffStatus, IndexView,
+    Order, PrettyContext, PrettyOptions, RevWalk,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -275,6 +276,8 @@ fn cmd_merge_base(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
     let mut w = parse_walk_args(&repo, opts, args, true)?;
+    w.diff_opts.pickaxe_ignore_case = w.regexp_ignore_case;
+    validate_pickaxe_opts(&w.diff_opts)?;
 
     // Apply diff config (porcelain mode for `log`, plumbing-ish raw for `whatchanged`)
     w.diff_opts.apply_config(repo.config(), !whatchanged)?;
@@ -312,7 +315,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
 
     // Handle `-L` line-log mode if requested.
     if !w.line_logs.is_empty() {
-        return run_line_log(&repo, &w);
+        return run_line_log(&repo, opts, &w);
     }
 
     // Determine effective pretty format, decorations, abbrev-commit, and tab expansion.
@@ -369,12 +372,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
     let expand_tabs = w.expand_tabs;
 
     let show_diff = !w.diff_opts.no_patch
-        && (w.diff_opts.any_format_explicit
-            || whatchanged
-            || w.diff_opts.diff_filter.is_some()
-            || w.diff_opts.pickaxe_s.is_some()
-            || w.diff_opts.pickaxe_g.is_some()
-            || w.diff_opts.find_object.is_some());
+        && (w.diff_opts.any_format_explicit || whatchanged);
 
     // In `log`, root commits show creation diff by default when showing patches/diffs!
     if show_diff {
@@ -744,6 +742,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             let mut probe = Vec::new();
             let mut probe_opts = w.diff_opts.clone();
             probe_opts.root = true;
+            probe_opts.no_patch = false;
             if !probe_opts.any_format_explicit {
                 probe_opts.name_status = true;
             }
@@ -1218,238 +1217,6 @@ fn run_log_follow(
     Ok(0)
 }
 
-/// Implements `git log -L <start>,<end>:<file>` and `-L :<funcname>:<file>`.
-fn run_line_log(repo: &Repo, w: &WalkOpts) -> Result<i32, CliError> {
-    let odb = repo.odb();
-    let spec = &w.line_logs[0];
-
-    // Parse `-L :<funcname>:<file>` or `-L <start>,<end>:<file>`
-    let (range_spec, file_arg) = if let Some(rest) = spec.strip_prefix(':') {
-        let Some((func, file)) = rest.rsplit_once(':') else {
-            return Err(CliError::fatal(format!(
-                "-L argument not 'start,end:file' or ':funcname:file': {}",
-                spec
-            )));
-        };
-        (format!(":{}", func), file.to_string())
-    } else {
-        let Some((rng, file)) = spec.rsplit_once(':') else {
-            return Err(CliError::fatal(format!(
-                "-L argument not 'start,end:file' or ':funcname:file': {}",
-                spec
-            )));
-        };
-        (rng.to_string(), file.to_string())
-    };
-    let rel_file = repo.rel_path(&file_arg)?;
-
-    let mut walk = RevWalk::new(odb);
-    for &id in &w.include {
-        walk.push(id);
-    }
-    for &id in &w.exclude {
-        walk.hide(id);
-    }
-    walk.set_first_parent(true);
-
-    let Some(start_cid) = walk.next()? else {
-        return Ok(0);
-    };
-    let start_tree = peel_to_tree(odb, &start_cid)?;
-    let Some(start_blob_id) = lookup_tree_path_oid(odb, &start_tree, &rel_file)? else {
-        return Err(CliError::fatal(format!(
-            "cannot find file '{}' in commit {}",
-            rel_file, start_cid
-        )));
-    };
-    let start_blob = odb
-        .read(&start_blob_id)?
-        .ok_or_else(|| CliError::fatal("missing blob"))?;
-    let total_lines = start_blob.data().split(|&b| b == b'\n').count().max(1);
-
-    let (mut cur_start, mut cur_end) = resolve_line_range(&range_spec, start_blob.data(), total_lines)?;
-
-    // Walk first-parent chain from start_cid backwards, mapping `[cur_start, cur_end]` across diffs.
-    let mut cur_cid_opt = Some(start_cid);
-    let mut emitted = 0usize;
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let popts = PrettyOptions {
-        abbrev: w.abbrev.unwrap_or(7),
-        date_format: w.date_format.clone().unwrap_or_else(|| "default".to_string()),
-        use_commit_tz: false,
-        mailmap: false,
-    };
-    let fmt_spec = w.pretty.as_deref().unwrap_or("medium");
-
-    while let Some(cid) = cur_cid_opt {
-        if let Some(max) = w.max_count {
-            if emitted >= max {
-                break;
-            }
-        }
-        if cur_start > cur_end || cur_end == 0 {
-            break;
-        }
-        let obj = odb
-            .read(&cid)?
-            .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
-        let commit = Commit::parse(obj.data())?;
-        let cur_blob_opt = lookup_tree_path_oid(odb, commit.tree(), &rel_file)?
-            .and_then(|bid| odb.read(&bid).ok().flatten())
-            .map(|o| o.data().to_vec());
-        let parent_id = commit.parents().first().copied();
-        let parent_blob_opt = match parent_id {
-            Some(pid) => {
-                let ptree = peel_to_tree(odb, &pid)?;
-                lookup_tree_path_oid(odb, &ptree, &rel_file)?
-                    .and_then(|bid| odb.read(&bid).ok().flatten())
-                    .map(|o| o.data().to_vec())
-            }
-            None => None,
-        };
-
-        let cur_bytes = cur_blob_opt.unwrap_or_default();
-        let par_bytes = parent_blob_opt.unwrap_or_default();
-
-        if cur_bytes != par_bytes {
-            let hunks = diff_blobs(&par_bytes, &cur_bytes, &DiffOptions::default())?;
-            // Check if any hunk overlaps `[cur_start, cur_end]` (1-indexed lines in new file)
-            let mut overlapping = Vec::new();
-            let mut delta_before_start: isize = 0;
-            let mut delta_in_range: isize = 0;
-
-            for h in &hunks {
-                let new_lo = h.new_start.max(1);
-                let new_hi = if h.new_count == 0 {
-                    new_lo
-                } else {
-                    h.new_start + h.new_count - 1
-                };
-                let net = (h.new_count as isize) - (h.old_count as isize);
-                if new_hi < cur_start {
-                    delta_before_start += net;
-                } else if new_lo <= cur_end {
-                    overlapping.push(h);
-                    delta_in_range += net;
-                }
-            }
-
-            if !overlapping.is_empty() {
-                if emitted > 0 {
-                    writeln!(out)?;
-                }
-                let (hdr, _) = format_commit_cli(
-                    repo,
-                    &commit,
-                    &cid,
-                    fmt_spec,
-                    &popts,
-                    w.abbrev_commit.unwrap_or(false),
-                    w.abbrev,
-                    None,
-                    DecorateMode::No,
-                    None,
-                    None,
-                    w.expand_tabs,
-                    false,
-                    None,
-                    None,
-                )?;
-                writeln!(out, "{}\n", hdr)?;
-                writeln!(out, "diff --git a/{} b/{}", rel_file, rel_file)?;
-                writeln!(out, "--- a/{}", rel_file)?;
-                writeln!(out, "+++ b/{}", rel_file)?;
-                for h in overlapping {
-                    writeln!(
-                        out,
-                        "@@ -{},{} +{},{} @@",
-                        h.old_start, h.old_count, h.new_start, h.new_count
-                    )?;
-                    for line in &h.lines {
-                        let pfx = match line.kind {
-                            LineKind::Context => ' ',
-                            LineKind::Added => '+',
-                            LineKind::Removed => '-',
-                        };
-                        write!(out, "{}", pfx)?;
-                        out.write_all(&line.content)?;
-                        writeln!(out)?;
-                    }
-                }
-                emitted += 1;
-
-                // Map range back to parent coordinates
-                let new_start = (cur_start as isize - delta_before_start).max(1) as usize;
-                let new_end = (cur_end as isize - delta_before_start - delta_in_range).max(0) as usize;
-                cur_start = new_start;
-                cur_end = new_end;
-            }
-        }
-
-        cur_cid_opt = parent_id;
-    }
-
-    out.flush()?;
-    Ok(0)
-}
-
-fn resolve_line_range(
-    spec: &str,
-    blob: &[u8],
-    total_lines: usize,
-) -> Result<(usize, usize), CliError> {
-    if let Some(func_pat) = spec.strip_prefix(':') {
-        let lines: Vec<&[u8]> = blob.split(|&b| b == b'\n').collect();
-        let gopts = GrepOptions::default();
-        for (idx, line) in lines.iter().enumerate() {
-            if !grep_bytes("", line, func_pat, &gopts)?.is_empty() {
-                let start = idx + 1;
-                let mut end = start;
-                // Extend until next top-level block boundary or closing brace
-                for j in (idx + 1)..lines.len() {
-                    end = j + 1;
-                    if lines[j].starts_with(b"}") {
-                        break;
-                    }
-                }
-                return Ok((start, end));
-            }
-        }
-        return Err(CliError::fatal(format!(
-            "-L pattern '{}' not found",
-            func_pat
-        )));
-    }
-
-    let (s_str, e_str) = match spec.split_once(',') {
-        Some((a, b)) => (a, b),
-        None => (spec, spec),
-    };
-    let start = s_str
-        .parse::<usize>()
-        .map_err(|_| CliError::fatal(format!("invalid line number '{}'", s_str)))?
-        .clamp(1, total_lines);
-    let end = if let Some(rel) = e_str.strip_prefix('+') {
-        let delta = rel
-            .parse::<usize>()
-            .map_err(|_| CliError::fatal(format!("invalid line offset '{}'", e_str)))?;
-        start.saturating_add(delta.saturating_sub(1)).min(total_lines)
-    } else if let Some(rel) = e_str.strip_prefix('-') {
-        let delta = rel
-            .parse::<usize>()
-            .map_err(|_| CliError::fatal(format!("invalid line offset '{}'", e_str)))?;
-        let lo = start.saturating_sub(delta.saturating_sub(1)).max(1);
-        return Ok((lo, start));
-    } else {
-        e_str
-            .parse::<usize>()
-            .map_err(|_| CliError::fatal(format!("invalid line number '{}'", e_str)))?
-            .min(total_lines)
-    };
-    Ok((start, end))
-}
-
 // ===========================================================================
 // 5. `show`
 // ===========================================================================
@@ -1673,6 +1440,7 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     diff_opts.apply_config(repo.config(), true)?;
+    validate_pickaxe_opts(&diff_opts)?;
     diff_opts.root = true;
     if !diff_opts.any_format_explicit && !diff_opts.no_patch && !quiet {
         diff_opts.patch = true;
