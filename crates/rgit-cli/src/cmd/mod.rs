@@ -1,7 +1,10 @@
 //! Subcommand modules grouped by subsystem family.
 
 pub mod add;
+pub mod apply;
 pub mod apply_blame_grep;
+pub mod apply_engine;
+pub mod apply_parse;
 pub mod cat_file;
 pub mod checkout;
 pub mod commit;

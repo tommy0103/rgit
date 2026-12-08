@@ -507,7 +507,8 @@ pub fn route_builtin(
         }
 
         // Apply, blame, grep, bisect
-        "apply" | "blame" | "annotate" | "grep" | "bisect" => {
+        "apply" => Some(cmd::apply::run(opts, args)),
+        "blame" | "annotate" | "grep" | "bisect" => {
             Some(cmd::apply_blame_grep::run(opts, command, args))
         }
 
