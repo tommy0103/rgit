@@ -5377,6 +5377,7 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut force = false;
     let mut rename = false;
     let mut copy = false;
+    let mut edit_description = false;
     let mut track: Option<bool> = None;
     let mut set_upstream_to: Option<String> = None;
     let mut unset_upstream = false;
@@ -5425,6 +5426,7 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 copy = true;
                 force = true;
             }
+            "--edit-description" => edit_description = true,
             "-f" | "--force" => force = true,
             "-t" | "--track" => track = Some(true),
             "--no-track" => track = Some(false),
@@ -5591,8 +5593,13 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         i += 1;
     }
 
-    let has_modify_op =
-        delete || rename || copy || set_upstream_to.is_some() || unset_upstream || show_current;
+    let has_modify_op = delete
+        || rename
+        || copy
+        || edit_description
+        || set_upstream_to.is_some()
+        || unset_upstream
+        || show_current;
     if list_mode && has_modify_op {
         return Err(CliError::usage(
             "branch listing options cannot be combined with modification options",
@@ -5680,6 +5687,39 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         return Ok(if had_err { 1 } else { 0 });
     }
 
+    // 2b. Edit description (`--edit-description`)
+    if edit_description {
+        if positional.len() > 1 {
+            return Err(CliError::fatal(
+                "cannot edit description of more than one branch",
+            ));
+        }
+        let target = if let Some(arg) = positional.first() {
+            arg.strip_prefix("refs/heads/").unwrap_or(arg).to_string()
+        } else {
+            match repo.refs().read_head()? {
+                Head::Attached { refname, .. } | Head::Unborn { refname } => refname
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_string)
+                    .ok_or_else(|| CliError::fail("cannot edit description of detached HEAD"))?,
+                Head::Detached { .. } => {
+                    return Err(CliError::fail("cannot edit description of detached HEAD"));
+                }
+            }
+        };
+        let full = format!("refs/heads/{}", target);
+        if repo.refs().resolve(&full)?.is_none() {
+            if is_unborn_head_branch(&repo, &target) {
+                return Err(CliError::fail(format!(
+                    "No commit on branch '{}' yet.",
+                    target
+                )));
+            }
+            return Err(CliError::fail(format!("No branch named '{}'.", target)));
+        }
+        return Ok(0);
+    }
+
     // 3. Rename (`-m` / `-M`)
     if rename {
         let (old_name, new_name) = match positional.len() {
@@ -5694,6 +5734,15 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         if !RefName::is_valid_branch_name(old_short) {
             rename_misnamed_branch_cli(&repo, &old_name, &new_name, force)?;
         } else {
+            let old_full = format!("refs/heads/{}", old_short);
+            if repo.refs().resolve(&old_full)?.is_none()
+                && !is_unborn_head_branch(&repo, old_short)
+            {
+                return Err(CliError::fatal(format!(
+                    "No branch named '{}'.",
+                    old_short
+                )));
+            }
             rename_branch(repo.paths(), repo.refs(), &old_name, &new_name, force)?;
         }
         return Ok(0);
@@ -5709,6 +5758,20 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             2 => (positional[0].clone(), positional[1].clone()),
             _ => return Err(CliError::fatal("too many arguments for a copy operation")),
         };
+        let old_short = old_name.strip_prefix("refs/heads/").unwrap_or(&old_name);
+        let old_full = format!("refs/heads/{}", old_short);
+        if repo.refs().resolve(&old_full)?.is_none() {
+            if is_unborn_head_branch(&repo, old_short) {
+                return Err(CliError::fatal(format!(
+                    "No commit on branch '{}' yet.",
+                    old_short
+                )));
+            }
+            return Err(CliError::fatal(format!(
+                "No branch named '{}'.",
+                old_short
+            )));
+        }
         copy_branch(repo.paths(), repo.refs(), &old_name, &new_name, force)?;
         return Ok(0);
     }
@@ -5720,6 +5783,22 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             1 => positional[0].clone(),
             _ => return Err(CliError::fatal("too many arguments to set new upstream")),
         };
+        let target_short = target_branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&target_branch);
+        let target_full = format!("refs/heads/{}", target_short);
+        if repo.refs().resolve(&target_full)?.is_none() {
+            if is_unborn_head_branch(&repo, target_short) {
+                return Err(CliError::fatal(format!(
+                    "No commit on branch '{}' yet.",
+                    target_short
+                )));
+            }
+            return Err(CliError::fatal(format!(
+                "branch '{}' does not exist",
+                target_short
+            )));
+        }
         let eff_upstream = match crate::cmd::rev_parse::try_expand_at_shorthand(&repo, upstream)? {
             Some((full_ref, tail)) if tail.is_empty() => full_ref,
             _ => upstream.clone(),
@@ -5740,6 +5819,22 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             1 => positional[0].clone(),
             _ => return Err(CliError::fatal("too many arguments to unset upstream")),
         };
+        let target_short = target_branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&target_branch);
+        let target_full = format!("refs/heads/{}", target_short);
+        if repo.refs().resolve(&target_full)?.is_none() {
+            if is_unborn_head_branch(&repo, target_short) {
+                return Err(CliError::fatal(format!(
+                    "No commit on branch '{}' yet.",
+                    target_short
+                )));
+            }
+            return Err(CliError::fatal(format!(
+                "branch '{}' does not exist",
+                target_short
+            )));
+        }
         set_branch_upstream(repo.paths(), repo.refs(), &target_branch, None)?;
         return Ok(0);
     }
@@ -6125,6 +6220,14 @@ fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     Ok(0)
+}
+
+fn is_unborn_head_branch(repo: &Repo, short_branch: &str) -> bool {
+    let full = format!("refs/heads/{}", short_branch);
+    matches!(
+        repo.refs().read_head(),
+        Ok(Head::Unborn { ref refname }) if refname == &full
+    )
 }
 
 fn current_local_branch_name(repo: &Repo) -> Result<String, CliError> {
@@ -7893,6 +7996,66 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(root.join("u.txt")).unwrap(), "tracked\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branch_empty_repo_and_nonexistent_diagnostics_preserve_unborn_rename() {
+        let root = make_test_repo("branch-empty-diag");
+        let opts = opts_for(&root);
+
+        // Empty repo (unborn HEAD on `main`): `--edit-description` returns exit 1 (`error:`).
+        let e1 = run(&opts, "branch", &v(&["--edit-description"])).unwrap_err();
+        assert_eq!(e1.code, 1);
+        assert_eq!(e1.message, "No commit on branch 'main' yet.");
+
+        let e2 = run(&opts, "branch", &v(&["--edit-description", "main"])).unwrap_err();
+        assert_eq!(e2.code, 1);
+        assert_eq!(e2.message, "No commit on branch 'main' yet.");
+
+        // Empty repo: `--set-upstream-to` and `-c` return exit 128 (`fatal:`).
+        let f1 = run(&opts, "branch", &v(&["--set-upstream-to=non-existent"])).unwrap_err();
+        assert_eq!(f1.code, 128);
+        assert_eq!(f1.message, "No commit on branch 'main' yet.");
+
+        let f2 = run(&opts, "branch", &v(&["-c", "new-branch"])).unwrap_err();
+        assert_eq!(f2.code, 128);
+        assert_eq!(f2.message, "No commit on branch 'main' yet.");
+
+        // Empty repo: unborn-branch rename `-m` still succeeds and repoints HEAD.
+        assert_eq!(run(&opts, "branch", &v(&["-m", "trunk"])).unwrap(), 0);
+        let repo = Repo::open(&opts).unwrap();
+        assert_eq!(
+            repo.refs().read_head().unwrap(),
+            Head::Unborn {
+                refname: "refs/heads/trunk".to_string()
+            }
+        );
+
+        // Create a commit and verify non-existent branch diagnostics.
+        commit_file(&opts, &root, "f.txt", "hello\n", "initial");
+
+        let ne1 = run(&opts, "branch", &v(&["--edit-description", "non-existent"])).unwrap_err();
+        assert_eq!(ne1.code, 1);
+        assert_eq!(ne1.message, "No branch named 'non-existent'.");
+
+        let ne2 = run(
+            &opts,
+            "branch",
+            &v(&["--set-upstream-to=non-existent", "non-existent"]),
+        )
+        .unwrap_err();
+        assert_eq!(ne2.code, 128);
+        assert_eq!(ne2.message, "branch 'non-existent' does not exist");
+
+        let ne3 = run(&opts, "branch", &v(&["-c", "non-existent", "new-branch"])).unwrap_err();
+        assert_eq!(ne3.code, 128);
+        assert_eq!(ne3.message, "No branch named 'non-existent'.");
+
+        let ne4 = run(&opts, "branch", &v(&["-m", "non-existent", "new-branch"])).unwrap_err();
+        assert_eq!(ne4.code, 128);
+        assert_eq!(ne4.message, "No branch named 'non-existent'.");
 
         let _ = fs::remove_dir_all(&root);
     }

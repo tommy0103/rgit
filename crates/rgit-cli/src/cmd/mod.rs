@@ -27,6 +27,7 @@ pub mod rev_parse;
 pub mod rev_simplify;
 pub mod sequencer;
 pub mod setup;
+pub mod show_branch;
 pub mod status;
 pub mod trailer;
 pub mod transport;
