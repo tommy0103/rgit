@@ -8,6 +8,7 @@ pub mod apply_parse;
 pub mod apply_ws;
 pub mod blame;
 pub mod blame_engine;
+pub mod blame_fuzzy;
 pub mod cat_file;
 pub mod checkout;
 pub mod commit;

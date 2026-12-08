@@ -3,19 +3,21 @@
 //! Hidden invariants:
 //! - Standard forward/reverse blame (default indent heuristic, no `--first-parent`, no grafts,
 //!   at most one boundary commit, no `-M`/`-C` copy/move flags, no CRLF/contents worktree
-//!   override, and tracked in `HEAD` without `MERGE_HEAD`) delegates directly to
-//!   `rgit_revwalk_diff::blame_range_detailed`, preserving the bounded-I/O real-repo fast path
-//!   (`fftools/ffmpeg.c`, `Objects/dictobject.c`).
+//!   override, no `--ignore-rev`/`--ignore-revs-file`, and tracked in `HEAD` without `MERGE_HEAD`)
+//!   delegates directly to `rgit_revwalk_diff::blame_range_detailed`, preserving the bounded-I/O
+//!   real-repo fast path (`fftools/ffmpeg.c`, `Objects/dictobject.c`).
 //! - When `--first-parent`, `--no-indent-heuristic` / `diff.indentHeuristic=false`, `.git/info/grafts`
 //!   (`$GIT_GRAFT_FILE`), multiple boundary commits, `-M[<num>]` / `-C[<num>]` (levels 1/2/3),
-//!   CRLF-normalized / `--contents` worktree overrides, newly staged/renamed index files, or
-//!   `MERGE_HEAD` are active, this module runs the CLI forward or reverse blame engine directly
-//!   using `cmd::diff_algo::compute_blob_hunks`.
+//!   CRLF-normalized / `--contents` worktree overrides, newly staged/renamed index files,
+//!   `MERGE_HEAD`, or ignored revisions (`--ignore-rev` / `--ignore-revs-file`) are active, this
+//!   module runs the CLI forward or reverse blame engine directly using
+//!   `cmd::diff_algo::compute_blob_hunks` and `cmd::blame_fuzzy::fuzzy_find_matching_lines`.
 //! - Commit summaries follow Git's `get_commit_info` rule: the first non-blank line (skipping
 //!   lines containing only whitespace, preserving leading spaces on the chosen line, stripping
 //!   only trailing `\r`), with `(<40-hex-oid>)` fallback.
 
 use crate::cli_util::{peel_to_commit, CliError};
+use crate::cmd::blame_fuzzy::fuzzy_find_matching_lines;
 use crate::cmd::diff_algo::compute_blob_hunks;
 use crate::cmd::diff_opts::DiffCliOpts;
 use rgit_index_worktree::Index;
@@ -63,8 +65,24 @@ pub(crate) struct BlameEngineRequest<'a> {
     pub(crate) has_merge_head: bool,
 }
 
+/// Per-line ignored-revision metadata tracked by the CLI blame engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CliBlameLineFlags {
+    /// True if blame for this line passed through an ignored commit (`blame.markIgnoredLines`).
+    pub(crate) ignored: bool,
+    /// True if this line remained unblamable on an ignored commit (`blame.markUnblamableLines`).
+    pub(crate) unblamable: bool,
+}
+
+/// Output of `run_blame_engine`, pairing `DetailedBlameResult` with parallel per-line flags.
+#[derive(Default)]
+pub(crate) struct CliBlameResult {
+    pub(crate) detailed: DetailedBlameResult,
+    pub(crate) line_flags: Vec<CliBlameLineFlags>,
+}
+
 /// Runs blame using either the bounded-I/O library fast path or the full CLI engine.
-pub(crate) fn run_blame_engine(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult, CliError> {
+pub(crate) fn run_blame_engine(req: &BlameEngineRequest<'_>) -> Result<CliBlameResult, CliError> {
     let use_fast_path = req.indent_heuristic
         && !req.first_parent
         && req.grafts.is_empty()
@@ -74,7 +92,8 @@ pub(crate) fn run_blame_engine(req: &BlameEngineRequest<'_>) -> Result<DetailedB
         && req.worktree_override.is_none()
         && !req.worktree_not_in_head
         && !req.has_merge_head
-        && req.fake_parent.is_none();
+        && req.fake_parent.is_none()
+        && req.blame_opts.ignore_revs.is_empty();
 
     if use_fast_path {
         let end_rev = req.boundary_revs.first();
@@ -104,7 +123,11 @@ pub(crate) fn run_blame_engine(req: &BlameEngineRequest<'_>) -> Result<DetailedB
             combined.blobs_loaded += part.blobs_loaded;
         }
         fixup_blank_summaries(req.odb, &mut combined);
-        return Ok(combined);
+        let line_flags = vec![CliBlameLineFlags::default(); combined.result.lines.len()];
+        return Ok(CliBlameResult {
+            detailed: combined,
+            line_flags,
+        });
     }
 
     if req.blame_opts.reverse {
@@ -214,6 +237,10 @@ struct CliBlameEntry {
     num_lines: usize,
     /// 0-based start line in the suspect commit's file.
     s_lno: usize,
+    /// True if this span passed through at least one ignored commit.
+    ignored: bool,
+    /// True if this span remained unblamable on an ignored commit.
+    unblamable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -260,6 +287,8 @@ struct CliBlamedSpan {
     s_lno: usize,
     commit: ObjectId,
     path: Vec<u8>,
+    ignored: bool,
+    unblamable: bool,
 }
 
 struct CliLoadedBlob {
@@ -481,6 +510,8 @@ fn find_moved_or_copied_lines(
                     lno: cur.lno + t_off,
                     num_lines: run_len,
                     s_lno: s_pos,
+                    ignored: cur.ignored,
+                    unblamable: cur.unblamable,
                 });
 
                 if suffix_len > 0 {
@@ -488,6 +519,8 @@ fn find_moved_or_copied_lines(
                         lno: cur.lno + suffix_start,
                         num_lines: suffix_len,
                         s_lno: cur.s_lno + suffix_start,
+                        ignored: cur.ignored,
+                        unblamable: cur.unblamable,
                     });
                 }
                 if prefix_len > 0 {
@@ -495,6 +528,8 @@ fn find_moved_or_copied_lines(
                         lno: cur.lno,
                         num_lines: prefix_len,
                         s_lno: cur.s_lno,
+                        ignored: cur.ignored,
+                        unblamable: cur.unblamable,
                     });
                 }
             } else {
@@ -719,7 +754,11 @@ fn merge_entries(slot: &mut Vec<CliBlameEntry>, incoming: Vec<CliBlameEntry>) {
     let mut merged: Vec<CliBlameEntry> = Vec::with_capacity(slot.len());
     for e in slot.drain(..) {
         if let Some(last) = merged.last_mut() {
-            if last.lno + last.num_lines == e.lno && last.s_lno + last.num_lines == e.s_lno {
+            if last.lno + last.num_lines == e.lno
+                && last.s_lno + last.num_lines == e.s_lno
+                && last.ignored == e.ignored
+                && last.unblamable == e.unblamable
+            {
                 last.num_lines += e.num_lines;
                 continue;
             }
@@ -729,14 +768,13 @@ fn merge_entries(slot: &mut Vec<CliBlameEntry>, incoming: Vec<CliBlameEntry>) {
     *slot = merged;
 }
 
-/// Splits suspect `entries` (sorted by `s_lno`) against `-U0` diff `hunks` from `parent` to `target`,
-/// returning `(passed_to_parent, remaining_on_target)`.
+/// Splits suspect `entries` (sorted by `s_lno`) against exact unchanged regions between `-U0` diff
+/// `hunks` from `parent` to `target`, returning `(passed_to_parent, remaining_on_target)`.
 fn split_entries_by_hunks(
     entries: Vec<CliBlameEntry>,
     target_line_count: usize,
     parent_line_count: usize,
     hunks: &[Hunk],
-    is_ignored: bool,
 ) -> (Vec<CliBlameEntry>, Vec<CliBlameEntry>) {
     let mut pass_segments: Vec<(usize, usize, usize)> = Vec::new();
     let mut cur_old = 0usize;
@@ -756,10 +794,6 @@ fn split_entries_by_hunks(
         if new_start > cur_new {
             let len = new_start - cur_new;
             pass_segments.push((cur_new, cur_new + len, cur_old));
-        }
-        if is_ignored && h.old_count > 0 && h.new_count > 0 {
-            let mapped = h.old_count.min(h.new_count);
-            pass_segments.push((new_start, new_start + mapped, old_start));
         }
         cur_old = old_start + h.old_count;
         cur_new = new_start + h.new_count;
@@ -790,6 +824,8 @@ fn split_entries_by_hunks(
                     lno: cur_l,
                     num_lines: end_s - cur_s,
                     s_lno: cur_s,
+                    ignored: entry.ignored,
+                    unblamable: entry.unblamable,
                 });
                 break;
             }
@@ -801,6 +837,8 @@ fn split_entries_by_hunks(
                     lno: cur_l,
                     num_lines: len,
                     s_lno: cur_s,
+                    ignored: entry.ignored,
+                    unblamable: entry.unblamable,
                 });
                 cur_s += len;
                 cur_l += len;
@@ -813,9 +851,125 @@ fn split_entries_by_hunks(
                     lno: cur_l,
                     num_lines: ov_len,
                     s_lno: parent_start + (cur_s - seg_start),
+                    ignored: entry.ignored,
+                    unblamable: entry.unblamable,
                 });
                 cur_s += ov_len;
                 cur_l += ov_len;
+            }
+        }
+    }
+
+    (passed, remaining)
+}
+
+/// Applies Git's fuzzy parent-line matching (`cmd::blame_fuzzy::fuzzy_find_matching_lines`) per
+/// diff hunk to remaining suspect `entries` on an ignored commit.
+///
+/// Each diff hunk `(old_start..old_end, new_start..new_end)` with `old_count > 0`, `new_count > 0`,
+/// and at least one overlapping suspect entry is matched in full (never sliced per entry, so
+/// position matching and relative line order across split blame entries are preserved).
+/// Matched lines are passed to the parent with `ignored = true`; unmatched lines stay in
+/// `remaining`.
+fn split_entries_by_fuzzy_hunks(
+    entries: Vec<CliBlameEntry>,
+    parent_lines: &[Vec<u8>],
+    target_lines: &[Vec<u8>],
+    hunks: &[Hunk],
+) -> (Vec<CliBlameEntry>, Vec<CliBlameEntry>) {
+    if entries.is_empty() || hunks.is_empty() {
+        return (Vec::new(), entries);
+    }
+
+    // Compute fuzzy mappings once per active diff hunk (sorted by `new_start`).
+    let mut mapped_hunks: Vec<(usize, usize, Vec<Option<usize>>)> = Vec::new();
+    for h in hunks {
+        if h.old_count == 0 || h.new_count == 0 {
+            continue;
+        }
+        let old_start = h.old_start - 1;
+        let old_end = old_start + h.old_count;
+        let new_start = h.new_start - 1;
+        let new_end = new_start + h.new_count;
+        let has_suspect = entries
+            .iter()
+            .any(|e| e.s_lno < new_end && e.s_lno + e.num_lines > new_start);
+        if !has_suspect {
+            continue;
+        }
+        let mapping = fuzzy_find_matching_lines(
+            parent_lines,
+            target_lines,
+            old_start,
+            old_end,
+            new_start,
+            new_end,
+        );
+        mapped_hunks.push((new_start, new_end, mapping));
+    }
+
+    if mapped_hunks.is_empty() {
+        return (Vec::new(), entries);
+    }
+
+    let mut passed: Vec<CliBlameEntry> = Vec::new();
+    let mut remaining: Vec<CliBlameEntry> = Vec::new();
+    let mut h_idx = 0usize;
+
+    let push_coalesced = |vec: &mut Vec<CliBlameEntry>, entry: CliBlameEntry| {
+        if let Some(last) = vec.last_mut() {
+            if last.lno + last.num_lines == entry.lno
+                && last.s_lno + last.num_lines == entry.s_lno
+                && last.ignored == entry.ignored
+                && last.unblamable == entry.unblamable
+            {
+                last.num_lines += entry.num_lines;
+                return;
+            }
+        }
+        vec.push(entry);
+    };
+
+    for entry in entries {
+        for offset in 0..entry.num_lines {
+            let cur_s = entry.s_lno + offset;
+            let cur_l = entry.lno + offset;
+
+            while h_idx < mapped_hunks.len() && mapped_hunks[h_idx].1 <= cur_s {
+                h_idx += 1;
+            }
+
+            let matched_parent = if h_idx < mapped_hunks.len()
+                && cur_s >= mapped_hunks[h_idx].0
+                && cur_s < mapped_hunks[h_idx].1
+            {
+                mapped_hunks[h_idx].2[cur_s - mapped_hunks[h_idx].0]
+            } else {
+                None
+            };
+
+            if let Some(p_lno) = matched_parent {
+                push_coalesced(
+                    &mut passed,
+                    CliBlameEntry {
+                        lno: cur_l,
+                        num_lines: 1,
+                        s_lno: p_lno,
+                        ignored: true,
+                        unblamable: false,
+                    },
+                );
+            } else {
+                push_coalesced(
+                    &mut remaining,
+                    CliBlameEntry {
+                        lno: cur_l,
+                        num_lines: 1,
+                        s_lno: cur_s,
+                        ignored: entry.ignored,
+                        unblamable: entry.unblamable,
+                    },
+                );
             }
         }
     }
@@ -836,6 +990,8 @@ fn build_initial_entries(
                 lno: 0,
                 num_lines: total_lines,
                 s_lno: 0,
+                ignored: false,
+                unblamable: false,
             }],
             total_lines,
         ));
@@ -861,6 +1017,8 @@ fn build_initial_entries(
                 lno: lo,
                 num_lines: len,
                 s_lno: lo,
+                ignored: false,
+                unblamable: false,
             });
             count += len;
         }
@@ -888,7 +1046,7 @@ fn make_diff_configs(indent_heuristic: bool, ignore_whitespace: bool) -> (DiffCl
 // `-M`/`-C` copy & move detection, CRLF/worktree overrides, rename conflicts)
 // ===========================================================================
 
-fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult, CliError> {
+fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<CliBlameResult, CliError> {
     let mut caches = CliBlameCaches::new(req.odb, req.grafts);
     let mut worktree_index_map: Option<HashMap<Vec<u8>, Option<ObjectId>>> = None;
 
@@ -969,12 +1127,15 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
     let (initial_entries, mut unblamed_lines) =
         build_initial_entries(target_lines.len(), req.line_ranges)?;
     if unblamed_lines == 0 {
-        return Ok(DetailedBlameResult {
-            result: BlameResult { lines: Vec::new() },
-            commit_meta: HashMap::new(),
-            origin_previous: HashMap::new(),
-            commits_loaded: caches.commits_loaded,
-            blobs_loaded: caches.blobs_loaded,
+        return Ok(CliBlameResult {
+            detailed: DetailedBlameResult {
+                result: BlameResult { lines: Vec::new() },
+                commit_meta: HashMap::new(),
+                origin_previous: HashMap::new(),
+                commits_loaded: caches.commits_loaded,
+                blobs_loaded: caches.blobs_loaded,
+            },
+            line_flags: Vec::new(),
         });
     }
 
@@ -1059,6 +1220,8 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     s_lno: e.s_lno,
                     commit: commit_id,
                     path: path.clone(),
+                    ignored: e.ignored,
+                    unblamable: e.unblamable,
                 });
             }
             continue;
@@ -1092,6 +1255,8 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     s_lno: e.s_lno,
                     commit: commit_id,
                     path: path.clone(),
+                    ignored: e.ignored,
+                    unblamable: e.unblamable,
                 });
             }
             continue;
@@ -1111,6 +1276,8 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                             s_lno: e.s_lno,
                             commit: commit_id,
                             path: path.clone(),
+                            ignored: e.ignored,
+                            unblamable: e.unblamable,
                         });
                     }
                     continue;
@@ -1167,10 +1334,14 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             worktree_index_map = Some(load_index_blob_map(req.paths));
         }
 
-        // Remember same-path / renamed parent sources per parent for Pass 2 (`-M`).
-        let mut pass1_parent_sources: Vec<(ObjectId, i64, Vec<u8>, ObjectId)> = Vec::new();
+        // Remember same-path / renamed parent sources and their `-U0` hunks per parent for
+        // Pass 2 (`-M`) and Pass 4 (fuzzy matching on ignored commits).
+        let mut pass1_parent_sources: Vec<(ObjectId, i64, Vec<u8>, ObjectId, Vec<Hunk>)> =
+            Vec::new();
 
         // Pass 1: Same-path comparison + whole-file rename detection against each parent.
+        // Only exact unchanged lines are passed here so merge commits pass unchanged lines across
+        // ALL parents before `-M`/`-C` or ignored-commit fuzzy matching runs.
         for (idx, &(pid, p_tree, p_time, p_blob)) in parent_blobs.iter().enumerate() {
             if entries.is_empty() {
                 break;
@@ -1179,7 +1350,6 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                 if idx == 0 && first_parent_prev.is_none() {
                     first_parent_prev = Some((pid, path.clone()));
                 }
-                pass1_parent_sources.push((pid, p_time, path.clone(), p_bid));
                 let (parent_raw, parent_line_count) = {
                     let pf = caches.load_blob(&p_bid)?;
                     (pf.raw.clone(), pf.lines.len())
@@ -1205,8 +1375,8 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     target_line_count,
                     parent_line_count,
                     &hunks,
-                    is_ignored,
                 );
+                pass1_parent_sources.push((pid, p_time, path.clone(), p_bid, hunks));
                 entries = remaining;
                 enqueue_parent(
                     &mut heap,
@@ -1232,7 +1402,6 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                 if idx == 0 && first_parent_prev.is_none() {
                     first_parent_prev = Some((pid, old_path.clone()));
                 }
-                pass1_parent_sources.push((pid, p_time, old_path.clone(), old_bid));
                 let (parent_raw, parent_line_count) = {
                     let pf = caches.load_blob(&old_bid)?;
                     (pf.raw.clone(), pf.lines.len())
@@ -1258,8 +1427,8 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     target_line_count,
                     parent_line_count,
                     &hunks,
-                    is_ignored,
                 );
+                pass1_parent_sources.push((pid, p_time, old_path.clone(), old_bid, hunks));
                 entries = remaining;
                 enqueue_parent(
                     &mut heap,
@@ -1277,28 +1446,33 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
 
         // Pass 2 (`-M[<num>]`): intra-file moved/copied lines within the same (or renamed) file.
         if req.detect_moves && !entries.is_empty() {
-            for (pid, p_time, src_path, src_bid) in pass1_parent_sources {
+            for (pid, p_time, src_path, src_bid, _) in &pass1_parent_sources {
                 if entries.is_empty() {
                     break;
                 }
-                let src_lines = caches.load_blob(&src_bid)?.lines.clone();
-                let (passed, remaining, _, _) = find_moved_or_copied_lines(
+                let src_lines = caches.load_blob(src_bid)?.lines.clone();
+                let (mut passed, remaining, _, _) = find_moved_or_copied_lines(
                     &entries,
                     &target_file_lines,
                     &src_lines,
                     req.blame_opts.ignore_whitespace,
                     req.move_score,
                 );
+                if is_ignored {
+                    for e in &mut passed {
+                        e.ignored = true;
+                    }
+                }
                 entries = remaining;
                 enqueue_parent(
                     &mut heap,
                     &mut suspects,
                     &mut seq,
                     CliOriginKey {
-                        commit: pid,
-                        path: src_path,
+                        commit: *pid,
+                        path: src_path.clone(),
                     },
-                    p_time,
+                    *p_time,
                     passed,
                 );
             }
@@ -1354,6 +1528,11 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                         break;
                     };
                     let (win_path, _) = candidates.remove(win_idx);
+                    if is_ignored {
+                        for e in &mut best_passed {
+                            e.ignored = true;
+                        }
+                    }
                     entries = best_rem;
                     enqueue_parent(
                         &mut heap,
@@ -1370,7 +1549,44 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             }
         }
 
+        // Pass 4 (ignored revisions): fuzzy hunk-level matching against each parent that had the
+        // file (or a rename predecessor). Lines matched fuzzily pass to the parent with
+        // `ignored = true`; lines that still cannot be attributed on an ignored commit with a
+        // parent file are marked `unblamable = true`.
+        let had_parent_diff = !pass1_parent_sources.is_empty();
+        if is_ignored && !entries.is_empty() {
+            for (pid, p_time, src_path, src_bid, hunks) in &pass1_parent_sources {
+                if entries.is_empty() {
+                    break;
+                }
+                let parent_lines = caches.load_blob(src_bid)?.lines.clone();
+                let (passed, remaining) = split_entries_by_fuzzy_hunks(
+                    entries,
+                    &parent_lines,
+                    &target_file_lines,
+                    hunks,
+                );
+                entries = remaining;
+                enqueue_parent(
+                    &mut heap,
+                    &mut suspects,
+                    &mut seq,
+                    CliOriginKey {
+                        commit: *pid,
+                        path: src_path.clone(),
+                    },
+                    *p_time,
+                    passed,
+                );
+            }
+        }
+
         if !entries.is_empty() {
+            if is_ignored && had_parent_diff {
+                for e in &mut entries {
+                    e.unblamable = true;
+                }
+            }
             if let Some(prev) = first_parent_prev.clone() {
                 origin_previous
                     .entry((commit_id, path.clone()))
@@ -1388,6 +1604,8 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     s_lno: e.s_lno,
                     commit: commit_id,
                     path: path.clone(),
+                    ignored: e.ignored,
+                    unblamable: e.unblamable,
                 });
             }
         }
@@ -1406,7 +1624,7 @@ fn blame_cli_forward(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
 // Reverse CLI Blame Engine (`--reverse` with `--first-parent`, grafts, etc.)
 // ===========================================================================
 
-fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult, CliError> {
+fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<CliBlameResult, CliError> {
     let mut caches = CliBlameCaches::new(req.odb, req.grafts);
 
     let head_commit = RefStore::open(req.paths)?
@@ -1438,12 +1656,15 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
     let (initial_entries, mut unblamed_lines) =
         build_initial_entries(start_lines.len(), req.line_ranges)?;
     if unblamed_lines == 0 {
-        return Ok(DetailedBlameResult {
-            result: BlameResult { lines: Vec::new() },
-            commit_meta: HashMap::new(),
-            origin_previous: HashMap::new(),
-            commits_loaded: caches.commits_loaded,
-            blobs_loaded: caches.blobs_loaded,
+        return Ok(CliBlameResult {
+            detailed: DetailedBlameResult {
+                result: BlameResult { lines: Vec::new() },
+                commit_meta: HashMap::new(),
+                origin_previous: HashMap::new(),
+                commits_loaded: caches.commits_loaded,
+                blobs_loaded: caches.blobs_loaded,
+            },
+            line_flags: Vec::new(),
         });
     }
 
@@ -1543,6 +1764,8 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     s_lno: e.s_lno,
                     commit: commit_id,
                     path: path.clone(),
+                    ignored: e.ignored,
+                    unblamable: e.unblamable,
                 });
             }
             continue;
@@ -1558,6 +1781,8 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     s_lno: e.s_lno,
                     commit: commit_id,
                     path: path.clone(),
+                    ignored: e.ignored,
+                    unblamable: e.unblamable,
                 });
             }
             continue;
@@ -1604,10 +1829,12 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             continue;
         }
 
-        let (cur_raw, cur_line_count) = {
+        let (cur_raw, cur_lines) = {
             let f = caches.load_blob(&cur_blob_id)?;
-            (f.raw.clone(), f.lines.len())
+            (f.raw.clone(), f.lines.clone())
         };
+        let cur_line_count = cur_lines.len();
+        let mut child_hunks: Vec<(ObjectId, i64, ObjectId, Vec<Hunk>)> = Vec::new();
 
         for (c_idx, (kid, k_time, k_blob_opt)) in child_blobs.into_iter().enumerate() {
             if entries.is_empty() {
@@ -1630,8 +1857,8 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                 cur_line_count,
                 k_line_count,
                 &hunks,
-                is_ignored,
             );
+            child_hunks.push((kid, k_time, k_bid, hunks));
             entries = remaining;
             if !passed.is_empty() {
                 let ckey = CliOriginKey {
@@ -1651,7 +1878,41 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
             }
         }
 
+        let had_child_diff = !child_hunks.is_empty();
+        if is_ignored && !entries.is_empty() {
+            for (kid, k_time, k_bid, hunks) in &child_hunks {
+                if entries.is_empty() {
+                    break;
+                }
+                let k_lines = caches.load_blob(k_bid)?.lines.clone();
+                let (passed, remaining) =
+                    split_entries_by_fuzzy_hunks(entries, &k_lines, &cur_lines, hunks);
+                entries = remaining;
+                if !passed.is_empty() {
+                    let ckey = CliOriginKey {
+                        commit: *kid,
+                        path: path.clone(),
+                    };
+                    let already = suspects.contains_key(&ckey);
+                    merge_entries(suspects.entry(ckey.clone()).or_default(), passed);
+                    if !already {
+                        heap.push(CliQueueItem {
+                            priority_time: k_time.saturating_neg(),
+                            seq,
+                            key: ckey,
+                        });
+                        seq += 1;
+                    }
+                }
+            }
+        }
+
         if !entries.is_empty() {
+            if is_ignored && had_child_diff {
+                for e in &mut entries {
+                    e.unblamable = true;
+                }
+            }
             let is_boundary = commit_id == start_id;
             if let Some(prev) = first_child_prev.clone() {
                 origin_previous
@@ -1670,6 +1931,8 @@ fn blame_cli_reverse(req: &BlameEngineRequest<'_>) -> Result<DetailedBlameResult
                     s_lno: e.s_lno,
                     commit: commit_id,
                     path: path.clone(),
+                    ignored: e.ignored,
+                    unblamable: e.unblamable,
                 });
             }
         }
@@ -1690,9 +1953,10 @@ fn finalize_cli_blame(
     mut blamed_spans: Vec<CliBlamedSpan>,
     commit_meta: HashMap<ObjectId, BlameCommitMeta>,
     origin_previous: HashMap<(ObjectId, Vec<u8>), (ObjectId, Vec<u8>)>,
-) -> Result<DetailedBlameResult, CliError> {
+) -> Result<CliBlameResult, CliError> {
     blamed_spans.sort_by_key(|s| s.lno);
     let mut lines = Vec::new();
+    let mut line_flags = Vec::new();
     for span in blamed_spans {
         let info = &caches.commits[&span.commit];
         for offset in 0..span.num_lines {
@@ -1707,14 +1971,21 @@ fn finalize_cli_blame(
                 summary: info.summary.clone(),
                 content: target_lines[lno].clone(),
             });
+            line_flags.push(CliBlameLineFlags {
+                ignored: span.ignored,
+                unblamable: span.unblamable,
+            });
         }
     }
 
-    Ok(DetailedBlameResult {
-        result: BlameResult { lines },
-        commit_meta,
-        origin_previous,
-        commits_loaded: caches.commits_loaded,
-        blobs_loaded: caches.blobs_loaded,
+    Ok(CliBlameResult {
+        detailed: DetailedBlameResult {
+            result: BlameResult { lines },
+            commit_meta,
+            origin_previous,
+            commits_loaded: caches.commits_loaded,
+            blobs_loaded: caches.blobs_loaded,
+        },
+        line_flags,
     })
 }

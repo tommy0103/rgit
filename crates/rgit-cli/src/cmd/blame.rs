@@ -9,6 +9,7 @@ use crate::cli_util::{
 };
 use crate::cmd::blame_engine::{
     lookup_blob_in_tree_path, run_blame_engine, split_lines_no_nl, BlameEngineRequest,
+    CliBlameLineFlags,
 };
 use crate::cmd::diff_userdiff::{resolve_funcname_matcher, FuncnameMatcher};
 use crate::cmd::line_log::RangeSet;
@@ -528,7 +529,9 @@ pub(crate) fn run_blame(
         has_merge_head,
     };
 
-    let mut combined = run_blame_engine(&req)?;
+    let blame_out = run_blame_engine(&req)?;
+    let mut combined = blame_out.detailed;
+    let line_flags = blame_out.line_flags;
 
     if cli.progress == Some(true) {
         let total = combined.result.lines.len();
@@ -574,7 +577,7 @@ pub(crate) fn run_blame(
         let bytes = format_porcelain(&combined);
         stdout.write_all(&bytes)?;
     } else {
-        let bytes = format_blame_human(&repo, &rel_path, &combined, &cli);
+        let bytes = format_blame_human(&repo, &rel_path, &combined, &line_flags, &cli);
         stdout.write_all(&bytes)?;
     }
 
@@ -769,7 +772,7 @@ fn collect_ignore_revs(repo: &Repo, cli: &BlameCliOpts) -> Result<Vec<ObjectId>,
     let mut ignore_revs: Vec<ObjectId> = Vec::new();
     let mut ignore_files: Vec<String> = Vec::new();
     if !cli.clear_ignore_revs_files {
-        if let Some(cfg_file) = repo.config().get("blame.ignorerevsfile") {
+        for cfg_file in repo.config().get_all("blame.ignorerevsfile") {
             let trimmed = cfg_file.trim();
             if !trimmed.is_empty() {
                 ignore_files.push(trimmed.to_string());
@@ -780,26 +783,31 @@ fn collect_ignore_revs(repo: &Repo, cli: &BlameCliOpts) -> Result<Vec<ObjectId>,
 
     for file_str in &ignore_files {
         let p = resolve_ignore_revs_path(repo, file_str);
-        let text = fs::read_to_string(&p).map_err(|e| {
-            CliError::fatal(format!(
-                "could not open object name list: {}: {}",
-                file_str, e
-            ))
+        let text = fs::read_to_string(&p).map_err(|_| {
+            CliError::fatal(format!("could not open object name list: {}", file_str))
         })?;
         for raw_line in text.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            let id = resolve_rev(repo, line)
+            if line.len() != 40 {
+                return Err(CliError::fatal(format!("invalid object name: {}", line)));
+            }
+            let oid = ObjectId::from_hex(line)
                 .map_err(|_| CliError::fatal(format!("invalid object name: {}", line)))?;
-            let cid = peel_to_commit(repo.odb(), &id)?;
-            ignore_revs.push(cid);
+            // Valid 40-hex OIDs that are absent from the ODB or point to non-commits (e.g. trees)
+            // are silently skipped, while annotated tags are peeled to their target commit.
+            if let Ok(cid) = peel_to_commit(repo.odb(), &oid) {
+                ignore_revs.push(cid);
+            }
         }
     }
     for rev_str in &cli.ignore_revs {
-        let id = resolve_rev(repo, rev_str)?;
-        let cid = peel_to_commit(repo.odb(), &id)?;
+        let id = resolve_rev(repo, rev_str)
+            .map_err(|_| CliError::fatal(format!("cannot find revision {} to ignore", rev_str)))?;
+        let cid = peel_to_commit(repo.odb(), &id)
+            .map_err(|_| CliError::fatal(format!("cannot find revision {} to ignore", rev_str)))?;
         ignore_revs.push(cid);
     }
     Ok(ignore_revs)
@@ -1307,6 +1315,7 @@ fn format_blame_human(
     repo: &Repo,
     rel_path: &str,
     detailed: &DetailedBlameResult,
+    line_flags: &[CliBlameLineFlags],
     cli: &BlameCliOpts,
 ) -> Vec<u8> {
     let lines = &detailed.result.lines;
@@ -1320,6 +1329,16 @@ fn format_blame_human(
             .and_then(|r| r.ok())
             .unwrap_or(false)
     });
+    let mark_unblamable = repo
+        .config()
+        .get_bool("blame.markunblamablelines")
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+    let mark_ignored = repo
+        .config()
+        .get_bool("blame.markignoredlines")
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
 
     // Git auto-shows the filename column whenever any blamed line originated from a path
     // different from the queried `rel_path` (including whole-file renames where every line came
@@ -1329,7 +1348,7 @@ fn format_blame_human(
         .any(|l| l.original_path.as_slice() != rel_path.as_bytes());
     let show_filename = cli.show_name || any_diff_path;
 
-    // Total OID column width (including optional `^` boundary marker):
+    // Total OID column width (including optional `^` / `*` / `?` prefix markers):
     // - `-l` / `--no-abbrev` / `--abbrev=40`: 40 chars (regular = 40 hex, boundary = `^` + 39 hex)
     // - `--abbrev=N` (N < 40): `(N.max(4) + 1).min(40)` (regular = N+1 hex, boundary = `^` + N hex)
     // - default: `(abbrev_len.clamp(7, 40) + 1).min(40)` (typically 8: regular = 8, boundary = `^` + 7)
@@ -1371,22 +1390,42 @@ fn format_blame_human(
     }
 
     let mut out = Vec::new();
-    for l in lines {
+    for (idx, l) in lines.iter().enumerate() {
+        let flags = line_flags.get(idx).copied().unwrap_or_default();
         let is_boundary = !cli.show_root
             && detailed
                 .commit_meta
                 .get(&l.commit)
                 .is_some_and(|m| m.is_boundary);
+        let show_star = mark_unblamable && flags.unblamable;
+        let show_qmark = mark_ignored && flags.ignored;
 
         let hex = l.commit.to_hex();
         let oid_str = if is_boundary && cli.blank_boundary {
-            " ".repeat(oid_width)
-        } else if is_boundary && !cli.compat_annotate {
-            // Standard blame prefixes boundary commits with `^` while preserving `oid_width`.
-            format!("^{}", &hex[..oid_width.saturating_sub(1)])
+            let mut s = String::with_capacity(oid_width);
+            if show_star {
+                s.push('*');
+            }
+            if show_qmark {
+                s.push('?');
+            }
+            for _ in s.len()..oid_width {
+                s.push(' ');
+            }
+            s
         } else {
-            // `git annotate` / `git blame -c` never prints a `^` boundary prefix.
-            hex[..oid_width].to_string()
+            let mut prefix = String::with_capacity(3);
+            if is_boundary && !cli.compat_annotate {
+                prefix.push('^');
+            }
+            if show_star {
+                prefix.push('*');
+            }
+            if show_qmark {
+                prefix.push('?');
+            }
+            let hex_len = oid_width.saturating_sub(prefix.len());
+            format!("{}{}", prefix, &hex[..hex_len])
         };
 
         if cli.compat_annotate {
@@ -2040,8 +2079,8 @@ mod tests {
             has_merge_head: false,
         })
         .unwrap();
-        assert_eq!(res.result.lines.len(), 1);
-        assert_eq!(res.result.lines[0].commit, a1);
+        assert_eq!(res.detailed.result.lines.len(), 1);
+        assert_eq!(res.detailed.result.lines[0].commit, a1);
     }
 
     #[test]
@@ -2140,26 +2179,27 @@ mod tests {
 
         // Level 1 (`-C`) on `fresh.txt`: `src.txt` was unmodified in c3, so lines stay at c3.
         let fresh_l1 = run_case(b"fresh.txt", 1, DEFAULT_COPY_SCORE);
-        assert_eq!(fresh_l1.result.lines[0].commit, c3);
+        assert_eq!(fresh_l1.detailed.result.lines[0].commit, c3);
 
         // Level 2 (`-C -C`) on `fresh.txt` (created in c3): `long_line` attributes to c1:src.txt,
         // while isolated `short_line` (alnum score 9 < 40) stays at c3 unless score threshold is lowered.
         let fresh_l2_default = run_case(b"fresh.txt", 2, DEFAULT_COPY_SCORE);
-        assert_eq!(fresh_l2_default.result.lines[0].commit, c1);
-        assert_eq!(fresh_l2_default.result.lines[0].original_path, b"src.txt");
-        assert_eq!(fresh_l2_default.result.lines[1].commit, c3);
-        assert_eq!(fresh_l2_default.result.lines[2].commit, c3);
+        assert_eq!(fresh_l2_default.detailed.result.lines[0].commit, c1);
+        assert_eq!(fresh_l2_default.detailed.result.lines[0].original_path, b"src.txt");
+        assert_eq!(fresh_l2_default.detailed.result.lines[1].commit, c3);
+        assert_eq!(fresh_l2_default.detailed.result.lines[2].commit, c3);
 
         let fresh_l2_low = run_case(b"fresh.txt", 2, 1);
-        assert_eq!(fresh_l2_low.result.lines[0].commit, c1);
-        assert_eq!(fresh_l2_low.result.lines[1].commit, c3);
-        assert_eq!(fresh_l2_low.result.lines[2].commit, c1);
-        assert_eq!(fresh_l2_low.result.lines[2].original_path, b"src.txt");
+        assert_eq!(fresh_l2_low.detailed.result.lines[0].commit, c1);
+        assert_eq!(fresh_l2_low.detailed.result.lines[1].commit, c3);
+        assert_eq!(fresh_l2_low.detailed.result.lines[2].commit, c1);
+        assert_eq!(fresh_l2_low.detailed.result.lines[2].original_path, b"src.txt");
 
         // All lines of `whole_copy.txt` came from `src.txt != whole_copy.txt`:
         // human formatter must display the filename column even when all lines share one origin path.
         let whole_l2 = run_case(b"whole_copy.txt", 2, DEFAULT_COPY_SCORE);
         assert!(whole_l2
+            .detailed
             .result
             .lines
             .iter()
@@ -2167,7 +2207,8 @@ mod tests {
         let human = String::from_utf8(format_blame_human(
             &repo,
             "whole_copy.txt",
-            &whole_l2,
+            &whole_l2.detailed,
+            &whole_l2.line_flags,
             &BlameCliOpts::default(),
         ))
         .unwrap();
@@ -2181,20 +2222,20 @@ mod tests {
         // - line 3 (`mod.txt`, modified in c3) is caught at level 1 (`-C`)
         // - line 2 (`src.txt`, unmodified in c3, existing target) is only caught at level 3 (`-C -C -C`)
         let ex_l1 = run_case(b"existing.txt", 1, DEFAULT_COPY_SCORE);
-        assert_eq!(ex_l1.result.lines[1].commit, c3);
-        assert_eq!(ex_l1.result.lines[2].commit, c1);
-        assert_eq!(ex_l1.result.lines[2].original_path, b"mod.txt");
+        assert_eq!(ex_l1.detailed.result.lines[1].commit, c3);
+        assert_eq!(ex_l1.detailed.result.lines[2].commit, c1);
+        assert_eq!(ex_l1.detailed.result.lines[2].original_path, b"mod.txt");
 
         let ex_l2 = run_case(b"existing.txt", 2, DEFAULT_COPY_SCORE);
-        assert_eq!(ex_l2.result.lines[1].commit, c3);
-        assert_eq!(ex_l2.result.lines[2].commit, c1);
+        assert_eq!(ex_l2.detailed.result.lines[1].commit, c3);
+        assert_eq!(ex_l2.detailed.result.lines[2].commit, c1);
 
         let ex_l3 = run_case(b"existing.txt", 3, DEFAULT_COPY_SCORE);
-        assert_eq!(ex_l3.result.lines[0].commit, c2);
-        assert_eq!(ex_l3.result.lines[1].commit, c1);
-        assert_eq!(ex_l3.result.lines[1].original_path, b"src.txt");
-        assert_eq!(ex_l3.result.lines[2].commit, c1);
-        assert_eq!(ex_l3.result.lines[2].original_path, b"mod.txt");
+        assert_eq!(ex_l3.detailed.result.lines[0].commit, c2);
+        assert_eq!(ex_l3.detailed.result.lines[1].commit, c1);
+        assert_eq!(ex_l3.detailed.result.lines[1].original_path, b"src.txt");
+        assert_eq!(ex_l3.detailed.result.lines[2].commit, c1);
+        assert_eq!(ex_l3.detailed.result.lines[2].original_path, b"mod.txt");
     }
 
     #[test]
@@ -2302,17 +2343,17 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(res.result.lines.len(), 6);
+        assert_eq!(res.detailed.result.lines.len(), 6);
         // Lines 1..=4 trace through the rename from `orig.txt` to `c_base`.
         for idx in 0..4 {
-            assert_eq!(res.result.lines[idx].commit, c_base);
-            assert_eq!(res.result.lines[idx].original_path, b"orig.txt");
+            assert_eq!(res.detailed.result.lines[idx].commit, c_base);
+            assert_eq!(res.detailed.result.lines[idx].original_path, b"orig.txt");
         }
         // Line 5 traces to `c_theirs` via `MERGE_HEAD`.
-        assert_eq!(res.result.lines[4].commit, c_theirs);
-        assert_eq!(res.result.lines[4].original_path, b"renamed.txt");
+        assert_eq!(res.detailed.result.lines[4].commit, c_theirs);
+        assert_eq!(res.detailed.result.lines[4].original_path, b"renamed.txt");
         // Line 6 is uncommitted worktree content.
-        assert!(res.result.lines[5].commit.is_null());
+        assert!(res.detailed.result.lines[5].commit.is_null());
     }
 
     #[test]
@@ -2374,6 +2415,339 @@ mod tests {
                 normalize_worktree_crlf(&repo, b"crlf.txt", b"a\r\nb\r\n"),
                 Some(b"a\nb\n".to_vec())
             );
+        }
+    }
+
+    #[test]
+    fn ignore_revs_validation_stacking_markers_and_merge_fuzzy() {
+        let tr = TestRepo::new("blame_ignore_revs");
+        let a = tr.commit_files(
+            &[("file", 0o100644, b"line1\n")],
+            vec![],
+            "A",
+            "a@test",
+            1_700_000_000,
+            "A\n",
+        );
+        let b = tr.commit_files(
+            &[("file", 0o100644, b"line1-b\nline2-b\n")],
+            vec![a],
+            "B",
+            "b@test",
+            1_700_000_010,
+            "B\n",
+        );
+        let c = tr.commit_files(
+            &[("file", 0o100644, b"line1-c\nline2-c\n")],
+            vec![b],
+            "C",
+            "c@test",
+            1_700_000_020,
+            "C\n",
+        );
+
+        // Create an annotated tag pointing to B and grab C's tree OID.
+        let odb = tr.open_odb();
+        let tag_body = format!(
+            "object {}\ntype commit\ntag BT\ntagger A <a@test> 1700000015 +0000\n\nannotated\n",
+            b.to_hex()
+        );
+        let bt = odb.write(ObjectKind::Tag, tag_body.as_bytes()).unwrap();
+        fs::write(tr.git_dir().join("refs/tags/BT"), format!("{}\n", bt.to_hex())).unwrap();
+        let c_tree = peel_to_tree(&odb, &c).unwrap();
+
+        tr.write_worktree("ign_b", format!("  {}  # tag/commit\n", bt.to_hex()).as_bytes());
+        tr.write_worktree("ign_c", format!("{}\n", c.to_hex()).as_bytes());
+        tr.write_worktree(
+            "ign_noncommit",
+            format!(
+                "# comment\n{}\n1111111111111111111111111111111111111111\n",
+                c_tree.to_hex()
+            )
+            .as_bytes(),
+        );
+        tr.write_worktree("ign_badname", b"NOREV\n");
+
+        // 1. Validation of `--ignore-rev` and `--ignore-revs-file`.
+        {
+            let repo = Repo::open(&tr.global_opts()).unwrap();
+
+            let err_missing = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(&["--ignore-rev".into(), "NOREV".into(), "file".into()], false)
+                    .unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                err_missing
+                    .to_string()
+                    .contains("cannot find revision NOREV to ignore"),
+                "unexpected err: {}",
+                err_missing
+            );
+
+            let err_tree = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(
+                    &["--ignore-rev".into(), "HEAD^{tree}".into(), "file".into()],
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                err_tree
+                    .to_string()
+                    .contains("cannot find revision HEAD^{tree} to ignore"),
+                "unexpected err: {}",
+                err_tree
+            );
+
+            let err_nofile = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(
+                    &["--ignore-revs-file".into(), "NOFILE".into(), "file".into()],
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                err_nofile
+                    .to_string()
+                    .contains("could not open object name list: NOFILE"),
+                "unexpected err: {}",
+                err_nofile
+            );
+
+            let err_badname = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(
+                    &[
+                        "--ignore-revs-file".into(),
+                        "ign_badname".into(),
+                        "file".into(),
+                    ],
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                err_badname
+                    .to_string()
+                    .contains("invalid object name: NOREV"),
+                "unexpected err: {}",
+                err_badname
+            );
+
+            // Non-commit and missing 40-hex OIDs in ignore-revs-file are silently skipped.
+            let skipped = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(
+                    &[
+                        "--ignore-revs-file".into(),
+                        "ign_noncommit".into(),
+                        "file".into(),
+                    ],
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(skipped.is_empty());
+
+            // Annotated tag in `--ignore-revs-file` peels to commit B.
+            let from_tag = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(
+                    &["--ignore-revs-file".into(), "ign_b".into(), "file".into()],
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(from_tag, vec![b]);
+        }
+
+        // 2. Multi-valued `blame.ignoreRevsFile` stacking + CLI empty-string override.
+        {
+            let mut opts = tr.global_opts();
+            opts.config_overrides.push((
+                "blame.ignorerevsfile".to_string(),
+                Some("ign_b".to_string()),
+            ));
+            opts.config_overrides.push((
+                "blame.ignorerevsfile".to_string(),
+                Some("ign_c".to_string()),
+            ));
+            let repo = Repo::open(&opts).unwrap();
+            let stacked = collect_ignore_revs(&repo, &BlameCliOpts::default()).unwrap();
+            assert_eq!(stacked, vec![b, c]);
+
+            let overridden = collect_ignore_revs(
+                &repo,
+                &parse_blame_args(
+                    &[
+                        "--ignore-revs-file".into(),
+                        "".into(),
+                        "--ignore-revs-file".into(),
+                        "ign_c".into(),
+                        "file".into(),
+                    ],
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(overridden, vec![c]);
+        }
+
+        // 3. `blame.markUnblamableLines` (`*`) & `blame.markIgnoredLines` (`?`) formatting.
+        {
+            let mut opts = tr.global_opts();
+            opts.config_overrides.push((
+                "blame.markunblamablelines".to_string(),
+                Some("true".to_string()),
+            ));
+            opts.config_overrides.push((
+                "blame.markignoredlines".to_string(),
+                Some("true".to_string()),
+            ));
+            let repo = Repo::open(&opts).unwrap();
+            let grafts = HashMap::new();
+            let blame_opts = BlameOptions {
+                ignore_revs: vec![b, c],
+                ..BlameOptions::default()
+            };
+            let out = run_blame_engine(&BlameEngineRequest {
+                odb: repo.odb(),
+                paths: repo.paths(),
+                rel_path: b"file",
+                start_rev: Some(&c),
+                fake_parent: None,
+                boundary_revs: &[],
+                line_ranges: &[],
+                blame_opts: &blame_opts,
+                first_parent: false,
+                indent_heuristic: true,
+                grafts: &grafts,
+                detect_moves: false,
+                move_score: DEFAULT_MOVE_SCORE,
+                copy_level: 0,
+                copy_score: DEFAULT_COPY_SCORE,
+                worktree_override: None,
+                worktree_not_in_head: false,
+                has_merge_head: false,
+            })
+            .unwrap();
+
+            assert_eq!(out.detailed.result.lines.len(), 2);
+            // Line 1: passed through C and B to boundary A (`ignored = true, unblamable = false`).
+            assert_eq!(out.detailed.result.lines[0].commit, a);
+            assert!(out.line_flags[0].ignored);
+            assert!(!out.line_flags[0].unblamable);
+            // Line 2: passed through C to B, where it has no parent line (`ignored = true, unblamable = true`).
+            assert_eq!(out.detailed.result.lines[1].commit, b);
+            assert!(out.line_flags[1].ignored);
+            assert!(out.line_flags[1].unblamable);
+
+            let human = String::from_utf8(format_blame_human(
+                &repo,
+                "file",
+                &out.detailed,
+                &out.line_flags,
+                &BlameCliOpts::default(),
+            ))
+            .unwrap();
+            let hlines: Vec<&str> = human.lines().collect();
+            assert!(hlines[0].starts_with("^?"), "line 1: {}", hlines[0]);
+            assert!(hlines[1].starts_with("*?"), "line 2: {}", hlines[1]);
+            // OID column alignment must stay identical (both 8 chars before space).
+            assert_eq!(hlines[0].find(' '), Some(8));
+            assert_eq!(hlines[1].find(' '), Some(8));
+
+            // `-b` blank boundary emits `?` + 7 spaces = 8 chars before separator space.
+            let mut blank_cli = BlameCliOpts::default();
+            blank_cli.blank_boundary = true;
+            let blank_human = String::from_utf8(format_blame_human(
+                &repo,
+                "file",
+                &out.detailed,
+                &out.line_flags,
+                &blank_cli,
+            ))
+            .unwrap();
+            let blines: Vec<&str> = blank_human.lines().collect();
+            assert!(blines[0].starts_with("?        ("), "blank line 1: {}", blines[0]);
+            assert!(blines[1].starts_with("*?"), "blank line 2: {}", blines[1]);
+        }
+
+        // 4. Ignoring a merge commit passes unchanged lines cleanly to both parents.
+        {
+            let m_base = tr.commit_files(
+                &[("mfile", 0o100644, b"L1\nL2\nL3\n")],
+                vec![],
+                "Base",
+                "base@test",
+                1_700_000_100,
+                "base\n",
+            );
+            let m_p1 = tr.commit_files(
+                &[("mfile", 0o100644, b"BB\nL2\nL3\n")],
+                vec![m_base],
+                "P1",
+                "p1@test",
+                1_700_000_110,
+                "p1\n",
+            );
+            let m_p2 = tr.commit_files(
+                &[("mfile", 0o100644, b"L1\nL2\nCC\n")],
+                vec![m_base],
+                "P2",
+                "p2@test",
+                1_700_000_120,
+                "p2\n",
+            );
+            let m_merge = tr.commit_files(
+                &[("mfile", 0o100644, b"BB\nL2\nCC\n")],
+                vec![m_p1, m_p2],
+                "Merge",
+                "merge@test",
+                1_700_000_130,
+                "merge\n",
+            );
+            let repo = Repo::open(&tr.global_opts()).unwrap();
+            let grafts = HashMap::new();
+            let blame_opts = BlameOptions {
+                ignore_revs: vec![m_merge],
+                ..BlameOptions::default()
+            };
+            let out = run_blame_engine(&BlameEngineRequest {
+                odb: repo.odb(),
+                paths: repo.paths(),
+                rel_path: b"mfile",
+                start_rev: Some(&m_merge),
+                fake_parent: None,
+                boundary_revs: &[],
+                line_ranges: &[],
+                blame_opts: &blame_opts,
+                first_parent: false,
+                indent_heuristic: true,
+                grafts: &grafts,
+                detect_moves: false,
+                move_score: DEFAULT_MOVE_SCORE,
+                copy_level: 0,
+                copy_score: DEFAULT_COPY_SCORE,
+                worktree_override: None,
+                worktree_not_in_head: false,
+                has_merge_head: false,
+            })
+            .unwrap();
+            assert_eq!(out.detailed.result.lines[0].commit, m_p1);
+            assert_eq!(out.detailed.result.lines[1].commit, m_base);
+            assert_eq!(out.detailed.result.lines[2].commit, m_p2);
+            assert!(out.line_flags.iter().all(|f| !f.ignored && !f.unblamable));
         }
     }
 }
