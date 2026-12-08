@@ -2259,7 +2259,7 @@ pub fn read_reflog_for_spec(
         spec.to_string()
     } else {
         let mut found = None;
-        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        for prefix in ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
             let candidate = format!("{}{}", prefix, spec);
             if repo.refs().reflog_exists(&candidate)
                 || repo.refs().read(&candidate).ok().flatten().is_some()

@@ -1146,6 +1146,7 @@ fn collect_reflog_walk_items(
             .strip_prefix("refs/heads/")
             .or_else(|| full_ref.strip_prefix("refs/remotes/"))
             .or_else(|| full_ref.strip_prefix("refs/tags/"))
+            .or_else(|| full_ref.strip_prefix("refs/"))
             .unwrap_or(&full_ref)
             .to_string();
 
