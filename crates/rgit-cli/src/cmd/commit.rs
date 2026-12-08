@@ -509,8 +509,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
 
     let mut real_index = read_or_empty_index(&repo)?;
 
-    // Check unmerged index entries (allow `--dry-run` to print conflict status and exit 1).
-    if real_index.has_conflicts() && !dry_run {
+    // Check unmerged index entries (allow `--dry-run` to print conflict status and exit 1,
+    // and allow `-a`/`--all` to stage resolved worktree files / remove deleted paths first).
+    if real_index.has_conflicts() && !dry_run && !all_tracked {
         return Err(CliError::fatal(
             "Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.",
         ));
@@ -718,6 +719,12 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     } else {
         real_index.clone()
     };
+
+    if commit_index.has_conflicts() && !dry_run {
+        return Err(CliError::fatal(
+            "Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.",
+        ));
+    }
 
     // Determine parents, deduplicating redundant merge parents (`t7502.55`).
     let mut parents: Vec<ObjectId> = if amend {

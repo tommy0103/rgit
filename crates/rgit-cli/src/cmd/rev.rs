@@ -13,9 +13,8 @@ use crate::cmd::diff::{
 };
 use crate::cmd::rev_list::{
     add_sha1_to_sum, cmd_rev_list, cmd_shortlog, commit_passes_filters, compute_commit_patch_id,
-    compute_symmetric_side_info, feed_patch_id_line, filter_ancestry_path, glob_match,
-    has_post_commit_filters, parse_walk_args, read_commit_time, ref_pattern_matches,
-    resolve_ref_entry, CommitGraph,
+    compute_symmetric_side_info, feed_patch_id_line, glob_match, has_post_commit_filters,
+    parse_walk_args, read_commit_time, ref_pattern_matches, resolve_ref_entry, CommitGraph,
 };
 #[cfg(test)]
 use crate::cmd::rev_list::estimate_bisect_steps;
@@ -26,6 +25,7 @@ use crate::cmd::rev_parse::{
     cmd_rev_parse, resolve_full_refname, resolve_rev_extended, resolve_upstream_refname,
     split_range_expr,
 };
+use crate::cmd::rev_simplify::{needs_history_simplification, run_simplified_walk};
 pub(crate) use crate::cmd::rev_parse::parse_rev_spec_extended;
 #[cfg(test)]
 use crate::cmd::rev_parse::emit_rev_parse_arg;
@@ -583,6 +583,45 @@ pub(crate) fn format_commit_cli(
     children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
     notes_opt: Option<Option<&str>>,
 ) -> Result<(String, bool), CliError> {
+    format_commit_cli_with_parents(
+        repo,
+        commit,
+        oid,
+        format_spec,
+        pretty_opts,
+        abbrev_commit,
+        abbrev_req,
+        decorations,
+        decorate_mode,
+        source_name,
+        mark,
+        expand_tabs,
+        show_parents,
+        None,
+        children_map,
+        notes_opt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_commit_cli_with_parents(
+    repo: &Repo,
+    commit: &Commit,
+    oid: &ObjectId,
+    format_spec: &str,
+    pretty_opts: &PrettyOptions,
+    abbrev_commit: bool,
+    abbrev_req: Option<usize>,
+    decorations: Option<&DecorationMap>,
+    decorate_mode: DecorateMode,
+    source_name: Option<&str>,
+    mark: Option<char>,
+    expand_tabs: Option<usize>,
+    show_parents: bool,
+    rewritten_parents: Option<&[ObjectId]>,
+    children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
+    notes_opt: Option<Option<&str>>,
+) -> Result<(String, bool), CliError> {
     // Returns `(formatted_text, is_tformat_or_named_line_terminated)`.
     let resolved_spec = resolve_pretty_alias(repo.config(), format_spec);
     let note_text = match notes_opt {
@@ -595,6 +634,7 @@ pub(crate) fn format_commit_cli(
         color: Some(false),
         now_seconds: None,
     };
+    let eff_parents = rewritten_parents.unwrap_or_else(|| commit.parents());
 
     // Named presets
     match resolved_spec.as_str() {
@@ -625,7 +665,7 @@ pub(crate) fn format_commit_cli(
 
             let mut header_extra = String::new();
             if show_parents {
-                for p in commit.parents() {
+                for p in eff_parents {
                     let pid = if abbrev_commit {
                         abbrev_oid(repo.odb(), repo.config(), p, abbrev_req)
                     } else {
@@ -743,7 +783,8 @@ pub(crate) fn format_commit_cli(
     }
 
     // Pre-expand CLI-context placeholders (`%d`, `%D`, `%S`, `%m`, `%(decorate...)`, `%(trailers...)`,
-    // `%h` with unique repo abbrev, `%p` with unique repo abbrev) before delegating to pretty crate.
+    // `%h` with unique repo abbrev, `%P`/`%p` with rewritten parents + unique repo abbrev) before
+    // delegating to pretty crate.
     let expanded_tpl = pre_expand_cli_placeholders(
         repo,
         commit,
@@ -754,6 +795,7 @@ pub(crate) fn format_commit_cli(
         decorate_mode,
         source_name,
         mark,
+        rewritten_parents,
     );
 
     let mut popts = pretty_opts.clone();
@@ -774,6 +816,7 @@ fn pre_expand_cli_placeholders(
     decorate_mode: DecorateMode,
     source_name: Option<&str>,
     mark: Option<char>,
+    rewritten_parents: Option<&[ObjectId]>,
 ) -> String {
     let bytes = tpl.as_bytes();
     let len = bytes.len();
@@ -838,9 +881,19 @@ fn pre_expand_cli_placeholders(
                 apply_val(&mut out, &s, magic);
                 i = idx + 1;
             }
+            b'P' => {
+                let ps = rewritten_parents.unwrap_or_else(|| commit.parents());
+                let s = ps
+                    .iter()
+                    .map(|p| p.to_hex())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                apply_val(&mut out, &s, magic);
+                i = idx + 1;
+            }
             b'p' => {
-                let s = commit
-                    .parents()
+                let ps = rewritten_parents.unwrap_or_else(|| commit.parents());
+                let s = ps
                     .iter()
                     .map(|p| abbrev_oid(repo.odb(), repo.config(), p, abbrev_req))
                     .collect::<Vec<_>>()
@@ -1120,28 +1173,10 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         );
     }
 
-    // Build lazy RevWalk!
-    let mut walk = RevWalk::new(repo.odb());
-    for &id in &w.include {
-        walk.push(id);
-    }
-    for &id in &w.exclude {
-        walk.hide(id);
-    }
-    if w.graph {
-        walk.set_order(Order::Topo);
-    } else {
-        walk.set_order(w.order);
-    }
-    walk.set_reverse(w.reverse);
-    walk.set_first_parent(w.first_parent);
-    walk.set_boundary(w.boundary);
-    walk.set_symmetric(w.symmetric);
-    if let Some(ps) = pathspec.clone() {
-        walk.set_pathspec(Some(ps));
-    }
+    let use_simplify = needs_history_simplification(&w, pathspec.as_ref());
 
-    let can_stream_lazily = w.no_walk.is_none()
+    let can_stream_lazily = !use_simplify
+        && w.no_walk.is_none()
         && !w.children
         && !w.boundary
         && !has_post_commit_filters(&w)
@@ -1157,17 +1192,48 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         mailmap: false,
     };
 
-    // Ultra-fast lazy path: `log -n 200 --format=%H <tag>` (zero redundant reads, bounded pack I/O!)
-    if can_stream_lazily
-        && !show_diff
-        && (fmt_spec == "%H" || fmt_spec == "format:%H" || fmt_spec == "tformat:%H")
-    {
+    // Build lazy RevWalk when not using exact simplification or `--no-walk`.
+    if can_stream_lazily {
+        let mut walk = RevWalk::new(repo.odb());
+        for &id in &w.include {
+            walk.push(id);
+        }
+        for &id in &w.exclude {
+            walk.hide(id);
+        }
+        walk.set_order(w.order);
+        walk.set_reverse(w.reverse);
+        walk.set_first_parent(w.first_parent);
+        walk.set_boundary(w.boundary);
+        walk.set_symmetric(w.symmetric);
         if let Some(max) = w.max_count {
             walk.set_max_count(Some(max));
         }
-        let is_tformat = !fmt_spec.starts_with("format:");
-        let mut first = true;
-        while let Some(cid) = walk.next()? {
+
+        // Ultra-fast lazy path: `log -n 200 --format=%H <tag>` (zero redundant reads, bounded pack I/O!)
+        if !show_diff
+            && (fmt_spec == "%H" || fmt_spec == "format:%H" || fmt_spec == "tformat:%H")
+        {
+            let is_tformat = !fmt_spec.starts_with("format:");
+            let mut first = true;
+            while let Some(cid) = walk.next()? {
+                if !first && !is_tformat {
+                    if w.nul_sep {
+                        out.write_all(&[0u8])?;
+                    } else {
+                        writeln!(out)?;
+                    }
+                }
+                write!(out, "{}", cid.to_hex())?;
+                if is_tformat {
+                    if w.nul_sep {
+                        out.write_all(&[0u8])?;
+                    } else {
+                        writeln!(out)?;
+                    }
+                }
+                first = false;
+            }
             if !first && !is_tformat {
                 if w.nul_sep {
                     out.write_all(&[0u8])?;
@@ -1175,31 +1241,10 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                     writeln!(out)?;
                 }
             }
-            write!(out, "{}", cid.to_hex())?;
-            if is_tformat {
-                if w.nul_sep {
-                    out.write_all(&[0u8])?;
-                } else {
-                    writeln!(out)?;
-                }
-            }
-            first = false;
+            out.flush()?;
+            return Ok(0);
         }
-        if !first && !is_tformat {
-            if w.nul_sep {
-                out.write_all(&[0u8])?;
-            } else {
-                writeln!(out)?;
-            }
-        }
-        out.flush()?;
-        return Ok(0);
-    }
 
-    if can_stream_lazily {
-        if let Some(max) = w.max_count {
-            walk.set_max_count(Some(max));
-        }
         let mut first = true;
         while let Some(cid) = walk.next()? {
             emit_log_commit(
@@ -1211,6 +1256,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                 abbrev_commit,
                 dec_map.as_ref(),
                 decorate_mode,
+                None,
                 None,
                 None,
                 expand_tabs,
@@ -1225,30 +1271,47 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         return Ok(0);
     }
 
-    // Materialized / filtered path
-    let mut commits: Vec<ObjectId> = if let Some(sorted) = w.no_walk {
-        let mut list = Vec::new();
-        for &id in &w.include {
-            if let Ok(cid) = peel_to_commit(repo.odb(), &id) {
-                if !list.contains(&cid) {
-                    list.push(cid);
+    // Materialized / simplified / filtered path
+    let (mut commits, rewritten_parents): (Vec<ObjectId>, HashMap<ObjectId, Vec<ObjectId>>) =
+        if let Some(sorted) = w.no_walk {
+            let mut list = Vec::new();
+            for &id in &w.include {
+                if let Ok(cid) = peel_to_commit(repo.odb(), &id) {
+                    if !list.contains(&cid) {
+                        list.push(cid);
+                    }
                 }
             }
-        }
-        if sorted {
-            list.sort_by(|a, b| {
-                read_commit_time(repo.odb(), b).cmp(&read_commit_time(repo.odb(), a))
-            });
-        }
-        if w.reverse {
-            list.reverse();
-        }
-        list
-    } else {
-        walk.collect_all()?
-    };
-
-    commits = filter_ancestry_path(repo.odb(), &w, commits)?;
+            if sorted {
+                list.sort_by(|a, b| {
+                    read_commit_time(repo.odb(), b).cmp(&read_commit_time(repo.odb(), a))
+                });
+            }
+            if w.reverse {
+                list.reverse();
+            }
+            (list, HashMap::new())
+        } else if use_simplify {
+            let res = run_simplified_walk(repo.odb(), &w, pathspec.as_ref())?;
+            (res.commits, res.rewritten_parents)
+        } else {
+            let mut walk = RevWalk::new(repo.odb());
+            for &id in &w.include {
+                walk.push(id);
+            }
+            for &id in &w.exclude {
+                walk.hide(id);
+            }
+            walk.set_order(w.order);
+            walk.set_reverse(w.reverse);
+            walk.set_first_parent(w.first_parent);
+            walk.set_boundary(w.boundary);
+            walk.set_symmetric(w.symmetric);
+            if let Some(ps) = pathspec.clone() {
+                walk.set_pathspec(Some(ps));
+            }
+            (walk.collect_all()?, HashMap::new())
+        };
 
     if w.simplify_by_decoration {
         if let Some(ref dmap) = dec_map {
@@ -1272,7 +1335,11 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
     let children_map = if w.children {
         let mut cmap: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         for &cid in &commits {
-            if let Some(obj) = repo.odb().read(&cid)? {
+            if let Some(rps) = rewritten_parents.get(&cid) {
+                for p in rps {
+                    cmap.entry(*p).or_default().push(cid);
+                }
+            } else if let Some(obj) = repo.odb().read(&cid)? {
                 if let Ok(c) = Commit::parse(obj.data()) {
                     for p in c.parents() {
                         cmap.entry(*p).or_default().push(cid);
@@ -1343,6 +1410,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         }
 
         let mark = side_info.as_ref().and_then(|si| si.display_mark(cid, &w));
+        let rparents = rewritten_parents.get(cid).map(|v| v.as_slice());
         emit_log_commit(
             &repo,
             &w,
@@ -1353,6 +1421,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             dec_map.as_ref(),
             decorate_mode,
             mark,
+            rparents,
             children_map.as_ref(),
             expand_tabs,
             show_diff,
@@ -1379,6 +1448,7 @@ fn emit_log_commit(
     dec_map: Option<&DecorationMap>,
     decorate_mode: DecorateMode,
     mark: Option<char>,
+    rewritten_parents: Option<&[ObjectId]>,
     children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
     expand_tabs: Option<usize>,
     show_diff: bool,
@@ -1400,7 +1470,7 @@ fn emit_log_commit(
     };
 
     let notes_ref = w.notes.as_ref().map(|o| o.as_deref());
-    let (formatted, is_tformat) = format_commit_cli(
+    let (formatted, is_tformat) = format_commit_cli_with_parents(
         repo,
         &commit,
         cid,
@@ -1414,6 +1484,7 @@ fn emit_log_commit(
         mark,
         expand_tabs,
         w.parents,
+        rewritten_parents,
         children_map,
         notes_ref,
     )?;
@@ -1424,11 +1495,13 @@ fn emit_log_commit(
 
     let mut diff_buf = Vec::new();
     if show_diff {
-        let _ = render_commit_diff(repo, cid, pathspec, &w.diff_opts, &mut diff_buf)?;
+        let diff_ps = if w.full_diff { None } else { pathspec };
+        let _ = render_commit_diff(repo, cid, diff_ps, &w.diff_opts, &mut diff_buf)?;
     }
 
     if let Some(ref mut gr) = graph {
-        let (first_pfx, cont_pfx, post_lines) = gr.advance(cid, commit.parents());
+        let graph_parents = rewritten_parents.unwrap_or_else(|| commit.parents());
+        let (first_pfx, cont_pfx, post_lines) = gr.advance(cid, graph_parents);
         let lines: Vec<&str> = formatted.split('\n').collect();
         for (idx, line) in lines.iter().enumerate() {
             if idx == 0 {
@@ -1596,6 +1669,7 @@ fn run_log_follow(
             abbrev_commit,
             dec_map,
             decorate_mode,
+            None,
             None,
             None,
             expand_tabs,

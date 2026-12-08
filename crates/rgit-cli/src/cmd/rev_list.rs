@@ -7,8 +7,9 @@ use crate::cli_util::{
     peel_to_commit, peel_to_tree, CliError,
 };
 use crate::cmd::diff::{parse_diff_opt, DiffCliOpts};
-use crate::cmd::rev::{format_commit_cli, DecorateMode, DecorationMap};
+use crate::cmd::rev::{format_commit_cli_with_parents, DecorateMode, DecorationMap};
 use crate::cmd::rev_parse::{parse_rev_spec_with_hint, resolve_rev_with_hint, DisambiguateHint};
+use crate::cmd::rev_simplify::{needs_history_simplification, run_simplified_walk, SortMode};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::Sha1;
@@ -17,8 +18,8 @@ use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Pathspec, RefEntry, RefStore, RefValue};
 use rgit_revwalk_diff::{
-    diff_blobs, grep_bytes, is_ancestor, peel, DiffOptions, GrepOptions, LineKind, Order,
-    PrettyOptions, RevSpec, RevWalk,
+    diff_blobs, grep_bytes, peel, DiffOptions, GrepOptions, LineKind, Order, PrettyOptions,
+    RevSpec, RevWalk,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
@@ -1071,19 +1072,26 @@ pub(crate) struct WalkOpts {
     pub(crate) source_map: HashMap<ObjectId, String>,
 
     pub(crate) order: Order,
+    pub(crate) order_explicit: bool,
+    pub(crate) sort_mode: SortMode,
     pub(crate) reverse: bool,
     pub(crate) max_count: Option<usize>,
     pub(crate) skip: usize,
     pub(crate) first_parent: bool,
+    pub(crate) exclude_first_parent_only: bool,
     pub(crate) min_parents: Option<usize>,
     pub(crate) max_parents: Option<usize>,
     pub(crate) parents: bool,
     pub(crate) children: bool,
     pub(crate) no_walk: Option<bool>, // Some(sorted)
     pub(crate) boundary: bool,
-    pub(crate) ancestry_path: Option<Option<ObjectId>>,
+    pub(crate) ancestry_path: bool,
+    pub(crate) ancestry_path_implicit_bottoms: bool,
+    pub(crate) ancestry_path_commits: Vec<ObjectId>,
     pub(crate) full_history: bool,
     pub(crate) simplify_merges: bool,
+    pub(crate) show_pulls: bool,
+    pub(crate) full_diff: bool,
     pub(crate) simplify_by_decoration: bool,
     pub(crate) dense: bool,
     pub(crate) sparse: bool,
@@ -1165,19 +1173,26 @@ impl Default for WalkOpts {
             right_tips: Vec::new(),
             source_map: HashMap::new(),
             order: Order::CommitDate,
+            order_explicit: false,
+            sort_mode: SortMode::DefaultCommitDate,
             reverse: false,
             max_count: None,
             skip: 0,
             first_parent: false,
+            exclude_first_parent_only: false,
             min_parents: None,
             max_parents: None,
             parents: false,
             children: false,
             no_walk: None,
             boundary: false,
-            ancestry_path: None,
+            ancestry_path: false,
+            ancestry_path_implicit_bottoms: false,
+            ancestry_path_commits: Vec::new(),
             full_history: false,
             simplify_merges: false,
+            show_pulls: false,
+            full_diff: false,
             simplify_by_decoration: false,
             dense: true,
             sparse: false,
@@ -1405,10 +1420,23 @@ pub(crate) fn parse_walk_args(
             "--not" => negated = !negated,
             "--count" => w.count = true,
             "--reverse" => w.reverse = true,
-            "--topo-order" => w.order = Order::Topo,
-            "--date-order" => w.order = Order::CommitDate,
-            "--author-date-order" => w.order = Order::AuthorDate,
+            "--topo-order" => {
+                w.order = Order::Topo;
+                w.order_explicit = true;
+                w.sort_mode = SortMode::Topo;
+            }
+            "--date-order" => {
+                w.order = Order::CommitDate;
+                w.order_explicit = true;
+                w.sort_mode = SortMode::Date;
+            }
+            "--author-date-order" => {
+                w.order = Order::AuthorDate;
+                w.order_explicit = true;
+                w.sort_mode = SortMode::AuthorDate;
+            }
             "--first-parent" => w.first_parent = true,
+            "--exclude-first-parent-only" => w.exclude_first_parent_only = true,
             "-g" | "--walk-reflogs" => w.walk_reflogs = true,
             "--merges" => w.min_parents = Some(2),
             "--no-merges" => w.max_parents = Some(1),
@@ -1459,9 +1487,14 @@ pub(crate) fn parse_walk_args(
             "--filter-print-omitted" => w.filter_print_omitted = true,
             "--disk-usage" => w.disk_usage = Some(false),
             "--disk-usage=human" => w.disk_usage = Some(true),
-            "--ancestry-path" => w.ancestry_path = Some(None),
+            "--ancestry-path" => {
+                w.ancestry_path = true;
+                w.ancestry_path_implicit_bottoms = true;
+            }
             "--full-history" => w.full_history = true,
             "--simplify-merges" => w.simplify_merges = true,
+            "--show-pulls" => w.show_pulls = true,
+            "--full-diff" => w.full_diff = true,
             "--simplify-by-decoration" => w.simplify_by_decoration = true,
             "--dense" => {
                 w.dense = true;
@@ -1976,7 +2009,8 @@ pub(crate) fn parse_walk_args(
                 repo.odb(),
                 &resolve_rev_with_hint(repo, None, rest, DisambiguateHint::Committish)?,
             )?;
-            w.ancestry_path = Some(Some(cid));
+            w.ancestry_path = true;
+            w.ancestry_path_commits.push(cid);
             i += 1;
             continue;
         }
@@ -2240,7 +2274,7 @@ pub(crate) fn has_post_commit_filters(w: &WalkOpts) -> bool {
         || !w.author_pats.is_empty()
         || !w.committer_pats.is_empty()
         || !w.grep_pats.is_empty()
-        || w.ancestry_path.is_some()
+        || w.ancestry_path
         || w.simplify_by_decoration
         || w.left_right
         || w.left_only
@@ -2251,47 +2285,6 @@ pub(crate) fn has_post_commit_filters(w: &WalkOpts) -> bool {
         || w.diff_opts.pickaxe_s.is_some()
         || w.diff_opts.pickaxe_g.is_some()
         || w.diff_opts.find_object.is_some()
-}
-
-/// Filters commits to those on an ancestry path between excluded and included tips (or passing
-/// through the optional anchor commit `--ancestry-path=<commit>`).
-pub(crate) fn filter_ancestry_path(
-    odb: &Odb,
-    w: &WalkOpts,
-    commits: Vec<ObjectId>,
-) -> Result<Vec<ObjectId>, CliError> {
-    let Some(anchor_opt) = w.ancestry_path else {
-        return Ok(commits);
-    };
-    let bases: Vec<ObjectId> = match anchor_opt {
-        Some(a) => vec![a],
-        None => {
-            let mut b = Vec::new();
-            for e in &w.exclude {
-                if let Ok(cid) = peel_to_commit(odb, e) {
-                    b.push(cid);
-                }
-            }
-            b
-        }
-    };
-    if bases.is_empty() {
-        return Ok(commits);
-    }
-    let mut out = Vec::new();
-    for cid in commits {
-        let mut ok = false;
-        for b in &bases {
-            if cid == *b || is_ancestor(odb, b, &cid)? {
-                ok = true;
-                break;
-            }
-        }
-        if ok {
-            out.push(cid);
-        }
-    }
-    Ok(out)
 }
 
 pub(crate) fn read_commit_time(odb: &Odb, oid: &ObjectId) -> i64 {
@@ -2341,6 +2334,7 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         && w.indexed_exclude.is_empty()
         && !w.symmetric
         && !w.first_parent
+        && !w.exclude_first_parent_only
         && w.max_count.is_none()
         && pathspec.is_none()
         && w.no_walk.is_none()
@@ -2356,29 +2350,10 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         return run_rev_list_bisect(&repo, &w);
     }
 
-    // Build commit list (via `--no-walk` or `RevWalk`)
-    let mut walk = RevWalk::new(repo.odb());
-    let empty_tree = empty_tree_oid();
-    for &id in &w.include {
-        if id != empty_tree {
-            walk.push(id);
-        }
-    }
-    for &id in &w.exclude {
-        if id != empty_tree {
-            walk.hide(id);
-        }
-    }
-    walk.set_order(w.order);
-    walk.set_reverse(w.reverse);
-    walk.set_first_parent(w.first_parent);
-    walk.set_boundary(w.boundary);
-    walk.set_symmetric(w.symmetric);
-    if let Some(ps) = pathspec.clone() {
-        walk.set_pathspec(Some(ps));
-    }
+    let use_simplify = needs_history_simplification(&w, pathspec.as_ref());
 
-    let can_stream_directly = w.no_walk.is_none()
+    let can_stream_directly = !use_simplify
+        && w.no_walk.is_none()
         && !w.objects
         && !w.children
         && w.disk_usage.is_none()
@@ -2388,6 +2363,23 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         && !has_post_commit_filters(&w);
 
     if can_stream_directly {
+        let mut walk = RevWalk::new(repo.odb());
+        let empty_tree = empty_tree_oid();
+        for &id in &w.include {
+            if id != empty_tree {
+                walk.push(id);
+            }
+        }
+        for &id in &w.exclude {
+            if id != empty_tree {
+                walk.hide(id);
+            }
+        }
+        walk.set_order(w.order);
+        walk.set_reverse(w.reverse);
+        walk.set_first_parent(w.first_parent);
+        walk.set_boundary(w.boundary);
+        walk.set_symmetric(w.symmetric);
         if let Some(max) = w.max_count {
             walk.set_max_count(Some(max));
         }
@@ -2409,9 +2401,12 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         return Ok(0);
     }
 
-    // Materialize commits when filters, --no-walk, --objects, --children, --boundary,
-    // --left-right, --cherry*, --disk-usage, or --ancestry-path are active.
-    let mut commits: Vec<ObjectId> = if let Some(sorted) = w.no_walk {
+    // Materialize commits via `--no-walk`, exact history-simplification engine, or `RevWalk`.
+    let (mut commits, rewritten_parents, boundaries): (
+        Vec<ObjectId>,
+        HashMap<ObjectId, Vec<ObjectId>>,
+        Vec<ObjectId>,
+    ) = if let Some(sorted) = w.no_walk {
         let mut list = Vec::new();
         for &id in &w.include {
             if let Ok(cid) = peel_to_commit(repo.odb(), &id) {
@@ -2430,19 +2425,36 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         if w.reverse {
             list.reverse();
         }
-        list
+        (list, HashMap::new(), Vec::new())
+    } else if use_simplify {
+        let res = run_simplified_walk(repo.odb(), &w, pathspec.as_ref())?;
+        (res.commits, res.rewritten_parents, res.boundaries)
     } else {
-        walk.collect_all()?
+        let mut walk = RevWalk::new(repo.odb());
+        let empty_tree = empty_tree_oid();
+        for &id in &w.include {
+            if id != empty_tree {
+                walk.push(id);
+            }
+        }
+        for &id in &w.exclude {
+            if id != empty_tree {
+                walk.hide(id);
+            }
+        }
+        walk.set_order(w.order);
+        walk.set_reverse(w.reverse);
+        walk.set_first_parent(w.first_parent);
+        walk.set_boundary(w.boundary);
+        walk.set_symmetric(w.symmetric);
+        let list = walk.collect_all()?;
+        let bounds = if w.boundary {
+            walk.boundary_commits().to_vec()
+        } else {
+            Vec::new()
+        };
+        (list, HashMap::new(), bounds)
     };
-
-    let boundaries: Vec<ObjectId> = if w.boundary && w.no_walk.is_none() {
-        walk.boundary_commits().to_vec()
-    } else {
-        Vec::new()
-    };
-
-    // Ancestry-path filter
-    commits = filter_ancestry_path(repo.odb(), &w, commits)?;
 
     // Simplify-by-decoration filter
     let dec_map_opt = if w.simplify_by_decoration || w.decorate.is_some() {
@@ -2562,11 +2574,15 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         return Ok(0);
     }
 
-    // Build `--children` map if needed
+    // Build `--children` map if needed (using rewritten parents when available)
     let children_map = if w.children {
         let mut cmap: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         for &cid in &filtered {
-            if let Some(obj) = repo.odb().read(&cid)? {
+            if let Some(rps) = rewritten_parents.get(&cid) {
+                for p in rps {
+                    cmap.entry(*p).or_default().push(cid);
+                }
+            } else if let Some(obj) = repo.odb().read(&cid)? {
                 if obj.kind() == ObjectKind::Commit {
                     if let Ok(c) = Commit::parse(obj.data()) {
                         for p in c.parents() {
@@ -2589,11 +2605,12 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
     // followed by the already-reversed commits, matching upstream Git (`t6013.3`).
     if w.boundary && w.reverse {
         for bid in boundaries.iter().rev() {
-            emit_rev_list_commit(
+            emit_rev_list_commit_with_parents(
                 &repo,
                 &w,
                 bid,
                 Some('-'),
+                None,
                 children_map.as_ref(),
                 &mut first,
                 &mut out,
@@ -2603,11 +2620,13 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
 
     for cid in &filtered {
         let mark = side_info.as_ref().and_then(|si| si.display_mark(cid, &w));
-        emit_rev_list_commit(
+        let rps = rewritten_parents.get(cid).map(|v| v.as_slice());
+        emit_rev_list_commit_with_parents(
             &repo,
             &w,
             cid,
             mark,
+            rps,
             children_map.as_ref(),
             &mut first,
             &mut out,
@@ -2616,11 +2635,12 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
 
     if w.boundary && !w.reverse {
         for bid in &boundaries {
-            emit_rev_list_commit(
+            emit_rev_list_commit_with_parents(
                 &repo,
                 &w,
                 bid,
                 Some('-'),
+                None,
                 children_map.as_ref(),
                 &mut first,
                 &mut out,
@@ -2636,6 +2656,20 @@ pub(crate) fn emit_rev_list_commit(
     w: &WalkOpts,
     cid: &ObjectId,
     mark: Option<char>,
+    children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
+    first: &mut bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    emit_rev_list_commit_with_parents(repo, w, cid, mark, None, children_map, first, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_rev_list_commit_with_parents(
+    repo: &Repo,
+    w: &WalkOpts,
+    cid: &ObjectId,
+    mark: Option<char>,
+    rewritten_parents: Option<&[ObjectId]>,
     children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
     first: &mut bool,
     out: &mut dyn Write,
@@ -2679,7 +2713,7 @@ pub(crate) fn emit_rev_list_commit(
             Some(v) => v,
             None => !is_named && fmt != "oneline",
         };
-        let (formatted, is_tformat) = format_commit_cli(
+        let (formatted, is_tformat) = format_commit_cli_with_parents(
             repo,
             &commit,
             cid,
@@ -2693,6 +2727,7 @@ pub(crate) fn emit_rev_list_commit(
             mark,
             w.expand_tabs,
             w.parents,
+            rewritten_parents,
             children_map,
             None,
         )?;
@@ -2702,7 +2737,8 @@ pub(crate) fn emit_rev_list_commit(
             }
             write!(out, "commit {}", display_oid)?;
             if w.parents {
-                for p in commit.parents() {
+                let ps = rewritten_parents.unwrap_or_else(|| commit.parents());
+                for p in ps {
                     write!(out, " {}", p)?;
                 }
             }
@@ -2732,7 +2768,16 @@ pub(crate) fn emit_rev_list_commit(
     }
     write!(out, "{}", display_oid)?;
     if w.parents {
-        if let Some(obj) = repo.odb().read(cid)? {
+        if let Some(rps) = rewritten_parents {
+            for p in rps {
+                let pid = if abbrev_commit {
+                    abbrev_oid(repo.odb(), repo.config(), p, w.abbrev)
+                } else {
+                    p.to_hex()
+                };
+                write!(out, " {}", pid)?;
+            }
+        } else if let Some(obj) = repo.odb().read(cid)? {
             if obj.kind() == ObjectKind::Commit {
                 if let Ok(c) = Commit::parse(obj.data()) {
                     for p in c.parents() {
@@ -3483,16 +3528,27 @@ fn collect_tree_objects(
 // `CommitGraph` (`--graph`)
 // ===========================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphState {
+    Commit,
+    PostMerge,
+    Collapsing,
+}
+
 /// ASCII commit-graph column tracker matching upstream `graph.c` layout for linear,
-/// branching, 2-parent merge, and octopus merge commits.
+/// branching, 2-parent merge, octopus merge, width padding, and diagonal collapsing.
 pub(crate) struct CommitGraph {
     columns: Vec<ObjectId>,
+    prev_state: GraphState,
+    prev_collapsed_cols: HashSet<usize>,
 }
 
 impl CommitGraph {
     pub(crate) fn new() -> Self {
         CommitGraph {
             columns: Vec::new(),
+            prev_state: GraphState::Commit,
+            prev_collapsed_cols: HashSet::new(),
         }
     }
 
@@ -3511,15 +3567,7 @@ impl CommitGraph {
             }
         };
 
-        let mut commit_pfx = String::new();
-        for i in 0..self.columns.len() {
-            if i == col {
-                commit_pfx.push_str("* ");
-            } else {
-                commit_pfx.push_str("| ");
-            }
-        }
-
+        // Compute `new_cols` preserving track order and deduplicating.
         let mut new_cols: Vec<ObjectId> = Vec::with_capacity(self.columns.len() + parents.len());
         let mut seen: HashSet<ObjectId> = HashSet::new();
         for (i, c) in self.columns.iter().enumerate() {
@@ -3534,61 +3582,134 @@ impl CommitGraph {
             }
         }
 
+        let width = 2 * self.columns.len().max(new_cols.len()).max(1);
+
+        // Commit line prefix, using `/` for tracks that arrived diagonally on the previous
+        // collapsing line and continue collapsing leftward on this commit (matching `graph.c`).
+        let mut commit_pfx = String::with_capacity(width);
+        for i in 0..self.columns.len() {
+            if i == col {
+                commit_pfx.push_str("* ");
+            } else if i > col
+                && self.prev_state == GraphState::Collapsing
+                && self.prev_collapsed_cols.contains(&i)
+                && new_cols
+                    .iter()
+                    .position(|c| c == &self.columns[i])
+                    .map_or(false, |nc| nc < i)
+            {
+                commit_pfx.push_str("/ ");
+            } else {
+                commit_pfx.push_str("| ");
+            }
+        }
+        while commit_pfx.len() < width {
+            commit_pfx.push(' ');
+        }
+
         let mut post_lines: Vec<String> = Vec::new();
+        let mut next_state = GraphState::Commit;
+        let mut next_collapsed_cols: HashSet<usize> = HashSet::new();
+
         if parents.len() >= 2 {
-            let mut mline = String::new();
+            let mut mline = String::with_capacity(width);
             for i in 0..self.columns.len() {
                 if i < col {
                     mline.push_str("| ");
                 } else if i == col {
                     mline.push('|');
-                    if parents.len() == 2 {
-                        mline.push('\\');
-                    } else {
-                        mline.clear();
-                        for _ in 0..col {
-                            mline.push_str("| ");
-                        }
-                        mline.push('|');
-                        for pi in 1..parents.len() {
-                            if pi == 1 {
-                                mline.push('\\');
-                            } else {
-                                mline.push_str(" \\");
-                            }
+                    for pi in 1..parents.len() {
+                        if pi == 1 {
+                            mline.push('\\');
+                        } else {
+                            mline.push_str(" \\");
                         }
                     }
                 } else {
                     mline.push_str(" \\");
                 }
             }
+            while mline.len() < width {
+                mline.push(' ');
+            }
             post_lines.push(mline);
+            next_state = GraphState::PostMerge;
         } else if new_cols.len() < self.columns.len() {
-            let mut cline = String::new();
-            for i in 0..self.columns.len() {
-                if i < col {
-                    cline.push_str("| ");
-                } else if i == col {
-                    if parents.is_empty() {
-                        cline.push_str("  ");
-                    } else {
-                        cline.push_str("| ");
+            // Character-level collapsing loop matching `graph_output_collapsing_line`.
+            let map_len = (2 * self.columns.len()).max(width);
+            let mut mapping: Vec<Option<usize>> = vec![None; map_len];
+            for (i, c) in self.columns.iter().enumerate() {
+                if i == col {
+                    if let Some(p) = parents.first() {
+                        mapping[2 * i] = new_cols.iter().position(|nc| nc == p);
                     }
-                } else if self.columns[i] == *oid {
-                    if cline.ends_with(' ') {
-                        cline.pop();
-                    }
-                    cline.push_str("/ ");
-                } else {
-                    cline.push_str("| ");
+                } else if *c != *oid {
+                    mapping[2 * i] = new_cols.iter().position(|nc| nc == c);
                 }
             }
-            if cline.contains('/') {
-                post_lines.push(cline.trim_end().to_string());
+
+            let needs_collapse = mapping
+                .iter()
+                .enumerate()
+                .any(|(pos, opt)| opt.map_or(false, |t| pos != 2 * t));
+
+            if needs_collapse {
+                let mut guard = 0usize;
+                while guard < map_len + 2 {
+                    guard += 1;
+                    let mut line = vec![' '; width];
+                    let mut next_mapping: Vec<Option<usize>> = vec![None; map_len];
+                    let mut step_collapsed: HashSet<usize> = HashSet::new();
+                    let mut more_steps = false;
+
+                    for pos in 0..mapping.len() {
+                        let Some(target) = mapping[pos] else {
+                            continue;
+                        };
+                        let target_pos = 2 * target;
+                        if pos > target_pos {
+                            let new_pos = pos - 1;
+                            if new_pos < line.len() {
+                                line[new_pos] = '/';
+                            }
+                            if new_pos > target_pos + 1 {
+                                next_mapping[new_pos] = Some(target);
+                                more_steps = true;
+                            } else {
+                                // Track has reached `target_pos` or `target_pos + 1` (diagonally aligned).
+                                step_collapsed.insert(target);
+                            }
+                        } else if pos == target_pos {
+                            if pos < line.len() {
+                                line[pos] = '|';
+                            }
+                            next_mapping[pos] = Some(target);
+                        } else {
+                            let new_pos = pos + 1;
+                            if new_pos < line.len() {
+                                line[new_pos] = '\\';
+                            }
+                            if new_pos + 1 < target_pos {
+                                next_mapping[new_pos] = Some(target);
+                                more_steps = true;
+                            }
+                        }
+                    }
+
+                    post_lines.push(line.into_iter().collect());
+                    next_state = GraphState::Collapsing;
+                    next_collapsed_cols = step_collapsed;
+                    if !more_steps {
+                        break;
+                    }
+                    mapping = next_mapping;
+                }
             }
         }
 
         self.columns = new_cols;
+        self.prev_state = next_state;
+        self.prev_collapsed_cols = next_collapsed_cols;
 
         let mut cont_pfx = String::new();
         for _ in 0..self.columns.len() {
@@ -3687,28 +3808,30 @@ pub(crate) fn cmd_shortlog(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
         None
     };
 
-    let mut walk = RevWalk::new(repo.odb());
-    let empty_tree = empty_tree_oid();
-    for &id in &w.include {
-        if id != empty_tree {
-            walk.push(id);
+    let commits = if needs_history_simplification(&w, pathspec.as_ref()) {
+        run_simplified_walk(repo.odb(), &w, pathspec.as_ref())?.commits
+    } else {
+        let mut walk = RevWalk::new(repo.odb());
+        let empty_tree = empty_tree_oid();
+        for &id in &w.include {
+            if id != empty_tree {
+                walk.push(id);
+            }
         }
-    }
-    for &id in &w.exclude {
-        if id != empty_tree {
-            walk.hide(id);
+        for &id in &w.exclude {
+            if id != empty_tree {
+                walk.hide(id);
+            }
         }
-    }
-    walk.set_order(w.order);
-    walk.set_reverse(w.reverse);
-    walk.set_first_parent(w.first_parent);
-    walk.set_symmetric(w.symmetric);
-    if let Some(ps) = pathspec.clone() {
-        walk.set_pathspec(Some(ps));
-    }
-
-    let mut commits = walk.collect_all()?;
-    commits = filter_ancestry_path(repo.odb(), &w, commits)?;
+        walk.set_order(w.order);
+        walk.set_reverse(w.reverse);
+        walk.set_first_parent(w.first_parent);
+        walk.set_symmetric(w.symmetric);
+        if let Some(ps) = pathspec.clone() {
+            walk.set_pathspec(Some(ps));
+        }
+        walk.collect_all()?
+    };
 
     let side_info = if w.left_right || w.left_only || w.right_only || w.cherry_mark || w.cherry_pick
     {

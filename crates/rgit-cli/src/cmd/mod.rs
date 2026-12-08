@@ -23,6 +23,7 @@ pub mod refs_tx;
 pub mod rev;
 pub mod rev_list;
 pub mod rev_parse;
+pub mod rev_simplify;
 pub mod sequencer;
 pub mod setup;
 pub mod status;
