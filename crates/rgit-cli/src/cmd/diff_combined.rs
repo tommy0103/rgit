@@ -6,21 +6,23 @@
 //! flags `-w`/`-b`/`--ignore-space-at-eol`), binary `.gitattributes` checks, and remerge diffs
 //! behind a focused crate-internal interface.
 
-use crate::cli_util::{quote_path, CliError};
+use crate::cli_util::{abbrev_oid, quote_path, CliError};
 use crate::cmd::diff::render_tree_diff_ps;
 use crate::cmd::diff_algo::{compute_blob_hunks, split_raw_lines};
-use crate::cmd::diff_collect::{collect_tree_diff, DiffPathspec};
-use crate::cmd::diff_format::{fmt_header_prefixed_path, format_oid_for_diff, write_line_prefixed};
+use crate::cmd::diff_collect::{collect_tree_diff, pathspec_matches_path, DiffPathspec};
+use crate::cmd::diff_format::{
+    fmt_header_prefixed_path, format_oid_for_diff, render_diff_files_internal, write_line_prefixed,
+};
 use crate::cmd::diff_opts::{
-    apply_rotate_paths, is_gitlink_mode, is_symlink_mode, is_tree_mode, load_worktree_attrs,
-    order_paths_by_file, path_binary_attribute, DiffCliOpts, DiffExtra,
+    apply_rotate_paths, diff_filter_allows_status, is_gitlink_mode, is_symlink_mode, is_tree_mode,
+    load_worktree_attrs, order_paths_by_file, path_binary_attribute, DiffCliOpts, DiffExtra,
 };
 use crate::repo::Repo;
 use rgit_index_worktree::Index;
 use rgit_merge_rebase::{merge_commits, MergeOptions};
-use rgit_object::ObjectId;
+use rgit_object::{Commit, ObjectId};
 use rgit_revwalk_diff::{is_binary_blob, DiffFile, DiffOptions, DiffStatus, LineKind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 
@@ -850,9 +852,42 @@ pub(crate) fn populate_unmerged_combined_patches(
     Ok(())
 }
 
+/// Formats a parent commit label as `"<short_oid> (<subject>)"` for `--remerge-diff` conflict
+/// markers and displaced D/F filenames (`t4069`).
+fn format_remerge_parent_label(repo: &Repo, parent_id: &ObjectId) -> String {
+    let short = abbrev_oid(repo.odb(), repo.config(), parent_id, None);
+    let subject = repo
+        .odb()
+        .read(parent_id)
+        .ok()
+        .flatten()
+        .map(|obj| match Commit::parse(obj.data()) {
+            Ok(c) => c
+                .message()
+                .split('\n')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('\r')
+                .to_string(),
+            Err(_) => {
+                let lc = crate::cmd::pretty::LenientCommit::parse(obj.data());
+                String::from_utf8_lossy(&lc.message_bytes)
+                    .split('\n')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('\r')
+                    .to_string()
+            }
+        })
+        .unwrap_or_default();
+    format!("{} ({})", short, subject)
+}
+
 /// Renders a `--remerge-diff` for a 2-parent merge commit by re-running `ort` merge on its
-/// parents via `rgit_merge_rebase::merge_commits` and diffing the remerged tree against the
-/// commit's actual tree.
+/// parents via `rgit_merge_rebase::merge_commits`, diffing the remerged tree against the
+/// commit's actual tree, attaching `remerge CONFLICT ...` headers to surviving files, and
+/// synthesizing header-only `Unmerged` entries for remaining conflicts when allowed by
+/// `--diff-filter` and no pickaxe is active.
 pub(crate) fn render_remerge_diff(
     repo: &Repo,
     parents: &[ObjectId],
@@ -866,13 +901,119 @@ pub(crate) fn render_remerge_diff(
     }
     let mopts = MergeOptions {
         allow_unrelated: true,
+        ours_label: format_remerge_parent_label(repo, &parents[0]),
+        theirs_label: format_remerge_parent_label(repo, &parents[1]),
         ..MergeOptions::default()
     };
     let merged = merge_commits(repo.odb(), &parents[0], &parents[1], &mopts)?;
     let Some(remerged_tree) = merged.tree else {
         return Ok(false);
     };
-    render_tree_diff_ps(repo, Some(&remerged_tree), Some(commit_tree), pathspec, opts, out)
+
+    let mut effective = opts.clone();
+    if !effective.plumbing {
+        effective.recursive = true;
+    }
+    let need_hunks = effective.needs_hunks(!effective.plumbing);
+    let (mut files, mut extra) = collect_tree_diff(
+        repo,
+        Some(&remerged_tree),
+        Some(commit_tree),
+        pathspec,
+        &effective,
+        need_hunks,
+    )?;
+
+    if !merged.conflicts.is_empty() {
+        let mut conflict_by_path: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
+        for conflict in &merged.conflicts {
+            conflict_by_path
+                .entry(conflict.path.clone())
+                .or_default()
+                .push(format!("remerge {}", conflict.message));
+        }
+
+        // 1. Attach `remerge CONFLICT ...` headers to surviving diff files keyed by
+        //    `old_path.or(new_path)`.
+        let mut attached_paths: HashSet<Vec<u8>> = HashSet::new();
+        for f in &files {
+            let key = f
+                .old_path
+                .as_deref()
+                .or(f.new_path.as_deref())
+                .unwrap_or(b"");
+            if let Some(headers) = conflict_by_path.get(key) {
+                extra
+                    .remerge_headers
+                    .entry(key.to_vec())
+                    .or_default()
+                    .extend(headers.iter().cloned());
+                attached_paths.insert(key.to_vec());
+            }
+        }
+
+        // 2. Synthesize header-only `Unmerged` entries for remaining conflicts matching the
+        //    pathspec when permitted by `--diff-filter` and no pickaxe is active.
+        let has_pickaxe = effective.pickaxe_s.is_some()
+            || effective.pickaxe_g.is_some()
+            || effective.find_object.is_some();
+        let allow_unmerged = match effective.diff_filter.as_deref() {
+            Some(spec) => diff_filter_allows_status(spec, 'U')?,
+            None => true,
+        };
+        if !has_pickaxe && allow_unmerged {
+            for (cpath, headers) in conflict_by_path {
+                if attached_paths.contains(&cpath) {
+                    continue;
+                }
+                if !pathspec_matches_path(pathspec, &cpath, false, extra.attrs.as_ref()) {
+                    continue;
+                }
+                extra.remerge_headers.insert(cpath.clone(), headers);
+                files.push(DiffFile {
+                    old_path: Some(cpath.clone()),
+                    new_path: Some(cpath),
+                    old_mode: None,
+                    new_mode: None,
+                    old_id: None,
+                    new_id: None,
+                    status: DiffStatus::Unmerged,
+                    similarity: None,
+                    binary: false,
+                    hunks: Vec::new(),
+                });
+            }
+        }
+
+        // 3. Sort entries by `old_path.or(new_path)` so renamed displaced D/F entries
+        //    (e.g. `file_or_directory~<HASH> (side1)`) sort in preimage path order alongside
+        //    synthesized conflict entries (unless `-O` / `--rotate-to` explicitly ordered them).
+        if effective.order_file.is_none() && effective.rotate_to.is_none() {
+            files.sort_by(|a, b| {
+                let ak = a
+                    .old_path
+                    .as_deref()
+                    .or(a.new_path.as_deref())
+                    .unwrap_or(b"");
+                let bk = b
+                    .old_path
+                    .as_deref()
+                    .or(b.new_path.as_deref())
+                    .unwrap_or(b"");
+                ak.cmp(bk)
+            });
+        }
+    }
+
+    render_diff_files_internal(
+        &files,
+        Some(repo.odb()),
+        Some(repo.config()),
+        &extra,
+        &effective,
+        !effective.plumbing,
+        out,
+    )
 }
 
 #[cfg(test)]

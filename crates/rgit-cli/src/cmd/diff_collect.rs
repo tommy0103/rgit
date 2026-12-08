@@ -168,25 +168,33 @@ pub(crate) fn split_diff_range(arg: &str) -> Option<(&str, &str, bool)> {
     None
 }
 
-/// Separates revision operands from pathspec arguments before `--`.
+/// Separates range expressions (`A..B` / `A...B`), revision operands, and pathspec arguments
+/// before `--`.
 ///
 /// Tries `resolve_rev_extended` (ODB/refs only) FIRST so tree-to-tree `diff` never opens
 /// `.git/index` or stats/reads worktree files. Falls back to `is_dwim_pathspec` and pathspec
 /// collection when revision resolution fails.
-pub(crate) fn classify_diff_args(
+pub(crate) fn classify_diff_args<'a>(
     repo: &Repo,
     global: &GlobalOpts,
-    before_dd: &[String],
+    before_dd: &'a [String],
     after_dd: &[String],
     had_dd: bool,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<(&'a str, &'a str, &'a str, bool)>, Vec<String>, Vec<String>) {
+    let mut range_exprs: Vec<(&'a str, &'a str, &'a str, bool)> = Vec::new();
     let mut rev_exprs: Vec<String> = Vec::new();
     let mut path_args: Vec<String> = Vec::new();
 
     if had_dd {
-        rev_exprs.extend_from_slice(before_dd);
+        for arg in before_dd {
+            if let Some((l_str, r_str, sym)) = split_diff_range(arg) {
+                range_exprs.push((arg.as_str(), l_str, r_str, sym));
+            } else {
+                rev_exprs.push(arg.clone());
+            }
+        }
         path_args.extend_from_slice(after_dd);
-        return (rev_exprs, path_args);
+        return (range_exprs, rev_exprs, path_args);
     }
 
     let mut saw_path = false;
@@ -194,6 +202,23 @@ pub(crate) fn classify_diff_args(
         if saw_path {
             path_args.push(arg.clone());
             continue;
+        }
+        if let Some((l_str, r_str, sym)) = split_diff_range(arg) {
+            let l_expr = if l_str.is_empty() { "HEAD" } else { l_str };
+            let r_expr = if r_str.is_empty() { "HEAD" } else { r_str };
+            let endpoints_ok = (resolve_rev_extended(repo, None, l_expr).is_ok()
+                && resolve_rev_extended(repo, None, r_expr).is_ok())
+                || (!sym
+                    && resolve_blob_spec(repo, l_expr).ok().flatten().is_some()
+                    && resolve_blob_spec(repo, r_expr).ok().flatten().is_some());
+            if endpoints_ok
+                || (range_exprs.is_empty()
+                    && rev_exprs.is_empty()
+                    && !is_dwim_pathspec(repo, global, arg))
+            {
+                range_exprs.push((arg.as_str(), l_str, r_str, sym));
+                continue;
+            }
         }
         if resolve_rev_extended(repo, None, arg).is_ok()
             || (arg.starts_with(':')
@@ -207,7 +232,7 @@ pub(crate) fn classify_diff_args(
             path_args.push(arg.clone());
         }
     }
-    (rev_exprs, path_args)
+    (range_exprs, rev_exprs, path_args)
 }
 
 pub(crate) fn pathspec_matches_path(

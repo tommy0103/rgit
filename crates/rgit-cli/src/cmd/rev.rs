@@ -21,9 +21,10 @@ use crate::cmd::pretty::{
 #[cfg(test)]
 use crate::cmd::pretty::{expand_tabs_in_text, format_commit_cli};
 use crate::cmd::rev_list::{
-    add_sha1_to_sum, cmd_rev_list, cmd_shortlog, commit_passes_filters, compute_commit_patch_id,
-    compute_symmetric_side_info, feed_patch_id_line, glob_match, has_post_commit_filters,
-    parse_walk_args, read_commit_time, ref_pattern_matches, resolve_ref_entry, CommitGraph,
+    add_sha1_to_sum, cmd_rev_list, cmd_shortlog, collect_all_refs, commit_passes_filters,
+    compute_commit_patch_id, compute_symmetric_side_info, feed_patch_id_line, glob_match,
+    has_post_commit_filters, parse_walk_args, read_commit_time, ref_pattern_matches,
+    resolve_ref_entry, CommitGraph,
 };
 #[cfg(test)]
 use crate::cmd::rev_list::estimate_bisect_steps;
@@ -374,7 +375,9 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
     let expand_tabs = w.expand_tabs;
 
     let show_diff = !w.diff_opts.no_patch
-        && (w.diff_opts.any_format_explicit || whatchanged);
+        && (w.diff_opts.any_format_explicit
+            || whatchanged
+            || w.diff_opts.remerge_diff == Some(true));
 
     // In `log`, root commits show creation diff by default when showing patches/diffs!
     if show_diff {
@@ -414,7 +417,8 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         );
     }
 
-    let use_simplify = needs_history_simplification(&w, pathspec.as_ref());
+    let use_simplify = needs_history_simplification(&w, pathspec.as_ref())
+        && w.diff_opts.remerge_diff != Some(true);
 
     let can_stream_lazily = !use_simplify
         && w.no_walk.is_none()
@@ -621,8 +625,10 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             walk.set_first_parent(w.first_parent);
             walk.set_boundary(w.boundary);
             walk.set_symmetric(w.symmetric);
-            if let Some(ps) = pathspec.clone() {
-                walk.set_pathspec(Some(ps));
+            if w.diff_opts.remerge_diff != Some(true) {
+                if let Some(ps) = pathspec.clone() {
+                    walk.set_pathspec(Some(ps));
+                }
             }
             let list = match walk.collect_all() {
                 Ok(v) => v,
@@ -1324,6 +1330,20 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 i += 1;
                 continue;
             }
+            "--all" => {
+                let list = collect_all_refs(repo.refs(), &[], None, true)?;
+                if negated {
+                    has_negative_or_range = true;
+                }
+                let mut seen: HashSet<ObjectId> = HashSet::new();
+                for (_name, oid) in list {
+                    if seen.insert(oid) {
+                        rev_args.push((oid.to_hex(), negated));
+                    }
+                }
+                i += 1;
+                continue;
+            }
             "-n" | "--max-count" => {
                 i += 1;
                 let val = args
@@ -1806,6 +1826,10 @@ fn show_single_object(
                 format_raw_commit_cli_bytes(repo, obj.data(), oid, fmt_spec, &fctx)?;
 
             let show_diff = !diff_opts.no_patch && !quiet;
+            let has_diff_filter_or_pickaxe = diff_opts.diff_filter.is_some()
+                || diff_opts.pickaxe_s.is_some()
+                || diff_opts.pickaxe_g.is_some()
+                || diff_opts.find_object.is_some();
             if show_diff {
                 if let Some(parent_diffs) =
                     render_commit_per_parent_diffs(repo, oid, pathspec, diff_opts)?
@@ -1828,7 +1852,7 @@ fn show_single_object(
                             emitted_any = true;
                         }
                     }
-                    if !emitted_any {
+                    if !emitted_any && !has_diff_filter_or_pickaxe {
                         write_pretty_commit_record_with_sep(
                             out,
                             &formatted_bytes,
@@ -1845,8 +1869,12 @@ fn show_single_object(
             }
 
             let mut diff_buf = Vec::new();
+            let mut has_diff = false;
             if show_diff {
-                let _ = render_commit_diff(repo, oid, pathspec, diff_opts, &mut diff_buf)?;
+                has_diff = render_commit_diff(repo, oid, pathspec, diff_opts, &mut diff_buf)?;
+            }
+            if show_diff && has_diff_filter_or_pickaxe && !has_diff {
+                return Ok(());
             }
 
             let stat_sep =

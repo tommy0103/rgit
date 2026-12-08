@@ -1723,15 +1723,22 @@ pub(crate) struct DiffExtra {
     pub(crate) dirty_worktree_new: HashSet<Vec<u8>>,
     /// Paths that were broken by `-B` (`rewrite` in `--summary` / `B` in `--diff-filter`).
     pub(crate) broken_rewrites: HashMap<Vec<u8>, u8>,
-    /// Optional `.gitattributes` stack (loaded ONLY for worktree/index diffs; NEVER loaded for
-    /// tree-to-tree diffs so 0-byte worktree reads are strictly preserved).
+    /// Optional `.gitattributes` stack. Loaded for worktree/index diffs, and for tree-to-tree
+    /// diffs ONLY when patch, `--check`, or combined-patch formatting is active (never for
+    /// `--shortstat`/`--stat`/`--raw`/`--name-only`, strictly preserving 0-byte worktree reads).
     pub(crate) attrs: Option<AttributeStack>,
     /// Pre-rendered combined `--cc`/`--combined` patches for unmerged index entries in `git diff`.
     pub(crate) unmerged_combined: HashMap<Vec<u8>, Vec<u8>>,
+    /// Extra `remerge CONFLICT ...` header lines emitted by `--remerge-diff` keyed by
+    /// `old_path.or(new_path)` (printed after `diff --git` + rename/copy lines and before
+    /// `index`/`---`/`+++`).
+    pub(crate) remerge_headers: HashMap<Vec<u8>, Vec<String>>,
 }
 
 /// Loads `.gitattributes` for a worktree repository (global + root `.gitattributes` +
-/// `<common_dir>/info/attributes`). Never called for tree-to-tree diffs.
+/// `<common_dir>/info/attributes`). For tree-to-tree diffs, callers MUST invoke this ONLY when
+/// patch, `--check`, or combined-patch formatting is active (never for `--shortstat`/`--stat`/
+/// `--raw`/`--name-only`), preserving 0-byte worktree reads.
 pub(crate) fn load_worktree_attrs(repo: &Repo) -> Option<AttributeStack> {
     let mut stack = AttributeStack::new();
     let _ = stack.load_global(repo.config());
@@ -2048,12 +2055,8 @@ pub(crate) fn status_filter_char(f: &DiffFile, broken_rewrites: &HashMap<Vec<u8>
     }
 }
 
-/// Filters `files` according to `--diff-filter=<spec>`.
-pub(crate) fn apply_diff_filter(
-    files: &mut Vec<DiffFile>,
-    spec: &str,
-    broken_rewrites: &HashMap<Vec<u8>, u8>,
-) -> Result<(), CliError> {
+/// Parses `--diff-filter=<spec>` into `(includes, excludes, all_or_none)`.
+fn parse_diff_filter_spec(spec: &str) -> Result<(HashSet<char>, HashSet<char>, bool), CliError> {
     let mut includes = HashSet::new();
     let mut excludes = HashSet::new();
     let mut all_or_none = false;
@@ -2075,6 +2078,24 @@ pub(crate) fn apply_diff_filter(
             }
         }
     }
+    Ok((includes, excludes, all_or_none))
+}
+
+/// Returns `true` if status letter `code` (e.g. `'U'`) is permitted by `--diff-filter=<spec>`.
+pub(crate) fn diff_filter_allows_status(spec: &str, code: char) -> Result<bool, CliError> {
+    let (includes, excludes, _) = parse_diff_filter_spec(spec)?;
+    let inc_ok = includes.is_empty() || includes.contains(&code);
+    let exc_ok = !excludes.contains(&code);
+    Ok(inc_ok && exc_ok)
+}
+
+/// Filters `files` according to `--diff-filter=<spec>`.
+pub(crate) fn apply_diff_filter(
+    files: &mut Vec<DiffFile>,
+    spec: &str,
+    broken_rewrites: &HashMap<Vec<u8>, u8>,
+) -> Result<(), CliError> {
+    let (includes, excludes, all_or_none) = parse_diff_filter_spec(spec)?;
 
     let matches = |f: &DiffFile| -> bool {
         let code = status_filter_char(f, broken_rewrites);

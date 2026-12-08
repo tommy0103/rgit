@@ -1508,6 +1508,17 @@ fn emit_patch(
                     .unwrap_or(b"");
                 if let Some(combined) = extra.unmerged_combined.get(p) {
                     buf.extend_from_slice(combined);
+                } else if let Some(headers) = extra.remerge_headers.get(p) {
+                    let a_path = fmt_prefixed_path(&opts.src_prefix, p, opts);
+                    let b_path = fmt_prefixed_path(&opts.dst_prefix, p, opts);
+                    emit_meta_line(
+                        &mut buf,
+                        colors.as_ref(),
+                        &format!("diff --git {} {}", a_path, b_path),
+                    );
+                    for hdr in headers {
+                        emit_meta_line(&mut buf, colors.as_ref(), hdr);
+                    }
                 } else {
                     buf.extend_from_slice(b"* Unmerged path ");
                     buf.extend_from_slice(quote_path(p, opts.quote_non_ascii).as_bytes());
@@ -1543,6 +1554,11 @@ fn emit_patch(
                         colors.as_ref(),
                         &format!("deleted file mode {:06o}", om),
                     );
+                }
+                if let Some(headers) = extra.remerge_headers.get(old_p) {
+                    for hdr in headers {
+                        emit_meta_line(&mut buf, colors.as_ref(), hdr);
+                    }
                 }
                 let old_hex = format_oid_for_diff(f.old_id.as_ref(), odb, config, opts, false);
                 emit_meta_line(
@@ -1691,12 +1707,14 @@ fn emit_patch(
                     .or(f.old_path.as_deref())
                     .unwrap_or(b"");
                 // When whitespace/blank-line ignore flags eliminate every hunk of an ordinary
-                // same-mode modification, Git suppresses the empty `diff --git` header in `-p`.
+                // same-mode modification, Git suppresses the empty `diff --git` header in `-p`
+                // unless `--remerge-diff` attached conflict headers to this path.
                 if f.status == DiffStatus::Modified
                     && !f.binary
                     && f.hunks.is_empty()
                     && f.old_mode == f.new_mode
                     && !extra.broken_rewrites.contains_key(new_p)
+                    && !extra.remerge_headers.contains_key(old_p)
                 {
                     continue;
                 }
@@ -1818,6 +1836,12 @@ fn emit_patch(
                         );
                     }
                     DiffStatus::TypeChanged | DiffStatus::Unmerged => unreachable!(),
+                }
+
+                if let Some(headers) = extra.remerge_headers.get(old_p) {
+                    for hdr in headers {
+                        emit_meta_line(&mut buf, colors.as_ref(), hdr);
+                    }
                 }
 
                 let ids_differ = f.old_id != f.new_id;

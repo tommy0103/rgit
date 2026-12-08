@@ -35,7 +35,7 @@ use crate::repo::Repo;
 use rgit_object::{hash_object, Commit, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, Pathspec};
-use rgit_revwalk_diff::{format_commit, merge_base, PrettyOptions};
+use rgit_revwalk_diff::{format_commit, merge_base_all, peel, PrettyOptions};
 use std::fs;
 use std::io::{self, BufRead, Write};
 
@@ -362,6 +362,25 @@ fn resolve_head_commit(repo: &Repo) -> Result<Option<ObjectId>, CliError> {
     }
 }
 
+/// Peels `oid` to a commit for `--merge-base`, emitting Git's exact error message on non-commits.
+fn peel_commit_for_merge_base(odb: &Odb, oid: &ObjectId) -> Result<ObjectId, CliError> {
+    match peel(odb, oid, ObjectKind::Commit)? {
+        Some(cid) => Ok(cid),
+        None => Err(CliError::fatal("--merge-base only works with commits")),
+    }
+}
+
+/// Resolves the unique merge base of commits `a` and `b` for `--merge-base`, failing with Git's
+/// exact error messages when zero or multiple merge bases exist (`t4068`).
+fn resolve_unique_merge_base(odb: &Odb, a: &ObjectId, b: &ObjectId) -> Result<ObjectId, CliError> {
+    let bases = merge_base_all(odb, a, b)?;
+    match bases.len() {
+        0 => Err(CliError::fatal("no merge base found")),
+        1 => Ok(bases[0]),
+        _ => Err(CliError::fatal("multiple merge bases found")),
+    }
+}
+
 fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let (mut opts, rem) = parse_diff_cli_opts(args)?;
     crate::cmd::line_log::validate_pickaxe_opts(&opts)?;
@@ -503,68 +522,88 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     }
 
-    // Handle single `A..B` or `A...B` range expression in `before_dd[0]`.
-    if !before_dd.is_empty() && !opts.cached {
-        if let Some((l_str, r_str, symmetric)) = split_diff_range(&before_dd[0]) {
-            let l_expr = if l_str.is_empty() { "HEAD" } else { l_str };
-            let r_expr = if r_str.is_empty() { "HEAD" } else { r_str };
-
-            // Check if both endpoints are blobs (`HEAD:one..HEAD:two`).
-            if !symmetric {
-                if let (Some(b1), Some(b2)) = (
-                    resolve_blob_spec(&repo, l_expr)?,
-                    resolve_blob_spec(&repo, r_expr)?,
-                ) {
-                    return run_blob_diff(&repo, b1, b2, &opts);
-                }
-            }
-
-            let mut path_args: Vec<String> = before_dd[1..].to_vec();
-            path_args.extend_from_slice(after_dd);
-            let ps = make_cli_pathspec(global, &repo, &path_args)?;
-
-            let l_oid = resolve_rev(&repo, l_expr)?;
-            let r_oid = resolve_rev(&repo, r_expr)?;
-
-            let (old_tree, new_tree) = if symmetric {
-                let lc = peel_to_commit(repo.odb(), &l_oid)?;
-                let rc = peel_to_commit(repo.odb(), &r_oid)?;
-                let mb = merge_base(repo.odb(), &lc, &rc)?.ok_or_else(|| {
-                    CliError::fatal(format!(
-                        "{}: no merge base",
-                        before_dd[0]
-                    ))
-                })?;
-                (
-                    peel_to_tree(repo.odb(), &mb)?,
-                    peel_to_tree(repo.odb(), &rc)?,
-                )
-            } else {
-                (
-                    peel_to_tree(repo.odb(), &l_oid)?,
-                    peel_to_tree(repo.odb(), &r_oid)?,
-                )
-            };
-
-            // Tree-to-tree diff: NEVER opens `.git/index` or touches worktree!
-            let has_diff = with_output_sink(&opts, |out| {
-                render_tree_diff_ps(
-                    &repo,
-                    Some(&old_tree),
-                    Some(&new_tree),
-                    ps.as_ref().map(DiffPathspec::Cli),
-                    &opts,
-                    out,
-                )
-            })?;
-            return Ok(if has_diff && opts.exit_code { 1 } else { 0 });
-        }
-    }
-
-    // Separate revision arguments from pathspec arguments before `--`.
+    // Separate range expressions, revision arguments, and pathspec arguments before `--`.
     // Crucial: try resolving revisions via ODB/refs FIRST so tree-to-tree diffs NEVER open
     // `.git/index` or stat/read any worktree files!
-    let (rev_exprs, path_args) = classify_diff_args(&repo, global, before_dd, after_dd, had_dd);
+    let (range_exprs, rev_exprs, path_args) =
+        classify_diff_args(&repo, global, before_dd, after_dd, had_dd);
+
+    // Validate and handle `A..B` / `A...B` range expressions (`t4068`).
+    if !range_exprs.is_empty() {
+        if opts.merge_base {
+            return Err(CliError::fatal("--merge-base does not work with ranges"));
+        }
+        if range_exprs.len() > 1 || !rev_exprs.is_empty() || opts.cached {
+            return Err(CliError::usage(
+                "usage: git diff [<options>] [<commit>] [--] [<path>...]",
+            ));
+        }
+        let (range_arg, l_str, r_str, symmetric) = range_exprs[0];
+        let l_expr = if l_str.is_empty() { "HEAD" } else { l_str };
+        let r_expr = if r_str.is_empty() { "HEAD" } else { r_str };
+
+        // Check if both endpoints are blobs (`HEAD:one..HEAD:two`).
+        if !symmetric {
+            if let (Some(b1), Some(b2)) = (
+                resolve_blob_spec(&repo, l_expr)?,
+                resolve_blob_spec(&repo, r_expr)?,
+            ) {
+                return run_blob_diff(&repo, b1, b2, &opts);
+            }
+        }
+
+        let ps = make_cli_pathspec(global, &repo, &path_args)?;
+        let l_oid = resolve_rev(&repo, l_expr)?;
+        let r_oid = resolve_rev(&repo, r_expr)?;
+
+        let (old_tree, new_tree) = if symmetric {
+            let lc = peel_to_commit(repo.odb(), &l_oid)?;
+            let rc = peel_to_commit(repo.odb(), &r_oid)?;
+            let bases = merge_base_all(repo.odb(), &lc, &rc)?;
+            if bases.is_empty() {
+                return Err(CliError::fatal(format!("{}: no merge base", range_arg)));
+            }
+            if bases.len() > 1 {
+                eprintln!(
+                    "warning: {}: multiple merge bases, using {}",
+                    range_arg,
+                    bases[0].to_hex()
+                );
+            }
+            (
+                peel_to_tree(repo.odb(), &bases[0])?,
+                peel_to_tree(repo.odb(), &rc)?,
+            )
+        } else {
+            (
+                peel_to_tree(repo.odb(), &l_oid)?,
+                peel_to_tree(repo.odb(), &r_oid)?,
+            )
+        };
+
+        // Tree-to-tree diff: NEVER opens `.git/index` or touches worktree!
+        let has_diff = with_output_sink(&opts, |out| {
+            render_tree_diff_ps(
+                &repo,
+                Some(&old_tree),
+                Some(&new_tree),
+                ps.as_ref().map(DiffPathspec::Cli),
+                &opts,
+                out,
+            )
+        })?;
+        return Ok(if has_diff && opts.exit_code { 1 } else { 0 });
+    }
+
+    // Validate `--merge-base` commit count (`t4068.9`, `t4068.10`).
+    if opts.merge_base {
+        let max_revs = if opts.cached { 1 } else { 2 };
+        if rev_exprs.is_empty() || rev_exprs.len() > max_revs {
+            return Err(CliError::usage(
+                "usage: git diff [<options>] [--merge-base] <commit> [<commit>] [--] [<path>...]",
+            ));
+        }
+    }
 
     // Handle blob-vs-blob and blob-vs-worktree-file (`git diff <blob1> <blob2>`, `git diff HEAD:a b`).
     if rev_exprs.len() == 2 && path_args.is_empty() && !opts.cached {
@@ -599,14 +638,13 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     if opts.cached {
         opts.apply_mnemonic_prefix(repo.config(), "c", "i");
         let tree_id = if opts.merge_base {
-            let rev = rev_exprs.first().map(String::as_str).unwrap_or("HEAD");
-            let a = peel_to_commit(repo.odb(), &resolve_rev(&repo, rev)?)?;
+            let rev = &rev_exprs[0];
+            let oid = resolve_rev(&repo, rev)?;
+            let a = peel_commit_for_merge_base(repo.odb(), &oid)?;
             let head = resolve_head_commit(&repo)?.ok_or_else(|| {
                 CliError::fatal("HEAD does not point to a valid commit")
             })?;
-            let mb = merge_base(repo.odb(), &a, &head)?.ok_or_else(|| {
-                CliError::fatal("no merge base")
-            })?;
+            let mb = resolve_unique_merge_base(repo.odb(), &a, &head)?;
             Some(peel_to_tree(repo.odb(), &mb)?)
         } else if let Some(rev) = rev_exprs.first() {
             let oid = resolve_rev(&repo, rev)?;
@@ -637,10 +675,9 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         let oid1 = resolve_rev(&repo, &rev_exprs[0])?;
         let oid2 = resolve_rev(&repo, &rev_exprs[1])?;
         let (old_tree, new_tree) = if opts.merge_base {
-            let c1 = peel_to_commit(repo.odb(), &oid1)?;
-            let c2 = peel_to_commit(repo.odb(), &oid2)?;
-            let mb = merge_base(repo.odb(), &c1, &c2)?
-                .ok_or_else(|| CliError::fatal("no merge base"))?;
+            let c1 = peel_commit_for_merge_base(repo.odb(), &oid1)?;
+            let c2 = peel_commit_for_merge_base(repo.odb(), &oid2)?;
+            let mb = resolve_unique_merge_base(repo.odb(), &c1, &c2)?;
             (
                 peel_to_tree(repo.odb(), &mb)?,
                 peel_to_tree(repo.odb(), &c2)?,
@@ -676,11 +713,10 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         opts.apply_mnemonic_prefix(repo.config(), "c", "w");
         let oid = resolve_rev(&repo, &rev_exprs[0])?;
         let tree_id = if opts.merge_base {
-            let c1 = peel_to_commit(repo.odb(), &oid)?;
+            let c1 = peel_commit_for_merge_base(repo.odb(), &oid)?;
             let head = resolve_head_commit(&repo)?
                 .ok_or_else(|| CliError::fatal("HEAD does not point to a valid commit"))?;
-            let mb = merge_base(repo.odb(), &c1, &head)?
-                .ok_or_else(|| CliError::fatal("no merge base"))?;
+            let mb = resolve_unique_merge_base(repo.odb(), &c1, &head)?;
             peel_to_tree(repo.odb(), &mb)?
         } else {
             peel_to_tree(repo.odb(), &oid)?
@@ -875,8 +911,14 @@ fn emit_diff_tree_entry(
             }
             return Ok(has_diff);
         }
-        let t1 = peel_to_tree(odb, &o1)?;
-        let t2 = peel_to_tree(odb, &o2)?;
+        let (t1, t2) = if opts.merge_base {
+            let c1 = peel_commit_for_merge_base(odb, &o1)?;
+            let c2 = peel_commit_for_merge_base(odb, &o2)?;
+            let mb = resolve_unique_merge_base(odb, &c1, &c2)?;
+            (peel_to_tree(odb, &mb)?, peel_to_tree(odb, &c2)?)
+        } else {
+            (peel_to_tree(odb, &o1)?, peel_to_tree(odb, &o2)?)
+        };
         return render_tree_diff_ps(repo, Some(&t1), Some(&t2), ps, opts, out);
     }
 
@@ -981,6 +1023,10 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
         ));
     }
 
+    if opts.merge_base && tree_specs.len() != 2 {
+        return Err(CliError::fatal("--merge-base only works with two commits"));
+    }
+
     let has_diff = with_output_sink(&opts, |out| {
         emit_diff_tree_entry(&repo, &tree_specs, ps_ref, &opts, out)
     })?;
@@ -1011,7 +1057,15 @@ fn run_diff_index(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
 
     let index = repo.index()?;
     let oid = resolve_rev_with_index(&repo, Some(&index), tree_expr)?;
-    let tree_id = peel_to_tree(repo.odb(), &oid)?;
+    let tree_id = if opts.merge_base {
+        let c1 = peel_commit_for_merge_base(repo.odb(), &oid)?;
+        let head = resolve_head_commit(&repo)?
+            .ok_or_else(|| CliError::fatal("HEAD does not point to a valid commit"))?;
+        let mb = resolve_unique_merge_base(repo.odb(), &c1, &head)?;
+        peel_to_tree(repo.odb(), &mb)?
+    } else {
+        peel_to_tree(repo.odb(), &oid)?
+    };
     let ps = make_cli_pathspec(global, &repo, &path_args)?;
     let ps_ref = ps.as_ref().map(DiffPathspec::Cli);
 
@@ -2205,5 +2259,181 @@ mod tests {
         assert!(diff_out.contains("+T\n"));
         assert!(diff_out.contains("-7\n"));
         assert!(diff_out.contains("+S\n"));
+    }
+
+    #[test]
+    fn merge_base_validation_errors_and_diff_tree_index() {
+        let tr = TestRepo::new("merge_base_validation");
+        let (b1, _) = tr.commit_files(
+            &[("f.txt", 0o100644, b"base1\n")],
+            vec![],
+            "base1\n",
+            Some("main"),
+        );
+        let (b2, _) = tr.commit_files(
+            &[("f.txt", 0o100644, b"base2\n")],
+            vec![],
+            "base2\n",
+            Some("unrelated"),
+        );
+        // Criss-cross merge with two merge bases (b1 and b2)
+        let (cc1, _) = tr.commit_files(
+            &[("f.txt", 0o100644, b"cc1\n")],
+            vec![b1, b2],
+            "cc1\n",
+            Some("cc1"),
+        );
+        let (cc2, _) = tr.commit_files(
+            &[("f.txt", 0o100644, b"cc2\n")],
+            vec![b2, b1],
+            "cc2\n",
+            Some("cc2"),
+        );
+        let (side, _) = tr.commit_files(
+            &[("f.txt", 0o100644, b"side\n")],
+            vec![b1],
+            "side\n",
+            Some("side"),
+        );
+
+        let repo = Repo::open(&tr.global_opts()).unwrap();
+        // Peel non-commit error
+        let tree_oid = peel_to_tree(repo.odb(), &b1).unwrap();
+        let err_non_commit = peel_commit_for_merge_base(repo.odb(), &tree_oid).unwrap_err();
+        assert!(err_non_commit
+            .to_string()
+            .contains("--merge-base only works with commits"));
+
+        // Zero merge bases -> "no merge base found"
+        let err_none = resolve_unique_merge_base(repo.odb(), &b1, &b2).unwrap_err();
+        assert!(err_none.to_string().contains("no merge base found"));
+
+        // Multiple merge bases -> "multiple merge bases found"
+        let err_multi = resolve_unique_merge_base(repo.odb(), &cc1, &cc2).unwrap_err();
+        assert!(err_multi.to_string().contains("multiple merge bases found"));
+
+        // Single merge base succeeds
+        assert_eq!(resolve_unique_merge_base(repo.odb(), &b1, &side).unwrap(), b1);
+
+        // diff --merge-base with range rejected
+        let err_range = tr
+            .run_cmd("diff", &["--merge-base", "main..side"])
+            .unwrap_err();
+        assert!(err_range
+            .to_string()
+            .contains("--merge-base does not work with ranges"));
+
+        // diff --merge-base with 0 or 3 commits -> usage error
+        assert!(tr.run_cmd("diff", &["--merge-base"]).is_err());
+        assert!(tr
+            .run_cmd("diff", &["--merge-base", "main", "side", "cc1"])
+            .is_err());
+
+        // diff-tree --merge-base requires strictly 2 commits
+        let err_dt1 = tr
+            .run_cmd("diff-tree", &["--merge-base", "main"])
+            .unwrap_err();
+        assert!(err_dt1
+            .to_string()
+            .contains("--merge-base only works with two commits"));
+        let (_, dt_out) = tr
+            .run_cmd("diff-tree", &["--merge-base", "--name-status", "main", "side"])
+            .unwrap();
+        assert_eq!(dt_out, "M\tf.txt\n");
+
+        // diff-index --merge-base diffs merge_base(side, HEAD) against index; populate index from main
+        tr.write_index_entries(&[("f.txt", 0o100644, b"base1\n")]);
+        let (_, di_out) = tr
+            .run_cmd("diff-index", &["--cached", "--merge-base", "--name-status", "side"])
+            .unwrap();
+        assert!(di_out.is_empty());
+        tr.write_index_entries(&[("f.txt", 0o100644, b"staged\n")]);
+        let (_, di_out2) = tr
+            .run_cmd("diff-index", &["--cached", "--merge-base", "--name-status", "side"])
+            .unwrap();
+        assert_eq!(di_out2, "M\tf.txt\n");
+    }
+
+    #[test]
+    fn remerge_diff_attaches_conflict_headers_and_synthesizes_unmerged() {
+        let tr = TestRepo::new("remerge_diff_unit");
+        let (base, _) = tr.commit_files(
+            &[
+                ("conflict.txt", 0o100644, b"line1\norig\nline3\n"),
+                ("clean.txt", 0o100644, b"same\n"),
+            ],
+            vec![],
+            "base\n",
+            Some("main"),
+        );
+        let (p1, _) = tr.commit_files(
+            &[
+                ("conflict.txt", 0o100644, b"line1\nours\nline3\n"),
+                ("clean.txt", 0o100644, b"same\n"),
+            ],
+            vec![base],
+            "side1 change\n",
+            Some("side1"),
+        );
+        let (p2, _) = tr.commit_files(
+            &[
+                ("conflict.txt", 0o100644, b"line1\ntheirs\nline3\n"),
+                ("clean.txt", 0o100644, b"same\n"),
+            ],
+            vec![base],
+            "side2 change\n",
+            Some("side2"),
+        );
+        let (merge_id, _) = tr.commit_files(
+            &[
+                ("conflict.txt", 0o100644, b"line1\nresolved\nline3\n"),
+                ("clean.txt", 0o100644, b"same\n"),
+            ],
+            vec![p1, p2],
+            "merge resolution\n",
+            Some("main"),
+        );
+
+        let repo = Repo::open(&tr.global_opts()).unwrap();
+        let merge_tree = peel_to_tree(repo.odb(), &merge_id).unwrap();
+
+        // Standard --remerge-diff emits `remerge CONFLICT (content)` header + parent labels in hunks
+        let mut opts = DiffCliOpts::default();
+        opts.remerge_diff = Some(true);
+        let mut out = Vec::new();
+        let emitted = crate::cmd::diff_combined::render_remerge_diff(
+            &repo,
+            &[p1, p2],
+            &merge_tree,
+            None,
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(emitted);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("diff --git a/conflict.txt b/conflict.txt\n"));
+        assert!(text.contains("remerge CONFLICT (content): Merge conflict in conflict.txt\n"));
+        assert!(text.contains("(side1 change)"));
+        assert!(text.contains("(side2 change)"));
+        assert!(text.contains("+resolved\n"));
+
+        // With --diff-filter=u (excluding U) and no matching modifications on clean.txt,
+        // synthesized Unmerged entry is suppressed.
+        let mut opts_u = opts.clone();
+        opts_u.diff_filter = Some("u".to_string());
+        let mut out_u = Vec::new();
+        let _ = crate::cmd::diff_combined::render_remerge_diff(
+            &repo,
+            &[p1, p2],
+            &merge_tree,
+            None,
+            &opts_u,
+            &mut out_u,
+        )
+        .unwrap();
+        let text_u = String::from_utf8(out_u).unwrap();
+        // Modified file still survives --diff-filter=u and keeps its attached conflict header
+        assert!(text_u.contains("remerge CONFLICT (content): Merge conflict in conflict.txt\n"));
     }
 }

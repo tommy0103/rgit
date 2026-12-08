@@ -221,6 +221,8 @@ pub(crate) fn apply_pickaxe(
     let target_oid = if let Some(ref oid_str) = cli_opts.find_object {
         if let Ok(full) = ObjectId::from_hex(oid_str) {
             Some(full)
+        } else if let Some(r) = repo {
+            Some(crate::cli_util::resolve_rev(r, oid_str)?)
         } else if let Some(odb) = odb {
             let matches = odb.resolve_prefix(oid_str)?;
             if matches.len() == 1 {
