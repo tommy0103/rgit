@@ -5,7 +5,7 @@
 use crate::cli_util::{quote_path_for_config, CliError};
 use crate::cmd::apply_engine::{
     apply_resolved_patches, compute_fuzz_for_min_context, mode_from_meta, path_to_slash_bytes,
-    path_to_slash_string, resolve_patch_paths, EngineApplyOpts, ResolvedPatch,
+    path_to_slash_string, resolve_patch_paths, ApplyThreeWayFn, EngineApplyOpts, ResolvedPatch,
 };
 use crate::cmd::apply_parse::{parse_patch_stream, ParsePatchOpts, ParsedPatch, PatchLine};
 use crate::cmd::index::{core_filemode, core_symlinks, load_index_at};
@@ -16,8 +16,7 @@ use rgit_merge_rebase::{merge_blobs, BlobMergeOptions, ConflictStyle};
 use rgit_object::{hash_object, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::Config;
-use rgit_revwalk_diff::{format_rename_path, IndexUpdate, IndexView, LineKind, ThreeWayHook};
-use std::cell::RefCell;
+use rgit_revwalk_diff::{format_rename_path, IndexUpdate, LineKind};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -116,14 +115,6 @@ impl Default for ApplyCliOpts {
             patch_files: Vec::new(),
         }
     }
-}
-
-struct ThreeWayConflictRecord {
-    path: Vec<u8>,
-    mode: u32,
-    base_bytes: Vec<u8>,
-    ours_bytes: Vec<u8>,
-    theirs_bytes: Vec<u8>,
 }
 
 fn parse_apply_args(args: &[String]) -> Result<ApplyCliOpts, CliError> {
@@ -675,14 +666,12 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         _ => ConflictStyle::Merge,
     };
 
-    let three_way_conflicts: RefCell<Vec<ThreeWayConflictRecord>> = RefCell::new(Vec::new());
-    let three_way_clean: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
-
-    let hook_fn = |rel_path: &Path,
-                   base: &[u8],
+    let hook_fn = |_rel_path: &Path,
+                   _mode: u32,
+                   base: Option<&[u8]>,
                    ours: &[u8],
                    theirs: &[u8]|
-     -> rgit_revwalk_diff::Result<(Vec<u8>, bool)> {
+     -> Result<(Vec<u8>, bool), CliError> {
         let merge_opts = BlobMergeOptions {
             style: conflict_style,
             ours_label: "ours".to_string(),
@@ -690,50 +679,36 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             theirs_label: "theirs".to_string(),
             ..BlobMergeOptions::default()
         };
-        let res = merge_blobs(base, ours, theirs, &merge_opts)
-            .map_err(|e| rgit_revwalk_diff::Error::Other(e.to_string()))?;
-        let git_path = path_to_slash_bytes(rel_path);
-        if res.conflicts > 0 {
-            three_way_conflicts.borrow_mut().push(ThreeWayConflictRecord {
-                path: git_path,
-                mode: 0o100644,
-                base_bytes: base.to_vec(),
-                ours_bytes: ours.to_vec(),
-                theirs_bytes: theirs.to_vec(),
-            });
-            Ok((res.content, true))
-        } else {
-            three_way_clean.borrow_mut().push(git_path);
-            Ok((res.content, false))
-        }
+        let res = merge_blobs(base.unwrap_or(b""), ours, theirs, &merge_opts)
+            .map_err(|e| CliError::fail(e.to_string()))?;
+        Ok((res.content, res.conflicts > 0))
     };
 
-    let three_way_hook: Option<ThreeWayHook<'_>> = if cli.three_way {
+    let three_way_hook: Option<ApplyThreeWayFn<'_>> = if cli.three_way {
         Some(&hook_fn)
     } else {
         None
     };
 
-    let idx_view: Option<&dyn IndexView> = loaded_index.as_ref().map(|idx| idx as &dyn IndexView);
     let odb_ref: Option<&Odb> = repo_opt.as_ref().map(|r| r.odb());
 
     let res = apply_resolved_patches(
         &work_tree,
         &resolved_patches,
         &engine_opts,
-        idx_view,
+        loaded_index.as_ref(),
         odb_ref,
         three_way_hook,
     )?;
 
-    let conflicts = three_way_conflicts.into_inner();
-    let clean_3way = three_way_clean.into_inner();
+    let conflicts = &res.three_way_conflicts;
+    let clean_3way = &res.three_way_clean;
 
     if !check_only {
         if let (Some(repo), Some(mut idx)) = (repo_opt.as_ref(), loaded_index.take()) {
             let mut dirty_index = false;
 
-            if cli.index || cli.cached {
+            if (cli.index || cli.cached) && !res.index_updates.is_empty() {
                 apply_index_updates(
                     &work_tree,
                     repo.odb(),
@@ -745,7 +720,7 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
 
             if cli.three_way && !clean_3way.is_empty() && !cli.index && !cli.cached {
-                for p in &clean_3way {
+                for p in clean_3way {
                     if !cli.quiet {
                         eprintln!(
                             "Applied patch to '{}' cleanly.",
@@ -773,19 +748,21 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
 
             if !conflicts.is_empty() {
-                for c in &conflicts {
-                    let base_oid = repo.odb().write(ObjectKind::Blob, &c.base_bytes)?;
+                for c in conflicts {
                     let ours_oid = repo.odb().write(ObjectKind::Blob, &c.ours_bytes)?;
                     let theirs_oid = repo.odb().write(ObjectKind::Blob, &c.theirs_bytes)?;
                     idx.remove(&c.path, None);
-                    idx.insert(IndexEntry::new(
-                        StatData::default(),
-                        c.mode,
-                        base_oid,
-                        1,
-                        c.path.clone(),
-                        EntryFlags::default(),
-                    ));
+                    if let Some(base_bytes) = &c.base_bytes {
+                        let base_oid = repo.odb().write(ObjectKind::Blob, base_bytes)?;
+                        idx.insert(IndexEntry::new(
+                            StatData::default(),
+                            c.mode,
+                            base_oid,
+                            1,
+                            c.path.clone(),
+                            EntryFlags::default(),
+                        ));
+                    }
                     idx.insert(IndexEntry::new(
                         StatData::default(),
                         c.mode,
@@ -815,7 +792,7 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 let empty_oid = hash_object(ObjectKind::Blob, &[]);
                 for p in &res.applied {
                     let git_path = path_to_slash_bytes(p);
-                    if idx.find(&git_path, 0).is_none() {
+                    if idx.get(&git_path, 0).is_none() {
                         let mut flags = EntryFlags::default();
                         flags.set_intent_to_add(true);
                         idx.insert(IndexEntry::new(
@@ -833,6 +810,15 @@ pub fn run(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
             if dirty_index {
                 idx.write(repo.index_path(), &IndexWriteOptions::default())?;
+            }
+
+            if !cli.cached && !conflicts.is_empty() {
+                let rerere_autoupdate = repo
+                    .config()
+                    .get_bool("rerere.autoupdate")
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+                crate::cmd::merge::run_rerere_auto(repo, rerere_autoupdate)?;
             }
         }
     }
@@ -1890,8 +1876,8 @@ diff --git a/a.txt b/a.txt
         );
         assert_eq!(tr.read_worktree("a.txt"), b"line1\nline2\nline3\n");
         let idx = Index::read(&tr.git_dir().join("index")).unwrap();
-        let entry = idx.find(b"a.txt", 0).expect("a.txt in index");
-        let blob = tr.open_odb().read(&entry.id).unwrap().unwrap();
+        let entry = idx.get(b"a.txt", 0).expect("a.txt in index");
+        let blob = tr.open_odb().read(entry.id()).unwrap().unwrap();
         assert_eq!(blob.data(), b"line1\nline2-edited\nline3\n");
 
         assert_eq!(
@@ -1899,9 +1885,9 @@ diff --git a/a.txt b/a.txt
             0
         );
         let idx2 = Index::read(&tr.git_dir().join("index")).unwrap();
-        let entry2 = idx2.find(b"a.txt", 0).expect("a.txt in index");
+        let entry2 = idx2.get(b"a.txt", 0).expect("a.txt in index");
         assert_eq!(
-            tr.open_odb().read(&entry2.id).unwrap().unwrap().data(),
+            tr.open_odb().read(entry2.id()).unwrap().unwrap().data(),
             b"line1\nline2\nline3\n"
         );
 
@@ -1998,9 +1984,9 @@ diff --git a/x/hello.txt b/x/hello.txt
         assert!(wt.contains("ours-change"));
         assert!(wt.contains("theirs-change"));
         let idx = Index::read(&tr.git_dir().join("index")).unwrap();
-        assert!(idx.find(b"conflict.txt", 1).is_some(), "missing stage 1");
-        assert!(idx.find(b"conflict.txt", 2).is_some(), "missing stage 2");
-        assert!(idx.find(b"conflict.txt", 3).is_some(), "missing stage 3");
+        assert!(idx.get(b"conflict.txt", 1).is_some(), "missing stage 1");
+        assert!(idx.get(b"conflict.txt", 2).is_some(), "missing stage 2");
+        assert!(idx.get(b"conflict.txt", 3).is_some(), "missing stage 3");
 
         tr.write_worktree("rej.txt", b"alpha\nbeta\ngamma\n");
         let bad_patch = "\

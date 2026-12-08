@@ -4118,7 +4118,7 @@ fn compute_rerere_conflict_id(content: &[u8]) -> Option<(String, Vec<u8>)> {
     Some((hex, preimage))
 }
 
-fn run_rerere_auto(repo: &Repo, autoupdate: bool) -> Result<(), CliError> {
+pub(crate) fn run_rerere_auto(repo: &Repo, autoupdate: bool) -> Result<(), CliError> {
     if !is_rerere_enabled(repo) {
         return Ok(());
     }

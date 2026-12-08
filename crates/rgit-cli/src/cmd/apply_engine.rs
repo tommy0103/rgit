@@ -8,12 +8,47 @@
 
 use crate::cli_util::{has_symlink_leading_path, CliError};
 use crate::cmd::apply_parse::{is_null_hex, BinaryFragment, ParsedHunk, ParsedPatch, PatchLine};
+use rgit_index_worktree::Index;
 use rgit_object::{hash_object, ObjectId, ObjectKind};
 use rgit_odb_pack::{apply_delta, Odb};
-use rgit_revwalk_diff::{ApplyResult, IndexUpdate, IndexView, LineKind, ThreeWayHook};
+use rgit_revwalk_diff::{IndexUpdate, LineKind};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+/// Callback invoked by `apply_resolved_patches` for 3-way fallback merges:
+/// `(rel_path, mode, base, ours, theirs) -> (merged_bytes, had_conflicts)`.
+///
+/// `base` is `Some(bytes)` for modify/modify 3-way merges (producing stages 1/2/3 on conflict)
+/// and `None` for add/add 3-way merges (producing stages 2/3 only on conflict).
+pub(crate) type ApplyThreeWayFn<'a> =
+    &'a dyn Fn(&Path, u32, Option<&[u8]>, &[u8], &[u8]) -> Result<(Vec<u8>, bool), CliError>;
+
+/// Record of a 3-way merge conflict collected during `apply_resolved_patches`.
+#[derive(Clone, Debug)]
+pub(crate) struct ThreeWayConflict {
+    pub path: Vec<u8>,
+    pub mode: u32,
+    pub base_bytes: Option<Vec<u8>>,
+    pub ours_bytes: Vec<u8>,
+    pub theirs_bytes: Vec<u8>,
+}
+
+/// Outcome of `apply_resolved_patches`, including atomic 3-way conflict/clean records.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EngineApplyResult {
+    pub applied: Vec<PathBuf>,
+    pub rejected: Vec<(PathBuf, String)>,
+    pub index_updates: Vec<IndexUpdate>,
+    pub three_way_conflicts: Vec<ThreeWayConflict>,
+    pub three_way_clean: Vec<Vec<u8>>,
+}
+
+impl EngineApplyResult {
+    pub fn is_clean(&self) -> bool {
+        self.rejected.is_empty()
+    }
+}
 
 /// Options controlling the CLI patch application engine.
 #[derive(Clone, Debug)]
@@ -831,7 +866,7 @@ fn check_no_symlink_ancestors(
     rel: &Path,
     virtual_fs: &BTreeMap<PathBuf, Option<VirtualFile>>,
     opts: &EngineApplyOpts,
-    index: Option<&dyn IndexView>,
+    index: Option<&Index>,
     is_create: bool,
 ) -> Result<(), CliError> {
     if opts.allow_outside_paths && !opts.index && !opts.cached {
@@ -864,9 +899,9 @@ fn check_no_symlink_ancestors(
                     let existed_as_symlink = if was_shadowed {
                         false
                     } else if opts.cached {
-                        index.is_some_and(|iv| {
-                            iv.find(&path_to_slash_bytes(&prefix), 0)
-                                .is_some_and(|e| e.mode == 0o120000)
+                        index.is_some_and(|idx| {
+                            idx.get(&path_to_slash_bytes(&prefix), 0)
+                                .is_some_and(|e| e.mode() == 0o120000)
                         })
                     } else {
                         let mut slash = path_to_slash_bytes(&prefix);
@@ -884,10 +919,10 @@ fn check_no_symlink_ancestors(
             continue;
         }
         if !shadowed_by_vfs && opts.cached {
-            if let Some(idx_view) = index {
+            if let Some(idx) = index {
                 let git_prefix = path_to_slash_bytes(&prefix);
-                if let Some(entry) = idx_view.find(&git_prefix, 0) {
-                    if entry.mode == 0o120000 {
+                if let Some(entry) = idx.get(&git_prefix, 0) {
+                    if entry.mode() == 0o120000 {
                         return Err(beyond_err());
                     }
                 }
@@ -990,22 +1025,39 @@ fn later_patch_vacates_path(
     false
 }
 
+/// Returns `true` when `--cached` is active, `rel` has not been touched yet in `virtual_fs`,
+/// and the stage-0 index entry at `rel` is an intent-to-add (`git add -N`) placeholder.
+fn is_unshadowed_cached_ita(
+    rel: &Path,
+    virtual_fs: &BTreeMap<PathBuf, Option<VirtualFile>>,
+    opts: &EngineApplyOpts,
+    index: Option<&Index>,
+) -> bool {
+    opts.cached
+        && !virtual_fs.contains_key(rel)
+        && index
+            .and_then(|idx| idx.get(&path_to_slash_bytes(rel), 0))
+            .is_some_and(|e| e.flags().intent_to_add())
+}
+
 /// Applies all `resolved` patches atomically (or partially with `.rej` under `--reject`).
-pub fn apply_resolved_patches(
+pub(crate) fn apply_resolved_patches(
     work_tree: &Path,
     resolved: &[ResolvedPatch],
     opts: &EngineApplyOpts,
-    index: Option<&dyn IndexView>,
+    index: Option<&Index>,
     odb: Option<&Odb>,
-    three_way: Option<ThreeWayHook<'_>>,
-) -> Result<ApplyResult, CliError> {
-    let mut result = ApplyResult::default();
+    three_way: Option<ApplyThreeWayFn<'_>>,
+) -> Result<EngineApplyResult, CliError> {
+    let mut result = EngineApplyResult::default();
     let mut virtual_fs: BTreeMap<PathBuf, Option<VirtualFile>> = BTreeMap::new();
     let mut original_files: HashMap<PathBuf, Option<VirtualFile>> = HashMap::new();
     let mut stashed_original: HashMap<PathBuf, VirtualFile> = HashMap::new();
     let mut planned_rejects: Vec<PlannedReject> = Vec::new();
     let mut pending_updates: Vec<IndexUpdate> = Vec::new();
     let mut pending_applied: Vec<PathBuf> = Vec::new();
+    let mut pending_conflicts: Vec<ThreeWayConflict> = Vec::new();
+    let mut pending_clean_3way: Vec<Vec<u8>> = Vec::new();
 
     let ordered_indices: Vec<usize> = if opts.reverse {
         (0..resolved.len()).rev().collect()
@@ -1096,7 +1148,7 @@ pub fn apply_resolved_patches(
         if is_traditional_empty_add {
             let exists_wt_or_vfs = read_source(&target_rel, &virtual_fs)?.is_some();
             let exists_idx = if opts.index && !opts.cached {
-                index.is_some_and(|iv| iv.find(&path_to_slash_bytes(&target_rel), 0).is_some())
+                index.is_some_and(|idx| idx.get(&path_to_slash_bytes(&target_rel), 0).is_some())
             } else {
                 false
             };
@@ -1127,16 +1179,16 @@ pub fn apply_resolved_patches(
 
         // For `--index` (without `--cached`), verify index existence & worktree parity.
         if opts.index && !opts.cached {
-            if let Some(idx_view) = index {
+            if let Some(idx) = index {
                 if !is_create {
                     if let Some(src_rel) = old_rel.as_deref() {
                         let git_path = path_to_slash_bytes(src_rel);
                         if src_was_stashed {
                             if let (Some(entry), Some(stashed)) =
-                                (idx_view.find(&git_path, 0), stashed_src.as_ref())
+                                (idx.get(&git_path, 0), stashed_src.as_ref())
                             {
                                 let wt_id = hash_object(ObjectKind::Blob, &stashed.bytes);
-                                if &wt_id != entry.id {
+                                if entry.flags().intent_to_add() || &wt_id != entry.id() {
                                     let msg = format!(
                                         "{}: does not match index",
                                         path_to_slash_string(src_rel)
@@ -1170,12 +1222,23 @@ pub fn apply_resolved_patches(
                                 }
                                 continue;
                             }
-                        } else if let Some(entry) = idx_view.find(&git_path, 0) {
-                            if let Some(wt_file) =
-                                read_source(src_rel, &virtual_fs)?
-                            {
+                        } else if let Some(entry) = idx.get(&git_path, 0) {
+                            // An intent-to-add (`-N`) entry never matches the worktree under `--index`
+                            // (`t4140.5`).
+                            if entry.flags().intent_to_add() {
+                                let msg = format!(
+                                    "{}: does not match index",
+                                    path_to_slash_string(src_rel)
+                                );
+                                result.rejected.push((target_rel.clone(), msg));
+                                if !opts.reject {
+                                    return Ok(result);
+                                }
+                                continue;
+                            }
+                            if let Some(wt_file) = read_source(src_rel, &virtual_fs)? {
                                 let wt_id = hash_object(ObjectKind::Blob, &wt_file.bytes);
-                                if &wt_id != entry.id {
+                                if &wt_id != entry.id() {
                                     let msg = format!(
                                         "{}: does not match index",
                                         path_to_slash_string(src_rel)
@@ -1201,66 +1264,142 @@ pub fn apply_resolved_patches(
                     }
                 } else if !is_copy {
                     let git_path = path_to_slash_bytes(&target_rel);
-                    let exists_in_virtual_index = match virtual_fs.get(&target_rel) {
-                        Some(Some(_)) => true,
-                        Some(None) => false,
-                        None => idx_view.find(&git_path, 0).is_some(),
-                    };
-                    if exists_in_virtual_index {
-                        let msg = format!(
-                            "{}: already exists in index",
-                            path_to_slash_string(&target_rel)
-                        );
-                        result.rejected.push((target_rel.clone(), msg));
-                        if !opts.reject {
-                            return Ok(result);
+                    match virtual_fs.get(&target_rel) {
+                        Some(Some(_)) => {
+                            let msg = format!(
+                                "{}: already exists in index",
+                                path_to_slash_string(&target_rel)
+                            );
+                            result.rejected.push((target_rel.clone(), msg));
+                            if !opts.reject {
+                                return Ok(result);
+                            }
+                            continue;
                         }
-                        continue;
+                        Some(None) => {}
+                        None => {
+                            if let Some(entry) = idx.get(&git_path, 0) {
+                                // Creation patch on an ITA entry under `--index` always fails
+                                // (`t4140.3`).
+                                if entry.flags().intent_to_add() {
+                                    let msg = format!(
+                                        "{}: does not match index",
+                                        path_to_slash_string(&target_rel)
+                                    );
+                                    result.rejected.push((target_rel.clone(), msg));
+                                    if !opts.reject {
+                                        return Ok(result);
+                                    }
+                                    continue;
+                                }
+                                if three_way.is_none() {
+                                    let msg = format!(
+                                        "{}: already exists in index",
+                                        path_to_slash_string(&target_rel)
+                                    );
+                                    result.rejected.push((target_rel.clone(), msg));
+                                    if !opts.reject {
+                                        return Ok(result);
+                                    }
+                                    continue;
+                                }
+                                // With `--3way`, defer to add/add 3-way handling below (which also
+                                // checks worktree-vs-index parity for dirty-worktree atomic abort).
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Creation guard: destination must not already exist.
+        // Creation guard & `--3way` add/add detection (`t4108.7,8`, `t4140.2`).
+        let mut add_add_ours: Option<VirtualFile> = None;
         if is_create && !is_copy {
-            if read_source(&target_rel, &virtual_fs)?.is_some() {
-                let msg = format!(
-                    "{}: already exists in {}",
-                    path_to_slash_string(&target_rel),
-                    if opts.cached {
-                        "index"
+            if !is_unshadowed_cached_ita(&target_rel, &virtual_fs, opts, index) {
+                let existing = read_source(&target_rel, &virtual_fs)?;
+                let existing_idx_entry = if virtual_fs.contains_key(&target_rel) {
+                    None
+                } else {
+                    index
+                        .and_then(|idx| idx.get(&path_to_slash_bytes(&target_rel), 0))
+                        .filter(|e| !e.flags().intent_to_add())
+                };
+
+                if let (Some(_hook), Some(idx_entry)) = (three_way, existing_idx_entry) {
+                    let ours_vf = if opts.cached {
+                        match existing {
+                            Some(vf) => vf,
+                            None => {
+                                let msg = format!(
+                                    "{}: does not exist in index",
+                                    path_to_slash_string(&target_rel)
+                                );
+                                result.rejected.push((target_rel.clone(), msg));
+                                return Ok(result);
+                            }
+                        }
                     } else {
-                        "working directory"
-                    }
-                );
-                result.rejected.push((target_rel.clone(), msg));
-                if !opts.reject {
-                    return Ok(result);
-                }
-                continue;
-            }
-        }
-        if is_copy && !opts.reverse {
-            if let Some(dst) = &new_rel {
-                let dst_in_index = opts.index
-                    && !opts.cached
-                    && !virtual_fs.contains_key(dst)
-                    && index.is_some_and(|iv| iv.find(&path_to_slash_bytes(dst), 0).is_some());
-                if dst_in_index || read_source(dst, &virtual_fs)?.is_some() {
+                        // Verify worktree matches the index entry before add/add 3-way merge
+                        // so a dirty working tree aborts atomically (`t4108.8`).
+                        match existing {
+                            Some(wt_file)
+                                if hash_object(ObjectKind::Blob, &wt_file.bytes)
+                                    == *idx_entry.id() =>
+                            {
+                                wt_file
+                            }
+                            _ => {
+                                let msg = format!(
+                                    "{}: does not match index",
+                                    path_to_slash_string(&target_rel)
+                                );
+                                result.rejected.push((target_rel.clone(), msg));
+                                return Ok(result);
+                            }
+                        }
+                    };
+                    add_add_ours = Some(ours_vf);
+                } else if existing.is_some() {
                     let msg = format!(
                         "{}: already exists in {}",
-                        path_to_slash_string(dst),
-                        if opts.cached || dst_in_index {
+                        path_to_slash_string(&target_rel),
+                        if opts.cached {
                             "index"
                         } else {
                             "working directory"
                         }
                     );
-                    result.rejected.push((dst.clone(), msg));
+                    result.rejected.push((target_rel.clone(), msg));
                     if !opts.reject {
                         return Ok(result);
                     }
                     continue;
+                }
+            }
+        }
+        if is_copy && !opts.reverse {
+            if let Some(dst) = &new_rel {
+                if !is_unshadowed_cached_ita(dst, &virtual_fs, opts, index) {
+                    let dst_in_index = opts.index
+                        && !opts.cached
+                        && !virtual_fs.contains_key(dst)
+                        && index.is_some_and(|idx| idx.get(&path_to_slash_bytes(dst), 0).is_some());
+                    if dst_in_index || read_source(dst, &virtual_fs)?.is_some() {
+                        let msg = format!(
+                            "{}: already exists in {}",
+                            path_to_slash_string(dst),
+                            if opts.cached || dst_in_index {
+                                "index"
+                            } else {
+                                "working directory"
+                            }
+                        );
+                        result.rejected.push((dst.clone(), msg));
+                        if !opts.reject {
+                            return Ok(result);
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -1289,36 +1428,39 @@ pub fn apply_resolved_patches(
                         continue;
                     }
                     None => {
-                        let existing_dst = read_source(dst, &virtual_fs)?;
-                        let exists_in_idx = opts.index
-                            && !opts.cached
-                            && index
-                                .is_some_and(|iv| iv.find(&path_to_slash_bytes(dst), 0).is_some());
-                        if existing_dst.is_some() || exists_in_idx {
-                            let vacated_later = later_patch_vacates_path(
-                                dst,
-                                resolved,
-                                &ordered_indices[step_pos + 1..],
-                                opts.reverse,
-                            );
-                            if !vacated_later {
-                                let msg = format!(
-                                    "{}: already exists in {}",
-                                    path_to_slash_string(dst),
-                                    if opts.cached || exists_in_idx {
-                                        "index"
-                                    } else {
-                                        "working directory"
-                                    }
+                        if !is_unshadowed_cached_ita(dst, &virtual_fs, opts, index) {
+                            let existing_dst = read_source(dst, &virtual_fs)?;
+                            let exists_in_idx = opts.index
+                                && !opts.cached
+                                && index.is_some_and(|idx| {
+                                    idx.get(&path_to_slash_bytes(dst), 0).is_some()
+                                });
+                            if existing_dst.is_some() || exists_in_idx {
+                                let vacated_later = later_patch_vacates_path(
+                                    dst,
+                                    resolved,
+                                    &ordered_indices[step_pos + 1..],
+                                    opts.reverse,
                                 );
-                                result.rejected.push((dst.clone(), msg));
-                                if !opts.reject {
-                                    return Ok(result);
+                                if !vacated_later {
+                                    let msg = format!(
+                                        "{}: already exists in {}",
+                                        path_to_slash_string(dst),
+                                        if opts.cached || exists_in_idx {
+                                            "index"
+                                        } else {
+                                            "working directory"
+                                        }
+                                    );
+                                    result.rejected.push((dst.clone(), msg));
+                                    if !opts.reject {
+                                        return Ok(result);
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if let Some(orig_dst) = existing_dst {
-                                stashed_original.insert(dst.clone(), orig_dst);
+                                if let Some(orig_dst) = existing_dst {
+                                    stashed_original.insert(dst.clone(), orig_dst);
+                                }
                             }
                         }
                     }
@@ -1399,6 +1541,7 @@ pub fn apply_resolved_patches(
 
         // Compute new file bytes (binary vs text).
         let mut rejected_hunks: Vec<(usize, EffectiveHunk)> = Vec::new();
+        let mut had_3way_conflict = false;
         let new_bytes: Vec<u8> = if patch.is_binary {
             match apply_binary_patch(
                 patch,
@@ -1465,10 +1608,21 @@ pub fn apply_resolved_patches(
                             }
                             if base_ok {
                                 let theirs_bytes = base_doc.to_bytes();
-                                let (merged, had_conflicts) =
-                                    hook(&target_rel, &base_bytes, current_bytes, &theirs_bytes)
-                                        .map_err(|e| CliError::fail(e.to_string()))?;
+                                let merge_mode = if eff_old_mode == eff_new_mode {
+                                    current_mode
+                                } else {
+                                    eff_new_mode.unwrap_or(current_mode)
+                                };
+                                let (merged, had_conflicts) = hook(
+                                    &target_rel,
+                                    merge_mode,
+                                    Some(&base_bytes),
+                                    current_bytes,
+                                    &theirs_bytes,
+                                )?;
+                                let git_path = path_to_slash_bytes(&target_rel);
                                 if had_conflicts {
+                                    had_3way_conflict = true;
                                     result.rejected.push((
                                         target_rel.clone(),
                                         format!(
@@ -1476,6 +1630,15 @@ pub fn apply_resolved_patches(
                                             path_to_slash_string(&target_rel)
                                         ),
                                     ));
+                                    pending_conflicts.push(ThreeWayConflict {
+                                        path: git_path,
+                                        mode: merge_mode,
+                                        base_bytes: Some(base_bytes),
+                                        ours_bytes: current_bytes.to_vec(),
+                                        theirs_bytes,
+                                    });
+                                } else {
+                                    pending_clean_3way.push(git_path);
                                 }
                                 resolved_by_3way = Some(merged);
                             }
@@ -1538,16 +1701,49 @@ pub fn apply_resolved_patches(
             continue;
         }
 
-        // Preserve existing file mode on same-mode patches (`eff_old_mode == eff_new_mode`, `t4129.2-4`).
-        let mode_changed = old_rel.is_none()
-            || (eff_old_mode.is_some() && eff_new_mode.is_some() && eff_old_mode != eff_new_mode);
-        let final_mode = if old_rel.is_none() {
-            eff_new_mode.unwrap_or(0o100644)
-        } else if eff_old_mode == eff_new_mode {
-            current_mode
-        } else {
-            eff_new_mode.unwrap_or(current_mode)
-        };
+        // Complete add/add 3-way merge (`base = None` -> stages 2 & 3 only on conflict, `t4108.7`).
+        let (final_bytes, final_mode, mode_changed) =
+            if let (Some(ours_vf), Some(hook)) = (add_add_ours, three_way) {
+                let theirs_bytes = new_bytes;
+                let merge_mode = ours_vf.mode;
+                let (merged, had_conflicts) =
+                    hook(&target_rel, merge_mode, None, &ours_vf.bytes, &theirs_bytes)?;
+                let git_path = path_to_slash_bytes(&target_rel);
+                if had_conflicts {
+                    had_3way_conflict = true;
+                    result.rejected.push((
+                        target_rel.clone(),
+                        format!(
+                            "3-way merge conflict in {}",
+                            path_to_slash_string(&target_rel)
+                        ),
+                    ));
+                    pending_conflicts.push(ThreeWayConflict {
+                        path: git_path,
+                        mode: merge_mode,
+                        base_bytes: None,
+                        ours_bytes: ours_vf.bytes,
+                        theirs_bytes,
+                    });
+                } else {
+                    pending_clean_3way.push(git_path);
+                }
+                (merged, merge_mode, false)
+            } else {
+                // Preserve existing file mode on same-mode patches (`eff_old_mode == eff_new_mode`, `t4129.2-4`).
+                let mc = old_rel.is_none()
+                    || (eff_old_mode.is_some()
+                        && eff_new_mode.is_some()
+                        && eff_old_mode != eff_new_mode);
+                let fm = if old_rel.is_none() {
+                    eff_new_mode.unwrap_or(0o100644)
+                } else if eff_old_mode == eff_new_mode {
+                    current_mode
+                } else {
+                    eff_new_mode.unwrap_or(current_mode)
+                };
+                (new_bytes, fm, mc)
+            };
 
         // Update virtual filesystem & planned index updates.
         if is_delete {
@@ -1581,29 +1777,29 @@ pub fn apply_resolved_patches(
                     }
                 }
             }
-            let blob_id = if opts.cached || opts.index {
+            let blob_id = if (opts.cached || opts.index) && !had_3way_conflict {
                 if let Some(store) = odb {
                     if !opts.check_only {
-                        store.write(ObjectKind::Blob, &new_bytes)?
+                        store.write(ObjectKind::Blob, &final_bytes)?
                     } else {
-                        hash_object(ObjectKind::Blob, &new_bytes)
+                        hash_object(ObjectKind::Blob, &final_bytes)
                     }
                 } else {
-                    hash_object(ObjectKind::Blob, &new_bytes)
+                    hash_object(ObjectKind::Blob, &final_bytes)
                 }
             } else {
-                hash_object(ObjectKind::Blob, &new_bytes)
+                hash_object(ObjectKind::Blob, &final_bytes)
             };
 
             virtual_fs.insert(
                 target_rel.clone(),
                 Some(VirtualFile {
-                    bytes: new_bytes,
+                    bytes: final_bytes,
                     mode: final_mode,
                     mode_changed,
                 }),
             );
-            if opts.cached || opts.index {
+            if (opts.cached || opts.index) && !had_3way_conflict {
                 pending_updates.push(IndexUpdate {
                     path: path_to_slash_bytes(&target_rel),
                     mode: Some(final_mode),
@@ -1686,6 +1882,8 @@ pub fn apply_resolved_patches(
 
     result.applied = pending_applied;
     result.index_updates = pending_updates;
+    result.three_way_conflicts = pending_conflicts;
+    result.three_way_clean = pending_clean_3way;
     Ok(result)
 }
 
@@ -1842,28 +2040,35 @@ fn read_from_disk_or_index(
     work_tree: &Path,
     rel: &Path,
     opts: &EngineApplyOpts,
-    index: Option<&dyn IndexView>,
+    index: Option<&Index>,
     odb: Option<&Odb>,
 ) -> Result<Option<VirtualFile>, CliError> {
     if opts.cached {
-        let Some(idx_view) = index else {
+        let Some(idx) = index else {
             return Err(CliError::fail("--cached requires an index"));
         };
         let git_path = path_to_slash_bytes(rel);
-        if let Some(entry) = idx_view.find(&git_path, 0) {
+        if let Some(entry) = idx.get(&git_path, 0) {
+            if entry.flags().intent_to_add() {
+                return Ok(Some(VirtualFile {
+                    bytes: Vec::new(),
+                    mode: entry.mode(),
+                    mode_changed: false,
+                }));
+            }
             let Some(store) = odb else {
                 return Err(CliError::fail("--cached requires an ODB"));
             };
-            let obj = store.read(entry.id)?.ok_or_else(|| {
+            let obj = store.read(entry.id())?.ok_or_else(|| {
                 CliError::fail(format!(
                     "index blob {} for '{}' missing from ODB",
-                    entry.id,
+                    entry.id(),
                     rel.display()
                 ))
             })?;
             return Ok(Some(VirtualFile {
                 bytes: obj.into_data(),
-                mode: entry.mode,
+                mode: entry.mode(),
                 mode_changed: false,
             }));
         }
@@ -1892,8 +2097,8 @@ fn read_from_disk_or_index(
                     mode_from_meta(&meta)
                 } else {
                     index
-                        .and_then(|iv| iv.find(&path_to_slash_bytes(rel), 0))
-                        .map(|e| e.mode)
+                        .and_then(|idx| idx.get(&path_to_slash_bytes(rel), 0))
+                        .map(|e| e.mode())
                         .unwrap_or(0o100644)
                 };
                 Ok(Some(VirtualFile {
@@ -2296,5 +2501,155 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn three_way_add_add_and_dirty_worktree_atomic_abort() {
+        use rgit_index_worktree::{EntryFlags, IndexEntry, StatData};
+        use rgit_merge_rebase::{merge_blobs, BlobMergeOptions};
+
+        let dir = make_temp_dir("three_way_add_add");
+        let a_orig = b"1\n2\n3\n4\n5\n";
+        let b_orig = b"1\n2\n3\n4\n5\n";
+        fs::write(dir.join("a"), a_orig).unwrap();
+        fs::write(dir.join("b"), b_orig).unwrap();
+
+        let mut idx = Index::new();
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            hash_object(ObjectKind::Blob, a_orig),
+            0,
+            b"a".to_vec(),
+            EntryFlags::default(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            hash_object(ObjectKind::Blob, b_orig),
+            0,
+            b"b".to_vec(),
+            EntryFlags::default(),
+        ));
+
+        // Patch creates `a` with conflicting content and `b` with identical content.
+        let patch = b"diff --git a/a b/a\nnew file mode 100644\n\
+                      --- /dev/null\n+++ b/a\n@@ -0,0 +1,5 @@\n+1\n+2\n+THREE\n+4\n+5\n\
+                      diff --git a/b b/b\nnew file mode 100644\n\
+                      --- /dev/null\n+++ b/b\n@@ -0,0 +1,5 @@\n+1\n+2\n+3\n+4\n+5\n";
+        let mut opts = make_engine_opts(false);
+        opts.index = true;
+        let parsed = parse_patch_stream(patch, ParsePatchOpts::default()).unwrap();
+        let resolved = resolve_all(&parsed, &opts);
+
+        let hook = |_rel: &Path,
+                    _mode: u32,
+                    base: Option<&[u8]>,
+                    ours: &[u8],
+                    theirs: &[u8]|
+         -> Result<(Vec<u8>, bool), CliError> {
+            assert!(base.is_none(), "add/add must pass base = None");
+            let m = merge_blobs(b"", ours, theirs, &BlobMergeOptions::default())
+                .map_err(|e| CliError::fail(e.to_string()))?;
+            Ok((m.content, m.conflicts > 0))
+        };
+
+        // 1. Dirty `b` in worktree: patch 1 (`a`) conflicts in 3-way, patch 2 (`b`) fails
+        //    worktree-vs-index parity -> atomic abort leaves `a` untouched and zero committed
+        //    conflicts/updates.
+        fs::write(dir.join("b"), b"1\n2\n3\n4\n5\ndirty\n").unwrap();
+        let abort_res =
+            apply_resolved_patches(&dir, &resolved, &opts, Some(&idx), None, Some(&hook)).unwrap();
+        assert!(!abort_res.is_clean());
+        assert!(abort_res.applied.is_empty());
+        assert!(abort_res.index_updates.is_empty());
+        assert!(abort_res.three_way_conflicts.is_empty());
+        assert!(abort_res.three_way_clean.is_empty());
+        assert_eq!(fs::read(dir.join("a")).unwrap(), a_orig);
+
+        // 2. Clean `b` in worktree: `a` records add/add conflict (`base_bytes == None`)
+        //    and `b` merges cleanly.
+        fs::write(dir.join("b"), b_orig).unwrap();
+        let ok_res =
+            apply_resolved_patches(&dir, &resolved, &opts, Some(&idx), None, Some(&hook)).unwrap();
+        assert_eq!(ok_res.three_way_conflicts.len(), 1);
+        assert_eq!(ok_res.three_way_conflicts[0].path, b"a");
+        assert!(ok_res.three_way_conflicts[0].base_bytes.is_none());
+        assert_eq!(ok_res.three_way_clean, vec![b"b".to_vec()]);
+        assert!(String::from_utf8_lossy(&fs::read(dir.join("a")).unwrap()).contains("<<<<<<<"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ita_cached_allows_create_and_delete_while_index_rejects() {
+        use rgit_index_worktree::{EntryFlags, IndexEntry, StatData};
+
+        let dir = make_temp_dir("ita_apply");
+        fs::write(dir.join("test-file"), b"1\n2\n3\n").unwrap();
+
+        let mut ita_flags = EntryFlags::default();
+        ita_flags.set_intent_to_add(true);
+        let mut idx = Index::new();
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            hash_object(ObjectKind::Blob, b""),
+            0,
+            b"test-file".to_vec(),
+            ita_flags,
+        ));
+
+        let create_patch = b"diff --git a/test-file b/test-file\nnew file mode 100644\n\
+                             --- /dev/null\n+++ b/test-file\n@@ -0,0 +1,3 @@\n+1\n+2\n+3\n";
+        let delete_patch = b"diff --git a/test-file b/test-file\ndeleted file mode 100644\n\
+                             index e69de29..0000000\n";
+
+        // `--cached` allows creation patch on ITA path.
+        let mut cached_opts = make_engine_opts(false);
+        cached_opts.cached = true;
+        let create_resolved = resolve_all(
+            &parse_patch_stream(create_patch, ParsePatchOpts::default()).unwrap(),
+            &cached_opts,
+        );
+        let res_c =
+            apply_resolved_patches(&dir, &create_resolved, &cached_opts, Some(&idx), None, None)
+                .unwrap();
+        assert!(res_c.is_clean(), "unexpected rejections: {:?}", res_c.rejected);
+        assert_eq!(res_c.index_updates.len(), 1);
+        assert!(!res_c.index_updates[0].remove);
+        assert_eq!(
+            res_c.index_updates[0].id,
+            Some(hash_object(ObjectKind::Blob, b"1\n2\n3\n"))
+        );
+
+        // `--cached` allows empty deletion patch on ITA path without ODB blob lookup.
+        let delete_resolved = resolve_all(
+            &parse_patch_stream(delete_patch, ParsePatchOpts::default()).unwrap(),
+            &cached_opts,
+        );
+        let res_d =
+            apply_resolved_patches(&dir, &delete_resolved, &cached_opts, Some(&idx), None, None)
+                .unwrap();
+        assert!(res_d.is_clean(), "unexpected rejections: {:?}", res_d.rejected);
+        assert_eq!(res_d.index_updates.len(), 1);
+        assert!(res_d.index_updates[0].remove);
+
+        // `--index` rejects both creation and deletion on ITA path with `does not match index`.
+        let mut index_opts = make_engine_opts(false);
+        index_opts.index = true;
+        let res_ic =
+            apply_resolved_patches(&dir, &create_resolved, &index_opts, Some(&idx), None, None)
+                .unwrap();
+        assert!(!res_ic.is_clean());
+        assert!(res_ic.rejected[0].1.contains("does not match index"));
+
+        let res_id =
+            apply_resolved_patches(&dir, &delete_resolved, &index_opts, Some(&idx), None, None)
+                .unwrap();
+        assert!(!res_id.is_clean());
+        assert!(res_id.rejected[0].1.contains("does not match index"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

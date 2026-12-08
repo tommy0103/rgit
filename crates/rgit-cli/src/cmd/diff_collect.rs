@@ -1019,7 +1019,9 @@ pub(crate) fn collect_index_to_worktree_diff(
             continue;
         }
 
-        // Intent-to-add (`git add -N`) entry: appears as Added in index-vs-worktree.
+        // Intent-to-add (`git add -N`) entry:
+        // - If present in worktree: appears as Added (`new file mode ...`).
+        // - If absent from worktree: appears as Deleted (`deleted file mode ...`, `t4140.1`).
         if entry.flags().intent_to_add() {
             if let Some((wt_mode, raw_bytes, sub_oid)) = read_worktree_entry(
                 wt,
@@ -1047,6 +1049,21 @@ pub(crate) fn collect_index_to_worktree_diff(
                     b"",
                     &wt_bytes,
                     DiffStatus::Added,
+                    cli_opts,
+                    &diff_opts,
+                    need_hunks,
+                )?);
+            } else if !cli_opts.match_missing {
+                files.push(build_diff_file_from_payloads(
+                    Some(path.to_vec()),
+                    None,
+                    Some(entry.mode()),
+                    None,
+                    Some(*entry.id()),
+                    None,
+                    b"",
+                    b"",
+                    DiffStatus::Deleted,
                     cli_opts,
                     &diff_opts,
                     need_hunks,
@@ -1296,28 +1313,38 @@ pub(crate) fn collect_tree_to_worktree_diff(
         let tree_side = tree_entries.get(&path).copied();
         let idx_entries = idx_by_path.get(&path);
 
-        // Unmerged index entry.
-        if let Some(entries) = idx_entries {
-            if entries.iter().any(|e| e.stage() > 0) {
-                files.push(DiffFile {
-                    old_path: Some(path.clone()),
-                    new_path: Some(path),
-                    old_mode: tree_side.map(|(m, _)| m),
-                    new_mode: None,
-                    old_id: tree_side.map(|(_, id)| id),
-                    new_id: None,
-                    status: DiffStatus::Unmerged,
-                    similarity: None,
-                    hunks: Vec::new(),
-                    binary: false,
-                });
-                continue;
-            }
-        }
-
         // Determine worktree side using the index stat cache to avoid reading clean files.
+        // For unmerged index entries (`stage > 0`), `git diff <tree>` / `git diff-index <tree>`
+        // compares `<tree>` directly against the working tree content (unlike `--cached`, which
+        // reports `* Unmerged path`).
         let new_side: Option<(u32, ObjectId, Option<Vec<u8>>, bool, bool)> = match idx_entries {
             None => None,
+            Some(entries) if entries.iter().any(|e| e.stage() > 0) => {
+                let fallback_mode = entries
+                    .iter()
+                    .find(|e| e.stage() == 2)
+                    .or_else(|| entries.first())
+                    .map(|e| e.mode())
+                    .unwrap_or(0o100644);
+                match read_worktree_entry(
+                    wt,
+                    repo.paths().git_dir(),
+                    &path,
+                    fallback_mode,
+                    cli_opts.file_mode,
+                )? {
+                    None => None,
+                    Some((wt_mode, raw_bytes, sub_oid)) => {
+                        let wt_bytes =
+                            maybe_clean_worktree_crlf(repo, &mut extra, &path, wt_mode, raw_bytes);
+                        let wt_id = sub_oid
+                            .unwrap_or_else(|| hash_object(ObjectKind::Blob, &wt_bytes));
+                        extra.blobs.entry(wt_id).or_insert_with(|| wt_bytes.clone());
+                        let stat_dirty_plumbing = cli_opts.plumbing && !need_hunks;
+                        Some((wt_mode, wt_id, Some(wt_bytes), true, stat_dirty_plumbing))
+                    }
+                }
+            }
             Some(entries) => {
                 let entry = entries[0];
                 if entry.flags().assume_unchanged() || entry.flags().skip_worktree() {
