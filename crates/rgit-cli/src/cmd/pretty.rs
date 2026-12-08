@@ -674,9 +674,9 @@ pub(crate) fn validate_commit_ident_headers_fsck(oid: &ObjectId, payload: &[u8])
 }
 
 fn check_strict_ident_line(val: &[u8]) -> Option<&'static str> {
-    let lt = val
-        .iter()
-        .position(|&b| b == b'<')?;
+    let Some(lt) = val.iter().position(|&b| b == b'<') else {
+        return Some("missingEmail: invalid author/committer line - missing email");
+    };
     if val[..lt].contains(&b'>') {
         return Some("badName: invalid author/committer line - bad name");
     }
@@ -2739,16 +2739,17 @@ pub(crate) fn write_pretty_commit_record(
     let is_oneline = resolved_name == "oneline";
     let is_reference = resolved_name == "reference";
     let is_format_not_tformat = resolved_name.starts_with("format:");
+    let is_empty_tformat = resolved_name.is_empty() || resolved_name == "tformat:";
     let is_terminated = is_tformat || is_oneline || is_reference;
     let line_term: &[u8] = if nul_sep { b"\0" } else { b"\n" };
 
     if is_terminated {
         out.write_all(formatted_bytes)?;
-        if !formatted_bytes.is_empty() || is_oneline || is_reference {
+        if !is_empty_tformat {
             out.write_all(line_term)?;
         }
         if !diff_buf.is_empty() {
-            if !is_oneline && !is_reference {
+            if !is_oneline && !is_reference && !is_empty_tformat {
                 out.write_all(b"\n")?;
             }
             out.write_all(diff_buf)?;

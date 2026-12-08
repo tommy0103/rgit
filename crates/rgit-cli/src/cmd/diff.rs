@@ -6549,6 +6549,22 @@ pub fn render_tree_diff(
     )
 }
 
+fn peel_commit_tree_lenient(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliError> {
+    match peel_to_tree(odb, id) {
+        Ok(t) => Ok(t),
+        Err(err) => {
+            if let Ok(Some(obj)) = odb.read(id) {
+                if obj.kind() == ObjectKind::Commit {
+                    if let Some(tree) = crate::cmd::pretty::LenientCommit::parse(obj.data()).tree {
+                        return Ok(tree);
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Renders a commit diff (against its parent(s)) into `out`, returning `Ok(true)` if any
 /// difference was found.
 ///
@@ -6568,9 +6584,14 @@ pub fn render_commit_diff(
     if obj.kind() != ObjectKind::Commit {
         return Err(CliError::fatal(format!("object {} is not a commit", commit_id)));
     }
-    let commit = Commit::parse(obj.data())?;
-    let commit_tree = *commit.tree();
-    let parents = commit.parents();
+    let (commit_tree, parents): (ObjectId, Vec<ObjectId>) = match Commit::parse(obj.data()) {
+        Ok(commit) => (*commit.tree(), commit.parents().to_vec()),
+        Err(err) => {
+            let lc = crate::cmd::pretty::LenientCommit::parse(obj.data());
+            let tree = lc.tree.ok_or_else(|| CliError::from(err))?;
+            (tree, lc.parents)
+        }
+    };
 
     if parents.is_empty() {
         if !opts.root {
@@ -6580,24 +6601,24 @@ pub fn render_commit_diff(
     }
 
     if parents.len() == 1 {
-        let p_tree = peel_to_tree(odb, &parents[0])?;
+        let p_tree = peel_commit_tree_lenient(odb, &parents[0])?;
         return render_tree_diff(repo, Some(&p_tree), Some(&commit_tree), pathspec, opts, out);
     }
 
     // Merge commit (2+ parents).
     if opts.remerge_diff == Some(true) {
-        return render_remerge_diff(repo, parents, &commit_tree, pathspec, opts, out);
+        return render_remerge_diff(repo, &parents, &commit_tree, pathspec, opts, out);
     }
 
     match opts.first_parent_or_combined.as_deref() {
         Some("first-parent") => {
-            let p_tree = peel_to_tree(odb, &parents[0])?;
+            let p_tree = peel_commit_tree_lenient(odb, &parents[0])?;
             render_tree_diff(repo, Some(&p_tree), Some(&commit_tree), pathspec, opts, out)
         }
         Some("m") => {
             let mut any = false;
-            for p in parents {
-                let p_tree = peel_to_tree(odb, p)?;
+            for p in &parents {
+                let p_tree = peel_commit_tree_lenient(odb, p)?;
                 if render_tree_diff(repo, Some(&p_tree), Some(&commit_tree), pathspec, opts, out)? {
                     any = true;
                 }
@@ -6606,15 +6627,15 @@ pub fn render_commit_diff(
         }
         Some("c") => {
             let mut p_trees = Vec::with_capacity(parents.len());
-            for p in parents {
-                p_trees.push(peel_to_tree(odb, p)?);
+            for p in &parents {
+                p_trees.push(peel_commit_tree_lenient(odb, p)?);
             }
             render_combined_diff(repo, &p_trees, &commit_tree, pathspec, opts, false, out)
         }
         Some("cc") => {
             let mut p_trees = Vec::with_capacity(parents.len());
-            for p in parents {
-                p_trees.push(peel_to_tree(odb, p)?);
+            for p in &parents {
+                p_trees.push(peel_commit_tree_lenient(odb, p)?);
             }
             render_combined_diff(repo, &p_trees, &commit_tree, pathspec, opts, true, out)
         }

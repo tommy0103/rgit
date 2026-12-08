@@ -3451,6 +3451,27 @@ fn fsck_with_streams<W: Write, E: Write>(
         if !report.is_clean() {
             exit_code |= 1;
         }
+
+        // Validate commit author/committer header syntax strictly (`invalid author/committer line`).
+        let mut commit_check_ids: Vec<ObjectId> = Vec::new();
+        let _ = repo.odb().for_each_id(&mut |id| {
+            commit_check_ids.push(id);
+            Ok(())
+        });
+        commit_check_ids.sort();
+        commit_check_ids.dedup();
+        for id in &commit_check_ids {
+            if let Ok(Some((ObjectKind::Commit, _))) = repo.odb().read_header(id) {
+                if let Ok(Some(obj)) = repo.odb().read(id) {
+                    let ident_errs =
+                        crate::cmd::pretty::validate_commit_ident_headers_fsck(id, obj.data());
+                    for msg in ident_errs {
+                        writeln!(err, "{}", msg)?;
+                        exit_code |= 1;
+                    }
+                }
+            }
+        }
     }
 
     // 2. Collect roots (refs, HEAD, optional reflogs, optional index `--cache`, optional CLI heads).
@@ -3512,6 +3533,21 @@ fn fsck_with_streams<W: Write, E: Write>(
                         stack.push(*commit.tree());
                     }
                     for &p in commit.parents() {
+                        if reachable.insert(p) {
+                            stack.push(p);
+                        }
+                    }
+                } else {
+                    let lc = crate::cmd::pretty::LenientCommit::parse(obj.data());
+                    if lc.parents.is_empty() && show_root {
+                        writeln!(out, "root {}", id)?;
+                    }
+                    if let Some(tree) = lc.tree {
+                        if reachable.insert(tree) {
+                            stack.push(tree);
+                        }
+                    }
+                    for &p in &lc.parents {
                         if reachable.insert(p) {
                             stack.push(p);
                         }
@@ -3579,6 +3615,14 @@ fn fsck_with_streams<W: Write, E: Write>(
                         if let Ok(commit) = Commit::parse(obj.data()) {
                             referenced_by_unreachable.insert(*commit.tree());
                             for &p in commit.parents() {
+                                referenced_by_unreachable.insert(p);
+                            }
+                        } else {
+                            let lc = crate::cmd::pretty::LenientCommit::parse(obj.data());
+                            if let Some(tree) = lc.tree {
+                                referenced_by_unreachable.insert(tree);
+                            }
+                            for &p in &lc.parents {
                                 referenced_by_unreachable.insert(p);
                             }
                         }
@@ -3993,9 +4037,15 @@ fn validate_fsck_object_structure(
 ) -> Result<(), String> {
     match kind {
         ObjectKind::Blob => Ok(()),
-        ObjectKind::Commit => Commit::parse(data)
-            .map(|_| ())
-            .map_err(|e| format!("fsck error in commit {}: {}", oid, e)),
+        ObjectKind::Commit => {
+            let ident_errs = crate::cmd::pretty::validate_commit_ident_headers_fsck(&oid, data);
+            if !ident_errs.is_empty() {
+                return Err(ident_errs.join("\n"));
+            }
+            Commit::parse(data)
+                .map(|_| ())
+                .map_err(|e| format!("fsck error in commit {}: {}", oid, e))
+        }
         ObjectKind::Tree => {
             let tree = Tree::parse(data)
                 .map_err(|e| format!("fsck error in tree {}: {}", oid, e))?;

@@ -14,7 +14,7 @@ use crate::cmd::diff::{
 use crate::cmd::pretty::{
     contains_decoration_placeholder, display_width, format_commit_cli, format_raw_commit_cli_bytes,
     lookup_tree_path_oid, resolve_pretty_alias_checked, write_pretty_commit_record,
-    CliFormatContext, DecorateMode, DecorationMap,
+    CliFormatContext, DecorateMode, DecorationMap, LenientCommit,
 };
 #[cfg(test)]
 use crate::cmd::pretty::expand_tabs_in_text;
@@ -49,6 +49,7 @@ use rgit_revwalk_diff::{
     merge_base_octopus, merge_bases_many, DiffOptions, DiffStatus, GrepOptions, IndexView,
     LineKind, Order, PrettyContext, PrettyOptions, RevWalk,
 };
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
@@ -460,8 +461,9 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         {
             let is_tformat = !resolved_fmt.starts_with("format:");
             let mut first = true;
-            while let Some(cid) = walk.next()? {
-                if !first && !is_tformat {
+            let mut emitted = 0usize;
+            let mut emit_hex = |cid: ObjectId, first: &mut bool| -> Result<(), CliError> {
+                if !*first && !is_tformat {
                     if w.nul_sep {
                         out.write_all(&[0u8])?;
                     } else {
@@ -476,37 +478,108 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                         writeln!(out)?;
                     }
                 }
-                first = false;
+                *first = false;
+                Ok(())
+            };
+            loop {
+                match walk.next() {
+                    Ok(Some(cid)) => {
+                        emit_hex(cid, &mut first)?;
+                        emitted += 1;
+                    }
+                    Ok(None) => break,
+                    Err(rgit_revwalk_diff::Error::Other(_)) => {
+                        let fallback = lenient_walk_commits(
+                            repo.odb(),
+                            &w.include,
+                            &w.exclude,
+                            w.first_parent,
+                            w.symmetric,
+                            w.reverse,
+                            w.max_count,
+                        )?;
+                        for cid in fallback.into_iter().skip(emitted) {
+                            emit_hex(cid, &mut first)?;
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             out.flush()?;
             return Ok(0);
         }
 
         let mut first = true;
-        while let Some(cid) = walk.next()? {
-            propagate_commit_source(repo.odb(), &cid, None, &mut source_map);
-            let src_name = source_map.get(&cid).map(|s| s.as_str());
-            emit_log_commit(
-                &repo,
-                &w,
-                &cid,
-                &fmt_spec,
-                &resolved_fmt,
-                &popts,
-                abbrev_commit,
-                dec_map.as_ref(),
-                decorate_mode,
-                src_name,
-                None,
-                None,
-                None,
-                expand_tabs,
-                show_diff,
-                pathspec.as_ref(),
-                None,
-                &mut first,
-                &mut out,
-            )?;
+        let mut emitted = 0usize;
+        loop {
+            match walk.next() {
+                Ok(Some(cid)) => {
+                    propagate_commit_source(repo.odb(), &cid, None, &mut source_map);
+                    let src_name = source_map.get(&cid).map(|s| s.as_str());
+                    emit_log_commit(
+                        &repo,
+                        &w,
+                        &cid,
+                        &fmt_spec,
+                        &resolved_fmt,
+                        &popts,
+                        abbrev_commit,
+                        dec_map.as_ref(),
+                        decorate_mode,
+                        src_name,
+                        None,
+                        None,
+                        None,
+                        expand_tabs,
+                        show_diff,
+                        pathspec.as_ref(),
+                        None,
+                        &mut first,
+                        &mut out,
+                    )?;
+                    emitted += 1;
+                }
+                Ok(None) => break,
+                Err(rgit_revwalk_diff::Error::Other(_)) => {
+                    let fallback = lenient_walk_commits(
+                        repo.odb(),
+                        &w.include,
+                        &w.exclude,
+                        w.first_parent,
+                        w.symmetric,
+                        w.reverse,
+                        w.max_count,
+                    )?;
+                    for cid in fallback.into_iter().skip(emitted) {
+                        propagate_commit_source(repo.odb(), &cid, None, &mut source_map);
+                        let src_name = source_map.get(&cid).map(|s| s.as_str());
+                        emit_log_commit(
+                            &repo,
+                            &w,
+                            &cid,
+                            &fmt_spec,
+                            &resolved_fmt,
+                            &popts,
+                            abbrev_commit,
+                            dec_map.as_ref(),
+                            decorate_mode,
+                            src_name,
+                            None,
+                            None,
+                            None,
+                            expand_tabs,
+                            show_diff,
+                            pathspec.as_ref(),
+                            None,
+                            &mut first,
+                            &mut out,
+                        )?;
+                    }
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         out.flush()?;
         return Ok(0);
@@ -551,7 +624,20 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             if let Some(ps) = pathspec.clone() {
                 walk.set_pathspec(Some(ps));
             }
-            (walk.collect_all()?, HashMap::new())
+            let list = match walk.collect_all() {
+                Ok(v) => v,
+                Err(rgit_revwalk_diff::Error::Other(_)) => lenient_walk_commits(
+                    repo.odb(),
+                    &w.include,
+                    &w.exclude,
+                    w.first_parent,
+                    w.symmetric,
+                    w.reverse,
+                    None,
+                )?,
+                Err(e) => return Err(e.into()),
+            };
+            (list, HashMap::new())
         };
 
     if w.simplify_by_decoration {
@@ -583,6 +669,11 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             } else if let Some(obj) = repo.odb().read(&cid)? {
                 if let Ok(c) = Commit::parse(obj.data()) {
                     for p in c.parents() {
+                        cmap.entry(*p).or_default().push(cid);
+                    }
+                } else {
+                    let lc = LenientCommit::parse(obj.data());
+                    for p in &lc.parents {
                         cmap.entry(*p).or_default().push(cid);
                     }
                 }
@@ -640,7 +731,10 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         if obj.kind() != ObjectKind::Commit {
             continue;
         }
-        let commit = Commit::parse(obj.data())?;
+        let commit = match Commit::parse(obj.data()) {
+            Ok(c) => c,
+            Err(_) => LenientCommit::parse(obj.data()).to_compat_commit(),
+        };
         if !commit_passes_filters(&commit, &w)? {
             continue;
         }
@@ -696,6 +790,143 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
     Ok(0)
 }
 
+/// Lenient priority-queue commit walker fallback used when `RevWalk` encounters a commit
+/// whose `author`/`committer` header fails strict `Commit::parse` (e.g., unparsable or
+/// overflowing timestamps in `t4212`). Preserves the fast `RevWalk` path on valid commits.
+fn lenient_walk_commits(
+    odb: &Odb,
+    include: &[ObjectId],
+    exclude: &[ObjectId],
+    first_parent: bool,
+    symmetric: bool,
+    reverse: bool,
+    max_count: Option<usize>,
+) -> Result<Vec<ObjectId>, CliError> {
+    if max_count == Some(0) {
+        return Ok(Vec::new());
+    }
+
+    let read_lenient = |cid: &ObjectId| -> Result<LenientCommit, CliError> {
+        let obj = odb
+            .read(cid)?
+            .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
+        if obj.kind() != ObjectKind::Commit {
+            return Err(CliError::fatal(format!(
+                "expected commit {}, got {}",
+                cid,
+                obj.kind()
+            )));
+        }
+        Ok(LenientCommit::parse(obj.data()))
+    };
+
+    // 1. Mark excluded commits and all their ancestors hidden.
+    let mut hidden: HashSet<ObjectId> = HashSet::new();
+    let mut hide_stack: Vec<ObjectId> = Vec::new();
+    for id in exclude {
+        if let Ok(cid) = peel_to_commit(odb, id) {
+            if hidden.insert(cid) {
+                hide_stack.push(cid);
+            }
+        }
+    }
+    while let Some(cid) = hide_stack.pop() {
+        if let Ok(lc) = read_lenient(&cid) {
+            for p in lc.parents {
+                if hidden.insert(p) {
+                    hide_stack.push(p);
+                }
+            }
+        }
+    }
+
+    // 2. Peel positive tips; if symmetric (`A...B`), hide commits reachable from all tips.
+    let mut tips: Vec<ObjectId> = Vec::new();
+    for id in include {
+        let cid = peel_to_commit(odb, id)?;
+        tips.push(cid);
+    }
+
+    if symmetric && tips.len() >= 2 {
+        let mut common: Option<HashSet<ObjectId>> = None;
+        for &tip in &tips {
+            let mut seen = HashSet::new();
+            let mut stack = vec![tip];
+            seen.insert(tip);
+            while let Some(cid) = stack.pop() {
+                if let Ok(lc) = read_lenient(&cid) {
+                    for p in lc.parents {
+                        if seen.insert(p) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            common = Some(match common {
+                None => seen,
+                Some(prev) => prev.intersection(&seen).copied().collect(),
+            });
+        }
+        if let Some(c) = common {
+            hidden.extend(c);
+        }
+    }
+
+    // 3. Priority-queue walk ordered by committer timestamp descending.
+    let mut heap: BinaryHeap<(i64, Reverse<usize>, ObjectId)> = BinaryHeap::new();
+    let mut queued: HashSet<ObjectId> = HashSet::new();
+    let mut parents_cache: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut seq = 0usize;
+
+    for cid in tips {
+        if hidden.contains(&cid) || !queued.insert(cid) {
+            continue;
+        }
+        let lc = read_lenient(&cid)?;
+        let ts = lc.committer_time();
+        parents_cache.insert(cid, lc.parents);
+        heap.push((ts, Reverse(seq), cid));
+        seq += 1;
+    }
+
+    let mut out = Vec::new();
+    while let Some((_, _, cid)) = heap.pop() {
+        if !reverse {
+            if let Some(max) = max_count {
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        out.push(cid);
+        if let Some(parents) = parents_cache.remove(&cid) {
+            let iter_len = if first_parent {
+                parents.len().min(1)
+            } else {
+                parents.len()
+            };
+            for &pid in &parents[..iter_len] {
+                if hidden.contains(&pid) || !queued.insert(pid) {
+                    continue;
+                }
+                let lc = read_lenient(&pid)?;
+                let ts = lc.committer_time();
+                parents_cache.insert(pid, lc.parents);
+                heap.push((ts, Reverse(seq), pid));
+                seq += 1;
+            }
+        }
+    }
+
+    if reverse {
+        out.reverse();
+        if let Some(max) = max_count {
+            out.truncate(max);
+        }
+    }
+    Ok(out)
+}
+
 fn propagate_commit_source(
     odb: &Odb,
     cid: &ObjectId,
@@ -715,6 +946,11 @@ fn propagate_commit_source(
         if obj.kind() == ObjectKind::Commit {
             if let Ok(c) = Commit::parse(obj.data()) {
                 for &p in c.parents() {
+                    source_map.entry(p).or_insert_with(|| src.clone());
+                }
+            } else {
+                let lc = LenientCommit::parse(obj.data());
+                for &p in &lc.parents {
                     source_map.entry(p).or_insert_with(|| src.clone());
                 }
             }
@@ -748,12 +984,21 @@ fn emit_log_commit(
         .odb()
         .read(cid)?
         .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
-    let commit = Commit::parse(obj.data())?;
 
     // Compute `--graph` prefix before formatting so `graph_prefix_width` is available to
     // absolute column padding (`%<|(N)`, `%>|(N)`, `%><|(N)`).
     let graph_step = if let Some(ref mut gr) = graph {
-        let graph_parents = rewritten_parents.unwrap_or_else(|| commit.parents());
+        let owned_parents;
+        let graph_parents = match rewritten_parents {
+            Some(rps) => rps,
+            None => {
+                owned_parents = match Commit::parse(obj.data()) {
+                    Ok(c) => c.parents().to_vec(),
+                    Err(_) => LenientCommit::parse(obj.data()).parents,
+                };
+                &owned_parents
+            }
+        };
         Some(gr.advance(cid, graph_parents))
     } else {
         None
@@ -1219,7 +1464,10 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut decorate: Option<DecorateMode> = None;
     let mut expand_tabs: Option<usize> = None;
     let mut quiet = false;
-    let mut rev_args: Vec<String> = Vec::new();
+    let mut max_count: Option<usize> = None;
+    let mut negated = false;
+    let mut has_negative_or_range = false;
+    let mut rev_args: Vec<(String, bool)> = Vec::new();
     let mut pathspec_args: Vec<String> = Vec::new();
     let mut seen_dashdash = false;
 
@@ -1240,6 +1488,23 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             "-q" | "--quiet" => {
                 quiet = true;
                 diff_opts.no_patch = true;
+                i += 1;
+                continue;
+            }
+            "--not" => {
+                negated = !negated;
+                i += 1;
+                continue;
+            }
+            "-n" | "--max-count" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("-n requires an integer argument"))?;
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| CliError::usage(format!("invalid --max-count '{}'", val)))?;
+                max_count = Some(n);
                 i += 1;
                 continue;
             }
@@ -1309,6 +1574,35 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
             _ => {}
         }
+        if let Some(rest) = arg.strip_prefix("--max-count=") {
+            let n = rest
+                .parse::<usize>()
+                .map_err(|_| CliError::usage(format!("invalid --max-count '{}'", rest)))?;
+            max_count = Some(n);
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-n") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                let n = rest
+                    .parse::<usize>()
+                    .map_err(|_| CliError::usage(format!("invalid -n '{}'", rest)))?;
+                max_count = Some(n);
+                i += 1;
+                continue;
+            }
+        }
+        if arg.len() >= 2
+            && arg.starts_with('-')
+            && arg[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let n = arg[1..]
+                .parse::<usize>()
+                .map_err(|_| CliError::usage(format!("invalid count '{}'", arg)))?;
+            max_count = Some(n);
+            i += 1;
+            continue;
+        }
         if let Some(rest) = arg.strip_prefix("--pretty=").or_else(|| arg.strip_prefix("--format=")) {
             pretty = Some(rest.to_string());
             i += 1;
@@ -1342,7 +1636,16 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
             return Err(CliError::usage(format!("unrecognized argument: {}", arg)));
         }
-        let is_rev = if split_range_expr(arg).is_some() {
+        if let Some(neg_rev) = arg.strip_prefix('^') {
+            if !neg_rev.is_empty() && resolve_rev_extended(&repo, None, neg_rev).is_ok() {
+                has_negative_or_range = true;
+                rev_args.push((neg_rev.to_string(), !negated));
+                i += 1;
+                continue;
+            }
+        }
+        let is_range = split_range_expr(arg).is_some();
+        let is_rev = if is_range {
             parse_rev_spec_extended(&repo, None, arg).is_ok()
         } else {
             let idx_view = load_index_view_if_needed(&repo, arg);
@@ -1350,12 +1653,21 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             resolve_rev_extended(&repo, idx_ref, arg).is_ok()
         };
         if is_rev {
-            rev_args.push(arg.to_string());
+            if is_range || negated {
+                has_negative_or_range = true;
+            }
+            rev_args.push((arg.to_string(), negated));
         } else if crate::cmd::pathspec::is_dwim_pathspec(&repo, opts, arg) {
             pathspec_args.push(arg.to_string());
             seen_dashdash = true;
+        } else if let Some(neg_rev) = arg.strip_prefix('^') {
+            has_negative_or_range = true;
+            rev_args.push((neg_rev.to_string(), !negated));
         } else {
-            rev_args.push(arg.to_string());
+            if is_range || negated {
+                has_negative_or_range = true;
+            }
+            rev_args.push((arg.to_string(), negated));
         }
         i += 1;
     }
@@ -1375,7 +1687,7 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     if rev_args.is_empty() {
-        rev_args.push("HEAD".to_string());
+        rev_args.push(("HEAD".to_string(), false));
     }
 
     let pathspec = if !pathspec_args.is_empty() {
@@ -1411,36 +1723,124 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut out = BufWriter::new(stdout.lock());
     let mut first_obj = true;
 
-    for raw_rev in &rev_args {
-        // Range expressions like `A..B` walk commits
-        if split_range_expr(raw_rev).is_some() {
-            let spec = parse_rev_spec_extended(&repo, None, raw_rev)?;
-            let mut walk = RevWalk::new(repo.odb());
-            walk.push_spec(&spec);
-            while let Some(cid) = walk.next()? {
-                show_single_object(
-                    &repo,
-                    &cid,
-                    raw_rev,
-                    &fmt_spec,
-                    &resolved_fmt,
-                    &popts,
-                    explicit_cli_date,
-                    abbrev_commit_flag,
-                    abbrev,
-                    dec_map.as_ref(),
-                    decorate_mode,
-                    expand_tabs,
-                    &diff_opts,
-                    pathspec.as_ref(),
-                    quiet,
-                    &mut first_obj,
-                    &mut out,
-                )?;
+    let should_walk = has_negative_or_range || max_count.is_some();
+    if should_walk {
+        let mut include: Vec<ObjectId> = Vec::new();
+        let mut exclude: Vec<ObjectId> = Vec::new();
+        let mut symmetric = false;
+
+        for (raw_rev, is_neg) in &rev_args {
+            if split_range_expr(raw_rev).is_some() {
+                let spec = parse_rev_spec_extended(&repo, None, raw_rev)?;
+                if spec.symmetric {
+                    symmetric = true;
+                }
+                let (pos_list, neg_list) = if *is_neg {
+                    (&spec.exclude, &spec.include)
+                } else {
+                    (&spec.include, &spec.exclude)
+                };
+                for oid in pos_list {
+                    include.push(peel_to_commit(repo.odb(), oid)?);
+                }
+                for oid in neg_list {
+                    exclude.push(peel_to_commit(repo.odb(), oid)?);
+                }
+            } else {
+                let idx_view = load_index_view_if_needed(&repo, raw_rev);
+                let idx_ref = idx_view.as_ref().map(|v| v as &dyn IndexView);
+                let oid = resolve_rev_extended(&repo, idx_ref, raw_rev)?;
+                let cid = peel_to_commit(repo.odb(), &oid)?;
+                if *is_neg {
+                    exclude.push(cid);
+                } else {
+                    include.push(cid);
+                }
             }
-            continue;
         }
 
+        let mut walk = RevWalk::new(repo.odb());
+        for &id in &include {
+            walk.push(id);
+        }
+        for &id in &exclude {
+            walk.hide(id);
+        }
+        walk.set_symmetric(symmetric);
+        if let Some(max) = max_count {
+            walk.set_max_count(Some(max));
+        }
+
+        let mut emitted = 0usize;
+        loop {
+            match walk.next() {
+                Ok(Some(cid)) => {
+                    let cid_hex = cid.to_hex();
+                    show_single_object(
+                        &repo,
+                        &cid,
+                        &cid_hex,
+                        &fmt_spec,
+                        &resolved_fmt,
+                        &popts,
+                        explicit_cli_date,
+                        abbrev_commit_flag,
+                        abbrev,
+                        dec_map.as_ref(),
+                        decorate_mode,
+                        expand_tabs,
+                        &diff_opts,
+                        pathspec.as_ref(),
+                        quiet,
+                        &mut first_obj,
+                        &mut out,
+                    )?;
+                    emitted += 1;
+                }
+                Ok(None) => break,
+                Err(rgit_revwalk_diff::Error::Other(_)) => {
+                    let fallback = lenient_walk_commits(
+                        repo.odb(),
+                        &include,
+                        &exclude,
+                        false,
+                        symmetric,
+                        false,
+                        max_count,
+                    )?;
+                    for cid in fallback.into_iter().skip(emitted) {
+                        let cid_hex = cid.to_hex();
+                        show_single_object(
+                            &repo,
+                            &cid,
+                            &cid_hex,
+                            &fmt_spec,
+                            &resolved_fmt,
+                            &popts,
+                            explicit_cli_date,
+                            abbrev_commit_flag,
+                            abbrev,
+                            dec_map.as_ref(),
+                            decorate_mode,
+                            expand_tabs,
+                            &diff_opts,
+                            pathspec.as_ref(),
+                            quiet,
+                            &mut first_obj,
+                            &mut out,
+                        )?;
+                    }
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        out.flush()?;
+        return Ok(0);
+    }
+
+    for (raw_rev, _) in &rev_args {
         let idx_view = load_index_view_if_needed(&repo, raw_rev);
         let idx_ref = idx_view.as_ref().map(|v| v as &dyn IndexView);
         let oid = resolve_rev_extended(&repo, idx_ref, raw_rev)?;
@@ -4381,5 +4781,181 @@ mod tests {
         assert!(parse_rev_spec_extended(&repo, None, "noreflog@{0}").is_err());
         assert!(parse_rev_spec_extended(&repo, None, "^noreflog@{0}").is_err());
         assert_eq!(resolve_rev_with_index(&repo, None, "main@{0}").unwrap(), c4);
+    }
+
+    #[test]
+    fn test_corrupt_commit_walk_format_and_fsck() {
+        let fx = make_fixture("corrupt_commit_tolerance");
+        let repo = Repo::open(&fx.opts).unwrap();
+        let tree = peel_to_tree(repo.odb(), &fx.c1).unwrap();
+
+        // 1. Broken email `>-<>`
+        let broken_email_raw = format!(
+            "tree {}\nparent {}\nauthor A U Thor <author@example.com>-<> 1112911993 -0700\ncommitter C O Mitter <committer@example.com> 1112911993 -0700\n\nfoo\n",
+            tree, fx.c1
+        );
+        let broken_email_oid = repo
+            .odb()
+            .write(ObjectKind::Commit, broken_email_raw.as_bytes())
+            .unwrap();
+        let fsck_errs = crate::cmd::pretty::validate_commit_ident_headers_fsck(
+            &broken_email_oid,
+            broken_email_raw.as_bytes(),
+        );
+        assert!(
+            fsck_errs.iter().any(|e| e.contains("invalid author")),
+            "expected invalid author error, got {:?}",
+            fsck_errs
+        );
+
+        // 2. Unparsable date `totally_bogus` and 64-bit / time_t overflow dates
+        let bogus_raw = format!(
+            "tree {}\nparent {}\nauthor A U Thor <author@example.com> totally_bogus -0700\ncommitter C O Mitter <committer@example.com> 1112911993 -0700\n\nbogus\n",
+            tree, fx.c1
+        );
+        let bogus_oid = repo
+            .odb()
+            .write(ObjectKind::Commit, bogus_raw.as_bytes())
+            .unwrap();
+
+        let overflow_raw = format!(
+            "tree {}\nparent {}\nauthor A U Thor <author@example.com> 18446744073709551617 -0700\ncommitter C O Mitter <committer@example.com> 1112911993 -0700\n\noverflow\n",
+            tree, bogus_oid
+        );
+        let overflow_oid = repo
+            .odb()
+            .write(ObjectKind::Commit, overflow_raw.as_bytes())
+            .unwrap();
+
+        // Lenient walker traverses corrupt commits & honors exclusions and max_count.
+        let walked = lenient_walk_commits(
+            repo.odb(),
+            &[overflow_oid],
+            &[fx.c1],
+            false,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(walked, vec![overflow_oid, bogus_oid]);
+        let limited = lenient_walk_commits(
+            repo.odb(),
+            &[overflow_oid],
+            &[],
+            false,
+            false,
+            false,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(limited, vec![overflow_oid]);
+
+        // Formatting checks matching t4212 expectations.
+        let popts = PrettyOptions {
+            abbrev: 7,
+            date_format: "default".to_string(),
+            use_commit_tz: false,
+            mailmap: false,
+        };
+        let fctx = CliFormatContext {
+            pretty_opts: &popts,
+            abbrev_commit: false,
+            abbrev_req: None,
+            decorations: None,
+            decorate_mode: DecorateMode::No,
+            source_name: None,
+            show_source_in_header: false,
+            mark: None,
+            expand_tabs: None,
+            show_parents: false,
+            rewritten_parents: None,
+            children_map: None,
+            notes_opt: None,
+            color_enabled: false,
+            explicit_cli_date: false,
+            graph_prefix_width: 0,
+        };
+        let (broken_fmt, _) = format_raw_commit_cli_bytes(
+            &repo,
+            broken_email_raw.as_bytes(),
+            &broken_email_oid,
+            "%an+%ae+%ad",
+            &fctx,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(broken_fmt).unwrap(),
+            "A U Thor+author@example.com+Thu Apr 7 15:13:13 2005 -0700"
+        );
+
+        let (bogus_ad, _) = format_raw_commit_cli_bytes(
+            &repo,
+            bogus_raw.as_bytes(),
+            &bogus_oid,
+            "%ad",
+            &fctx,
+        )
+        .unwrap();
+        assert!(bogus_ad.is_empty());
+
+        let (overflow_ad, _) = format_raw_commit_cli_bytes(
+            &repo,
+            overflow_raw.as_bytes(),
+            &overflow_oid,
+            "%ad",
+            &fctx,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(overflow_ad).unwrap(),
+            "Thu Jan 1 00:00:00 1970 +0000"
+        );
+
+        // `cmd_log` succeeds on corrupt commits via lenient fallback.
+        assert_eq!(
+            run(&fx.opts, "log", &v(&["-1", "--format=%ad", &bogus_oid.to_hex()])).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&fx.opts, "log", &v(&["-1", "--format=%ad", &overflow_oid.to_hex()])).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_show_range_negative_count_and_graph_rejection() {
+        let fx = make_fixture("show_range_walk");
+        let repo = Repo::open(&fx.opts).unwrap();
+
+        // Create annotated tag pointing to `fx.c3` (tip of `base`).
+        let tag_obj = Tag::new(
+            fx.c3,
+            ObjectKind::Commit,
+            "annotated_base".to_string(),
+            Some(make_sig(1_700_000_400)),
+            "annotated tag\n".to_string(),
+        );
+        let tag_oid = repo
+            .odb()
+            .write(ObjectKind::Tag, &tag_obj.serialize())
+            .unwrap();
+        repo.refs()
+            .update(
+                &RefName::new("refs/tags/annotated_base").unwrap(),
+                &tag_oid,
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(run(&fx.opts, "show", &v(&["^side", "base"])).unwrap(), 0);
+        assert_eq!(run(&fx.opts, "show", &v(&["base", "^side"])).unwrap(), 0);
+        assert_eq!(run(&fx.opts, "show", &v(&["-2", "base"])).unwrap(), 0);
+        assert_eq!(
+            run(&fx.opts, "show", &v(&["^side", "annotated_base"])).unwrap(),
+            0
+        );
+        assert!(run(&fx.opts, "show", &v(&["--graph", "HEAD"])).is_err());
     }
 }

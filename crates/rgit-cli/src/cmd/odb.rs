@@ -383,7 +383,25 @@ fn validate_object_for_hash_object(kind: ObjectKind, data: &[u8]) -> Result<(), 
             Ok(())
         }
         ObjectKind::Commit => {
-            Commit::parse(data).map_err(|e| CliError::fatal(format!("corrupt commit: {}", e)))?;
+            // Match upstream Git's `parse_commit_buffer` used by `hash-object -t commit`:
+            // require a valid `tree <40-hex>\n` header and valid `parent <40-hex>\n` headers,
+            // while tolerating corrupt `author`/`committer` dates/emails (`t4212`).
+            if data.len() < 46 || !data.starts_with(b"tree ") || data[45] != b'\n' {
+                return Err(CliError::fatal("corrupt commit"));
+            }
+            let tree_hex = std::str::from_utf8(&data[5..45])
+                .map_err(|_| CliError::fatal("corrupt commit"))?;
+            ObjectId::from_hex(tree_hex).map_err(|_| CliError::fatal("corrupt commit"))?;
+            let mut cursor = 46usize;
+            while data[cursor..].starts_with(b"parent ") {
+                if cursor + 48 > data.len() || data[cursor + 47] != b'\n' {
+                    return Err(CliError::fatal("corrupt commit"));
+                }
+                let p_hex = std::str::from_utf8(&data[cursor + 7..cursor + 47])
+                    .map_err(|_| CliError::fatal("corrupt commit"))?;
+                ObjectId::from_hex(p_hex).map_err(|_| CliError::fatal("corrupt commit"))?;
+                cursor += 48;
+            }
             Ok(())
         }
         ObjectKind::Tag => {
