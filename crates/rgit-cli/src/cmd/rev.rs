@@ -12,6 +12,7 @@ use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_commit_per_parent_diffs, render_tree_diff,
     DiffCliOpts,
 };
+use crate::cmd::diff_opts::{parse_diff_merges_value, DiffMergesMode};
 use crate::cmd::line_log::{run_line_log, validate_pickaxe_opts};
 use crate::cmd::pretty::{
     contains_decoration_placeholder, display_width, format_raw_commit_cli_bytes,
@@ -281,16 +282,48 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
     w.diff_opts.pickaxe_ignore_case = w.regexp_ignore_case;
     validate_pickaxe_opts(&w.diff_opts)?;
 
+    // Parse `log.diffMerges` config early so invalid config always exits 128 (`t4013.198`).
+    let config_diff_merges: Option<DiffMergesMode> =
+        if let Some(val) = repo.config().get("log.diffmerges") {
+            Some(parse_diff_merges_value(&val, true)?)
+        } else {
+            None
+        };
+
+    // Resolve effective merge-diff mode honouring `--diff-merges`, `--no-diff-merges`,
+    // `-m`/`-c`/`--cc`/`--remerge-diff`, `--first-parent`, and `log.diffMerges`.
+    let effective_merge_mode = match w.diff_opts.diff_merges_mode {
+        Some(DiffMergesMode::Off) => DiffMergesMode::Off,
+        Some(DiffMergesMode::Default) => {
+            if w.first_parent {
+                DiffMergesMode::FirstParent
+            } else {
+                config_diff_merges.unwrap_or(DiffMergesMode::Separate)
+            }
+        }
+        Some(other) => other,
+        None => {
+            if w.first_parent {
+                DiffMergesMode::FirstParent
+            } else {
+                DiffMergesMode::Off
+            }
+        }
+    };
+    w.diff_opts.apply_diff_merges_mode(effective_merge_mode, false);
+
     // Apply diff config (porcelain mode for `log`, plumbing-ish raw for `whatchanged`)
     w.diff_opts.apply_config(repo.config(), !whatchanged)?;
     w.diff_opts.rotate_to_strict = false;
     if whatchanged {
-        if !w.diff_opts.any_format_explicit {
-            w.diff_opts.raw = true;
-            w.diff_opts.recursive = true;
+        w.diff_opts.recursive = true;
+        if !w.diff_opts.no_abbrev {
             w.diff_opts.abbrev = w.diff_opts.abbrev.or(Some(7));
         }
-        if w.diff_opts.first_parent_or_combined.is_none() && w.max_parents.is_none() {
+        if !w.diff_opts.any_format_explicit {
+            w.diff_opts.raw = true;
+        }
+        if effective_merge_mode == DiffMergesMode::Off && w.max_parents.is_none() {
             w.max_parents = Some(1);
         }
     }
@@ -357,10 +390,11 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         || contains_decoration_placeholder(&resolved_fmt);
 
     let dec_map = if need_decorations {
-        Some(DecorationMap::build(
+        Some(DecorationMap::build_with_options(
             &repo,
             &w.decorate_refs,
             &w.decorate_refs_exclude,
+            w.clear_decorations,
         )?)
     } else {
         None
@@ -374,17 +408,29 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
 
     let expand_tabs = w.expand_tabs;
 
+    let merges_only_diff = !w.diff_opts.no_patch
+        && !w.diff_opts.any_format_explicit
+        && !whatchanged
+        && w.diff_opts.diff_merges_implies_patch
+        && effective_merge_mode != DiffMergesMode::Off;
+    if merges_only_diff {
+        w.diff_opts.patch = true;
+    }
+
     let show_diff = !w.diff_opts.no_patch
         && (w.diff_opts.any_format_explicit
             || whatchanged
+            || merges_only_diff
             || w.diff_opts.remerge_diff == Some(true));
+    let skip_empty_diff = whatchanged && !w.diff_opts.always;
 
-    // In `log`, root commits show creation diff by default when showing patches/diffs!
-    if show_diff {
-        w.diff_opts.root = true;
-        if w.diff_opts.first_parent_or_combined.is_none() && w.diff_opts.flag_m {
-            w.diff_opts.first_parent_or_combined = Some("m".to_string());
-        }
+    // Respect `log.showroot` (default `true`) unless `--root`/`--no-root` was passed on CLI.
+    if !w.diff_opts.root_explicit {
+        w.diff_opts.root = repo
+            .config()
+            .get_bool("log.showroot")
+            .and_then(|r| r.ok())
+            .unwrap_or(true);
     }
 
     let pathspec = if !w.pathspec_args.is_empty() {
@@ -421,6 +467,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         && w.diff_opts.remerge_diff != Some(true);
 
     let can_stream_lazily = !use_simplify
+        && !skip_empty_diff
         && w.no_walk.is_none()
         && !w.children
         && !w.boundary
@@ -521,7 +568,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                 Ok(Some(cid)) => {
                     propagate_commit_source(repo.odb(), &cid, None, &mut source_map);
                     let src_name = source_map.get(&cid).map(|s| s.as_str());
-                    emit_log_commit(
+                    let _ = emit_log_commit(
                         &repo,
                         &w,
                         &cid,
@@ -537,6 +584,8 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                         None,
                         expand_tabs,
                         show_diff,
+                        merges_only_diff,
+                        skip_empty_diff,
                         pathspec.as_ref(),
                         None,
                         &mut first,
@@ -558,7 +607,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                     for cid in fallback.into_iter().skip(emitted) {
                         propagate_commit_source(repo.odb(), &cid, None, &mut source_map);
                         let src_name = source_map.get(&cid).map(|s| s.as_str());
-                        emit_log_commit(
+                        let _ = emit_log_commit(
                             &repo,
                             &w,
                             &cid,
@@ -574,6 +623,8 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                             None,
                             expand_tabs,
                             show_diff,
+                            merges_only_diff,
+                            skip_empty_diff,
                             pathspec.as_ref(),
                             None,
                             &mut first,
@@ -769,7 +820,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         let mark = side_info.as_ref().and_then(|si| si.display_mark(cid, &w));
         let rparents = rewritten_parents.get(cid).map(|v| v.as_slice());
         let src_name = source_map.get(cid).map(|s| s.as_str());
-        emit_log_commit(
+        if emit_log_commit(
             &repo,
             &w,
             cid,
@@ -785,12 +836,15 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             children_map.as_ref(),
             expand_tabs,
             show_diff,
+            merges_only_diff,
+            skip_empty_diff,
             pathspec.as_ref(),
             graph.as_mut(),
             &mut first,
             &mut out,
-        )?;
-        emitted += 1;
+        )? {
+            emitted += 1;
+        }
     }
 
     out.flush()?;
@@ -965,6 +1019,55 @@ fn propagate_commit_source(
     }
 }
 
+/// Injects ` (from <parent_oid>)` into standard commit headers for `-m` / `--diff-merges=separate`
+/// per-parent merge diffs, leaving custom `--format`/`--tformat` templates untouched (`t4048`).
+fn inject_from_parent_in_header(
+    formatted: &[u8],
+    resolved_fmt: &str,
+    parent_oid: &ObjectId,
+    abbrev_commit: bool,
+    abbrev_len: usize,
+) -> Vec<u8> {
+    let is_std = matches!(
+        resolved_fmt,
+        "medium" | "short" | "full" | "fuller" | "raw" | "oneline"
+    );
+    if !is_std {
+        return formatted.to_vec();
+    }
+    let parent_hex = parent_oid.to_hex();
+    let p_disp = if abbrev_commit {
+        &parent_hex[..abbrev_len.min(parent_hex.len())]
+    } else {
+        &parent_hex
+    };
+    let tag = format!(" (from {})", p_disp);
+    if resolved_fmt == "oneline" {
+        if let Some(sp) = formatted.iter().position(|&b| b == b' ') {
+            let mut out = Vec::with_capacity(formatted.len() + tag.len());
+            out.extend_from_slice(&formatted[..sp]);
+            out.extend_from_slice(tag.as_bytes());
+            out.extend_from_slice(&formatted[sp..]);
+            return out;
+        }
+    } else if let Some(nl) = formatted.iter().position(|&b| b == b'\n') {
+        let first_line = &formatted[..nl];
+        let insert_pos = first_line
+            .windows(2)
+            .position(|win| win == b" (")
+            .unwrap_or(nl);
+        let mut out = Vec::with_capacity(formatted.len() + tag.len());
+        out.extend_from_slice(&formatted[..insert_pos]);
+        out.extend_from_slice(tag.as_bytes());
+        out.extend_from_slice(&formatted[insert_pos..]);
+        return out;
+    }
+    let mut out = Vec::with_capacity(formatted.len() + tag.len());
+    out.extend_from_slice(formatted);
+    out.extend_from_slice(tag.as_bytes());
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_log_commit(
     repo: &Repo,
@@ -982,11 +1085,13 @@ fn emit_log_commit(
     children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
     expand_tabs: Option<usize>,
     show_diff: bool,
+    merges_only_diff: bool,
+    skip_empty_diff: bool,
     pathspec: Option<&Pathspec>,
     mut graph: Option<&mut CommitGraph>,
     first: &mut bool,
     out: &mut dyn Write,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     let obj = repo
         .odb()
         .read(cid)?
@@ -1037,7 +1142,10 @@ fn emit_log_commit(
     let (formatted_bytes, is_tformat) =
         format_raw_commit_cli_bytes(repo, obj.data(), cid, fmt_spec, &fctx)?;
 
-    if show_diff && graph_step.is_none() {
+    let parent_count = commit_parent_count(obj.data());
+    let show_diff_for_commit = show_diff && (!merges_only_diff || parent_count >= 2);
+
+    if show_diff_for_commit && graph_step.is_none() {
         let diff_ps = if w.full_diff { None } else { pathspec };
         if let Some(parent_diffs) =
             render_commit_per_parent_diffs(repo, cid, diff_ps, &w.diff_opts)?
@@ -1045,11 +1153,18 @@ fn emit_log_commit(
             let (show_patch, _) = w.diff_opts.effective_formats(!w.diff_opts.plumbing);
             let stat_sep = w.diff_opts.stat && show_patch;
             let mut emitted_any = false;
-            for (_pid, has_diff, p_buf) in parent_diffs {
+            for (pid, has_diff, p_buf) in parent_diffs {
                 if has_diff && !p_buf.is_empty() {
+                    let hdr = inject_from_parent_in_header(
+                        &formatted_bytes,
+                        resolved_fmt,
+                        &pid,
+                        abbrev_commit,
+                        popts.abbrev,
+                    );
                     write_pretty_commit_record_with_sep(
                         out,
-                        &formatted_bytes,
+                        &hdr,
                         resolved_fmt,
                         is_tformat,
                         w.nul_sep,
@@ -1061,6 +1176,9 @@ fn emit_log_commit(
                 }
             }
             if !emitted_any {
+                if skip_empty_diff {
+                    return Ok(false);
+                }
                 write_pretty_commit_record_with_sep(
                     out,
                     &formatted_bytes,
@@ -1072,14 +1190,18 @@ fn emit_log_commit(
                     first,
                 )?;
             }
-            return Ok(());
+            return Ok(true);
         }
     }
 
     let mut diff_buf = Vec::new();
-    if show_diff {
+    if show_diff_for_commit {
         let diff_ps = if w.full_diff { None } else { pathspec };
         let _ = render_commit_diff(repo, cid, diff_ps, &w.diff_opts, &mut diff_buf)?;
+    }
+
+    if skip_empty_diff && show_diff_for_commit && diff_buf.is_empty() {
+        return Ok(false);
     }
 
     if let Some((first_pfx, cont_pfx, post_lines)) = graph_step {
@@ -1109,10 +1231,10 @@ fn emit_log_commit(
             writeln!(out, "{}", cont_pfx.trim_end())?;
         }
         *first = false;
-        return Ok(());
+        return Ok(true);
     }
 
-    let stat_sep = show_diff && should_use_stat_sep(&w.diff_opts, commit_parent_count(obj.data()));
+    let stat_sep = show_diff_for_commit && should_use_stat_sep(&w.diff_opts, parent_count);
     write_pretty_commit_record_with_sep(
         out,
         &formatted_bytes,
@@ -1123,7 +1245,7 @@ fn emit_log_commit(
         stat_sep,
         first,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 fn commit_parent_count(raw: &[u8]) -> usize {
@@ -1255,7 +1377,7 @@ fn run_log_follow(
         } else {
             build_pathspec(opts, "", &[current_path.clone()], None, false)?
         };
-        emit_log_commit(
+        let _ = emit_log_commit(
             repo,
             w,
             &cid,
@@ -1271,6 +1393,8 @@ fn run_log_follow(
             None,
             expand_tabs,
             show_diff,
+            false,
+            false,
             Some(&ps),
             None,
             &mut first,
@@ -1523,18 +1647,28 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     diff_opts.apply_config(repo.config(), true)?;
     diff_opts.rotate_to_strict = false;
     validate_pickaxe_opts(&diff_opts)?;
-    diff_opts.root = true;
+    if !diff_opts.root_explicit {
+        diff_opts.root = repo
+            .config()
+            .get_bool("log.showroot")
+            .and_then(|r| r.ok())
+            .unwrap_or(true);
+    }
     if !diff_opts.any_format_explicit && !diff_opts.no_patch && !quiet {
         diff_opts.patch = true;
     }
-    if diff_opts.first_parent_or_combined.is_none() {
-        if diff_opts.flag_m {
-            diff_opts.first_parent_or_combined = Some("m".to_string());
+    let config_diff_merges: Option<DiffMergesMode> =
+        if let Some(val) = repo.config().get("log.diffmerges") {
+            Some(parse_diff_merges_value(&val, true)?)
         } else {
-            // `git show` defaults to `--cc` dense combined diff on merge commits
-            diff_opts.first_parent_or_combined = Some("cc".to_string());
-        }
-    }
+            None
+        };
+    let effective_show_merge_mode = match diff_opts.diff_merges_mode {
+        Some(DiffMergesMode::Default) => config_diff_merges.unwrap_or(DiffMergesMode::Separate),
+        Some(other) => other,
+        None => DiffMergesMode::DenseCombined,
+    };
+    diff_opts.apply_diff_merges_mode(effective_show_merge_mode, false);
 
     if rev_args.is_empty() {
         rev_args.push(("HEAD".to_string(), false));
@@ -1837,11 +1971,18 @@ fn show_single_object(
                     let (show_patch, _) = diff_opts.effective_formats(!diff_opts.plumbing);
                     let stat_sep = diff_opts.stat && show_patch;
                     let mut emitted_any = false;
-                    for (_pid, has_diff, p_buf) in parent_diffs {
+                    for (pid, has_diff, p_buf) in parent_diffs {
                         if has_diff && !p_buf.is_empty() {
+                            let hdr = inject_from_parent_in_header(
+                                &formatted_bytes,
+                                resolved_fmt,
+                                &pid,
+                                abbrev_commit,
+                                popts.abbrev,
+                            );
                             write_pretty_commit_record_with_sep(
                                 out,
-                                &formatted_bytes,
+                                &hdr,
                                 resolved_fmt,
                                 is_tformat,
                                 diff_opts.nul_terminated,
@@ -4858,5 +4999,107 @@ mod tests {
             0
         );
         assert!(run(&fx.opts, "show", &v(&["--graph", "HEAD"])).is_err());
+    }
+
+    #[test]
+    fn test_diff_merges_config_from_parent_header_and_notes_decoration() {
+        // 1. `parse_diff_merges_value` validates CLI and config values (invalid -> exit 128).
+        assert_eq!(
+            parse_diff_merges_value("first-parent", false).unwrap(),
+            DiffMergesMode::FirstParent
+        );
+        assert_eq!(
+            parse_diff_merges_value("1", true).unwrap(),
+            DiffMergesMode::FirstParent
+        );
+        assert_eq!(
+            parse_diff_merges_value("on", false).unwrap(),
+            DiffMergesMode::Default
+        );
+        assert_eq!(
+            parse_diff_merges_value("off", true).unwrap(),
+            DiffMergesMode::Off
+        );
+        let bad_cfg = parse_diff_merges_value("wrong-value", true).unwrap_err();
+        assert_eq!(bad_cfg.code, 128);
+        let bad_on_cfg = parse_diff_merges_value("on", true).unwrap_err();
+        assert_eq!(bad_on_cfg.code, 128);
+
+        // 2. Last-flag-wins across `-c`, `--cc`, `-m`, `--diff-merges=...`, `--no-diff-merges`.
+        let (o1, _) = crate::cmd::diff_opts::parse_diff_cli_opts(&v(&["--cc", "-m"])).unwrap();
+        assert_eq!(o1.diff_merges_mode, Some(DiffMergesMode::Default));
+        assert_eq!(o1.first_parent_or_combined.as_deref(), Some("m"));
+        assert!(!o1.diff_merges_implies_patch);
+
+        let (o2, _) =
+            crate::cmd::diff_opts::parse_diff_cli_opts(&v(&["--diff-merges=first-parent"]))
+                .unwrap();
+        assert_eq!(o2.diff_merges_mode, Some(DiffMergesMode::FirstParent));
+        assert!(o2.diff_merges_implies_patch);
+
+        let (o3, _) = crate::cmd::diff_opts::parse_diff_cli_opts(&v(&[
+            "--diff-merges=first-parent",
+            "--no-diff-merges",
+        ]))
+        .unwrap();
+        assert_eq!(o3.diff_merges_mode, Some(DiffMergesMode::Off));
+        assert!(!o3.diff_merges_implies_patch);
+
+        // 3. `inject_from_parent_in_header` injects `(from <parent>)` for standard formats only.
+        let fx = make_fixture("diff_merges_and_notes");
+        let p_hex = fx.c1.to_hex();
+        let std_hdr = format!("commit {}\nAuthor: A\n\n    Msg", fx.c2.to_hex());
+        let with_from = inject_from_parent_in_header(std_hdr.as_bytes(), "medium", &fx.c1, false, 7);
+        assert!(
+            String::from_utf8(with_from)
+                .unwrap()
+                .starts_with(&format!("commit {} (from {})\n", fx.c2.to_hex(), p_hex))
+        );
+        let custom_hdr = b"Merge branch 'side'";
+        assert_eq!(
+            inject_from_parent_in_header(custom_hdr, "%s", &fx.c1, false, 7),
+            custom_hdr
+        );
+
+        // 4. `DecorationMap` excludes `refs/notes/*` by default and includes with
+        // `--clear-decorations` keeping the `refs/notes/...` short name.
+        let repo = Repo::open(&fx.opts).unwrap();
+        repo.refs()
+            .update(
+                &RefName::new("refs/notes/commits").unwrap(),
+                &fx.c1,
+                None,
+                None,
+            )
+            .unwrap();
+        let default_map = DecorationMap::build_with_options(&repo, &[], &[], false).unwrap();
+        let default_dec = default_map.format_for(
+            &fx.c1,
+            DecorateMode::Short,
+            true,
+            " (",
+            ")",
+            ", ",
+            " -> ",
+            "tag: ",
+        );
+        assert!(!default_dec.contains("refs/notes/commits"));
+
+        let cleared_map = DecorationMap::build_with_options(&repo, &[], &[], true).unwrap();
+        let cleared_dec = cleared_map.format_for(
+            &fx.c1,
+            DecorateMode::Short,
+            true,
+            " (",
+            ")",
+            ", ",
+            " -> ",
+            "tag: ",
+        );
+        assert!(
+            cleared_dec.contains("refs/notes/commits"),
+            "expected refs/notes/commits in '{}'",
+            cleared_dec
+        );
     }
 }

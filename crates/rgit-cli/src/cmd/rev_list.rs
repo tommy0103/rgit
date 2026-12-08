@@ -1043,6 +1043,7 @@ pub(crate) struct WalkOpts {
     pub(crate) decorate: Option<DecorateMode>,
     pub(crate) decorate_refs: Vec<String>,
     pub(crate) decorate_refs_exclude: Vec<String>,
+    pub(crate) clear_decorations: bool,
     pub(crate) source: bool,
     pub(crate) graph: bool,
 
@@ -1144,6 +1145,7 @@ impl Default for WalkOpts {
             decorate: None,
             decorate_refs: Vec::new(),
             decorate_refs_exclude: Vec::new(),
+            clear_decorations: false,
             source: false,
             graph: false,
             count: false,
@@ -1497,6 +1499,11 @@ pub(crate) fn parse_walk_args(
             "--decorate=full" => w.decorate = Some(DecorateMode::Full),
             "--decorate=auto" => w.decorate = Some(DecorateMode::Auto),
             "--decorate=no" | "--no-decorate" => w.decorate = Some(DecorateMode::No),
+            "--clear-decorations" => {
+                w.decorate_refs.clear();
+                w.decorate_refs_exclude.clear();
+                w.clear_decorations = true;
+            }
             "--source" => w.source = true,
             "--graph" => w.graph = true,
             "--follow" => w.follow = true,
@@ -2477,10 +2484,11 @@ pub(crate) fn cmd_rev_list(opts: &GlobalOpts, args: &[String]) -> Result<i32, Cl
 
     // Simplify-by-decoration filter
     let dec_map_opt = if w.simplify_by_decoration || w.decorate.is_some() {
-        Some(DecorationMap::build(
+        Some(DecorationMap::build_with_options(
             &repo,
             &w.decorate_refs,
             &w.decorate_refs_exclude,
+            w.clear_decorations,
         )?)
     } else {
         None

@@ -1745,10 +1745,11 @@ pub(crate) fn run_line_log(
     let need_decorations =
         decorate_mode != DecorateMode::No || contains_decoration_placeholder(&resolved_fmt);
     let dec_map = if need_decorations {
-        Some(DecorationMap::build(
+        Some(DecorationMap::build_with_options(
             repo,
             &w.decorate_refs,
             &w.decorate_refs_exclude,
+            w.clear_decorations,
         )?)
     } else {
         None

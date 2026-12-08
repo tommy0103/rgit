@@ -87,6 +87,15 @@ pub fn merge_after_fetch(
     } else {
         resolve_ff_mode_from_config(repo.config())
     };
+    let fh_desc = if label.starts_with("branch '")
+        || label.starts_with("tag '")
+        || label.starts_with("remote-tracking branch '")
+        || label.contains(" of ")
+    {
+        Some(label.to_string())
+    } else {
+        None
+    };
     let req = MergeRequest {
         ff_mode,
         squash: opts.squash,
@@ -105,7 +114,7 @@ pub fn merge_after_fetch(
         into_name: None,
         quiet: opts.quiet,
         verbose: opts.verbose,
-        heads: vec![(*fetch_head, label.to_string(), None)],
+        heads: vec![(*fetch_head, label.to_string(), fh_desc)],
     };
     execute_merge(repo, &req)
 }
@@ -1992,7 +2001,13 @@ fn default_merge_title(
     if heads.len() == 1 {
         let (_, ref label, ref fh_desc) = heads[0];
         if let Some(desc) = fh_desc {
-            return Ok(format!("Merge {}{}\n", desc, into_suffix));
+            let self_git_dir = repo.paths().git_dir().to_string_lossy();
+            let self_suffix = format!(" of {}", self_git_dir);
+            let trimmed = desc
+                .strip_suffix(" of .")
+                .or_else(|| desc.strip_suffix(&self_suffix))
+                .unwrap_or(desc.as_str());
+            return Ok(format!("Merge {}{}\n", trimmed, into_suffix));
         }
         let kind = if repo.refs().read(&format!("refs/heads/{}", label))?.is_some() {
             format!("branch '{}'", label)

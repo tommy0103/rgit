@@ -335,6 +335,82 @@ fn recombine_broken_pairs(
     }
 }
 
+/// Prime modulus matching Git's `HASHBASE` in `diffcore-delta.c`.
+const HASHBASE: u32 = 107_927;
+/// Git's internal `MAX_SCORE` (`diff.h`).
+const MAX_SCORE: u64 = 60_000;
+/// Maximum candidate sources retained per destination in Git's `diffcore-rename.c`.
+const NUM_CANDIDATE_PER_DST: usize = 4;
+
+/// Chunk-fingerprint table computed by Git's `diffcore-delta.c` `hash_chars`.
+#[derive(Clone, Debug)]
+struct SpanHashTable {
+    counts: HashMap<u32, u64>,
+    raw_len: usize,
+}
+
+impl SpanHashTable {
+    fn from_bytes(data: &[u8]) -> Self {
+        let mut counts: HashMap<u32, u64> = HashMap::new();
+        let mut acc1: u32 = 0;
+        let mut acc2: u32 = 0;
+        let mut n: u32 = 0;
+        let mut i = 0usize;
+        let len = data.len();
+
+        while i < len {
+            let c = data[i];
+            i += 1;
+            if c == b'\r' && i < len && data[i] == b'\n' {
+                continue;
+            }
+            let old1 = acc1;
+            acc1 = (acc1 << 7) ^ (acc2 >> 25);
+            acc2 = (acc2 << 7) ^ (old1 >> 25);
+            acc1 = acc1.wrapping_add(c as u32);
+            n += 1;
+            if n < 64 && c != b'\n' {
+                continue;
+            }
+            let h = acc1.wrapping_add(acc2.wrapping_mul(0x61)) % HASHBASE;
+            *counts.entry(h).or_insert(0) += n as u64;
+            acc1 = 0;
+            acc2 = 0;
+            n = 0;
+        }
+
+        SpanHashTable {
+            counts,
+            raw_len: len,
+        }
+    }
+
+    fn similarity_raw(&self, dst: &SpanHashTable, min_score: u64) -> u64 {
+        let max_size = self.raw_len.max(dst.raw_len) as u64;
+        if max_size == 0 {
+            return MAX_SCORE;
+        }
+        let min_size = self.raw_len.min(dst.raw_len) as u64;
+        if min_score > 0 && min_size * MAX_SCORE < max_size * min_score {
+            return 0;
+        }
+
+        let mut src_copied: u64 = 0;
+        let (small, large) = if self.counts.len() <= dst.counts.len() {
+            (&self.counts, &dst.counts)
+        } else {
+            (&dst.counts, &self.counts)
+        };
+        for (&h, &c1) in small {
+            if let Some(&c2) = large.get(&h) {
+                src_copied += c1.min(c2);
+            }
+        }
+
+        (src_copied * MAX_SCORE) / max_size
+    }
+}
+
 /// Returns the filename component after the last `/` (or the full path if no `/`).
 #[inline]
 fn path_basename(path: &[u8]) -> &[u8] {
@@ -523,23 +599,35 @@ fn detect_renames(
         }
     }
 
-    // Payload cache shared across Pass 1.5 and Pass 2 so each candidate blob is read at most once.
+    // Payload & fingerprint caches shared across Pass 1.5 and Pass 2 so each candidate blob is
+    // read and hashed at most once.
     let mut payload_cache: HashMap<(u32, ObjectId), Option<Vec<u8>>> = HashMap::new();
-    let preload_payload = |cache: &mut HashMap<(u32, ObjectId), Option<Vec<u8>>>,
-                           mode: u32,
-                           id: ObjectId| {
-        cache
-            .entry((mode, id))
-            .or_insert_with(|| extra.read_payload(odb, Some(mode), Some(&id)));
+    let mut hash_cache: HashMap<(u32, ObjectId), Option<SpanHashTable>> = HashMap::new();
+    let preload_hash = |p_cache: &mut HashMap<(u32, ObjectId), Option<Vec<u8>>>,
+                        h_cache: &mut HashMap<(u32, ObjectId), Option<SpanHashTable>>,
+                        mode: u32,
+                        id: ObjectId| {
+        if !h_cache.contains_key(&(mode, id)) {
+            let payload = p_cache
+                .entry((mode, id))
+                .or_insert_with(|| extra.read_payload(odb, Some(mode), Some(&id)));
+            let table = payload.as_deref().map(SpanHashTable::from_bytes);
+            h_cache.insert((mode, id), table);
+        }
     };
+
+    let min_rename_score = (ro.rename_threshold as u64) * MAX_SCORE / 100;
+    let min_copy_score = (ro.copy_threshold as u64) * MAX_SCORE / 100;
 
     // -----------------------------------------------------------------------
     // Pass 1.5: Inexact basename-first matching (`find_basename_matches` in Git)
     // -----------------------------------------------------------------------
-    // Mirrors Git's `diffcore-rename.c`: before running the full O(N*M) inexact similarity matrix,
+    // Mirrors Git's `diffcore-rename.c`: before running the general inexact similarity matrix,
     // pair unmatched deleted sources and unmatched added destinations that uniquely share the
-    // exact same basename when their similarity meets `rename_threshold` (`t4001.22`).
-    {
+    // exact same basename when their raw similarity meets Git's elevated basename threshold
+    // `0.5 * (minimum_score + MAX_SCORE)` (75% at the default 50% threshold; `t4001.22`).
+    if !detect_copies {
+        let min_basename_score = (min_rename_score + MAX_SCORE) / 2;
         let mut src_by_base: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         for (si, s) in srcs.iter().enumerate() {
             if !s.copy_only && !s.consumed && !is_gitlink_mode(Some(s.mode)) {
@@ -586,27 +674,27 @@ fn detect_renames(
             let s_id = srcs[si].id;
             let d_mode = dsts[di].mode;
             let d_id = dsts[di].id;
-            let sim = {
-                preload_payload(&mut payload_cache, s_mode, s_id);
-                preload_payload(&mut payload_cache, d_mode, d_id);
-                match (
-                    payload_cache.get(&(s_mode, s_id)).and_then(|v| v.as_deref()),
-                    payload_cache.get(&(d_mode, d_id)).and_then(|v| v.as_deref()),
-                ) {
-                    (Some(sb), Some(db)) => similarity_score(sb, db),
-                    _ => continue,
-                }
+            preload_hash(&mut payload_cache, &mut hash_cache, s_mode, s_id);
+            preload_hash(&mut payload_cache, &mut hash_cache, d_mode, d_id);
+            let score = match (
+                hash_cache.get(&(s_mode, s_id)).and_then(|v| v.as_ref()),
+                hash_cache.get(&(d_mode, d_id)).and_then(|v| v.as_ref()),
+            ) {
+                (Some(st), Some(dt)) => st.similarity_raw(dt, min_basename_score),
+                _ => continue,
             };
-            if sim >= ro.rename_threshold {
+            if score >= min_basename_score {
+                let pct = ((score * 100) / MAX_SCORE).min(100) as u8;
                 srcs[si].consumed = true;
                 dsts[di].matched = true;
-                pairings.push((si, di, false, sim));
+                pairings.push((si, di, false, pct));
             }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Pass 2: General inexact similarity matrix with `-l` limit fallback
+    // Pass 2: General inexact similarity matrix with top-4 slots (`NUM_CANDIDATE_PER_DST`)
+    //         and `-l` limit fallback (matching Git's `diffcore-rename.c`)
     // -----------------------------------------------------------------------
     let unmatched_dsts: Vec<usize> = (0..dsts.len())
         .filter(|&di| !dsts[di].matched && !is_gitlink_mode(Some(dsts[di].mode)))
@@ -663,24 +751,83 @@ fn detect_renames(
         }
 
         if !eligible_srcs.is_empty() {
-            // Preload payloads for all eligible candidates once.
+            // Preload payloads & SpanHashTables for all eligible candidates once.
             for &di in &unmatched_dsts {
-                preload_payload(&mut payload_cache, dsts[di].mode, dsts[di].id);
+                preload_hash(
+                    &mut payload_cache,
+                    &mut hash_cache,
+                    dsts[di].mode,
+                    dsts[di].id,
+                );
             }
             for &si in &eligible_srcs {
-                preload_payload(&mut payload_cache, srcs[si].mode, srcs[si].id);
+                preload_hash(
+                    &mut payload_cache,
+                    &mut hash_cache,
+                    srcs[si].mode,
+                    srcs[si].id,
+                );
             }
 
-            let mut scores: Vec<(u8, usize, usize)> = Vec::new();
+            #[derive(Clone, Copy, Debug)]
+            struct DiffScore {
+                src_idx: usize,
+                dst_idx: usize,
+                score: u64,
+                name_score: usize,
+                used: bool,
+            }
+
+            impl DiffScore {
+                const EMPTY: Self = DiffScore {
+                    src_idx: 0,
+                    dst_idx: 0,
+                    score: 0,
+                    name_score: 0,
+                    used: false,
+                };
+            }
+
+            #[inline]
+            fn score_compare(a: &DiffScore, b: &DiffScore) -> std::cmp::Ordering {
+                use std::cmp::Ordering;
+                match (a.used, b.used) {
+                    (false, false) => Ordering::Equal,
+                    (false, true) => Ordering::Greater,
+                    (true, false) => Ordering::Less,
+                    (true, true) => b
+                        .score
+                        .cmp(&a.score)
+                        .then_with(|| b.name_score.cmp(&a.name_score)),
+                }
+            }
+
+            #[inline]
+            fn record_if_better(m: &mut [DiffScore; NUM_CANDIDATE_PER_DST], o: DiffScore) {
+                let mut worst = 0usize;
+                for i in 1..NUM_CANDIDATE_PER_DST {
+                    if score_compare(&m[i], &m[worst]) == std::cmp::Ordering::Greater {
+                        worst = i;
+                    }
+                }
+                if score_compare(&m[worst], &o) == std::cmp::Ordering::Greater {
+                    m[worst] = o;
+                }
+            }
+
+            let mut matrix: Vec<DiffScore> =
+                Vec::with_capacity(unmatched_dsts.len() * NUM_CANDIDATE_PER_DST);
             for &di in &unmatched_dsts {
                 let d_mode = dsts[di].mode;
                 let d_id = dsts[di].id;
-                let Some(db) = payload_cache.get(&(d_mode, d_id)).and_then(|v| v.as_deref()) else {
+                let d_cat = d_mode & 0o170000;
+                let Some(dt) = hash_cache.get(&(d_mode, d_id)).and_then(|v| v.as_ref()) else {
                     continue;
                 };
+                let mut slots = [DiffScore::EMPTY; NUM_CANDIDATE_PER_DST];
                 for &si in &eligible_srcs {
                     let s = &srcs[si];
-                    if (s.mode & 0o170000) != (d_mode & 0o170000) {
+                    if (s.mode & 0o170000) != d_cat {
                         continue;
                     }
                     if s.is_broken && dsts[di].is_broken && s.path == dsts[di].path {
@@ -690,38 +837,53 @@ fn detect_renames(
                     if !is_ren && !detect_copies {
                         continue;
                     }
-                    let thresh = if is_ren {
-                        ro.rename_threshold
+                    let min_score = if is_ren {
+                        min_rename_score
                     } else {
-                        ro.copy_threshold
+                        min_copy_score
                     };
-                    let Some(sb) = payload_cache.get(&(s.mode, s.id)).and_then(|v| v.as_deref())
-                    else {
+                    let Some(st) = hash_cache.get(&(s.mode, s.id)).and_then(|v| v.as_ref()) else {
                         continue;
                     };
-                    let sim = similarity_score(sb, db);
-                    if sim >= thresh {
-                        scores.push((sim, si, di));
-                    }
+                    let score = st.similarity_raw(dt, min_score);
+                    let name_score = if path_basename(&s.path) == path_basename(&dsts[di].path) {
+                        common_suffix_components(&s.path, &dsts[di].path)
+                    } else {
+                        0
+                    };
+                    record_if_better(
+                        &mut slots,
+                        DiffScore {
+                            src_idx: si,
+                            dst_idx: di,
+                            score,
+                            name_score,
+                            used: true,
+                        },
+                    );
                 }
+                matrix.extend_from_slice(&slots);
             }
-            scores.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| srcs[a.1].path.cmp(&srcs[b.1].path))
-                    .then_with(|| dsts[a.2].path.cmp(&dsts[b.2].path))
-            });
-            for (sim, si, di) in scores {
-                if dsts[di].matched {
+
+            matrix.sort_by(score_compare);
+
+            let allow_zero = min_rename_score == 0 || (detect_copies && min_copy_score == 0);
+            for sp in matrix {
+                if !sp.used || (!allow_zero && sp.score == 0) {
+                    break;
+                }
+                if dsts[sp.dst_idx].matched {
                     continue;
                 }
-                let is_ren = !srcs[si].copy_only && !srcs[si].consumed;
-                if is_ren && sim >= ro.rename_threshold {
-                    srcs[si].consumed = true;
-                    dsts[di].matched = true;
-                    pairings.push((si, di, false, sim));
-                } else if detect_copies && sim >= ro.copy_threshold {
-                    dsts[di].matched = true;
-                    pairings.push((si, di, true, sim));
+                let pct = ((sp.score * 100) / MAX_SCORE).min(100) as u8;
+                let is_ren = !srcs[sp.src_idx].copy_only && !srcs[sp.src_idx].consumed;
+                if is_ren && sp.score >= min_rename_score {
+                    srcs[sp.src_idx].consumed = true;
+                    dsts[sp.dst_idx].matched = true;
+                    pairings.push((sp.src_idx, sp.dst_idx, false, pct));
+                } else if detect_copies && sp.score >= min_copy_score {
+                    dsts[sp.dst_idx].matched = true;
+                    pairings.push((sp.src_idx, sp.dst_idx, true, pct));
                 }
             }
         }

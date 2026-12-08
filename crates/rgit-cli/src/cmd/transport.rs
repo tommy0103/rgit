@@ -4148,21 +4148,25 @@ fn run_single_fetch(
 
     // Resolve local URLs/paths via upstream `enter_repo` priority (`foo/.git` > `foo` >
     // `foo.git/.git` > `foo.git`, including gitfiles).
-    let fetch_target = if let Some(rem) = Remote::from_config(&eff_config, remote_name)? {
-        if let Some(url) = rem.effective_fetch_url(&eff_config) {
-            let resolved = resolve_local_url_if_local(&url, false)?;
-            if resolved != url {
-                eff_config.add_command_override(
-                    &format!("remote.{}.url", remote_name),
-                    Some(&resolved),
-                );
+    let (fetch_target, resolved_fetch_url) =
+        if let Some(rem) = Remote::from_config(&eff_config, remote_name)? {
+            let mut resolved_url = display_url.clone();
+            if let Some(url) = rem.effective_fetch_url(&eff_config) {
+                let resolved = resolve_local_url_if_local(&url, false)?;
+                if resolved != url {
+                    eff_config.add_command_override(
+                        &format!("remote.{}.url", remote_name),
+                        Some(&resolved),
+                    );
+                    resolved_url = resolved;
+                }
             }
-        }
-        remote_name.to_string()
-    } else {
-        let rewritten = rewrite_url_with_config(remote_name, &eff_config, false);
-        resolve_local_url_if_local(&rewritten, false)?
-    };
+            (remote_name.to_string(), resolved_url)
+        } else {
+            let rewritten = rewrite_url_with_config(remote_name, &eff_config, false);
+            let resolved = resolve_local_url_if_local(&rewritten, false)?;
+            (resolved.clone(), resolved)
+        };
 
     // Validate fetch refspec destination conflicts & emit criss-cross warnings (`t5536`).
     validate_fetch_refspec_conflicts(&eff_config, &fetch_target, refspecs, fopts.protocol)?;
@@ -4192,6 +4196,52 @@ fn run_single_fetch(
                 before_fh.as_deref(),
             );
             return Err(err);
+        }
+    }
+
+    // Preserve `display_url` (e.g. `.` instead of resolved `/.../.git`) in newly written
+    // FETCH_HEAD entries so downstream `merge`/`pull` formats `branch 'side' of .` properly.
+    if !fopts.dry_run && !fopts.no_write_fetch_head && display_url != resolved_fetch_url {
+        if let Ok(fh_text) = fs::read_to_string(&fh_path) {
+            let of_old = format!(" of {}", resolved_fetch_url);
+            let mut rewritten = String::with_capacity(fh_text.len());
+            let mut changed = false;
+            for line in fh_text.split_inclusive('\n') {
+                let (body, nl) = match line.strip_suffix('\n') {
+                    Some(b) => (b, "\n"),
+                    None => (line, ""),
+                };
+                let mut parts = body.splitn(3, '\t');
+                if let (Some(oid_col), Some(merge_col), Some(desc_col)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if let Some(prefix) = desc_col.strip_suffix(&of_old) {
+                        rewritten.push_str(oid_col);
+                        rewritten.push('\t');
+                        rewritten.push_str(merge_col);
+                        rewritten.push('\t');
+                        rewritten.push_str(prefix);
+                        rewritten.push_str(" of ");
+                        rewritten.push_str(&display_url);
+                        rewritten.push_str(nl);
+                        changed = true;
+                        continue;
+                    } else if desc_col == resolved_fetch_url {
+                        rewritten.push_str(oid_col);
+                        rewritten.push('\t');
+                        rewritten.push_str(merge_col);
+                        rewritten.push('\t');
+                        rewritten.push_str(&display_url);
+                        rewritten.push_str(nl);
+                        changed = true;
+                        continue;
+                    }
+                }
+                rewritten.push_str(line);
+            }
+            if changed {
+                crate::cmd::setup::write_file_atomic_locked(&fh_path, rewritten.as_bytes())?;
+            }
         }
     }
 

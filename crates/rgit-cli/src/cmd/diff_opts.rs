@@ -82,6 +82,54 @@ impl Default for DirstatOpts {
     }
 }
 
+/// Merge diff display mode controlled by `-m`, `-c`, `--cc`, `--remerge-diff`,
+/// `--diff-merges=<mode>`, `--no-diff-merges`, and `log.diffMerges`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffMergesMode {
+    /// Disable merge diffs (`--no-diff-merges` / `--diff-merges=off` / `--diff-merges=none`).
+    Off,
+    /// Enable default merge diff mode (`-m` / `--diff-merges=on` / `--diff-merges=m`),
+    /// resolving to `log.diffMerges` if configured or `Separate` otherwise.
+    Default,
+    /// Separate per-parent diffs (`--diff-merges=separate`).
+    Separate,
+    /// Single diff against first parent (`--diff-merges=first-parent` / `--diff-merges=1`).
+    FirstParent,
+    /// Combined merge diff (`-c` / `--diff-merges=combined` / `--diff-merges=c`).
+    Combined,
+    /// Dense combined merge diff (`--cc` / `--diff-merges=dense-combined` / `--diff-merges=cc`).
+    DenseCombined,
+    /// Remerge diff (`--remerge-diff` / `--diff-merges=remerge` / `--diff-merges=r`).
+    Remerge,
+}
+
+/// Parses a `--diff-merges=<val>` CLI value or `log.diffMerges` config value.
+/// Returns exit-code 128 (`CliError::fatal`) on invalid values.
+pub fn parse_diff_merges_value(val: &str, is_config: bool) -> Result<DiffMergesMode, CliError> {
+    match val.trim() {
+        "off" | "none" => Ok(DiffMergesMode::Off),
+        "on" | "m" if !is_config => Ok(DiffMergesMode::Default),
+        "separate" => Ok(DiffMergesMode::Separate),
+        "first-parent" | "1" => Ok(DiffMergesMode::FirstParent),
+        "combined" | "c" => Ok(DiffMergesMode::Combined),
+        "dense-combined" | "cc" => Ok(DiffMergesMode::DenseCombined),
+        "remerge" | "r" => Ok(DiffMergesMode::Remerge),
+        other => {
+            if is_config {
+                Err(CliError::fatal(format!(
+                    "invalid value for 'log.diffmerges': '{}'",
+                    other
+                )))
+            } else {
+                Err(CliError::fatal(format!(
+                    "invalid value for --diff-merges: {}",
+                    other
+                )))
+            }
+        }
+    }
+}
+
 /// Layout tuning for `--stat` / `--compact-summary`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatOpts {
@@ -166,10 +214,18 @@ pub struct DiffCliOpts {
     pub quiet: bool,
     /// Recurse into subtrees (`-r`, used by `diff-tree`).
     pub recursive: bool,
-    /// Show root commit creation diff (`--root`).
+    /// Show root commit creation diff (`--root` / `--no-root`).
     pub root: bool,
+    /// Whether `--root` or `--no-root` was explicitly passed on the CLI.
+    pub root_explicit: bool,
     /// Combined merge diff (`-c` / `--cc` / `-m` / `--first-parent`).
     pub first_parent_or_combined: Option<String>,
+    /// Last explicit merge-diff mode (`--diff-merges`, `--no-diff-merges`, `-m`, `-c`, `--cc`,
+    /// `--remerge-diff`, `--no-remerge-diff`).
+    pub diff_merges_mode: Option<DiffMergesMode>,
+    /// True when an explicit non-off `--diff-merges=<mode>` requested merge diffs even if no
+    /// diff output format flag (`-p`, `--stat`, `--raw`, ...) was passed.
+    pub diff_merges_implies_patch: bool,
 
     // Extended options:
     /// True if any output format flag was explicitly passed on the CLI.
@@ -338,7 +394,10 @@ impl Default for DiffCliOpts {
             quiet: false,
             recursive: false,
             root: false,
+            root_explicit: false,
             first_parent_or_combined: None,
+            diff_merges_mode: None,
+            diff_merges_implies_patch: false,
             any_format_explicit: false,
             check: false,
             dirstat: None,
@@ -407,6 +466,41 @@ impl Default for DiffCliOpts {
 }
 
 impl DiffCliOpts {
+    /// Applies a merge-diff mode with last-flag-wins precedence.
+    pub fn apply_diff_merges_mode(&mut self, mode: DiffMergesMode, implies_patch: bool) {
+        self.diff_merges_mode = Some(mode);
+        if implies_patch {
+            self.diff_merges_implies_patch = true;
+        } else if mode == DiffMergesMode::Off {
+            self.diff_merges_implies_patch = false;
+        }
+        match mode {
+            DiffMergesMode::Off => {
+                self.first_parent_or_combined = None;
+                self.remerge_diff = Some(false);
+            }
+            DiffMergesMode::Default | DiffMergesMode::Separate => {
+                self.first_parent_or_combined = Some("m".to_string());
+                self.remerge_diff = None;
+            }
+            DiffMergesMode::FirstParent => {
+                self.first_parent_or_combined = Some("first-parent".to_string());
+                self.remerge_diff = None;
+            }
+            DiffMergesMode::Combined => {
+                self.first_parent_or_combined = Some("c".to_string());
+                self.remerge_diff = None;
+            }
+            DiffMergesMode::DenseCombined => {
+                self.first_parent_or_combined = Some("cc".to_string());
+                self.remerge_diff = None;
+            }
+            DiffMergesMode::Remerge => {
+                self.remerge_diff = Some(true);
+            }
+        }
+    }
+
     /// Converts CLI flags into the core [`DiffOptions`] accepted by `rgit-revwalk-diff`.
     pub fn to_diff_options(&self, pathspec: Option<Pathspec>) -> DiffOptions {
         let detect_renames = !self.no_renames && self.detect_renames.is_some();
@@ -1161,6 +1255,11 @@ pub fn parse_diff_opt(
             }
             "--root" => {
                 opts.root = true;
+                opts.root_explicit = true;
+            }
+            "--no-root" => {
+                opts.root = false;
+                opts.root_explicit = true;
             }
             "--no-commit-id" => {
                 opts.no_commit_id = true;
@@ -1172,19 +1271,22 @@ pub fn parse_diff_opt(
                 opts.stdin = true;
             }
             "--cc" => {
-                opts.first_parent_or_combined = Some("cc".to_string());
+                opts.apply_diff_merges_mode(DiffMergesMode::DenseCombined, false);
             }
             "--combined-all-paths" => {
                 opts.combined_all_paths = true;
             }
             "--first-parent" => {
-                opts.first_parent_or_combined = Some("first-parent".to_string());
+                opts.apply_diff_merges_mode(DiffMergesMode::FirstParent, false);
             }
             "--remerge-diff" => {
-                opts.remerge_diff = Some(true);
+                opts.apply_diff_merges_mode(DiffMergesMode::Remerge, false);
             }
             "--no-remerge-diff" => {
-                opts.remerge_diff = Some(false);
+                opts.apply_diff_merges_mode(DiffMergesMode::Off, false);
+            }
+            "--no-diff-merges" => {
+                opts.apply_diff_merges_mode(DiffMergesMode::Off, false);
             }
             "--merge-base" => {
                 opts.merge_base = true;
@@ -1246,6 +1348,9 @@ pub fn parse_diff_opt(
                 } else if let Some(val) = arg.strip_prefix("--inter-hunk-context=") {
                     opts.inter_hunk_context = parse_usize_opt("--inter-hunk-context", val)?;
                     opts.inter_hunk_context_explicit = true;
+                } else if let Some(val) = arg.strip_prefix("--diff-merges=") {
+                    let mode = parse_diff_merges_value(val, false)?;
+                    opts.apply_diff_merges_mode(mode, mode != DiffMergesMode::Off);
                 } else if arg == "--diff-algorithm" {
                     let val = take_next_arg(args, idx, "--diff-algorithm")?;
                     opts.algorithm = parse_diff_algorithm(val)?;
@@ -1519,14 +1624,12 @@ pub fn parse_diff_opt(
                 ci += 1;
             }
             'c' => {
-                opts.first_parent_or_combined = Some("c".to_string());
+                opts.apply_diff_merges_mode(DiffMergesMode::Combined, false);
                 ci += 1;
             }
             'm' => {
                 opts.flag_m = true;
-                if opts.first_parent_or_combined.is_none() {
-                    opts.first_parent_or_combined = Some("m".to_string());
-                }
+                opts.apply_diff_merges_mode(DiffMergesMode::Default, false);
                 ci += 1;
             }
             'v' => {

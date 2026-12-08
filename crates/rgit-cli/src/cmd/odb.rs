@@ -2262,12 +2262,22 @@ fn notes_with_io<R: BufRead, W: Write>(
 
             if new_body.is_empty() && !allow_empty {
                 if notes_map.remove(&target).is_some() {
-                    save_notes_map(&repo, &notes_ref, &notes_map, "Notes removed by 'git notes'")?;
+                    save_notes_map(
+                        &repo,
+                        &notes_ref,
+                        &notes_map,
+                        &format!("Notes removed by 'git notes {}'", subcmd),
+                    )?;
                 }
             } else {
                 let blob_oid = write_object_and_freshen(repo.odb(), ObjectKind::Blob, &new_body)?;
                 notes_map.insert(target, blob_oid);
-                save_notes_map(&repo, &notes_ref, &notes_map, "Notes added by 'git notes'")?;
+                save_notes_map(
+                    &repo,
+                    &notes_ref,
+                    &notes_map,
+                    &format!("Notes added by 'git notes {}'", subcmd),
+                )?;
             }
             Ok(0)
         }

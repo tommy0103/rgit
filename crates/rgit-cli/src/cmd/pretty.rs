@@ -65,6 +65,15 @@ impl DecorationMap {
         include_pats: &[String],
         exclude_pats: &[String],
     ) -> Result<Self, CliError> {
+        Self::build_with_options(repo, include_pats, exclude_pats, false)
+    }
+
+    pub(crate) fn build_with_options(
+        repo: &Repo,
+        include_pats: &[String],
+        exclude_pats: &[String],
+        clear_decorations: bool,
+    ) -> Result<Self, CliError> {
         let mut by_oid: HashMap<ObjectId, Vec<DecorationEntry>> = HashMap::new();
         let refs = repo.refs();
         let odb = repo.odb();
@@ -110,9 +119,13 @@ impl DecorationMap {
             if head_target_ref.as_deref() == Some(name) {
                 continue;
             }
-            if !include_pats.is_empty()
-                && !include_pats.iter().any(|p| ref_pattern_matches(p, name))
-            {
+            if !include_pats.is_empty() {
+                if !include_pats.iter().any(|p| ref_pattern_matches(p, name)) {
+                    continue;
+                }
+            } else if !clear_decorations && name.starts_with("refs/notes/") {
+                // Upstream Git excludes `refs/notes/*` from default decorations unless
+                // `--clear-decorations` or an explicit `--decorate-refs` matches them.
                 continue;
             }
             if exclude_pats.iter().any(|p| ref_pattern_matches(p, name)) {
@@ -131,6 +144,8 @@ impl DecorationMap {
                 (false, false, s.to_string())
             } else if let Some(s) = name.strip_prefix("refs/remotes/") {
                 (false, true, s.to_string())
+            } else if name.starts_with("refs/notes/") {
+                (false, false, name.to_string())
             } else if let Some(s) = name.strip_prefix("refs/") {
                 (false, false, s.to_string())
             } else {
