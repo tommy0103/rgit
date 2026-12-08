@@ -1754,7 +1754,10 @@ pub(crate) fn collect_no_index_diff(
 
     let both_dirs = p1 != "-" && p2 != "-" && Path::new(&p1).is_dir() && Path::new(&p2).is_dir();
     let diff_opts = opts.to_diff_options(None);
-    let mut extra = DiffExtra::default();
+    let mut extra = DiffExtra {
+        attrs: crate::cmd::diff_userdiff::load_no_index_attrs(global, config_ref),
+        ..DiffExtra::default()
+    };
     let mut files = Vec::new();
     let need_hunks = true;
 

@@ -9,6 +9,7 @@ pub mod diff;
 pub mod diff_collect;
 pub mod diff_opts;
 pub mod diff_rename;
+pub mod diff_userdiff;
 pub mod index;
 pub mod line_log;
 pub mod linked_worktree;

@@ -4,12 +4,15 @@
 //! - Pickaxe option validation (`validate_pickaxe_opts`), `.gitattributes` `diff.<driver>.textconv`
 //!   enforcement (`check_pickaxe_textconv`), and per-file pickaxe filtering (`apply_pickaxe`).
 //! - The full Git `line-log` (`-L <start>,<end>:<file>` and `-L :<funcname>:<file>`) engine:
-//!   range specification parsing, funcname boundary detection, `RangeSet` union/merging,
-//!   0-context edit-hunk range mapping across commits, rename following, merge simplification,
-//!   `--parents` parent rewriting, and clipped unified hunk rendering.
+//!   range specification parsing, userdiff-backed funcname boundary detection (sharing
+//!   `cmd::diff_userdiff`), `RangeSet` union/merging, 0-context edit-hunk range mapping across
+//!   commits, rename following, merge simplification, `--parents` parent rewriting, and clipped
+//!   unified hunk rendering.
 
 use crate::cli_util::{peel_to_commit, peel_to_tree, CliError};
 use crate::cmd::diff::{compute_blob_hunks, DiffCliOpts, DiffExtra};
+use crate::cmd::diff_opts::load_worktree_attrs;
+use crate::cmd::diff_userdiff::{resolve_funcname_matcher, FuncnameMatcher};
 use crate::cmd::pretty::{
     contains_decoration_placeholder, format_raw_commit_cli_bytes, lookup_tree_path_oid,
     resolve_pretty_alias_checked, write_pretty_commit_record, CliFormatContext, DecorateMode,
@@ -627,13 +630,6 @@ fn parse_line_log_spec(raw: &str) -> Result<ParsedLineSpec, CliError> {
     })
 }
 
-/// Upstream Git's default xdiff funcname line predicate (`xdiff/xemit.c:def_ff`):
-/// a line starts a function/block header iff its first byte is ASCII alphabetic, `_`, or `$`.
-#[inline]
-fn is_default_funcname_line(line: &[u8]) -> bool {
-    matches!(line.first(), Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$')
-}
-
 /// Tests whether regex `pattern` matches `line` (including zero-width matches like `$`, `^`, `.*`).
 fn regex_matches_line(line: &[u8], pattern: &str) -> Result<bool, CliError> {
     let gopts = GrepOptions {
@@ -654,6 +650,7 @@ fn resolve_line_range(
     rel_file: &str,
     blob: &[u8],
     anchor_1idx: usize,
+    funcname_matcher: &FuncnameMatcher,
 ) -> Result<((usize, usize), usize), CliError> {
     let lines = split_blob_lines(blob);
     let nlines = lines.len();
@@ -672,7 +669,7 @@ fn resolve_line_range(
 
             let mut found_start: Option<usize> = None;
             for idx in (search_start_1idx - 1)..nlines {
-                if is_default_funcname_line(lines[idx].content)
+                if funcname_matcher.is_funcname_line(lines[idx].content)
                     && regex_matches_line(lines[idx].content, func_pat)?
                 {
                     found_start = Some(idx);
@@ -689,7 +686,7 @@ fn resolve_line_range(
             // Extend until the line right before the next funcname header, or EOF.
             let mut end_0 = nlines;
             for idx in (start_0 + 1)..nlines {
-                if is_default_funcname_line(lines[idx].content) {
+                if funcname_matcher.is_funcname_line(lines[idx].content) {
                     end_0 = idx;
                     break;
                 }
@@ -1464,6 +1461,7 @@ pub(crate) fn run_line_log(
     }
 
     // 3. Resolve each `-L` range against the starting commit(s), preserving per-file anchors.
+    let worktree_attrs = load_worktree_attrs(repo);
     let mut commit_ranges: HashMap<ObjectId, LineRangeMap> = HashMap::new();
     for &tip in &start_tips {
         let tip_tree = peel_to_tree(odb, &tip)?;
@@ -1482,8 +1480,21 @@ pub(crate) fn run_line_log(
                 .read(&blob_id)?
                 .ok_or_else(|| CliError::fatal(format!("missing blob {}", blob_id)))?;
             let cur_anchor = anchors.get(&rel_file).copied().unwrap_or(1);
-            let ((lo, hi), next_anchor) =
-                resolve_line_range(spec, &spec.file, blob.data(), cur_anchor)?;
+            let funcname_matcher = match &spec.kind {
+                LineSpecKind::Funcname(_) => resolve_funcname_matcher(
+                    Some(repo.config()),
+                    worktree_attrs.as_ref(),
+                    rel_file.as_bytes(),
+                )?,
+                LineSpecKind::Range { .. } => FuncnameMatcher::Default,
+            };
+            let ((lo, hi), next_anchor) = resolve_line_range(
+                spec,
+                &spec.file,
+                blob.data(),
+                cur_anchor,
+                &funcname_matcher,
+            )?;
             anchors.insert(rel_file.clone(), next_anchor);
             tip_map.entry(rel_file).or_default().add(lo, hi);
         }
@@ -1944,10 +1955,24 @@ mod tests {
         let blob = b"int func1()\n{\n    return F1;\n}\n\nint func2()\n{\n    return F2;\n}\n";
         for pat in ["$", "^", ".*"] {
             let spec = parse_line_log_spec(&format!(":{}:file.c", pat)).unwrap();
-            let ((lo, hi), next_anchor) = resolve_line_range(&spec, "file.c", blob, 1).unwrap();
+            let ((lo, hi), next_anchor) =
+                resolve_line_range(&spec, "file.c", blob, 1, &FuncnameMatcher::Default).unwrap();
             assert_eq!((lo, hi), (0, 5), "pattern {}", pat);
             assert_eq!(next_anchor, 6);
         }
+    }
+
+    #[test]
+    fn resolve_funcname_with_userdiff_driver() {
+        let py = crate::cmd::diff_userdiff::find_builtin_driver("python").unwrap();
+        let matcher =
+            FuncnameMatcher::compile(py.funcname_pattern, true, py.funcname_icase).unwrap();
+        let blob = b"class A:\n    def first(self):\n        return 1\n\n    def second(self):\n        return 2\n";
+        let spec = parse_line_log_spec(":first:mod.py").unwrap();
+        let ((lo, hi), next_anchor) =
+            resolve_line_range(&spec, "mod.py", blob, 1, &matcher).unwrap();
+        assert_eq!((lo, hi), (1, 4));
+        assert_eq!(next_anchor, 5);
     }
 
     #[test]

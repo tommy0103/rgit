@@ -6,6 +6,8 @@
 //! - `cmd::diff_collect`: tree-to-tree (0-byte worktree I/O), tree-to-index, tree-to-worktree,
 //!   index-to-worktree, `--no-index`, and blob diff collection reusing `cmd::pathspec` & `cmd::rev_parse`.
 //! - `cmd::diff_rename`: rename/copy detection, break-rewrite, pickaxe, and diff-filter pipeline.
+//! - `cmd::diff_userdiff`: built-in & custom userdiff drivers (`funcname`, `xfuncname`, `wordRegex`)
+//!   and POSIX ERE/BRE leftmost-longest regex engine.
 //! - `cmd::diff`: patch/stat/raw/check/combined formatters and CLI subcommand entry points.
 
 use crate::cli_util::{
@@ -19,6 +21,9 @@ use crate::cmd::diff_collect::{
     split_diff_range, BlobSpec, DiffPathspec,
 };
 use crate::cmd::diff_opts::{apply_rotate_paths, is_gitlink_mode, order_paths_by_file};
+use crate::cmd::diff_userdiff::{
+    resolve_funcname_matcher, resolve_word_regex, FuncnameMatcher,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::{deflate_zlib, CompressionLevel};
@@ -1986,6 +1991,21 @@ fn emit_patch(
                         }
                     }
                 } else if !f.hunks.is_empty() {
+                    let funcname_matcher =
+                        resolve_funcname_matcher(config, extra.attrs.as_ref(), old_p)?;
+                    let wd_active = opts
+                        .word_diff
+                        .is_some_and(|m| m != WordDiffMode::None)
+                        || opts.word_diff_regex.is_some();
+                    if wd_active {
+                        let _ = resolve_word_regex(
+                            config,
+                            extra.attrs.as_ref(),
+                            old_p,
+                            opts.word_diff_regex.as_deref(),
+                        )?;
+                    }
+
                     let left_hdr = if f.status == DiffStatus::Added {
                         "/dev/null".to_string()
                     } else {
@@ -2070,13 +2090,18 @@ fn emit_patch(
                                 eof_blank_start,
                                 ws_rule,
                                 colors.as_ref(),
+                                Some((&funcname_matcher, &old_ls)),
                                 opts,
                             );
                         }
                     } else {
                         let old_bytes = extra.read_payload(odb, f.old_mode, f.old_id.as_ref());
                         let new_bytes = extra.read_payload(odb, f.new_mode, f.new_id.as_ref());
-                        let old_meta = old_bytes.as_deref().map(line_meta_from_bytes);
+                        let old_lines = old_bytes.as_deref().map(split_raw_lines);
+                        let old_meta = old_lines.as_deref().map(|ls| {
+                            let last_nl = ls.last().map_or(true, |&(_, nl)| nl);
+                            (ls.len(), last_nl)
+                        });
                         let new_meta = new_bytes.as_deref().map(line_meta_from_bytes);
                         let eof_blank_start = new_bytes
                             .as_deref()
@@ -2090,6 +2115,7 @@ fn emit_patch(
                             eof_blank_start,
                             ws_rule,
                             colors.as_ref(),
+                            old_lines.as_deref().map(|ls| (&funcname_matcher, ls)),
                             opts,
                         );
                     }
@@ -2114,7 +2140,17 @@ fn emit_hunks(
     new_meta: Option<(usize, bool)>,
     opts: &DiffCliOpts,
 ) {
-    emit_hunks_colored(out, hunks, old_meta, new_meta, usize::MAX, None, None, opts);
+    emit_hunks_colored(
+        out,
+        hunks,
+        old_meta,
+        new_meta,
+        usize::MAX,
+        None,
+        None,
+        None,
+        opts,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2126,6 +2162,7 @@ fn emit_hunks_colored(
     eof_blank_start: usize,
     ws_rule: Option<WhitespaceRule>,
     colors: Option<&DiffColors>,
+    funcname_ctx: Option<(&FuncnameMatcher, &[(&[u8], bool)])>,
     opts: &DiffCliOpts,
 ) {
     let wd_mode = opts.word_diff.filter(|&m| m != WordDiffMode::None);
@@ -2150,7 +2187,19 @@ fn emit_hunks_colored(
         if let Some(c) = colors {
             out.extend_from_slice(c.reset.as_bytes());
         }
-        if let Some(ref f) = h.funcname {
+        let computed_fn = funcname_ctx.map(|(matcher, old_ls)| {
+            let start_idx = if h.old_count == 0 {
+                h.old_start
+            } else {
+                h.old_start.saturating_sub(1)
+            };
+            matcher.find_funcname_before(old_ls, start_idx)
+        });
+        let hunk_fn: Option<&str> = match &computed_fn {
+            Some(opt) => opt.as_deref(),
+            None => h.funcname.as_deref(),
+        };
+        if let Some(f) = hunk_fn {
             out.push(b' ');
             out.extend_from_slice(f.as_bytes());
         }
