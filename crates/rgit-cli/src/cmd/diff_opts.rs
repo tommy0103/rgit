@@ -274,6 +274,10 @@ pub struct DiffCliOpts {
     pub algorithm_explicit: bool,
     /// Emit ANSI color (`--color=always`).
     pub color: bool,
+    /// Moved-line coloring mode (`--color-moved[=<mode>]`).
+    pub color_moved: Option<String>,
+    /// Moved-line whitespace mode (`--color-moved-ws=<modes>`).
+    pub color_moved_ws: Option<String>,
     /// Quote non-ASCII bytes (`core.quotePath`, default `true`).
     pub quote_non_ascii: bool,
     /// Honour executable bit (`core.fileMode`, default `true`).
@@ -376,6 +380,8 @@ impl Default for DiffCliOpts {
             inter_hunk_context_explicit: false,
             algorithm_explicit: false,
             color: false,
+            color_moved: None,
+            color_moved_ws: None,
             quote_non_ascii: true,
             file_mode: true,
             trust_ctime: true,
@@ -1118,6 +1124,15 @@ pub fn parse_diff_opt(
             "--no-color" => {
                 opts.color = false;
             }
+            "--color-moved" => {
+                opts.color_moved = Some("default".to_string());
+            }
+            "--no-color-moved" => {
+                opts.color_moved = None;
+            }
+            "--no-color-moved-ws" => {
+                opts.color_moved_ws = None;
+            }
             "--pickaxe-regex" => {
                 opts.pickaxe_regex = true;
             }
@@ -1184,8 +1199,7 @@ pub fn parse_diff_opt(
             "--no-textconv" => {
                 opts.allow_textconv = false;
             }
-            "--ext-diff" | "--no-ext-diff"
-            | "--no-color-moved" | "--no-color-moved-ws" | "--no-renames-copy" => {}
+            "--ext-diff" | "--no-ext-diff" | "--no-renames-copy" => {}
             _ => {
                 if let Some(val) = arg.strip_prefix("--unified=") {
                     opts.context = parse_usize_opt("--unified", val)?;
@@ -1312,6 +1326,41 @@ pub fn parse_diff_opt(
                     opts.word_diff_regex = Some(val.to_string());
                 } else if let Some(val) = arg.strip_prefix("--color=") {
                     opts.color = matches!(val, "always" | "true" | "yes");
+                } else if let Some(val) = arg.strip_prefix("--color-moved=") {
+                    match val {
+                        "no" => opts.color_moved = None,
+                        "default" | "plain" | "blocks" | "zebra" | "dimmed-zebra"
+                        | "dimmed_zebra" => {
+                            opts.color_moved = Some(val.to_string());
+                        }
+                        other => {
+                            return Err(CliError::fatal(format!(
+                                "invalid mode '{}' in --color-moved",
+                                other
+                            )));
+                        }
+                    }
+                } else if let Some(val) = arg.strip_prefix("--color-moved-ws=") {
+                    if val == "no" {
+                        opts.color_moved_ws = None;
+                    } else {
+                        for part in val.split(',') {
+                            match part {
+                                "no"
+                                | "ignore-space-at-eol"
+                                | "ignore-space-change"
+                                | "ignore-all-space"
+                                | "allow-indentation-change" => {}
+                                other => {
+                                    return Err(CliError::fatal(format!(
+                                        "invalid mode '{}' in --color-moved-ws",
+                                        other
+                                    )));
+                                }
+                            }
+                        }
+                        opts.color_moved_ws = Some(val.to_string());
+                    }
                 } else if let Some(val) = arg.strip_prefix("--ws-error-highlight=") {
                     opts.ws_error_highlight = Some(val.to_string());
                 } else if arg == "--find-object" {
@@ -1805,6 +1854,33 @@ pub(crate) fn is_symlink_mode(mode: Option<u32>) -> bool {
 // Non-rename diffcore transforms
 // ---------------------------------------------------------------------------
 
+/// Evaluates `.gitattributes` `diff` / `binary` and `diff.<driver>.binary` config for a single
+/// regular-file `path`. Returns `Some(true)` if forced binary, `Some(false)` if forced text, or
+/// `None` if unspecified.
+pub(crate) fn path_binary_attribute(
+    attrs: &AttributeStack,
+    config: Option<&Config>,
+    path: &[u8],
+) -> Option<bool> {
+    if path.is_empty() {
+        return None;
+    }
+    match attrs.get(path, "diff") {
+        AttributeValue::Unset => Some(true),
+        AttributeValue::Set => Some(false),
+        AttributeValue::Value(driver) => {
+            let key = format!("diff.{}.binary", driver);
+            config
+                .and_then(|c| c.get_bool(&key))
+                .and_then(|r| r.ok())
+        }
+        AttributeValue::Unspecified => match attrs.get(path, "binary") {
+            AttributeValue::Set => Some(true),
+            _ => None,
+        },
+    }
+}
+
 /// Applies `.gitattributes` `diff` / `binary` and `diff.<driver>.binary` config overrides to
 /// regular files. Symlinks (`120000`), gitlinks (`160000`), trees (`040000`), and `-a`/`--text`
 /// diffs never consult userdiff binary config by path (see `t4011.8`).
@@ -1837,24 +1913,7 @@ pub(crate) fn apply_binary_attributes(
             .as_deref()
             .or(f.old_path.as_deref())
             .unwrap_or(b"");
-        if path.is_empty() {
-            continue;
-        }
-        let attr_binary: Option<bool> = match attrs.get(path, "diff") {
-            AttributeValue::Unset => Some(true),
-            AttributeValue::Set => Some(false),
-            AttributeValue::Value(driver) => {
-                let key = format!("diff.{}.binary", driver);
-                config
-                    .and_then(|c| c.get_bool(&key))
-                    .and_then(|r| r.ok())
-            }
-            AttributeValue::Unspecified => match attrs.get(path, "binary") {
-                AttributeValue::Set => Some(true),
-                _ => None,
-            },
-        };
-        if let Some(is_bin) = attr_binary {
+        if let Some(is_bin) = path_binary_attribute(attrs, config, path) {
             f.binary = is_bin;
             if is_bin {
                 f.hunks.clear();

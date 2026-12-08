@@ -647,6 +647,14 @@ pub(crate) fn collect_tree_diff(
         Vec::new()
     };
 
+    // Load worktree `.gitattributes` ONLY when patch or whitespace-check output is requested and
+    // there are changed files; never load worktree attributes for `--shortstat`/`--stat`/`--raw`/
+    // `--name-only` so tree-to-tree `diff --shortstat` preserves strictly 0-byte worktree reads.
+    let (show_patch, _) = cli_opts.effective_formats(!cli_opts.plumbing);
+    if !files.is_empty() && !cli_opts.text && (show_patch || cli_opts.check) {
+        extra.attrs = load_worktree_attrs(repo);
+    }
+
     transform_diff_files(
         &mut files,
         Some(repo),

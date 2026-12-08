@@ -2736,12 +2736,38 @@ pub(crate) fn write_pretty_commit_record(
     diff_buf: &[u8],
     first: &mut bool,
 ) -> std::io::Result<()> {
+    write_pretty_commit_record_with_sep(
+        out,
+        formatted_bytes,
+        resolved_name,
+        is_tformat,
+        nul_sep,
+        diff_buf,
+        false,
+        first,
+    )
+}
+
+/// Like [`write_pretty_commit_record`], optionally emitting `---\n` instead of `\n` before
+/// `diff_buf` when both `--stat` and `-p` are active on a non-combined commit (`t4066`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_pretty_commit_record_with_sep(
+    out: &mut dyn std::io::Write,
+    formatted_bytes: &[u8],
+    resolved_name: &str,
+    is_tformat: bool,
+    nul_sep: bool,
+    diff_buf: &[u8],
+    stat_sep: bool,
+    first: &mut bool,
+) -> std::io::Result<()> {
     let is_oneline = resolved_name == "oneline";
     let is_reference = resolved_name == "reference";
     let is_format_not_tformat = resolved_name.starts_with("format:");
     let is_empty_tformat = resolved_name.is_empty() || resolved_name == "tformat:";
     let is_terminated = is_tformat || is_oneline || is_reference;
     let line_term: &[u8] = if nul_sep { b"\0" } else { b"\n" };
+    let diff_sep: &[u8] = if stat_sep { b"---\n" } else { b"\n" };
 
     if is_terminated {
         out.write_all(formatted_bytes)?;
@@ -2750,7 +2776,7 @@ pub(crate) fn write_pretty_commit_record(
         }
         if !diff_buf.is_empty() {
             if !is_oneline && !is_reference && !is_empty_tformat {
-                out.write_all(b"\n")?;
+                out.write_all(diff_sep)?;
             }
             out.write_all(diff_buf)?;
         }
@@ -2760,7 +2786,7 @@ pub(crate) fn write_pretty_commit_record(
         }
         out.write_all(formatted_bytes)?;
         if !diff_buf.is_empty() {
-            out.write_all(b"\n")?;
+            out.write_all(diff_sep)?;
             out.write_all(diff_buf)?;
         }
     } else {
@@ -2771,7 +2797,7 @@ pub(crate) fn write_pretty_commit_record(
         out.write_all(formatted_bytes)?;
         out.write_all(b"\n")?;
         if !diff_buf.is_empty() {
-            out.write_all(b"\n")?;
+            out.write_all(diff_sep)?;
             out.write_all(diff_buf)?;
         }
     }

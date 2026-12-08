@@ -9,12 +9,13 @@ use crate::cli_util::{
 #[cfg(test)]
 use crate::cli_util::{empty_tree_oid, resolve_rev_with_index};
 use crate::cmd::diff::{
-    parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
+    parse_diff_opt, render_commit_diff, render_commit_per_parent_diffs, render_tree_diff,
+    DiffCliOpts,
 };
 use crate::cmd::line_log::{run_line_log, validate_pickaxe_opts};
 use crate::cmd::pretty::{
     contains_decoration_placeholder, display_width, format_raw_commit_cli_bytes,
-    lookup_tree_path_oid, resolve_pretty_alias_checked, write_pretty_commit_record,
+    lookup_tree_path_oid, resolve_pretty_alias_checked, write_pretty_commit_record_with_sep,
     CliFormatContext, DecorateMode, DecorationMap, LenientCommit,
 };
 #[cfg(test)]
@@ -1030,6 +1031,45 @@ fn emit_log_commit(
     let (formatted_bytes, is_tformat) =
         format_raw_commit_cli_bytes(repo, obj.data(), cid, fmt_spec, &fctx)?;
 
+    if show_diff && graph_step.is_none() {
+        let diff_ps = if w.full_diff { None } else { pathspec };
+        if let Some(parent_diffs) =
+            render_commit_per_parent_diffs(repo, cid, diff_ps, &w.diff_opts)?
+        {
+            let (show_patch, _) = w.diff_opts.effective_formats(!w.diff_opts.plumbing);
+            let stat_sep = w.diff_opts.stat && show_patch;
+            let mut emitted_any = false;
+            for (_pid, has_diff, p_buf) in parent_diffs {
+                if has_diff && !p_buf.is_empty() {
+                    write_pretty_commit_record_with_sep(
+                        out,
+                        &formatted_bytes,
+                        resolved_fmt,
+                        is_tformat,
+                        w.nul_sep,
+                        &p_buf,
+                        stat_sep,
+                        first,
+                    )?;
+                    emitted_any = true;
+                }
+            }
+            if !emitted_any {
+                write_pretty_commit_record_with_sep(
+                    out,
+                    &formatted_bytes,
+                    resolved_fmt,
+                    is_tformat,
+                    w.nul_sep,
+                    &[],
+                    false,
+                    first,
+                )?;
+            }
+            return Ok(());
+        }
+    }
+
     let mut diff_buf = Vec::new();
     if show_diff {
         let diff_ps = if w.full_diff { None } else { pathspec };
@@ -1066,16 +1106,36 @@ fn emit_log_commit(
         return Ok(());
     }
 
-    write_pretty_commit_record(
+    let stat_sep = show_diff && should_use_stat_sep(&w.diff_opts, commit_parent_count(obj.data()));
+    write_pretty_commit_record_with_sep(
         out,
         &formatted_bytes,
         resolved_fmt,
         is_tformat,
         w.nul_sep,
         &diff_buf,
+        stat_sep,
         first,
     )?;
     Ok(())
+}
+
+fn commit_parent_count(raw: &[u8]) -> usize {
+    match Commit::parse(raw) {
+        Ok(c) => c.parents().len(),
+        Err(_) => LenientCommit::parse(raw).parents.len(),
+    }
+}
+
+fn should_use_stat_sep(opts: &DiffCliOpts, parent_count: usize) -> bool {
+    let (show_patch, _) = opts.effective_formats(!opts.plumbing);
+    let is_combined = parent_count >= 2
+        && matches!(
+            opts.first_parent_or_combined.as_deref(),
+            Some("c") | Some("cc")
+        )
+        && opts.remerge_diff != Some(true);
+    opts.stat && show_patch && !is_combined
 }
 
 /// Implements `git log --follow <single-file>`: walks history following renames of a single path.
@@ -1745,18 +1805,60 @@ fn show_single_object(
             let (formatted_bytes, is_tformat) =
                 format_raw_commit_cli_bytes(repo, obj.data(), oid, fmt_spec, &fctx)?;
 
+            let show_diff = !diff_opts.no_patch && !quiet;
+            if show_diff {
+                if let Some(parent_diffs) =
+                    render_commit_per_parent_diffs(repo, oid, pathspec, diff_opts)?
+                {
+                    let (show_patch, _) = diff_opts.effective_formats(!diff_opts.plumbing);
+                    let stat_sep = diff_opts.stat && show_patch;
+                    let mut emitted_any = false;
+                    for (_pid, has_diff, p_buf) in parent_diffs {
+                        if has_diff && !p_buf.is_empty() {
+                            write_pretty_commit_record_with_sep(
+                                out,
+                                &formatted_bytes,
+                                resolved_fmt,
+                                is_tformat,
+                                diff_opts.nul_terminated,
+                                &p_buf,
+                                stat_sep,
+                                first_obj,
+                            )?;
+                            emitted_any = true;
+                        }
+                    }
+                    if !emitted_any {
+                        write_pretty_commit_record_with_sep(
+                            out,
+                            &formatted_bytes,
+                            resolved_fmt,
+                            is_tformat,
+                            diff_opts.nul_terminated,
+                            &[],
+                            false,
+                            first_obj,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+
             let mut diff_buf = Vec::new();
-            if !diff_opts.no_patch && !quiet {
+            if show_diff {
                 let _ = render_commit_diff(repo, oid, pathspec, diff_opts, &mut diff_buf)?;
             }
 
-            write_pretty_commit_record(
+            let stat_sep =
+                show_diff && should_use_stat_sep(diff_opts, commit_parent_count(obj.data()));
+            write_pretty_commit_record_with_sep(
                 out,
                 &formatted_bytes,
                 resolved_fmt,
                 is_tformat,
                 diff_opts.nul_terminated,
                 &diff_buf,
+                stat_sep,
                 first_obj,
             )?;
             Ok(())

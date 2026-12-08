@@ -12,34 +12,30 @@
 //!   and POSIX ERE/BRE leftmost-longest regex engine.
 //! - `cmd::diff_word`: word-level diff engine (`--word-diff`, `--color-words`, `--word-diff-regex`).
 //! - `cmd::diff_format`: patch/stat/raw/numstat/dirstat/summary/check/binary/color formatters.
-//! - `cmd::diff`: combined/remerge diff renderers and CLI subcommand entry points.
+//! - `cmd::diff_combined`: combined merge diffs (`-c`, `--cc`, `--combined-all-paths`),
+//!   diff-based lost-line coalescing, first-parent merge stat coordination, unmerged worktree
+//!   combined patches, and `--remerge-diff`.
+//! - `cmd::diff`: tree/commit diff renderers and CLI subcommand entry points.
 
 use crate::cli_util::{
-    abbrev_oid, peel_to_commit, peel_to_tree, quote_path, resolve_rev, resolve_rev_with_index,
-    CliError,
+    abbrev_oid, peel_to_commit, peel_to_tree, resolve_rev, resolve_rev_with_index, CliError,
 };
-use crate::cmd::diff_algo::{compute_blob_hunks, split_raw_lines};
 use crate::cmd::diff_collect::{
     classify_diff_args, collect_blob_diff, collect_index_to_worktree_diff, collect_no_index_diff,
-    collect_tree_diff, collect_tree_to_index_diff, collect_tree_to_worktree_diff, flatten_tree,
+    collect_tree_diff, collect_tree_to_index_diff, collect_tree_to_worktree_diff,
     make_cli_pathspec, path_is_outside_worktree, read_no_index_single, resolve_blob_spec,
     split_diff_range, BlobSpec, DiffPathspec,
 };
-use crate::cmd::diff_format::{
-    fmt_header_prefixed_path, fmt_path, format_oid_for_diff, render_diff_files_internal,
-    write_line_prefixed,
+use crate::cmd::diff_combined::{
+    populate_unmerged_combined_patches, render_combined_diff, render_remerge_diff,
 };
-use crate::cmd::diff_opts::{apply_rotate_paths, order_paths_by_file};
+use crate::cmd::diff_format::{render_diff_files_internal, write_line_prefixed};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
-use rgit_merge_rebase::{merge_commits, MergeOptions};
 use rgit_object::{hash_object, Commit, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, Pathspec};
-use rgit_revwalk_diff::{
-    format_commit, is_binary_blob, merge_base, DiffOptions, DiffStatus, LineKind, PrettyOptions,
-};
-use std::collections::{BTreeMap, BTreeSet};
+use rgit_revwalk_diff::{format_commit, merge_base, PrettyOptions};
 use std::fs;
 use std::io::{self, BufRead, Write};
 
@@ -51,457 +47,6 @@ pub use crate::cmd::diff_opts::{
     WordDiffMode,
 };
 pub(crate) use crate::cmd::diff_opts::DiffExtra;
-
-// ---------------------------------------------------------------------------
-// Combined merge diff (`-c` / `--cc` / `--combined-all-paths`) & `--remerge-diff`
-// ---------------------------------------------------------------------------
-
-/// Renders a combined diff (`-c` or `--cc`) of `result_tree` against `parent_trees`.
-fn render_combined_diff(
-    repo: &Repo,
-    parent_trees: &[ObjectId],
-    result_tree: &ObjectId,
-    pathspec: Option<DiffPathspec<'_>>,
-    opts: &DiffCliOpts,
-    dense: bool,
-    out: &mut dyn Write,
-) -> Result<bool, CliError> {
-    if parent_trees.is_empty() {
-        return Ok(false);
-    }
-    let odb = repo.odb();
-    let mut res_flat = BTreeMap::new();
-    flatten_tree(odb, result_tree, b"", pathspec, None, &mut res_flat)?;
-
-    let mut parent_flats = Vec::with_capacity(parent_trees.len());
-    for pt in parent_trees {
-        let mut fm = BTreeMap::new();
-        flatten_tree(odb, pt, b"", pathspec, None, &mut fm)?;
-        parent_flats.push(fm);
-    }
-
-    let mut all_paths: BTreeSet<Vec<u8>> = res_flat.keys().cloned().collect();
-    for pf in &parent_flats {
-        for k in pf.keys() {
-            all_paths.insert(k.clone());
-        }
-    }
-
-    // Keep paths that differ from ALL parents (both `-c` and `--cc` skip paths identical to
-    // any parent).
-    let mut interesting: Vec<Vec<u8>> = Vec::new();
-    for path in all_paths {
-        let res_entry = res_flat.get(&path).copied();
-        let matches_any_parent = parent_flats
-            .iter()
-            .any(|pf| pf.get(&path).copied() == res_entry);
-        if !matches_any_parent {
-            interesting.push(path);
-        }
-    }
-
-    if let Some(ref order_path) = opts.order_file {
-        order_paths_by_file(&mut interesting, order_path)?;
-    }
-    if let Some(ref rot_target) = opts.rotate_to {
-        apply_rotate_paths(
-            &mut interesting,
-            rot_target,
-            opts.skip_instead_of_rotate,
-            opts.rotate_to_strict,
-        )?;
-    }
-
-    if interesting.is_empty() {
-        return Ok(false);
-    }
-
-    let (show_patch, show_raw) = opts.effective_formats(!opts.plumbing);
-    let num_p = parent_trees.len();
-    let colons = ":".repeat(num_p);
-    let sep = if opts.nul_terminated { '\0' } else { '\t' };
-    let eol = if opts.nul_terminated { '\0' } else { '\n' };
-
-    if show_raw {
-        let mut buf = Vec::new();
-        for path in &interesting {
-            let res_e = res_flat.get(path).copied();
-            buf.extend_from_slice(colons.as_bytes());
-            for pf in &parent_flats {
-                let pm = pf.get(path).map_or(0, |&(m, _)| m);
-                buf.extend_from_slice(format!("{:06o} ", pm).as_bytes());
-            }
-            let rm = res_e.map_or(0, |(m, _)| m);
-            buf.extend_from_slice(format!("{:06o} ", rm).as_bytes());
-            for pf in &parent_flats {
-                let pid = pf.get(path).map(|&(_, id)| id);
-                let hex = format_oid_for_diff(pid.as_ref(), Some(odb), Some(repo.config()), opts, true);
-                buf.extend_from_slice(hex.as_bytes());
-                buf.push(b' ');
-            }
-            let rid = res_e.map(|(_, id)| id);
-            let rhex = format_oid_for_diff(rid.as_ref(), Some(odb), Some(repo.config()), opts, true);
-            buf.extend_from_slice(rhex.as_bytes());
-            buf.push(b' ');
-            for pf in &parent_flats {
-                let pe = pf.get(path).copied();
-                let ch = match (pe, res_e) {
-                    (None, Some(_)) => 'A',
-                    (Some(_), None) => 'D',
-                    (Some((pm, _)), Some((rm, _))) if (pm & 0o170000) != (rm & 0o170000) => 'T',
-                    _ => 'M',
-                };
-                buf.push(ch as u8);
-            }
-            buf.push(sep as u8);
-            if opts.combined_all_paths {
-                for _ in 0..num_p {
-                    buf.extend_from_slice(fmt_path(path, opts).as_bytes());
-                    buf.push(sep as u8);
-                }
-            }
-            buf.extend_from_slice(fmt_path(path, opts).as_bytes());
-            buf.push(eol as u8);
-        }
-        write_line_prefixed(out, &opts.line_prefix, &buf)?;
-    }
-
-    if opts.name_only {
-        let mut buf = Vec::new();
-        for path in &interesting {
-            buf.extend_from_slice(fmt_path(path, opts).as_bytes());
-            buf.push(eol as u8);
-        }
-        write_line_prefixed(out, &opts.line_prefix, &buf)?;
-    }
-
-    if opts.name_status {
-        let mut buf = Vec::new();
-        for path in &interesting {
-            let res_e = res_flat.get(path).copied();
-            for pf in &parent_flats {
-                let pe = pf.get(path).copied();
-                let ch = match (pe, res_e) {
-                    (None, Some(_)) => 'A',
-                    (Some(_), None) => 'D',
-                    (Some((pm, _)), Some((rm, _))) if (pm & 0o170000) != (rm & 0o170000) => 'T',
-                    _ => 'M',
-                };
-                buf.push(ch as u8);
-            }
-            buf.push(sep as u8);
-            buf.extend_from_slice(fmt_path(path, opts).as_bytes());
-            buf.push(eol as u8);
-        }
-        write_line_prefixed(out, &opts.line_prefix, &buf)?;
-    }
-
-    if show_patch {
-        if show_raw || opts.name_only || opts.name_status {
-            write_line_prefixed(out, &opts.line_prefix, b"\n")?;
-        }
-        let extra = DiffExtra::default();
-        let diff_opts = opts.to_diff_options(None);
-        let mut buf = Vec::new();
-
-        for path in &interesting {
-            let res_e = res_flat.get(path).copied();
-            let res_bytes = res_e
-                .and_then(|(m, id)| extra.read_payload(Some(odb), Some(m), Some(&id)))
-                .unwrap_or_default();
-            let mut parent_bytes: Vec<Vec<u8>> = Vec::with_capacity(num_p);
-            let mut any_binary = !opts.text && is_binary_blob(&res_bytes);
-            for pf in &parent_flats {
-                let pb = pf
-                    .get(path)
-                    .and_then(|&(m, id)| extra.read_payload(Some(odb), Some(m), Some(&id)))
-                    .unwrap_or_default();
-                if !opts.text && is_binary_blob(&pb) {
-                    any_binary = true;
-                }
-                parent_bytes.push(pb);
-            }
-
-            let disp = quote_path(path, opts.quote_non_ascii);
-            let header_tag = if dense { "diff --cc" } else { "diff --combined" };
-            buf.extend_from_slice(format!("{} {}\n", header_tag, disp).as_bytes());
-
-            let parent_hexes: Vec<String> = parent_flats
-                .iter()
-                .map(|pf| {
-                    let pid = pf.get(path).map(|&(_, id)| id);
-                    format_oid_for_diff(pid.as_ref(), Some(odb), Some(repo.config()), opts, false)
-                })
-                .collect();
-            let res_hex = format_oid_for_diff(
-                res_e.map(|(_, id)| id).as_ref(),
-                Some(odb),
-                Some(repo.config()),
-                opts,
-                false,
-            );
-            buf.extend_from_slice(
-                format!("index {}..{}\n", parent_hexes.join(","), res_hex).as_bytes(),
-            );
-
-            // Mode header if parent/result modes differ.
-            let res_m = res_e.map_or(0, |(m, _)| m);
-            let parent_modes: Vec<u32> = parent_flats
-                .iter()
-                .map(|pf| pf.get(path).map_or(0, |&(m, _)| m))
-                .collect();
-            if parent_modes.iter().any(|&m| m != res_m) {
-                let pm_strs: Vec<String> =
-                    parent_modes.iter().map(|m| format!("{:06o}", m)).collect();
-                buf.extend_from_slice(
-                    format!("mode {}..{:06o}\n", pm_strs.join(","), res_m).as_bytes(),
-                );
-            }
-
-            if any_binary {
-                buf.extend_from_slice(b"Binary files differ\n");
-                continue;
-            }
-
-            let left_hdr = if parent_flats.iter().all(|pf| !pf.contains_key(path)) {
-                "/dev/null".to_string()
-            } else {
-                fmt_header_prefixed_path(&opts.src_prefix, path, opts)
-            };
-            let right_hdr = if res_e.is_none() {
-                "/dev/null".to_string()
-            } else {
-                fmt_header_prefixed_path(&opts.dst_prefix, path, opts)
-            };
-            buf.extend_from_slice(format!("--- {}\n+++ {}\n", left_hdr, right_hdr).as_bytes());
-
-            // Build combined diff lines against all parents.
-            emit_combined_file_hunks(
-                &mut buf,
-                &parent_bytes,
-                &res_bytes,
-                opts,
-                &diff_opts,
-                dense,
-            )?;
-        }
-        write_line_prefixed(out, &opts.line_prefix, &buf)?;
-    }
-
-    Ok(true)
-}
-
-/// Builds combined multi-parent `@@@ ... @@@` hunks aligning `res_bytes` against each parent.
-fn emit_combined_file_hunks(
-    out: &mut Vec<u8>,
-    parent_bytes: &[Vec<u8>],
-    res_bytes: &[u8],
-    cli_opts: &DiffCliOpts,
-    diff_opts: &DiffOptions,
-    dense: bool,
-) -> Result<(), CliError> {
-    let num_p = parent_bytes.len();
-    let res_lines = split_raw_lines(res_bytes);
-    let rlen = res_lines.len();
-
-    // For each parent p, compute which result lines were added relative to p, and which parent
-    // lines were deleted immediately before each result line slot `0..=rlen`.
-    let mut added_vs_p: Vec<Vec<bool>> = vec![vec![false; rlen]; num_p];
-    let mut lost_before: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![Vec::new(); rlen + 1]; num_p];
-    let mut parent_lens: Vec<usize> = Vec::with_capacity(num_p);
-
-    let mut zero_ctx = diff_opts.clone();
-    zero_ctx.context = 0;
-    zero_ctx.inter_hunk_context = 0;
-
-    for (pi, pb) in parent_bytes.iter().enumerate() {
-        let plines = split_raw_lines(pb);
-        parent_lens.push(plines.len());
-        let hunks = compute_blob_hunks(pb, res_bytes, cli_opts, &zero_ctx)?;
-        for h in hunks {
-            let mut slot = if h.new_count == 0 {
-                h.new_start
-            } else {
-                h.new_start - 1
-            };
-            let mut pending_dels = Vec::new();
-            for l in h.lines {
-                match l.kind {
-                    LineKind::Removed => {
-                        pending_dels.push(l.content);
-                    }
-                    LineKind::Added => {
-                        if !pending_dels.is_empty() {
-                            lost_before[pi][slot.min(rlen)].append(&mut pending_dels);
-                        }
-                        if slot < rlen {
-                            added_vs_p[pi][slot] = true;
-                        }
-                        slot += 1;
-                    }
-                    LineKind::Context => {
-                        if !pending_dels.is_empty() {
-                            lost_before[pi][slot.min(rlen)].append(&mut pending_dels);
-                        }
-                        slot += 1;
-                    }
-                }
-            }
-            if !pending_dels.is_empty() {
-                lost_before[pi][slot.min(rlen)].append(&mut pending_dels);
-            }
-        }
-    }
-
-    // Build combined line stream: `(prefix_chars, content, is_change, is_interesting_for_cc)`.
-    let mut combined: Vec<(Vec<u8>, Vec<u8>, bool, bool)> = Vec::new();
-    for slot in 0..=rlen {
-        for pi in 0..num_p {
-            for del_line in &lost_before[pi][slot] {
-                let mut pfx = vec![b' '; num_p];
-                pfx[pi] = b'-';
-                combined.push((pfx, del_line.clone(), true, true));
-            }
-        }
-        if slot < rlen {
-            let mut pfx = vec![b' '; num_p];
-            let mut any_add = false;
-            for pi in 0..num_p {
-                if added_vs_p[pi][slot] {
-                    pfx[pi] = b'+';
-                    any_add = true;
-                }
-            }
-            combined.push((pfx, res_lines[slot].0.to_vec(), any_add, any_add));
-        }
-    }
-
-    if !combined.iter().any(|&(_, _, chg, _)| chg) {
-        return Ok(());
-    }
-
-    // Group changed lines into hunks with `cli_opts.context` context lines.
-    let ctx = cli_opts.context;
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < combined.len() {
-        if !combined[i].2 {
-            i += 1;
-            continue;
-        }
-        let start = i.saturating_sub(ctx);
-        let mut end = (i + 1 + ctx).min(combined.len());
-        i += 1;
-        while i < combined.len() {
-            if combined[i].2 {
-                let next_start = i.saturating_sub(ctx);
-                if next_start <= end {
-                    end = (i + 1 + ctx).min(combined.len());
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            i += 1;
-        }
-        ranges.push((start, end));
-    }
-
-    let at_marks = "@".repeat(num_p + 1);
-    for (rs, re) in ranges {
-        // In `--cc` (dense) mode, skip hunks where only one parent had changes (not a true merge
-        // interaction) ONLY if there are >1 parents and one parent's column is all spaces AND the
-        // other parent's changes were all taken verbatim? Actually in Git `--cc`, a hunk is shown
-        // if the file itself differs from all parents AND the hunk touches lines; skipping single-
-        // parent hunks happens when all changes in the hunk come from a single parent column with
-        // no interaction — let's check: in our probe above (`git diff-tree --cc HEAD` on `m.txt`
-        // with br1 changing line 4 and br2 changing line 2), Git SHOWED both `- 2 / + 2b` and
-        // ` -4 / +4a` in the same hunk! So when `dense`, we only suppress a hunk if it has zero
-        // changes in `num_p >= 2` when all lines are context.
-        let _ = dense;
-
-        // Compute parent line counts and result line counts covered by `[rs..re]`.
-        let mut p_starts = vec![0usize; num_p];
-        let mut p_counts = vec![0usize; num_p];
-        let mut r_start = 0usize;
-        let mut r_count = 0usize;
-
-        for (idx, (pfx, _, _, _)) in combined.iter().enumerate() {
-            let in_range = idx >= rs && idx < re;
-            let is_res_line = !pfx.contains(&b'-');
-            if is_res_line {
-                if idx < rs {
-                    r_start += 1;
-                } else if in_range {
-                    r_count += 1;
-                }
-            }
-            for pi in 0..num_p {
-                let in_parent = pfx[pi] == b'-' || (is_res_line && pfx[pi] == b' ');
-                if in_parent {
-                    if idx < rs {
-                        p_starts[pi] += 1;
-                    } else if in_range {
-                        p_counts[pi] += 1;
-                    }
-                }
-            }
-        }
-
-        out.extend_from_slice(at_marks.as_bytes());
-        for pi in 0..num_p {
-            let st = if p_counts[pi] == 0 {
-                p_starts[pi]
-            } else {
-                p_starts[pi] + 1
-            };
-            if p_counts[pi] == 1 {
-                out.extend_from_slice(format!(" -{}", st).as_bytes());
-            } else {
-                out.extend_from_slice(format!(" -{},{}", st, p_counts[pi]).as_bytes());
-            }
-        }
-        let rst = if r_count == 0 { r_start } else { r_start + 1 };
-        if r_count == 1 {
-            out.extend_from_slice(format!(" +{} {}\n", rst, at_marks).as_bytes());
-        } else {
-            out.extend_from_slice(format!(" +{},{} {}\n", rst, r_count, at_marks).as_bytes());
-        }
-
-        for (pfx, content, _, _) in &combined[rs..re] {
-            out.extend_from_slice(pfx);
-            out.extend_from_slice(content);
-            out.push(b'\n');
-        }
-    }
-
-    Ok(())
-}
-
-/// Renders a `--remerge-diff` for a 2-parent merge commit by re-running `ort` merge on its
-/// parents via `rgit_merge_rebase::merge_commits` and diffing the remerged tree against the
-/// commit's actual tree.
-fn render_remerge_diff(
-    repo: &Repo,
-    parents: &[ObjectId],
-    commit_tree: &ObjectId,
-    pathspec: Option<DiffPathspec<'_>>,
-    opts: &DiffCliOpts,
-    out: &mut dyn Write,
-) -> Result<bool, CliError> {
-    if parents.len() != 2 {
-        return Ok(false);
-    }
-    let mopts = MergeOptions {
-        allow_unrelated: true,
-        ..MergeOptions::default()
-    };
-    let merged = merge_commits(repo.odb(), &parents[0], &parents[1], &mopts)?;
-    let Some(remerged_tree) = merged.tree else {
-        return Ok(false);
-    };
-    render_tree_diff_ps(repo, Some(&remerged_tree), Some(commit_tree), pathspec, opts, out)
-}
 
 /// Renders a tree-to-tree diff into `out`, returning `Ok(true)` if any difference was found.
 ///
@@ -524,7 +69,7 @@ pub fn render_tree_diff(
     )
 }
 
-fn render_tree_diff_ps(
+pub(crate) fn render_tree_diff_ps(
     repo: &Repo,
     old_tree: Option<&ObjectId>,
     new_tree: Option<&ObjectId>,
@@ -573,6 +118,56 @@ fn peel_commit_tree_lenient(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliErr
             Err(err)
         }
     }
+}
+
+/// Renders a `-m` merge commit's per-parent diffs into separate `(parent_oid, has_diff, bytes)`
+/// buffers so callers (`log`, `show`, `diff-tree`) can emit one commit header per parent with a
+/// diff (`t4048.2`, `t4048.6`). Returns `Ok(None)` for non-merge commits or when `-m` is not the
+/// active merge mode.
+pub(crate) fn render_commit_per_parent_diffs(
+    repo: &Repo,
+    commit_id: &ObjectId,
+    pathspec: Option<&Pathspec>,
+    opts: &DiffCliOpts,
+) -> Result<Option<Vec<(ObjectId, bool, Vec<u8>)>>, CliError> {
+    render_commit_per_parent_diffs_ps(repo, commit_id, pathspec.map(DiffPathspec::Lib), opts)
+}
+
+fn render_commit_per_parent_diffs_ps(
+    repo: &Repo,
+    commit_id: &ObjectId,
+    pathspec: Option<DiffPathspec<'_>>,
+    opts: &DiffCliOpts,
+) -> Result<Option<Vec<(ObjectId, bool, Vec<u8>)>>, CliError> {
+    if opts.remerge_diff == Some(true) || opts.first_parent_or_combined.as_deref() != Some("m") {
+        return Ok(None);
+    }
+    let odb = repo.odb();
+    let obj = odb
+        .read(commit_id)?
+        .ok_or_else(|| CliError::fatal(format!("unable to read commit {}", commit_id)))?;
+    if obj.kind() != ObjectKind::Commit {
+        return Ok(None);
+    }
+    let (commit_tree, parents): (ObjectId, Vec<ObjectId>) = match Commit::parse(obj.data()) {
+        Ok(commit) => (*commit.tree(), commit.parents().to_vec()),
+        Err(err) => {
+            let lc = crate::cmd::pretty::LenientCommit::parse(obj.data());
+            let tree = lc.tree.ok_or_else(|| CliError::from(err))?;
+            (tree, lc.parents)
+        }
+    };
+    if parents.len() < 2 {
+        return Ok(None);
+    }
+    let mut results = Vec::with_capacity(parents.len());
+    for p in parents {
+        let p_tree = peel_commit_tree_lenient(odb, &p)?;
+        let mut buf = Vec::new();
+        let has_diff = render_tree_diff_ps(repo, Some(&p_tree), Some(&commit_tree), pathspec, opts, &mut buf)?;
+        results.push((p, has_diff, buf));
+    }
+    Ok(Some(results))
 }
 
 /// Renders a commit diff (against its parent(s)) into `out`, returning `Ok(true)` if any
@@ -821,6 +416,93 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     opts.recursive = true;
     finalize_relative_opt(&mut opts, repo.prefix());
 
+    // Handle `<rev>^!` parent-exclusion shorthand in `before_dd[0]` (`t4038.3`, `t4038.5`):
+    // - 0 parents (root): tree-to-worktree diff (same as `git diff <rev>`)
+    // - 1 parent: tree-to-tree diff (`<rev>^` -> `<rev>`)
+    // - 2+ parents: combined diff of `<rev>` against its parents
+    if !before_dd.is_empty() && !opts.cached {
+        if let Some(base) = before_dd[0].strip_suffix("^!") {
+            if !base.is_empty() {
+                match resolve_rev(&repo, base) {
+                    Ok(oid) => {
+                        let cid = peel_to_commit(repo.odb(), &oid)?;
+                        let mut path_args: Vec<String> = before_dd[1..].to_vec();
+                        path_args.extend_from_slice(after_dd);
+                        let ps = make_cli_pathspec(global, &repo, &path_args)?;
+                        let ps_ref = ps.as_ref().map(DiffPathspec::Cli);
+                        let obj = repo.odb().read(&cid)?.ok_or_else(|| {
+                            CliError::fatal(format!("unable to read commit {}", cid))
+                        })?;
+                        let (commit_tree, parents) = match Commit::parse(obj.data()) {
+                            Ok(c) => (*c.tree(), c.parents().to_vec()),
+                            Err(err) => {
+                                let lc = crate::cmd::pretty::LenientCommit::parse(obj.data());
+                                let tree = lc.tree.ok_or_else(|| CliError::from(err))?;
+                                (tree, lc.parents)
+                            }
+                        };
+                        let has_diff = if parents.is_empty() {
+                            opts.apply_mnemonic_prefix(repo.config(), "c", "w");
+                            let index = repo.index()?;
+                            let need_hunks = opts.needs_hunks(true);
+                            let (files, extra) = collect_tree_to_worktree_diff(
+                                &repo,
+                                Some(&commit_tree),
+                                &index,
+                                ps_ref,
+                                &opts,
+                                need_hunks,
+                            )?;
+                            with_output_sink(&opts, |out| {
+                                render_diff_files_internal(
+                                    &files,
+                                    Some(repo.odb()),
+                                    Some(repo.config()),
+                                    &extra,
+                                    &opts,
+                                    true,
+                                    out,
+                                )
+                            })?
+                        } else if parents.len() == 1 {
+                            let p_tree = peel_commit_tree_lenient(repo.odb(), &parents[0])?;
+                            with_output_sink(&opts, |out| {
+                                render_tree_diff_ps(
+                                    &repo,
+                                    Some(&p_tree),
+                                    Some(&commit_tree),
+                                    ps_ref,
+                                    &opts,
+                                    out,
+                                )
+                            })?
+                        } else {
+                            let mut p_trees = Vec::with_capacity(parents.len());
+                            for p in &parents {
+                                p_trees.push(peel_commit_tree_lenient(repo.odb(), p)?);
+                            }
+                            let dense = opts.first_parent_or_combined.as_deref() != Some("c");
+                            with_output_sink(&opts, |out| {
+                                render_combined_diff(
+                                    &repo,
+                                    &p_trees,
+                                    &commit_tree,
+                                    ps_ref,
+                                    &opts,
+                                    dense,
+                                    out,
+                                )
+                            })?
+                        };
+                        return Ok(if has_diff && opts.exit_code { 1 } else { 0 });
+                    }
+                    Err(e) if had_dd => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
     // Handle single `A..B` or `A...B` range expression in `before_dd[0]`.
     if !before_dd.is_empty() && !opts.cached {
         if let Some((l_str, r_str, symmetric)) = split_diff_range(&before_dd[0]) {
@@ -1037,61 +719,7 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     // Porcelain `git diff` renders combined `--cc` diffs for unmerged index entries that have
     // both stage 2 (ours) and stage 3 (theirs) plus a working tree file (`t2030.5`).
     if show_patch && opts.stage_filter.is_none() {
-        if let Ok(wt) = repo.work_tree() {
-            let dense = opts.first_parent_or_combined.as_deref() != Some("c");
-            let header_tag = if dense { "diff --cc" } else { "diff --combined" };
-            let default_diff_opts = opts.to_diff_options(None);
-            for f in &files {
-                if f.status != DiffStatus::Unmerged {
-                    continue;
-                }
-                let p = f
-                    .old_path
-                    .as_deref()
-                    .or(f.new_path.as_deref())
-                    .unwrap_or(b"");
-                let (Some(e2), Some(e3)) = (index.get(p, 2), index.get(p, 3)) else {
-                    continue;
-                };
-                let wt_path = wt.join(String::from_utf8_lossy(p).as_ref());
-                let Ok(wt_bytes) = fs::read(&wt_path) else {
-                    continue;
-                };
-                let Ok(Some(o2)) = repo.odb().read(e2.id()) else {
-                    continue;
-                };
-                let Ok(Some(o3)) = repo.odb().read(e3.id()) else {
-                    continue;
-                };
-                let b2 = o2.data().to_vec();
-                let b3 = o3.data().to_vec();
-                let disp = quote_path(p, opts.quote_non_ascii);
-                let mut cc_buf = Vec::new();
-                cc_buf.extend_from_slice(format!("{} {}\n", header_tag, disp).as_bytes());
-                let h2 = format_oid_for_diff(Some(e2.id()), Some(repo.odb()), Some(repo.config()), &opts, false);
-                let h3 = format_oid_for_diff(Some(e3.id()), Some(repo.odb()), Some(repo.config()), &opts, false);
-                let hz = format_oid_for_diff(None, Some(repo.odb()), Some(repo.config()), &opts, false);
-                cc_buf.extend_from_slice(format!("index {},{}..{}\n", h2, h3, hz).as_bytes());
-                if is_binary_blob(&b2) || is_binary_blob(&b3) || is_binary_blob(&wt_bytes) {
-                    cc_buf.extend_from_slice(b"Binary files differ\n");
-                } else {
-                    let left_hdr = fmt_header_prefixed_path(&opts.src_prefix, p, &opts);
-                    let right_hdr = fmt_header_prefixed_path(&opts.dst_prefix, p, &opts);
-                    cc_buf.extend_from_slice(
-                        format!("--- {}\n+++ {}\n", left_hdr, right_hdr).as_bytes(),
-                    );
-                    emit_combined_file_hunks(
-                        &mut cc_buf,
-                        &[b2, b3],
-                        &wt_bytes,
-                        &opts,
-                        &default_diff_opts,
-                        dense,
-                    )?;
-                }
-                extra.unmerged_combined.insert(p.to_vec(), cc_buf);
-            }
-        }
+        populate_unmerged_combined_patches(&repo, &index, &files, &opts, &mut extra)?;
     }
     let has_diff = with_output_sink(&opts, |out| {
         render_diff_files_internal(
@@ -1131,7 +759,12 @@ fn format_diff_tree_commit_header(
         };
         let rendered = format_commit(&commit, fmt, &po, Some(commit_id))?;
         let mut header = rendered;
-        if !header.ends_with('\n') {
+        if opts.nul_terminated {
+            while header.ends_with('\n') {
+                header.pop();
+            }
+            header.push('\0');
+        } else if !header.ends_with('\n') {
             header.push('\n');
         }
         return Ok(header);
@@ -1141,7 +774,8 @@ fn format_diff_tree_commit_header(
     } else {
         commit_id.to_hex()
     };
-    Ok(format!("{}\n", hex))
+    let term = if opts.nul_terminated { '\0' } else { '\n' };
+    Ok(format!("{}{}", hex, term))
 }
 
 fn emit_diff_tree_entry(
@@ -1164,6 +798,25 @@ fn emit_diff_tree_entry(
         if obj.kind() != ObjectKind::Commit {
             // Single non-commit tree-ish: nothing to diff against.
             return Ok(false);
+        }
+        // For `-m` on a merge commit, emit one commit header per parent with a diff.
+        if let Some(parent_diffs) = render_commit_per_parent_diffs_ps(repo, &oid, ps, opts)? {
+            let mut any = false;
+            let header = format_diff_tree_commit_header(repo, &oid, opts)?;
+            for (_parent_id, has_diff, diff_buf) in parent_diffs {
+                if has_diff || opts.always {
+                    if !header.is_empty() {
+                        write_line_prefixed(out, &opts.line_prefix, header.as_bytes())?;
+                    }
+                    if !opts.quiet && !diff_buf.is_empty() {
+                        out.write_all(&diff_buf)?;
+                    }
+                    if has_diff {
+                        any = true;
+                    }
+                }
+            }
+            return Ok(any);
         }
         let mut diff_buf = Vec::new();
         let has_diff = render_commit_diff_ps(repo, &oid, ps, opts, &mut diff_buf)?;
@@ -1255,6 +908,16 @@ fn run_diff_tree(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> 
     let repo = Repo::open(global)?;
     opts.apply_config(repo.config(), false)?;
     finalize_relative_opt(&mut opts, repo.prefix());
+
+    // In `diff-tree`, `--cc` implies `-p` when no explicit output format was requested
+    // (`t4038.22`, `t4038.26`).
+    if opts.first_parent_or_combined.as_deref() == Some("cc")
+        && !opts.any_format_explicit
+        && !opts.no_patch
+    {
+        opts.patch = true;
+        opts.any_format_explicit = true;
+    }
 
     // In `diff-tree`, `-p`/`--stat`/`--numstat`/`--shortstat`/`--summary`/`--dirstat` imply `-r`.
     if opts.patch
@@ -1436,7 +1099,9 @@ mod tests {
     use crate::cmd::diff_collect::read_worktree_entry;
     use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
     use rgit_object::{Signature, Tag, Timestamp};
-    use rgit_revwalk_diff::{diff_trees_with_rename_options, DiffAlgorithm, RenameOptions};
+    use rgit_revwalk_diff::{
+        diff_trees_with_rename_options, DiffAlgorithm, DiffOptions, RenameOptions,
+    };
     use std::env;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
