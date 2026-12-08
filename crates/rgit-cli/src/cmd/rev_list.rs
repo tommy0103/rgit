@@ -7,7 +7,9 @@ use crate::cli_util::{
     peel_to_commit, peel_to_tree, CliError,
 };
 use crate::cmd::diff::{parse_diff_opt, DiffCliOpts};
-use crate::cmd::rev::{format_commit_cli_with_parents, DecorateMode, DecorationMap};
+use crate::cmd::pretty::{
+    format_commit_cli_with_parents, resolve_pretty_alias_checked, DecorateMode, DecorationMap,
+};
 use crate::cmd::rev_objects::{
     map_walk_error, parse_disk_usage_arg, run_rev_list_objects, validate_tag_tips, MissingMode,
     ObjectFilter,
@@ -1220,7 +1222,22 @@ fn collect_index_objects(repo: &Repo) -> Vec<(ObjectId, String, bool)> {
     out
 }
 
+fn record_source(
+    odb: &Odb,
+    source_map: &mut HashMap<ObjectId, String>,
+    oid: ObjectId,
+    name: String,
+) {
+    source_map.entry(oid).or_insert_with(|| name.clone());
+    if let Ok(cid) = peel_to_commit(odb, &oid) {
+        if cid != oid {
+            source_map.entry(cid).or_insert(name);
+        }
+    }
+}
+
 pub(crate) fn push_rev_spec_into_walk_opts(
+    odb: &Odb,
     walk: &mut WalkOpts,
     spec: &RevSpec,
     negated: bool,
@@ -1238,8 +1255,11 @@ pub(crate) fn push_rev_spec_into_walk_opts(
                 walk.include.push(lhs);
                 walk.include.push(rhs);
                 if let Some(l) = label {
-                    walk.source_map.entry(lhs).or_insert_with(|| l.to_string());
-                    walk.source_map.entry(rhs).or_insert_with(|| l.to_string());
+                    let (left_l, right_l) = l.split_once("...").unwrap_or((l, l));
+                    let left_name = if left_l.is_empty() { "HEAD" } else { left_l };
+                    let right_name = if right_l.is_empty() { "HEAD" } else { right_l };
+                    record_source(odb, &mut walk.source_map, lhs, left_name.to_string());
+                    record_source(odb, &mut walk.source_map, rhs, right_name.to_string());
                 }
             }
             return;
@@ -1252,14 +1272,23 @@ pub(crate) fn push_rev_spec_into_walk_opts(
         for &id in &spec.exclude {
             walk.include.push(id);
             if let Some(l) = label {
-                walk.source_map.entry(id).or_insert_with(|| l.to_string());
+                let eff = l
+                    .strip_prefix('^')
+                    .or_else(|| l.split_once("..").map(|(a, _)| a))
+                    .unwrap_or(l);
+                let eff = if eff.is_empty() { "HEAD" } else { eff };
+                record_source(odb, &mut walk.source_map, id, eff.to_string());
             }
         }
     } else {
         for &id in &spec.include {
             walk.include.push(id);
             if let Some(l) = label {
-                walk.source_map.entry(id).or_insert_with(|| l.to_string());
+                let eff = l
+                    .split_once("..")
+                    .map(|(_, b)| if b.is_empty() { "HEAD" } else { b })
+                    .unwrap_or(l);
+                record_source(odb, &mut walk.source_map, id, eff.to_string());
             }
         }
         for &id in &spec.exclude {
@@ -1305,7 +1334,7 @@ pub(crate) fn parse_walk_args(
                 Ok(spec) => {
                     w.saw_rev_arg = true;
                     w.raw_rev_args.push(arg.to_string());
-                    push_rev_spec_into_walk_opts(&mut w, &spec, negated, Some(arg));
+                    push_rev_spec_into_walk_opts(repo.odb(), &mut w, &spec, negated, Some(arg));
                 }
                 Err(err) => {
                     if w.ignore_missing {
@@ -1489,7 +1518,30 @@ pub(crate) fn parse_walk_args(
                         w.exclude.push(oid);
                     } else {
                         w.include.push(oid);
-                        w.source_map.entry(oid).or_insert(name);
+                        record_source(repo.odb(), &mut w.source_map, oid, name);
+                    }
+                }
+            }
+            "--reflog" => {
+                w.saw_rev_arg = true;
+                let mut reflog_oids = HashSet::new();
+                crate::cmd::pack::collect_reflog_oids_dir(
+                    &repo.paths().git_dir().join("logs"),
+                    &mut reflog_oids,
+                );
+                if repo.paths().git_dir() != repo.paths().common_dir() {
+                    crate::cmd::pack::collect_reflog_oids_dir(
+                        &repo.paths().common_dir().join("logs"),
+                        &mut reflog_oids,
+                    );
+                }
+                for oid in reflog_oids {
+                    if let Ok(cid) = peel_to_commit(repo.odb(), &oid) {
+                        if negated {
+                            w.exclude.push(cid);
+                        } else {
+                            w.include.push(cid);
+                        }
                     }
                 }
             }
@@ -1508,7 +1560,7 @@ pub(crate) fn parse_walk_args(
                         w.exclude.push(oid);
                     } else {
                         w.include.push(oid);
-                        w.source_map.entry(oid).or_insert(name);
+                        record_source(repo.odb(), &mut w.source_map, oid, name);
                     }
                 }
             }
@@ -1527,7 +1579,7 @@ pub(crate) fn parse_walk_args(
                         w.exclude.push(oid);
                     } else {
                         w.include.push(oid);
-                        w.source_map.entry(oid).or_insert(name);
+                        record_source(repo.odb(), &mut w.source_map, oid, name);
                     }
                 }
             }
@@ -1546,7 +1598,7 @@ pub(crate) fn parse_walk_args(
                         w.exclude.push(oid);
                     } else {
                         w.include.push(oid);
-                        w.source_map.entry(oid).or_insert(name);
+                        record_source(repo.odb(), &mut w.source_map, oid, name);
                     }
                 }
             }
@@ -1642,7 +1694,7 @@ pub(crate) fn parse_walk_args(
                         w.exclude.push(oid);
                     } else {
                         w.include.push(oid);
-                        w.source_map.entry(oid).or_insert(name);
+                        record_source(repo.odb(), &mut w.source_map, oid, name);
                     }
                 }
             }
@@ -1809,7 +1861,7 @@ pub(crate) fn parse_walk_args(
                     w.exclude.push(oid);
                 } else {
                     w.include.push(oid);
-                    w.source_map.entry(oid).or_insert(name);
+                    record_source(repo.odb(), &mut w.source_map, oid, name);
                 }
             }
             i += 1;
@@ -1830,7 +1882,7 @@ pub(crate) fn parse_walk_args(
                     w.exclude.push(oid);
                 } else {
                     w.include.push(oid);
-                    w.source_map.entry(oid).or_insert(name);
+                    record_source(repo.odb(), &mut w.source_map, oid, name);
                 }
             }
             i += 1;
@@ -1852,7 +1904,7 @@ pub(crate) fn parse_walk_args(
                     w.exclude.push(oid);
                 } else {
                     w.include.push(oid);
-                    w.source_map.entry(oid).or_insert(name);
+                    record_source(repo.odb(), &mut w.source_map, oid, name);
                 }
             }
             i += 1;
@@ -1869,7 +1921,7 @@ pub(crate) fn parse_walk_args(
                     w.exclude.push(oid);
                 } else {
                     w.include.push(oid);
-                    w.source_map.entry(oid).or_insert(name);
+                    record_source(repo.odb(), &mut w.source_map, oid, name);
                 }
             }
             i += 1;
@@ -1979,7 +2031,7 @@ pub(crate) fn parse_walk_args(
             Ok(spec) => {
                 w.saw_rev_arg = true;
                 w.raw_rev_args.push(arg.to_string());
-                push_rev_spec_into_walk_opts(&mut w, &spec, negated, Some(arg));
+                push_rev_spec_into_walk_opts(repo.odb(), &mut w, &spec, negated, Some(arg));
             }
             Err(err) => {
                 if w.ignore_missing {
@@ -2023,7 +2075,7 @@ pub(crate) fn parse_walk_args(
             }
             match parse_rev_spec_with_hint(repo, None, trimmed, DisambiguateHint::Committish) {
                 Ok(spec) => {
-                    push_rev_spec_into_walk_opts(&mut w, &spec, stdin_negated, Some(trimmed));
+                    push_rev_spec_into_walk_opts(repo.odb(), &mut w, &spec, stdin_negated, Some(trimmed));
                 }
                 Err(err) => {
                     if !w.ignore_missing {
@@ -2661,6 +2713,7 @@ pub(crate) fn emit_rev_list_commit_with_parents(
     }
 
     if let Some(ref fmt) = w.pretty {
+        let resolved_fmt = resolve_pretty_alias_checked(repo.config(), fmt)?;
         let obj = repo
             .odb()
             .read(cid)?
@@ -2673,12 +2726,12 @@ pub(crate) fn emit_rev_list_commit_with_parents(
             mailmap: false,
         };
         let is_named = matches!(
-            fmt.as_str(),
+            resolved_fmt.as_str(),
             "oneline" | "short" | "medium" | "full" | "fuller" | "raw" | "email" | "reference"
         );
         let show_commit_hdr = match w.commit_header {
             Some(v) => v,
-            None => !is_named && fmt != "oneline",
+            None => !is_named && resolved_fmt != "oneline",
         };
         let (formatted, is_tformat) = format_commit_cli_with_parents(
             repo,

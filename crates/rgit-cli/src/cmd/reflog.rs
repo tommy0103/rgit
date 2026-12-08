@@ -22,9 +22,12 @@ use crate::cli_util::{
     peel_to_commit, peel_to_tree, read_reflog_for_spec, resolve_worktree_ref_store, CliError,
 };
 use crate::cmd::diff::render_commit_diff;
+use crate::cmd::pretty::{
+    escape_percent, format_raw_commit_cli_bytes, resolve_pretty_alias_checked,
+    write_pretty_commit_record, CliFormatContext, DecorateMode,
+};
 use crate::cmd::rev::{
-    cmd_log, commit_passes_filters_ignoring_age, emit_rev_list_commit, escape_percent,
-    format_commit_cli, resolve_pretty_alias, DecorateMode, WalkOpts,
+    cmd_log, commit_passes_filters_ignoring_age, emit_rev_list_commit, WalkOpts,
 };
 use crate::cmd::rev_parse::{abbreviate_refname, try_expand_at_shorthand};
 use crate::global::GlobalOpts;
@@ -1442,9 +1445,8 @@ pub(crate) fn run_log_walk_reflogs(
         .clone()
         .or_else(|| repo.config().get("format.pretty"))
         .unwrap_or_else(|| "medium".to_string());
-    let resolved_name = resolve_pretty_alias(repo.config(), &fmt_spec);
+    let resolved_name = resolve_pretty_alias_checked(repo.config(), &fmt_spec)?;
     let is_oneline = resolved_name == "oneline";
-    let is_format_not_tformat = resolved_name.starts_with("format:");
 
     let abbrev_commit = match w.abbrev_commit {
         Some(v) => v,
@@ -1499,7 +1501,7 @@ pub(crate) fn run_log_walk_reflogs(
         let oid = item.entry.new_id();
         let selector = format_reflog_selector(item, selector_date_format, now_secs);
 
-        let (formatted, is_tformat) = if is_oneline {
+        let (formatted_bytes, is_tformat) = if is_oneline {
             let oid_str = if abbrev_commit {
                 abbrev_oid(repo.odb(), repo.config(), oid, w.abbrev)
             } else {
@@ -1512,8 +1514,9 @@ pub(crate) fn run_log_walk_reflogs(
                     item.raw_display_ref,
                     selector,
                     item.entry.message()
-                ),
-                false,
+                )
+                .into_bytes(),
+                true,
             )
         } else {
             let effective_spec = if resolved_name.starts_with("format:")
@@ -1529,33 +1532,50 @@ pub(crate) fn run_log_walk_reflogs(
                         | "email"
                         | "reference"
                 ) {
-                expand_reflog_placeholders(
-                    &fmt_spec,
+                let expanded = expand_reflog_placeholders(
+                    &resolved_name,
                     &item.short_ref,
                     &item.raw_display_ref,
                     &selector,
                     &item.entry,
-                )
+                );
+                if expanded.starts_with("format:") || expanded.starts_with("tformat:") {
+                    expanded
+                } else {
+                    format!("tformat:{}", expanded)
+                }
             } else {
-                fmt_spec.clone()
+                resolved_name.clone()
             };
 
-            let (mut text, is_tf) = format_commit_cli(
+            let raw_payload = match repo.odb().read(oid)? {
+                Some(obj) => obj.data().to_vec(),
+                None => commit.serialize(),
+            };
+            let fctx = CliFormatContext {
+                pretty_opts: &popts,
+                abbrev_commit,
+                abbrev_req: w.abbrev,
+                decorations: None,
+                decorate_mode: DecorateMode::No,
+                source_name: None,
+                show_source_in_header: false,
+                mark: None,
+                expand_tabs: w.expand_tabs,
+                show_parents: w.parents,
+                rewritten_parents: None,
+                children_map: None,
+                notes_opt: w.notes.as_ref().map(|o| o.as_deref()),
+                color_enabled: w.diff_opts.color,
+                explicit_cli_date: w.date_format.is_some(),
+                graph_prefix_width: 0,
+            };
+            let (mut bytes, is_tf) = format_raw_commit_cli_bytes(
                 repo,
-                commit,
+                &raw_payload,
                 oid,
                 &effective_spec,
-                &popts,
-                abbrev_commit,
-                w.abbrev,
-                None,
-                DecorateMode::No,
-                None,
-                None,
-                w.expand_tabs,
-                w.parents,
-                None,
-                w.notes.as_ref().map(|o| o.as_deref()),
+                &fctx,
             )?;
 
             if matches!(
@@ -1570,11 +1590,11 @@ pub(crate) fn run_log_walk_reflogs(
                     item.entry.who().email(),
                     item.entry.message()
                 );
-                if let Some(nl) = text.find('\n') {
-                    text.insert_str(nl + 1, &reflog_hdr);
+                if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                    bytes.splice((nl + 1)..(nl + 1), reflog_hdr.into_bytes());
                 }
             }
-            (text, is_tf)
+            (bytes, is_tf)
         };
 
         let mut diff_buf = Vec::new();
@@ -1582,31 +1602,15 @@ pub(crate) fn run_log_walk_reflogs(
             let _ = render_commit_diff(repo, oid, pathspec.as_ref(), &diff_opts, &mut diff_buf)?;
         }
 
-        if !first {
-            if w.nul_sep {
-                out.write_all(&[0u8])?;
-            } else if !is_oneline && !is_tformat && !is_format_not_tformat {
-                writeln!(out)?;
-            }
-        }
-
-        write!(out, "{}", formatted)?;
-        if !is_format_not_tformat || !diff_buf.is_empty() {
-            if !is_tformat || !w.nul_sep {
-                writeln!(out)?;
-            }
-        } else if is_format_not_tformat {
-            writeln!(out)?;
-        }
-
-        if !diff_buf.is_empty() {
-            if !is_oneline {
-                writeln!(out)?;
-            }
-            out.write_all(&diff_buf)?;
-        }
-
-        first = false;
+        write_pretty_commit_record(
+            &mut out,
+            &formatted_bytes,
+            &resolved_name,
+            is_tformat,
+            w.nul_sep,
+            &diff_buf,
+            &mut first,
+        )?;
     }
 
     out.flush()?;

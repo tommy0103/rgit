@@ -11,6 +11,13 @@ use crate::cli_util::{empty_tree_oid, resolve_rev_with_index};
 use crate::cmd::diff::{
     parse_diff_opt, render_commit_diff, render_tree_diff, DiffCliOpts,
 };
+use crate::cmd::pretty::{
+    contains_decoration_placeholder, display_width, format_commit_cli, format_raw_commit_cli_bytes,
+    lookup_tree_path_oid, resolve_pretty_alias_checked, write_pretty_commit_record,
+    CliFormatContext, DecorateMode, DecorationMap,
+};
+#[cfg(test)]
+use crate::cmd::pretty::expand_tabs_in_text;
 use crate::cmd::rev_list::{
     add_sha1_to_sum, cmd_rev_list, cmd_shortlog, commit_passes_filters, compute_commit_patch_id,
     compute_symmetric_side_info, feed_patch_id_line, glob_match, has_post_commit_filters,
@@ -35,12 +42,12 @@ use rgit_hash_zlib::Sha1;
 use rgit_index_worktree::{status as worktree_status, Index, StatusOptions};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec};
+use rgit_refs_config::{Head, IgnoreStack, Pathspec};
 use rgit_revwalk_diff::{
-    diff_blobs, diff_trees_with_rename_options, fork_point, format_commit_with_context,
-    format_tag_with_context, format_timestamp, grep_bytes, independent, is_ancestor, merge_base,
-    merge_base_all, merge_base_octopus, merge_bases_many, peel, DiffOptions, DiffStatus,
-    GrepOptions, IndexView, LineKind, Order, PrettyContext, PrettyOptions, RevWalk,
+    diff_blobs, diff_trees_with_rename_options, fork_point, format_tag_with_context,
+    format_timestamp, grep_bytes, independent, is_ancestor, merge_base, merge_base_all,
+    merge_base_octopus, merge_bases_many, DiffOptions, DiffStatus, GrepOptions, IndexView,
+    LineKind, Order, PrettyContext, PrettyOptions, RevWalk,
 };
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
@@ -264,773 +271,6 @@ fn cmd_merge_base(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     Ok(0)
 }
 
-// ===========================================================================
-// Shared commit/walk helpers: decorations, pretty CLI formatting, patch-id,
-// regex filtering, and WalkOpts parser.
-// ===========================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecorateMode {
-    No,
-    Short,
-    Full,
-    Auto,
-}
-
-#[derive(Clone, Debug)]
-struct DecorationEntry {
-    full_name: String,
-    short_name: String,
-    is_tag: bool,
-    is_head: bool,
-    head_target: Option<String>,
-}
-
-pub(crate) struct DecorationMap {
-    by_oid: HashMap<ObjectId, Vec<DecorationEntry>>,
-}
-
-impl DecorationMap {
-    pub(crate) fn build(
-        repo: &Repo,
-        include_pats: &[String],
-        exclude_pats: &[String],
-    ) -> Result<Self, CliError> {
-        let mut by_oid: HashMap<ObjectId, Vec<DecorationEntry>> = HashMap::new();
-        let refs = repo.refs();
-        let odb = repo.odb();
-
-        let head = refs.read_head()?;
-        let mut head_target_ref: Option<String> = None;
-        match &head {
-            Head::Attached { refname, id } => {
-                head_target_ref = Some(refname.clone());
-                if let Ok(cid) = peel_to_commit(odb, id) {
-                    let short = refname
-                        .strip_prefix("refs/heads/")
-                        .or_else(|| refname.strip_prefix("refs/"))
-                        .unwrap_or(refname)
-                        .to_string();
-                    by_oid.entry(cid).or_default().push(DecorationEntry {
-                        full_name: refname.clone(),
-                        short_name: short,
-                        is_tag: false,
-                        is_head: true,
-                        head_target: Some(refname.clone()),
-                    });
-                }
-            }
-            Head::Detached { id } => {
-                if let Ok(cid) = peel_to_commit(odb, id) {
-                    by_oid.entry(cid).or_default().push(DecorationEntry {
-                        full_name: "HEAD".to_string(),
-                        short_name: "HEAD".to_string(),
-                        is_tag: false,
-                        is_head: true,
-                        head_target: None,
-                    });
-                }
-            }
-            Head::Unborn { .. } => {}
-        }
-
-        for entry in refs.list("refs/")? {
-            let name = entry.name().as_str();
-            if head_target_ref.as_deref() == Some(name) {
-                continue;
-            }
-            if !include_pats.is_empty()
-                && !include_pats.iter().any(|p| ref_pattern_matches(p, name))
-            {
-                continue;
-            }
-            if exclude_pats.iter().any(|p| ref_pattern_matches(p, name)) {
-                continue;
-            }
-            let Some(oid) = resolve_ref_entry(refs, &entry)? else {
-                continue;
-            };
-            let peeled = peel(odb, &oid, ObjectKind::Commit)
-                .ok()
-                .flatten()
-                .unwrap_or(oid);
-            let (is_tag, short_name) = if let Some(s) = name.strip_prefix("refs/tags/") {
-                (true, s.to_string())
-            } else if let Some(s) = name.strip_prefix("refs/heads/") {
-                (false, s.to_string())
-            } else if let Some(s) = name.strip_prefix("refs/remotes/") {
-                (false, s.to_string())
-            } else if let Some(s) = name.strip_prefix("refs/") {
-                (false, s.to_string())
-            } else {
-                (false, name.to_string())
-            };
-            by_oid.entry(peeled).or_default().push(DecorationEntry {
-                full_name: name.to_string(),
-                short_name,
-                is_tag,
-                is_head: false,
-                head_target: None,
-            });
-        }
-
-        Ok(DecorationMap { by_oid })
-    }
-
-    pub(crate) fn format_for(
-        &self,
-        oid: &ObjectId,
-        mode: DecorateMode,
-        wrap_parens: bool,
-        prefix: &str,
-        suffix: &str,
-        separator: &str,
-        pointer: &str,
-        tag_prefix: &str,
-    ) -> String {
-        if mode == DecorateMode::No {
-            return String::new();
-        }
-        let Some(entries) = self.by_oid.get(oid) else {
-            return String::new();
-        };
-        if entries.is_empty() {
-            return String::new();
-        }
-        let full = mode == DecorateMode::Full;
-        let mut parts = Vec::with_capacity(entries.len());
-        for e in entries {
-            if e.is_head {
-                if let Some(ref target) = e.head_target {
-                    let label = if full { target } else { &e.short_name };
-                    parts.push(format!("HEAD{}{}", pointer, label));
-                } else {
-                    parts.push("HEAD".to_string());
-                }
-            } else if e.is_tag {
-                let label = if full { &e.full_name } else { &e.short_name };
-                parts.push(format!("{}{}", tag_prefix, label));
-            } else {
-                let label = if full { &e.full_name } else { &e.short_name };
-                parts.push(label.to_string());
-            }
-        }
-        let joined = parts.join(separator);
-        if wrap_parens {
-            format!("{}{}{}", prefix, joined, suffix)
-        } else {
-            joined
-        }
-    }
-
-    pub(crate) fn is_decorated(&self, oid: &ObjectId) -> bool {
-        self.by_oid
-            .get(oid)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-    }
-}
-
-fn expand_tabs_in_text(text: &str, tabwidth: usize) -> String {
-    if tabwidth == 0 || !text.contains('\t') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    for (idx, line) in text.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let mut col = 0usize;
-        for ch in line.chars() {
-            if ch == '\t' {
-                let spaces = tabwidth - (col % tabwidth);
-                for _ in 0..spaces {
-                    out.push(' ');
-                }
-                col += spaces;
-            } else {
-                out.push(ch);
-                col += 1;
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn escape_percent(s: &str) -> String {
-    if s.contains('%') {
-        s.replace('%', "%%")
-    } else {
-        s.to_string()
-    }
-}
-
-fn parse_trailers_from_message(msg: &str) -> Vec<(String, String)> {
-    let trimmed = msg.trim_end_matches('\n');
-    let Some(last_para_start) = trimmed.rfind("\n\n").map(|p| p + 2).or(Some(0)) else {
-        return Vec::new();
-    };
-    let block = &trimmed[last_para_start..];
-    let mut trailers = Vec::new();
-    for line in block.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            if !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                trailers.push((key.to_string(), v.trim().to_string()));
-            }
-        }
-    }
-    trailers
-}
-
-/// Resolves `pretty.<name>` aliases from config (with cycle guard).
-pub(crate) fn resolve_pretty_alias(config: &Config, name: &str) -> String {
-    let mut cur = name.to_string();
-    for _ in 0..16 {
-        if matches!(
-            cur.as_str(),
-            "oneline" | "short" | "medium" | "full" | "fuller" | "raw" | "email" | "reference"
-        ) || cur.starts_with("format:")
-            || cur.starts_with("tformat:")
-        {
-            return cur;
-        }
-        let key = format!("pretty.{}", cur);
-        match config.get(&key) {
-            Some(val) => cur = val,
-            None => return cur,
-        }
-    }
-    cur
-}
-
-fn read_commit_note(repo: &Repo, oid: &ObjectId, notes_ref: Option<&str>) -> Option<String> {
-    let refname = notes_ref
-        .map(str::to_string)
-        .or_else(|| repo.config().get("notes.displayref"))
-        .or_else(|| repo.config().get("core.notesref"))
-        .unwrap_or_else(|| "refs/notes/commits".to_string());
-    let full_ref = if refname.starts_with("refs/") {
-        refname
-    } else {
-        format!("refs/notes/{}", refname)
-    };
-    let notes_tip = repo.refs().resolve(&full_ref).ok().flatten()?;
-    let tree_id = peel_to_tree(repo.odb(), &notes_tip).ok()?;
-    let hex = oid.to_hex();
-    // Look up both flat `<40hex>` and fanout `<2>/<38>` or `<2>/<2>/<36>`
-    for candidate in [
-        hex.clone(),
-        format!("{}/{}", &hex[..2], &hex[2..]),
-        format!("{}/{}/{}", &hex[..2], &hex[2..4], &hex[4..]),
-    ] {
-        if let Ok(Some(blob_id)) = lookup_tree_path_oid(repo.odb(), &tree_id, &candidate) {
-            if let Ok(Some(obj)) = repo.odb().read(&blob_id) {
-                if obj.kind() == ObjectKind::Blob {
-                    return Some(String::from_utf8_lossy(obj.data()).into_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn lookup_tree_path_oid(
-    odb: &Odb,
-    root_tree: &ObjectId,
-    path: &str,
-) -> Result<Option<ObjectId>, CliError> {
-    let mut cur = *root_tree;
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    for (idx, part) in parts.iter().enumerate() {
-        let Some(obj) = odb.read(&cur)? else {
-            return Ok(None);
-        };
-        if obj.kind() != ObjectKind::Tree {
-            return Ok(None);
-        }
-        let tree = Tree::parse(obj.data())?;
-        let Some(ent) = tree.entries().iter().find(|e| e.name() == part.as_bytes()) else {
-            return Ok(None);
-        };
-        if idx + 1 == parts.len() {
-            return Ok(Some(*ent.id()));
-        }
-        cur = *ent.id();
-    }
-    Ok(Some(cur))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn format_commit_cli(
-    repo: &Repo,
-    commit: &Commit,
-    oid: &ObjectId,
-    format_spec: &str,
-    pretty_opts: &PrettyOptions,
-    abbrev_commit: bool,
-    abbrev_req: Option<usize>,
-    decorations: Option<&DecorationMap>,
-    decorate_mode: DecorateMode,
-    source_name: Option<&str>,
-    mark: Option<char>,
-    expand_tabs: Option<usize>,
-    show_parents: bool,
-    children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
-    notes_opt: Option<Option<&str>>,
-) -> Result<(String, bool), CliError> {
-    format_commit_cli_with_parents(
-        repo,
-        commit,
-        oid,
-        format_spec,
-        pretty_opts,
-        abbrev_commit,
-        abbrev_req,
-        decorations,
-        decorate_mode,
-        source_name,
-        mark,
-        expand_tabs,
-        show_parents,
-        None,
-        children_map,
-        notes_opt,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn format_commit_cli_with_parents(
-    repo: &Repo,
-    commit: &Commit,
-    oid: &ObjectId,
-    format_spec: &str,
-    pretty_opts: &PrettyOptions,
-    abbrev_commit: bool,
-    abbrev_req: Option<usize>,
-    decorations: Option<&DecorationMap>,
-    decorate_mode: DecorateMode,
-    source_name: Option<&str>,
-    mark: Option<char>,
-    expand_tabs: Option<usize>,
-    show_parents: bool,
-    rewritten_parents: Option<&[ObjectId]>,
-    children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
-    notes_opt: Option<Option<&str>>,
-) -> Result<(String, bool), CliError> {
-    // Returns `(formatted_text, is_tformat_or_named_line_terminated)`.
-    let resolved_spec = resolve_pretty_alias(repo.config(), format_spec);
-    let note_text = match notes_opt {
-        Some(None) => None,
-        Some(Some(r)) => read_commit_note(repo, oid, Some(r)),
-        None => read_commit_note(repo, oid, None),
-    };
-    let ctx = PrettyContext {
-        note: note_text.clone(),
-        color: Some(false),
-        now_seconds: None,
-    };
-    let eff_parents = rewritten_parents.unwrap_or_else(|| commit.parents());
-
-    // Named presets
-    match resolved_spec.as_str() {
-        "reference" => {
-            let short_oid = abbrev_oid(repo.odb(), repo.config(), oid, abbrev_req);
-            let subj = commit
-                .message()
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('\r');
-            let date = format_timestamp(commit.author().when(), "short", None)?;
-            return Ok((format!("{} ({}, {})", short_oid, subj, date), false));
-        }
-        "oneline" | "short" | "medium" | "full" | "fuller" | "raw" | "email" => {
-            let mut popts = pretty_opts.clone();
-            popts.abbrev = abbrev_oid(repo.odb(), repo.config(), oid, abbrev_req).len();
-            let mut rendered =
-                format_commit_with_context(commit, &resolved_spec, &popts, Some(oid), &ctx)?;
-
-            // Apply --abbrev-commit, --parents, --children, --source, --decorate to the commit header line
-            let display_oid = if abbrev_commit {
-                abbrev_oid(repo.odb(), repo.config(), oid, abbrev_req)
-            } else {
-                oid.to_hex()
-            };
-            let full_hex = oid.to_hex();
-
-            let mut header_extra = String::new();
-            if show_parents {
-                for p in eff_parents {
-                    let pid = if abbrev_commit {
-                        abbrev_oid(repo.odb(), repo.config(), p, abbrev_req)
-                    } else {
-                        p.to_hex()
-                    };
-                    header_extra.push(' ');
-                    header_extra.push_str(&pid);
-                }
-            }
-            if let Some(cmap) = children_map {
-                if let Some(ch) = cmap.get(oid) {
-                    for c in ch {
-                        let cid = if abbrev_commit {
-                            abbrev_oid(repo.odb(), repo.config(), c, abbrev_req)
-                        } else {
-                            c.to_hex()
-                        };
-                        header_extra.push(' ');
-                        header_extra.push_str(&cid);
-                    }
-                }
-            }
-            if let Some(src) = source_name {
-                header_extra.push('\t');
-                header_extra.push_str(src);
-            }
-            let dec = decorations
-                .map(|d| d.format_for(oid, decorate_mode, true, " (", ")", ", ", " -> ", "tag: "))
-                .unwrap_or_default();
-            header_extra.push_str(&dec);
-
-            let effective_tw = expand_tabs.unwrap_or_else(|| match resolved_spec.as_str() {
-                "medium" | "full" | "fuller" => 8,
-                _ => 0,
-            });
-
-            if resolved_spec == "oneline" {
-                let mark_pfx = mark.map(|c| format!("{}", c)).unwrap_or_default();
-                if let Some(rest) = rendered.strip_prefix(&full_hex) {
-                    rendered = format!("{}{}{}{}", mark_pfx, display_oid, header_extra, rest);
-                }
-            } else if resolved_spec == "email" {
-                if effective_tw > 0 {
-                    let mut out_lines = Vec::new();
-                    let mut in_body = false;
-                    for line in rendered.split('\n') {
-                        if !in_body && line.is_empty() {
-                            in_body = true;
-                            out_lines.push(line.to_string());
-                        } else if in_body {
-                            out_lines.push(expand_tabs_in_text(line, effective_tw));
-                        } else {
-                            out_lines.push(line.to_string());
-                        }
-                    }
-                    rendered = out_lines.join("\n");
-                }
-            } else {
-                let mark_pfx = mark.map(|c| format!("{} ", c)).unwrap_or_default();
-                let prefix = format!("commit {}", full_hex);
-                if let Some(rest) = rendered.strip_prefix(&prefix) {
-                    rendered = format!(
-                        "commit {}{}{}{}",
-                        mark_pfx, display_oid, header_extra, rest
-                    );
-                }
-                if effective_tw > 0 {
-                    // Expand tabs in the indented message body lines (lines starting with 4 spaces)
-                    let mut out_lines = Vec::new();
-                    let mut in_body = false;
-                    for line in rendered.split('\n') {
-                        if !in_body && line.is_empty() {
-                            in_body = true;
-                            out_lines.push(line.to_string());
-                        } else if in_body && line.starts_with("    ") {
-                            let expanded = expand_tabs_in_text(&line[4..], effective_tw);
-                            out_lines.push(format!("    {}", expanded));
-                        } else {
-                            out_lines.push(line.to_string());
-                        }
-                    }
-                    rendered = out_lines.join("\n");
-                }
-                if let Some(ref nt) = note_text {
-                    if !nt.is_empty() && notes_opt != Some(None) {
-                        rendered.push_str("\n\nNotes:\n");
-                        for line in nt.trim_end_matches('\n').lines() {
-                            rendered.push_str("    ");
-                            rendered.push_str(line);
-                            rendered.push('\n');
-                        }
-                        while rendered.ends_with('\n') {
-                            rendered.pop();
-                        }
-                    }
-                }
-            }
-            return Ok((rendered, false));
-        }
-        _ => {}
-    }
-
-    // Custom format: `format:<tpl>`, `tformat:<tpl>`, or raw `<tpl>` (defaults to tformat in --format)
-    let (is_tformat, tpl) = if let Some(rest) = resolved_spec.strip_prefix("format:") {
-        (false, rest)
-    } else if let Some(rest) = resolved_spec.strip_prefix("tformat:") {
-        (true, rest)
-    } else {
-        (true, resolved_spec.as_str())
-    };
-
-    // Fast path for `%H` (used heavily by `log -n 200 --format=%H`)
-    if tpl == "%H" {
-        return Ok((oid.to_hex(), is_tformat));
-    }
-
-    // Pre-expand CLI-context placeholders (`%d`, `%D`, `%S`, `%m`, `%(decorate...)`, `%(trailers...)`,
-    // `%h` with unique repo abbrev, `%P`/`%p` with rewritten parents + unique repo abbrev) before
-    // delegating to pretty crate.
-    let expanded_tpl = pre_expand_cli_placeholders(
-        repo,
-        commit,
-        oid,
-        tpl,
-        abbrev_req,
-        decorations,
-        decorate_mode,
-        source_name,
-        mark,
-        rewritten_parents,
-    );
-
-    let mut popts = pretty_opts.clone();
-    popts.abbrev = abbrev_oid(repo.odb(), repo.config(), oid, abbrev_req).len();
-    let wrapped = format!("format:{}", expanded_tpl);
-    let rendered = format_commit_with_context(commit, &wrapped, &popts, Some(oid), &ctx)?;
-    Ok((rendered, is_tformat))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pre_expand_cli_placeholders(
-    repo: &Repo,
-    commit: &Commit,
-    oid: &ObjectId,
-    tpl: &str,
-    abbrev_req: Option<usize>,
-    decorations: Option<&DecorationMap>,
-    decorate_mode: DecorateMode,
-    source_name: Option<&str>,
-    mark: Option<char>,
-    rewritten_parents: Option<&[ObjectId]>,
-) -> String {
-    let bytes = tpl.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 32);
-    let mut i = 0usize;
-
-    while i < len {
-        if bytes[i] != b'%' {
-            let ch = tpl[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if i + 1 >= len {
-            out.push('%');
-            break;
-        }
-        if bytes[i + 1] == b'%' {
-            out.push_str("%%");
-            i += 2;
-            continue;
-        }
-
-        // Check magic modifier (%+, %-, %<space>)
-        let (magic, idx) = if matches!(bytes[i + 1], b'+' | b'-' | b' ') && i + 2 < len {
-            (Some(bytes[i + 1]), i + 2)
-        } else {
-            (None, i + 1)
-        };
-
-        let apply_val = |out: &mut String, val: &str, magic: Option<u8>| {
-            let esc = escape_percent(val);
-            match magic {
-                Some(b'+') => {
-                    if !esc.is_empty() {
-                        out.push('\n');
-                        out.push_str(&esc);
-                    }
-                }
-                Some(b' ') => {
-                    if !esc.is_empty() {
-                        out.push(' ');
-                        out.push_str(&esc);
-                    }
-                }
-                Some(b'-') => {
-                    if esc.is_empty() {
-                        while out.ends_with('\n') {
-                            out.pop();
-                        }
-                    } else {
-                        out.push_str(&esc);
-                    }
-                }
-                _ => out.push_str(&esc),
-            }
-        };
-
-        match bytes[idx] {
-            b'h' => {
-                let s = abbrev_oid(repo.odb(), repo.config(), oid, abbrev_req);
-                apply_val(&mut out, &s, magic);
-                i = idx + 1;
-            }
-            b'P' => {
-                let ps = rewritten_parents.unwrap_or_else(|| commit.parents());
-                let s = ps
-                    .iter()
-                    .map(|p| p.to_hex())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                apply_val(&mut out, &s, magic);
-                i = idx + 1;
-            }
-            b'p' => {
-                let ps = rewritten_parents.unwrap_or_else(|| commit.parents());
-                let s = ps
-                    .iter()
-                    .map(|p| abbrev_oid(repo.odb(), repo.config(), p, abbrev_req))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                apply_val(&mut out, &s, magic);
-                i = idx + 1;
-            }
-            b't' => {
-                let s = abbrev_oid(repo.odb(), repo.config(), commit.tree(), abbrev_req);
-                apply_val(&mut out, &s, magic);
-                i = idx + 1;
-            }
-            b'd' => {
-                let eff_mode = if decorate_mode == DecorateMode::No {
-                    DecorateMode::Short
-                } else {
-                    decorate_mode
-                };
-                let dec = decorations
-                    .map(|d| d.format_for(oid, eff_mode, true, " (", ")", ", ", " -> ", "tag: "))
-                    .unwrap_or_default();
-                apply_val(&mut out, &dec, magic);
-                i = idx + 1;
-            }
-            b'D' => {
-                let eff_mode = if decorate_mode == DecorateMode::No {
-                    DecorateMode::Short
-                } else {
-                    decorate_mode
-                };
-                let dec = decorations
-                    .map(|d| d.format_for(oid, eff_mode, false, "", "", ", ", " -> ", "tag: "))
-                    .unwrap_or_default();
-                apply_val(&mut out, &dec, magic);
-                i = idx + 1;
-            }
-            b'S' => {
-                apply_val(&mut out, source_name.unwrap_or(""), magic);
-                i = idx + 1;
-            }
-            b'm' => {
-                let s = mark.map(|c| c.to_string()).unwrap_or_else(|| ">".to_string());
-                apply_val(&mut out, &s, magic);
-                i = idx + 1;
-            }
-            b'(' => {
-                if let Some(close_rel) = tpl[idx + 1..].find(')') {
-                    let atom = &tpl[idx + 1..idx + 1 + close_rel];
-                    if atom == "decorate" || atom.starts_with("decorate:") {
-                        let mut pfx = " (".to_string();
-                        let mut sfx = ")".to_string();
-                        let mut sep = ", ".to_string();
-                        let mut ptr = " -> ".to_string();
-                        let mut tag = "tag: ".to_string();
-                        if let Some(opts_str) = atom.strip_prefix("decorate:") {
-                            for kv in opts_str.split(',') {
-                                if let Some((k, v)) = kv.split_once('=') {
-                                    match k {
-                                        "prefix" => pfx = v.to_string(),
-                                        "suffix" => sfx = v.to_string(),
-                                        "separator" => sep = v.to_string(),
-                                        "pointer" => ptr = v.to_string(),
-                                        "tag" => tag = v.to_string(),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        let eff_mode = if decorate_mode == DecorateMode::No {
-                            DecorateMode::Short
-                        } else {
-                            decorate_mode
-                        };
-                        let val = decorations
-                            .map(|d| d.format_for(oid, eff_mode, true, &pfx, &sfx, &sep, &ptr, &tag))
-                            .unwrap_or_default();
-                        apply_val(&mut out, &val, magic);
-                        i = idx + 1 + close_rel + 1;
-                        continue;
-                    }
-                    if atom == "trailers" || atom.starts_with("trailers:") {
-                        let trailers = parse_trailers_from_message(commit.message());
-                        let mut only_val = false;
-                        let mut filter_key: Option<String> = None;
-                        let mut sep = "\n".to_string();
-                        let mut key_value_sep = ": ".to_string();
-                        if let Some(opts_str) = atom.strip_prefix("trailers:") {
-                            for part in opts_str.split(',') {
-                                if part == "valueonly" {
-                                    only_val = true;
-                                } else if let Some(k) = part.strip_prefix("key=") {
-                                    filter_key = Some(k.to_ascii_lowercase());
-                                } else if let Some(s) = part.strip_prefix("separator=") {
-                                    sep = s.to_string();
-                                } else if let Some(s) = part.strip_prefix("key_value_separator=") {
-                                    key_value_sep = s.to_string();
-                                }
-                            }
-                        }
-                        let mut parts = Vec::new();
-                        for (k, v) in trailers {
-                            if let Some(ref fk) = filter_key {
-                                if k.to_ascii_lowercase() != *fk {
-                                    continue;
-                                }
-                            }
-                            if only_val {
-                                parts.push(v);
-                            } else {
-                                parts.push(format!("{}{}{}", k, key_value_sep, v));
-                            }
-                        }
-                        let joined = if parts.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{}\n", parts.join(&sep))
-                        };
-                        apply_val(&mut out, &joined, magic);
-                        i = idx + 1 + close_rel + 1;
-                        continue;
-                    }
-                }
-                // Unknown `%(...)` — pass through unchanged
-                out.push('%');
-                i += 1;
-            }
-            _ => {
-                // Pass through intact for `format_commit_with_context`.
-                out.push('%');
-                i += 1;
-            }
-        }
-    }
-
-    out
-}
-
 pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
     let mut w = parse_walk_args(&repo, opts, args, true)?;
@@ -1080,6 +320,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         .clone()
         .or_else(|| repo.config().get("format.pretty"))
         .unwrap_or_else(|| "medium".to_string());
+    let resolved_fmt = resolve_pretty_alias_checked(repo.config(), &fmt_spec)?;
 
     let abbrev_commit = match w.abbrev_commit {
         Some(v) => v,
@@ -1106,9 +347,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
 
     let need_decorations = decorate_mode != DecorateMode::No
         || w.simplify_by_decoration
-        || fmt_spec.contains("%d")
-        || fmt_spec.contains("%D")
-        || fmt_spec.contains("%(decorate");
+        || contains_decoration_placeholder(&resolved_fmt);
 
     let dec_map = if need_decorations {
         Some(DecorationMap::build(
@@ -1164,6 +403,7 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
             opts,
             &w,
             &fmt_spec,
+            &resolved_fmt,
             abbrev_commit,
             dec_map.as_ref(),
             decorate_mode,
@@ -1192,6 +432,8 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         mailmap: false,
     };
 
+    let mut source_map = std::mem::take(&mut w.source_map);
+
     // Build lazy RevWalk when not using exact simplification or `--no-walk`.
     if can_stream_lazily {
         let mut walk = RevWalk::new(repo.odb());
@@ -1212,9 +454,11 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
 
         // Ultra-fast lazy path: `log -n 200 --format=%H <tag>` (zero redundant reads, bounded pack I/O!)
         if !show_diff
-            && (fmt_spec == "%H" || fmt_spec == "format:%H" || fmt_spec == "tformat:%H")
+            && (resolved_fmt == "%H"
+                || resolved_fmt == "format:%H"
+                || resolved_fmt == "tformat:%H")
         {
-            let is_tformat = !fmt_spec.starts_with("format:");
+            let is_tformat = !resolved_fmt.starts_with("format:");
             let mut first = true;
             while let Some(cid) = walk.next()? {
                 if !first && !is_tformat {
@@ -1234,28 +478,25 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
                 }
                 first = false;
             }
-            if !first && !is_tformat {
-                if w.nul_sep {
-                    out.write_all(&[0u8])?;
-                } else {
-                    writeln!(out)?;
-                }
-            }
             out.flush()?;
             return Ok(0);
         }
 
         let mut first = true;
         while let Some(cid) = walk.next()? {
+            propagate_commit_source(repo.odb(), &cid, None, &mut source_map);
+            let src_name = source_map.get(&cid).map(|s| s.as_str());
             emit_log_commit(
                 &repo,
                 &w,
                 &cid,
                 &fmt_spec,
+                &resolved_fmt,
                 &popts,
                 abbrev_commit,
                 dec_map.as_ref(),
                 decorate_mode,
+                src_name,
                 None,
                 None,
                 None,
@@ -1357,6 +598,21 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
         || w.diff_opts.find_object.is_some()
         || w.diff_opts.diff_filter.is_some();
 
+    // Propagate `%S` source names across parents in forward walk order.
+    if !source_map.is_empty() {
+        if w.reverse {
+            for cid in commits.iter().rev() {
+                let rparents = rewritten_parents.get(cid).map(|v| v.as_slice());
+                propagate_commit_source(repo.odb(), cid, rparents, &mut source_map);
+            }
+        } else {
+            for cid in &commits {
+                let rparents = rewritten_parents.get(cid).map(|v| v.as_slice());
+                propagate_commit_source(repo.odb(), cid, rparents, &mut source_map);
+            }
+        }
+    }
+
     let mut graph = if w.graph {
         Some(CommitGraph::new())
     } else {
@@ -1411,15 +667,18 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
 
         let mark = side_info.as_ref().and_then(|si| si.display_mark(cid, &w));
         let rparents = rewritten_parents.get(cid).map(|v| v.as_slice());
+        let src_name = source_map.get(cid).map(|s| s.as_str());
         emit_log_commit(
             &repo,
             &w,
             cid,
             &fmt_spec,
+            &resolved_fmt,
             &popts,
             abbrev_commit,
             dec_map.as_ref(),
             decorate_mode,
+            src_name,
             mark,
             rparents,
             children_map.as_ref(),
@@ -1437,16 +696,44 @@ pub(crate) fn cmd_log(opts: &GlobalOpts, args: &[String], whatchanged: bool) -> 
     Ok(0)
 }
 
+fn propagate_commit_source(
+    odb: &Odb,
+    cid: &ObjectId,
+    rewritten_parents: Option<&[ObjectId]>,
+    source_map: &mut HashMap<ObjectId, String>,
+) {
+    let Some(src) = source_map.get(cid).cloned() else {
+        return;
+    };
+    if let Some(rps) = rewritten_parents {
+        for &p in rps {
+            source_map.entry(p).or_insert_with(|| src.clone());
+        }
+        return;
+    }
+    if let Ok(Some(obj)) = odb.read(cid) {
+        if obj.kind() == ObjectKind::Commit {
+            if let Ok(c) = Commit::parse(obj.data()) {
+                for &p in c.parents() {
+                    source_map.entry(p).or_insert_with(|| src.clone());
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_log_commit(
     repo: &Repo,
     w: &WalkOpts,
     cid: &ObjectId,
     fmt_spec: &str,
+    resolved_fmt: &str,
     popts: &PrettyOptions,
     abbrev_commit: bool,
     dec_map: Option<&DecorationMap>,
     decorate_mode: DecorateMode,
+    source_name: Option<&str>,
     mark: Option<char>,
     rewritten_parents: Option<&[ObjectId]>,
     children_map: Option<&HashMap<ObjectId, Vec<ObjectId>>>,
@@ -1463,35 +750,40 @@ fn emit_log_commit(
         .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
     let commit = Commit::parse(obj.data())?;
 
-    let src_name = if w.source {
-        w.source_map.get(cid).map(|s| s.as_str())
+    // Compute `--graph` prefix before formatting so `graph_prefix_width` is available to
+    // absolute column padding (`%<|(N)`, `%>|(N)`, `%><|(N)`).
+    let graph_step = if let Some(ref mut gr) = graph {
+        let graph_parents = rewritten_parents.unwrap_or_else(|| commit.parents());
+        Some(gr.advance(cid, graph_parents))
     } else {
         None
     };
+    let graph_prefix_width = graph_step
+        .as_ref()
+        .map(|(fp, _, _)| display_width(fp))
+        .unwrap_or(0);
 
     let notes_ref = w.notes.as_ref().map(|o| o.as_deref());
-    let (formatted, is_tformat) = format_commit_cli_with_parents(
-        repo,
-        &commit,
-        cid,
-        fmt_spec,
-        popts,
+    let fctx = CliFormatContext {
+        pretty_opts: popts,
         abbrev_commit,
-        w.abbrev,
-        dec_map,
+        abbrev_req: w.abbrev,
+        decorations: dec_map,
         decorate_mode,
-        src_name,
+        source_name,
+        show_source_in_header: w.source,
         mark,
         expand_tabs,
-        w.parents,
+        show_parents: w.parents,
         rewritten_parents,
         children_map,
-        notes_ref,
-    )?;
-
-    let resolved_name = resolve_pretty_alias(repo.config(), fmt_spec);
-    let is_oneline = resolved_name == "oneline";
-    let is_format_not_tformat = resolved_name.starts_with("format:");
+        notes_opt: notes_ref,
+        color_enabled: w.diff_opts.color,
+        explicit_cli_date: w.date_format.is_some(),
+        graph_prefix_width,
+    };
+    let (formatted_bytes, is_tformat) =
+        format_raw_commit_cli_bytes(repo, obj.data(), cid, fmt_spec, &fctx)?;
 
     let mut diff_buf = Vec::new();
     if show_diff {
@@ -1499,54 +791,45 @@ fn emit_log_commit(
         let _ = render_commit_diff(repo, cid, diff_ps, &w.diff_opts, &mut diff_buf)?;
     }
 
-    if let Some(ref mut gr) = graph {
-        let graph_parents = rewritten_parents.unwrap_or_else(|| commit.parents());
-        let (first_pfx, cont_pfx, post_lines) = gr.advance(cid, graph_parents);
-        let lines: Vec<&str> = formatted.split('\n').collect();
-        for (idx, line) in lines.iter().enumerate() {
+    if let Some((first_pfx, cont_pfx, post_lines)) = graph_step {
+        let is_oneline = resolved_fmt == "oneline";
+        let is_reference = resolved_fmt == "reference";
+        for (idx, line) in formatted_bytes.split(|&b| b == b'\n').enumerate() {
             if idx == 0 {
-                writeln!(out, "{}{}", first_pfx, line)?;
+                out.write_all(first_pfx.as_bytes())?;
             } else {
-                writeln!(out, "{}{}", cont_pfx, line)?;
+                out.write_all(cont_pfx.as_bytes())?;
             }
+            out.write_all(line)?;
+            out.write_all(b"\n")?;
         }
         for pl in &post_lines {
             writeln!(out, "{}", pl)?;
         }
         if !diff_buf.is_empty() {
             writeln!(out, "{}", cont_pfx.trim_end())?;
-            for dline in String::from_utf8_lossy(&diff_buf).lines() {
-                writeln!(out, "{}{}", cont_pfx, dline)?;
+            let trimmed = diff_buf.strip_suffix(b"\n").unwrap_or(&diff_buf);
+            for dline in trimmed.split(|&b| b == b'\n') {
+                out.write_all(cont_pfx.as_bytes())?;
+                out.write_all(dline)?;
+                out.write_all(b"\n")?;
             }
-        } else if !is_oneline && !is_tformat {
+        } else if !is_oneline && !is_tformat && !is_reference {
             writeln!(out, "{}", cont_pfx.trim_end())?;
         }
         *first = false;
         return Ok(());
     }
 
-    // Separator between consecutive commits
-    if !*first {
-        if w.nul_sep {
-            out.write_all(&[0u8])?;
-        } else if !is_oneline && !is_tformat {
-            writeln!(out)?;
-        }
-    }
-
-    write!(out, "{}", formatted)?;
-    if !is_format_not_tformat || !diff_buf.is_empty() {
-        writeln!(out)?;
-    }
-
-    if !diff_buf.is_empty() {
-        if !is_oneline {
-            writeln!(out)?;
-        }
-        out.write_all(&diff_buf)?;
-    }
-
-    *first = false;
+    write_pretty_commit_record(
+        out,
+        &formatted_bytes,
+        resolved_fmt,
+        is_tformat,
+        w.nul_sep,
+        &diff_buf,
+        first,
+    )?;
     Ok(())
 }
 
@@ -1557,6 +840,7 @@ fn run_log_follow(
     opts: &GlobalOpts,
     w: &WalkOpts,
     fmt_spec: &str,
+    resolved_fmt: &str,
     abbrev_commit: bool,
     dec_map: Option<&DecorationMap>,
     decorate_mode: DecorateMode,
@@ -1665,10 +949,12 @@ fn run_log_follow(
             w,
             &cid,
             fmt_spec,
+            resolved_fmt,
             &popts,
             abbrev_commit,
             dec_map,
             decorate_mode,
+            w.source_map.get(&cid).map(|s| s.as_str()),
             None,
             None,
             None,
@@ -2101,17 +1387,17 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let fmt_spec = pretty
         .or_else(|| repo.config().get("format.pretty"))
         .unwrap_or_else(|| "medium".to_string());
+    let resolved_fmt = resolve_pretty_alias_checked(repo.config(), &fmt_spec)?;
     let abbrev_commit_flag = abbrev_commit.unwrap_or(false);
     let decorate_mode = decorate.unwrap_or(DecorateMode::No);
     let need_dec = decorate_mode != DecorateMode::No
-        || fmt_spec.contains("%d")
-        || fmt_spec.contains("%D")
-        || fmt_spec.contains("%(decorate");
+        || contains_decoration_placeholder(&resolved_fmt);
     let dec_map = if need_dec {
         Some(DecorationMap::build(&repo, &[], &[])?)
     } else {
         None
     };
+    let explicit_cli_date = date_format.is_some();
     let popts = PrettyOptions {
         abbrev: abbrev.unwrap_or(7),
         date_format: date_format
@@ -2137,7 +1423,9 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     &cid,
                     raw_rev,
                     &fmt_spec,
+                    &resolved_fmt,
                     &popts,
+                    explicit_cli_date,
                     abbrev_commit_flag,
                     abbrev,
                     dec_map.as_ref(),
@@ -2161,7 +1449,9 @@ fn cmd_show(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             &oid,
             raw_rev,
             &fmt_spec,
+            &resolved_fmt,
             &popts,
+            explicit_cli_date,
             abbrev_commit_flag,
             abbrev,
             dec_map.as_ref(),
@@ -2185,7 +1475,9 @@ fn show_single_object(
     oid: &ObjectId,
     display_name: &str,
     fmt_spec: &str,
+    resolved_fmt: &str,
     popts: &PrettyOptions,
+    explicit_cli_date: bool,
     abbrev_commit: bool,
     abbrev: Option<usize>,
     dec_map: Option<&DecorationMap>,
@@ -2246,7 +1538,9 @@ fn show_single_object(
                 &target_id,
                 &target_id.to_hex(),
                 fmt_spec,
+                resolved_fmt,
                 popts,
+                explicit_cli_date,
                 abbrev_commit,
                 abbrev,
                 dec_map,
@@ -2260,44 +1554,41 @@ fn show_single_object(
             )
         }
         ObjectKind::Commit => {
-            let commit = Commit::parse(obj.data())?;
-            let (formatted, is_tformat) = format_commit_cli(
-                repo,
-                &commit,
-                oid,
-                fmt_spec,
-                popts,
+            let fctx = CliFormatContext {
+                pretty_opts: popts,
                 abbrev_commit,
-                abbrev,
-                dec_map,
+                abbrev_req: abbrev,
+                decorations: dec_map,
                 decorate_mode,
-                None,
-                None,
+                source_name: None,
+                show_source_in_header: false,
+                mark: None,
                 expand_tabs,
-                false,
-                None,
-                None,
-            )?;
-            let resolved_name = resolve_pretty_alias(repo.config(), fmt_spec);
-            let is_oneline = resolved_name == "oneline";
+                show_parents: false,
+                rewritten_parents: None,
+                children_map: None,
+                notes_opt: None,
+                color_enabled: diff_opts.color,
+                explicit_cli_date,
+                graph_prefix_width: 0,
+            };
+            let (formatted_bytes, is_tformat) =
+                format_raw_commit_cli_bytes(repo, obj.data(), oid, fmt_spec, &fctx)?;
 
-            if !*first_obj && !is_oneline && !is_tformat {
-                writeln!(out)?;
-            }
-            write!(out, "{}", formatted)?;
-            writeln!(out)?;
-
+            let mut diff_buf = Vec::new();
             if !diff_opts.no_patch && !quiet {
-                let mut diff_buf = Vec::new();
                 let _ = render_commit_diff(repo, oid, pathspec, diff_opts, &mut diff_buf)?;
-                if !diff_buf.is_empty() {
-                    if !is_oneline {
-                        writeln!(out)?;
-                    }
-                    out.write_all(&diff_buf)?;
-                }
             }
-            *first_obj = false;
+
+            write_pretty_commit_record(
+                out,
+                &formatted_bytes,
+                resolved_fmt,
+                is_tformat,
+                diff_opts.nul_terminated,
+                &diff_buf,
+                first_obj,
+            )?;
             Ok(())
         }
     }
@@ -2787,22 +2078,298 @@ fn cmd_name_rev(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 // `describe`
 // ===========================================================================
 
+#[derive(Clone, Debug)]
+pub(crate) struct DescribeCliOpts {
+    pub(crate) use_tags: bool,
+    pub(crate) use_all: bool,
+    pub(crate) long_fmt: bool,
+    pub(crate) abbrev: Option<usize>,
+    pub(crate) max_candidates: usize,
+    pub(crate) exact_match: bool,
+    pub(crate) first_parent: bool,
+    pub(crate) always: bool,
+    pub(crate) debug: bool,
+    pub(crate) match_pats: Vec<String>,
+    pub(crate) exclude_pats: Vec<String>,
+}
+
+impl Default for DescribeCliOpts {
+    fn default() -> Self {
+        DescribeCliOpts {
+            use_tags: false,
+            use_all: false,
+            long_fmt: false,
+            abbrev: None,
+            max_candidates: 10,
+            exact_match: false,
+            first_parent: false,
+            always: false,
+            debug: false,
+            match_pats: Vec::new(),
+            exclude_pats: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DescribeTagCandidate {
+    name: String,
+    prio: u8,
+    date: i64,
+}
+
+enum DescribeOutcome {
+    Described(String),
+    NoExactMatch,
+    NoNamesFound,
+}
+
+fn collect_describe_tag_map(
+    repo: &Repo,
+    dopts: &DescribeCliOpts,
+) -> Result<HashMap<ObjectId, DescribeTagCandidate>, CliError> {
+    let odb = repo.odb();
+    // Priority: annotated tag (2) > lightweight tag (1) > other ref (0).
+    let mut tag_map: HashMap<ObjectId, DescribeTagCandidate> = HashMap::new();
+    for entry in repo.refs().list("refs/")? {
+        let full = entry.name().as_str();
+        let is_tag = full.starts_with("refs/tags/");
+        if !is_tag && !dopts.use_all {
+            continue;
+        }
+        let Some(oid) = resolve_ref_entry(repo.refs(), &entry)? else {
+            continue;
+        };
+        let Some(obj) = odb.read(&oid)? else {
+            continue;
+        };
+        let (is_annotated, tag_date, commit_oid) = if obj.kind() == ObjectKind::Tag {
+            let td = Tag::parse(obj.data())
+                .ok()
+                .and_then(|t| t.tagger().map(|s| s.when().seconds()))
+                .unwrap_or(0);
+            let Ok(cid) = peel_to_commit(odb, &oid) else {
+                continue;
+            };
+            (true, td, cid)
+        } else if obj.kind() == ObjectKind::Commit {
+            let cd = Commit::parse(obj.data())
+                .ok()
+                .map(|c| c.committer().when().seconds())
+                .unwrap_or(0);
+            (false, cd, oid)
+        } else {
+            continue;
+        };
+
+        if is_tag && !is_annotated && !dopts.use_tags && !dopts.use_all {
+            continue;
+        }
+
+        let short_name = if let Some(t) = full.strip_prefix("refs/tags/") {
+            if dopts.use_all {
+                format!("tags/{}", t)
+            } else {
+                t.to_string()
+            }
+        } else if let Some(h) = full.strip_prefix("refs/heads/") {
+            format!("heads/{}", h)
+        } else if let Some(r) = full.strip_prefix("refs/remotes/") {
+            format!("remotes/{}", r)
+        } else {
+            full.strip_prefix("refs/").unwrap_or(full).to_string()
+        };
+
+        let match_target = full.strip_prefix("refs/tags/").unwrap_or(&short_name);
+        if !dopts.match_pats.is_empty()
+            && !dopts
+                .match_pats
+                .iter()
+                .any(|p| glob_match(p, match_target, false))
+        {
+            continue;
+        }
+        if !dopts.exclude_pats.is_empty()
+            && dopts
+                .exclude_pats
+                .iter()
+                .any(|p| glob_match(p, match_target, false))
+        {
+            continue;
+        }
+
+        let prio = if is_tag && is_annotated {
+            2
+        } else if is_tag {
+            1
+        } else {
+            0
+        };
+        let cand = DescribeTagCandidate {
+            name: short_name,
+            prio,
+            date: tag_date,
+        };
+        let replace = match tag_map.get(&commit_oid) {
+            None => true,
+            Some(old) => (cand.prio, cand.date, &cand.name) > (old.prio, old.date, &old.name),
+        };
+        if replace {
+            tag_map.insert(commit_oid, cand);
+        }
+    }
+    Ok(tag_map)
+}
+
+fn describe_commit_with_map(
+    repo: &Repo,
+    commit_oid: &ObjectId,
+    dopts: &DescribeCliOpts,
+    tag_map: &HashMap<ObjectId, DescribeTagCandidate>,
+    default_abbrev: Option<usize>,
+) -> Result<DescribeOutcome, CliError> {
+    let odb = repo.odb();
+    let abbrev_len = default_abbrev;
+    let short_hash = if abbrev_len == Some(0) {
+        String::new()
+    } else {
+        abbrev_oid(odb, repo.config(), commit_oid, abbrev_len)
+    };
+
+    // Check exact match first
+    if let Some(cand) = tag_map.get(commit_oid) {
+        let out = if dopts.long_fmt && abbrev_len != Some(0) {
+            format!("{}-0-g{}", cand.name, short_hash)
+        } else {
+            cand.name.clone()
+        };
+        return Ok(DescribeOutcome::Described(out));
+    }
+
+    if dopts.exact_match || dopts.max_candidates == 0 {
+        if dopts.always {
+            return Ok(DescribeOutcome::Described(abbrev_oid(
+                odb,
+                repo.config(),
+                commit_oid,
+                default_abbrev,
+            )));
+        }
+        return Ok(DescribeOutcome::NoExactMatch);
+    }
+
+    // Walk backwards from commit_oid (priority queue by commit date descending)
+    // to find up to `max_candidates` reachable tagged commits, then compute exact
+    // `commit ^tag` depth for each candidate and choose the one with minimal depth.
+    let mut found_tags: Vec<(ObjectId, DescribeTagCandidate)> = Vec::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut queue: BinaryHeap<(i64, ObjectId)> = BinaryHeap::new();
+    seen.insert(*commit_oid);
+    queue.push((read_commit_time(odb, commit_oid), *commit_oid));
+
+    while let Some((_, cur)) = queue.pop() {
+        if cur != *commit_oid {
+            if let Some(cand) = tag_map.get(&cur) {
+                found_tags.push((cur, cand.clone()));
+                if found_tags.len() >= dopts.max_candidates {
+                    break;
+                }
+            }
+        }
+        if let Some(obj) = odb.read(&cur)? {
+            if obj.kind() == ObjectKind::Commit {
+                if let Ok(c) = Commit::parse(obj.data()) {
+                    let ps: &[ObjectId] = if dopts.first_parent {
+                        &c.parents()[..c.parents().len().min(1)]
+                    } else {
+                        c.parents()
+                    };
+                    for &p in ps {
+                        if seen.insert(p) {
+                            queue.push((read_commit_time(odb, &p), p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if found_tags.is_empty() {
+        if dopts.always {
+            return Ok(DescribeOutcome::Described(abbrev_oid(
+                odb,
+                repo.config(),
+                commit_oid,
+                default_abbrev,
+            )));
+        }
+        return Ok(DescribeOutcome::NoNamesFound);
+    }
+
+    // Score each candidate by exact number of commits in `commit_oid ^tag_oid`.
+    let mut best_cand: Option<(usize, DescribeTagCandidate)> = None;
+    for (tag_oid, cand) in found_tags {
+        let mut walk = RevWalk::new(odb);
+        walk.push(*commit_oid);
+        walk.hide(tag_oid);
+        if dopts.first_parent {
+            walk.set_first_parent(true);
+        }
+        let depth = walk.collect_all()?.len();
+        if dopts.debug {
+            eprintln!("  {} ({})", cand.name, depth);
+        }
+        let better = match &best_cand {
+            None => true,
+            Some((bd, bc)) => {
+                if depth != *bd {
+                    depth < *bd
+                } else if cand.prio != bc.prio {
+                    cand.prio > bc.prio
+                } else {
+                    cand.date > bc.date
+                }
+            }
+        };
+        if better {
+            best_cand = Some((depth, cand));
+        }
+    }
+
+    let (depth, cand) = best_cand.expect("non-empty");
+    let out = if abbrev_len == Some(0) {
+        cand.name
+    } else {
+        format!("{}-{}-g{}", cand.name, depth, short_hash)
+    };
+    Ok(DescribeOutcome::Described(out))
+}
+
+/// Describes a single commit OID silently (returns `Ok(None)` if no matching tag is found)
+/// for `%(describe[:options])` pretty formatting.
+pub(crate) fn describe_commit_oid(
+    repo: &Repo,
+    commit_oid: &ObjectId,
+    dopts: &DescribeCliOpts,
+) -> Result<Option<String>, CliError> {
+    let tag_map = collect_describe_tag_map(repo, dopts)?;
+    let default_abbrev = dopts.abbrev.or_else(|| {
+        repo.config()
+            .get("core.abbrev")
+            .and_then(|s| s.parse::<usize>().ok())
+    });
+    match describe_commit_with_map(repo, commit_oid, dopts, &tag_map, default_abbrev)? {
+        DescribeOutcome::Described(s) => Ok(Some(s)),
+        DescribeOutcome::NoExactMatch | DescribeOutcome::NoNamesFound => Ok(None),
+    }
+}
+
 fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
-    let mut use_tags = false;
-    let mut use_all = false;
-    let mut long_fmt = false;
-    let mut abbrev: Option<usize> = None;
-    let mut max_candidates: usize = 10;
-    let mut exact_match = false;
-    let mut first_parent = false;
-    let mut always = false;
+    let mut dopts = DescribeCliOpts::default();
     let mut contains = false;
-    let mut debug = false;
     let mut dirty_mark: Option<String> = None;
     let mut broken_mark: Option<String> = None;
-    let mut match_pats: Vec<String> = Vec::new();
-    let mut exclude_pats: Vec<String> = Vec::new();
     let mut revs: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -2816,22 +2383,22 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
         if !end_opts && a.starts_with('-') && a.len() > 1 {
             match a.as_str() {
-                "--tags" => use_tags = true,
-                "--no-tags" => use_tags = false,
-                "--all" => use_all = true,
-                "--no-all" => use_all = false,
-                "--long" => long_fmt = true,
-                "--no-long" => long_fmt = false,
-                "--exact-match" => exact_match = true,
-                "--no-exact-match" => exact_match = false,
-                "--first-parent" => first_parent = true,
-                "--no-first-parent" => first_parent = false,
-                "--always" => always = true,
-                "--no-always" => always = false,
+                "--tags" => dopts.use_tags = true,
+                "--no-tags" => dopts.use_tags = false,
+                "--all" => dopts.use_all = true,
+                "--no-all" => dopts.use_all = false,
+                "--long" => dopts.long_fmt = true,
+                "--no-long" => dopts.long_fmt = false,
+                "--exact-match" => dopts.exact_match = true,
+                "--no-exact-match" => dopts.exact_match = false,
+                "--first-parent" => dopts.first_parent = true,
+                "--no-first-parent" => dopts.first_parent = false,
+                "--always" => dopts.always = true,
+                "--no-always" => dopts.always = false,
                 "--contains" => contains = true,
                 "--no-contains" => contains = false,
-                "--debug" => debug = true,
-                "--no-debug" => debug = false,
+                "--debug" => dopts.debug = true,
+                "--no-debug" => dopts.debug = false,
                 "--dirty" => dirty_mark = Some("-dirty".to_string()),
                 "--broken" => broken_mark = Some("-broken".to_string()),
                 "--abbrev" => {
@@ -2839,7 +2406,7 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     let v = args
                         .get(i)
                         .ok_or_else(|| CliError::usage("--abbrev requires a value"))?;
-                    abbrev = Some(
+                    dopts.abbrev = Some(
                         v.parse::<usize>()
                             .map_err(|_| CliError::usage(format!("invalid --abbrev '{}'", v)))?,
                     );
@@ -2849,7 +2416,7 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     let v = args
                         .get(i)
                         .ok_or_else(|| CliError::usage("--candidates requires a value"))?;
-                    max_candidates = v
+                    dopts.max_candidates = v
                         .parse::<usize>()
                         .map_err(|_| CliError::usage(format!("invalid --candidates '{}'", v)))?;
                 }
@@ -2858,25 +2425,25 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     let v = args
                         .get(i)
                         .ok_or_else(|| CliError::usage("--match requires a pattern"))?;
-                    match_pats.push(v.clone());
+                    dopts.match_pats.push(v.clone());
                 }
                 "--exclude" => {
                     i += 1;
                     let v = args
                         .get(i)
                         .ok_or_else(|| CliError::usage("--exclude requires a pattern"))?;
-                    exclude_pats.push(v.clone());
+                    dopts.exclude_pats.push(v.clone());
                 }
                 s if s.starts_with("--abbrev=") => {
                     let v = &s["--abbrev=".len()..];
-                    abbrev = Some(
+                    dopts.abbrev = Some(
                         v.parse::<usize>()
                             .map_err(|_| CliError::usage(format!("invalid --abbrev '{}'", v)))?,
                     );
                 }
                 s if s.starts_with("--candidates=") => {
                     let v = &s["--candidates=".len()..];
-                    max_candidates = v
+                    dopts.max_candidates = v
                         .parse::<usize>()
                         .map_err(|_| CliError::usage(format!("invalid --candidates '{}'", v)))?;
                 }
@@ -2887,10 +2454,10 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                     broken_mark = Some(s["--broken=".len()..].to_string());
                 }
                 s if s.starts_with("--match=") => {
-                    match_pats.push(s["--match=".len()..].to_string());
+                    dopts.match_pats.push(s["--match=".len()..].to_string());
                 }
                 s if s.starts_with("--exclude=") => {
-                    exclude_pats.push(s["--exclude=".len()..].to_string());
+                    dopts.exclude_pats.push(s["--exclude=".len()..].to_string());
                 }
                 other => {
                     return Err(CliError::usage(format!(
@@ -2922,18 +2489,18 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     if contains {
         let name_map = build_name_rev_map(
             &repo,
-            !use_all,
-            &match_pats,
-            &exclude_pats,
-            !use_all,
+            !dopts.use_all,
+            &dopts.match_pats,
+            &dopts.exclude_pats,
+            !dopts.use_all,
         )?;
         for rev in &targets {
             let oid = resolve_rev_extended(&repo, None, rev)?;
             let cid = peel_to_commit(odb, &oid)?;
             if let Some(entry) = name_map.get(&cid) {
                 println!("{}", entry.format_name());
-            } else if always {
-                println!("{}", abbrev_oid(odb, repo.config(), &cid, abbrev));
+            } else if dopts.always {
+                println!("{}", abbrev_oid(odb, repo.config(), &cid, dopts.abbrev));
             } else {
                 return Err(CliError::fatal(format!("cannot describe '{}'", cid)));
             }
@@ -2941,101 +2508,7 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    // Collect candidate refs/tags mapped by target commit OID.
-    // Priority: annotated tag (2) > lightweight tag (1) > other ref (0).
-    #[derive(Clone, Debug)]
-    struct TagCandidate {
-        name: String,
-        prio: u8,
-        date: i64,
-    }
-
-    let mut tag_map: HashMap<ObjectId, TagCandidate> = HashMap::new();
-    for entry in repo.refs().list("refs/")? {
-        let full = entry.name().as_str();
-        let is_tag = full.starts_with("refs/tags/");
-        if !is_tag && !use_all {
-            continue;
-        }
-        let Some(oid) = resolve_ref_entry(repo.refs(), &entry)? else {
-            continue;
-        };
-        let Some(obj) = odb.read(&oid)? else {
-            continue;
-        };
-        let (is_annotated, tag_date, commit_oid) = if obj.kind() == ObjectKind::Tag {
-            let td = Tag::parse(obj.data())
-                .ok()
-                .and_then(|t| t.tagger().map(|s| s.when().seconds()))
-                .unwrap_or(0);
-            let Ok(cid) = peel_to_commit(odb, &oid) else {
-                continue;
-            };
-            (true, td, cid)
-        } else if obj.kind() == ObjectKind::Commit {
-            let cd = Commit::parse(obj.data())
-                .ok()
-                .map(|c| c.committer().when().seconds())
-                .unwrap_or(0);
-            (false, cd, oid)
-        } else {
-            continue;
-        };
-
-        if is_tag && !is_annotated && !use_tags && !use_all {
-            continue;
-        }
-
-        let short_name = if let Some(t) = full.strip_prefix("refs/tags/") {
-            if use_all {
-                format!("tags/{}", t)
-            } else {
-                t.to_string()
-            }
-        } else if let Some(h) = full.strip_prefix("refs/heads/") {
-            format!("heads/{}", h)
-        } else if let Some(r) = full.strip_prefix("refs/remotes/") {
-            format!("remotes/{}", r)
-        } else {
-            full.strip_prefix("refs/").unwrap_or(full).to_string()
-        };
-
-        let match_target = full.strip_prefix("refs/tags/").unwrap_or(&short_name);
-        if !match_pats.is_empty()
-            && !match_pats.iter().any(|p| glob_match(p, match_target, false))
-        {
-            continue;
-        }
-        if !exclude_pats.is_empty()
-            && exclude_pats
-                .iter()
-                .any(|p| glob_match(p, match_target, false))
-        {
-            continue;
-        }
-
-        let prio = if is_tag && is_annotated {
-            2
-        } else if is_tag {
-            1
-        } else {
-            0
-        };
-        let cand = TagCandidate {
-            name: short_name,
-            prio,
-            date: tag_date,
-        };
-        let replace = match tag_map.get(&commit_oid) {
-            None => true,
-            Some(old) => {
-                (cand.prio, cand.date, &cand.name) > (old.prio, old.date, &old.name)
-            }
-        };
-        if replace {
-            tag_map.insert(commit_oid, cand);
-        }
-    }
+    let tag_map = collect_describe_tag_map(&repo, &dopts)?;
 
     // Check dirty state if `--dirty` / `--broken` requested (only when revs is empty).
     let mut suffix_mark = String::new();
@@ -3048,7 +2521,8 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 may_write_index: !opts.no_optional_locks,
                 ..StatusOptions::default()
             };
-            let report = worktree_status(repo.paths(), odb, repo.refs(), &mut idx, &ignore, &sopts)?;
+            let report =
+                worktree_status(repo.paths(), odb, repo.refs(), &mut idx, &ignore, &sopts)?;
             Ok(!report.is_clean())
         })();
         match is_dirty_res {
@@ -3068,7 +2542,7 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     }
 
-    let default_abbrev = abbrev.or_else(|| {
+    let default_abbrev = dopts.abbrev.or_else(|| {
         repo.config()
             .get("core.abbrev")
             .and_then(|s| s.parse::<usize>().ok())
@@ -3077,123 +2551,19 @@ fn cmd_describe(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     for rev in &targets {
         let oid = resolve_rev_extended(&repo, None, rev)?;
         let commit_oid = peel_to_commit(odb, &oid)?;
-        let abbrev_len = default_abbrev;
-        let short_hash = if abbrev_len == Some(0) {
-            String::new()
-        } else {
-            abbrev_oid(odb, repo.config(), &commit_oid, abbrev_len)
-        };
-
-        // Check exact match first
-        if let Some(cand) = tag_map.get(&commit_oid) {
-            if long_fmt && abbrev_len != Some(0) {
-                println!("{}-0-g{}{}", cand.name, short_hash, suffix_mark);
-            } else {
-                println!("{}{}", cand.name, suffix_mark);
+        match describe_commit_with_map(&repo, &commit_oid, &dopts, &tag_map, default_abbrev)? {
+            DescribeOutcome::Described(s) => println!("{}{}", s, suffix_mark),
+            DescribeOutcome::NoExactMatch => {
+                return Err(CliError::fatal(format!(
+                    "no tag exactly matches '{}'",
+                    commit_oid
+                )));
             }
-            continue;
-        }
-
-        if exact_match || max_candidates == 0 {
-            if always {
-                println!(
-                    "{}{}",
-                    abbrev_oid(odb, repo.config(), &commit_oid, default_abbrev),
-                    suffix_mark
-                );
-                continue;
+            DescribeOutcome::NoNamesFound => {
+                return Err(CliError::fatal(
+                    "No names found, cannot describe anything.",
+                ));
             }
-            return Err(CliError::fatal(format!(
-                "no tag exactly matches '{}'",
-                commit_oid
-            )));
-        }
-
-        // Walk backwards from commit_oid (priority queue by commit date descending)
-        // to find up to `max_candidates` reachable tagged commits, then compute exact
-        // `commit ^tag` depth for each candidate and choose the one with minimal depth.
-        let mut found_tags: Vec<(ObjectId, TagCandidate)> = Vec::new();
-        let mut seen: HashSet<ObjectId> = HashSet::new();
-        let mut queue: BinaryHeap<(i64, ObjectId)> = BinaryHeap::new();
-        seen.insert(commit_oid);
-        queue.push((read_commit_time(odb, &commit_oid), commit_oid));
-
-        while let Some((_, cur)) = queue.pop() {
-            if cur != commit_oid {
-                if let Some(cand) = tag_map.get(&cur) {
-                    found_tags.push((cur, cand.clone()));
-                    if found_tags.len() >= max_candidates {
-                        break;
-                    }
-                }
-            }
-            if let Some(obj) = odb.read(&cur)? {
-                if obj.kind() == ObjectKind::Commit {
-                    if let Ok(c) = Commit::parse(obj.data()) {
-                        let ps: &[ObjectId] = if first_parent {
-                            &c.parents()[..c.parents().len().min(1)]
-                        } else {
-                            c.parents()
-                        };
-                        for &p in ps {
-                            if seen.insert(p) {
-                                queue.push((read_commit_time(odb, &p), p));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if found_tags.is_empty() {
-            if always {
-                println!(
-                    "{}{}",
-                    abbrev_oid(odb, repo.config(), &commit_oid, default_abbrev),
-                    suffix_mark
-                );
-                continue;
-            }
-            return Err(CliError::fatal(
-                "No names found, cannot describe anything.",
-            ));
-        }
-
-        // Score each candidate by exact number of commits in `commit_oid ^tag_oid`.
-        let mut best_cand: Option<(usize, TagCandidate)> = None;
-        for (tag_oid, cand) in found_tags {
-            let mut walk = RevWalk::new(odb);
-            walk.push(commit_oid);
-            walk.hide(tag_oid);
-            if first_parent {
-                walk.set_first_parent(true);
-            }
-            let depth = walk.collect_all()?.len();
-            if debug {
-                eprintln!("  {} ({})", cand.name, depth);
-            }
-            let better = match &best_cand {
-                None => true,
-                Some((bd, bc)) => {
-                    if depth != *bd {
-                        depth < *bd
-                    } else if cand.prio != bc.prio {
-                        cand.prio > bc.prio
-                    } else {
-                        cand.date > bc.date
-                    }
-                }
-            };
-            if better {
-                best_cand = Some((depth, cand));
-            }
-        }
-
-        let (depth, cand) = best_cand.expect("non-empty");
-        if abbrev_len == Some(0) {
-            println!("{}{}", cand.name, suffix_mark);
-        } else {
-            println!("{}-{}-g{}{}", cand.name, depth, short_hash, suffix_mark);
         }
     }
 

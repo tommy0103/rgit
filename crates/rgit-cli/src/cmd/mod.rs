@@ -14,6 +14,7 @@ pub mod odb;
 pub mod pack;
 pub mod pack_idx;
 pub mod pathspec;
+pub mod pretty;
 pub mod prune_repack;
 pub mod read_tree;
 pub mod reflog;
