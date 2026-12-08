@@ -7,7 +7,7 @@
 //! decoupled from word-level tokenization, Myers word diffing, cross-line chunk splitting,
 //! and ANSI color formatting.
 
-use crate::cmd::diff::DiffColors;
+use crate::cmd::diff_format::DiffColors;
 use crate::cmd::diff_opts::WordDiffMode;
 use crate::cmd::diff_userdiff::PosixRegex;
 use rgit_revwalk_diff::{diff_blobs, DiffAlgorithm, DiffOptions, Hunk, LineKind};

@@ -48,7 +48,17 @@ impl Default for BreakRewriteOpts {
     }
 }
 
-/// Options for `--dirstat` / `--cumulative` / `--dirstat-by-file`.
+/// Ordered dirstat CLI operation recorded during option parsing so `apply_config` can apply
+/// `diff.dirstat` defaults first and replay explicit CLI overrides in exact command-line order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirstatCliOp {
+    Enable,
+    SetCumulative,
+    SetFiles,
+    Params(String),
+}
+
+/// Options for `--dirstat` / `-X` / `--cumulative` / `--dirstat-by-file`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirstatOpts {
     /// Count changes in subdirectories recursively (`cumulative`).
@@ -163,8 +173,10 @@ pub struct DiffCliOpts {
     pub any_format_explicit: bool,
     /// Check for whitespace errors (`--check`).
     pub check: bool,
-    /// Dirstat options (`--dirstat`, `--cumulative`, `--dirstat-by-file`).
+    /// Dirstat options (`--dirstat`, `-X`, `--cumulative`, `--dirstat-by-file`).
     pub dirstat: Option<DirstatOpts>,
+    /// Ordered CLI dirstat operations replayed on top of `diff.dirstat` config in `apply_config`.
+    pub(crate) dirstat_cli_ops: Vec<DirstatCliOp>,
     /// Stat layout tuning.
     pub stat_opts: StatOpts,
     /// Emit `GIT binary patch` (`--binary`).
@@ -315,6 +327,7 @@ impl Default for DiffCliOpts {
             any_format_explicit: false,
             check: false,
             dirstat: None,
+            dirstat_cli_ops: Vec::new(),
             stat_opts: StatOpts::default(),
             binary: false,
             no_abbrev: false,
@@ -539,6 +552,34 @@ impl DiffCliOpts {
             }
         }
 
+        if let Some(cfg_dirstat) = config.get("diff.dirstat") {
+            let (base_ds, warnings) = parse_dirstat_params_collect(&cfg_dirstat, DirstatOpts::default());
+            if !warnings.is_empty() {
+                eprintln!(
+                    "warning: Found errors in 'diff.dirstat' config variable:\n{}",
+                    warnings.join("\n")
+                );
+            }
+            if self.dirstat.is_some() {
+                let mut merged = base_ds;
+                for op in &self.dirstat_cli_ops {
+                    match op {
+                        DirstatCliOp::Enable => {}
+                        DirstatCliOp::SetCumulative => merged.cumulative = true,
+                        DirstatCliOp::SetFiles => {
+                            merged.by_files = true;
+                            merged.by_lines = false;
+                        }
+                        DirstatCliOp::Params(raw) => {
+                            let (next, _) = parse_dirstat_params_collect(raw, merged);
+                            merged = next;
+                        }
+                    }
+                }
+                self.dirstat = Some(merged);
+            }
+        }
+
         if self.rename_limit.is_none() {
             if let Some(v) = config.get("diff.renamelimit") {
                 if let Ok(n) = v.trim().parse::<usize>() {
@@ -700,16 +741,16 @@ fn parse_break_rewrite_spec(raw: &str) -> Result<BreakRewriteOpts, CliError> {
     Ok(out)
 }
 
-fn parse_dirstat_params(raw: &str, base: DirstatOpts) -> Result<DirstatOpts, CliError> {
+/// Parses comma-separated `--dirstat` / `-X` / `diff.dirstat` parameters starting from `base`,
+/// applying every valid parameter left-to-right and collecting human-readable error lines for
+/// all unrecognized or malformed parameters (matching Git 2.39.5's `parse_dirstat_params`).
+pub(crate) fn parse_dirstat_params_collect(raw: &str, base: DirstatOpts) -> (DirstatOpts, Vec<String>) {
     let mut ds = base;
+    let mut errors = Vec::new();
     if raw.is_empty() {
-        return Ok(ds);
+        return (ds, errors);
     }
     for tok in raw.split(',') {
-        let tok = tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
         match tok {
             "cumulative" => ds.cumulative = true,
             "noncumulative" => ds.cumulative = false,
@@ -726,25 +767,53 @@ fn parse_dirstat_params(raw: &str, base: DirstatOpts) -> Result<DirstatOpts, Cli
                 ds.by_lines = false;
             }
             other => {
-                let num_str = other.strip_suffix('%').unwrap_or(other);
-                if let Some((whole, frac)) = num_str.split_once('.') {
-                    let w: u32 = whole.parse().map_err(|_| {
-                        CliError::usage(format!("invalid --dirstat parameter '{}'", other))
-                    })?;
-                    let f_digit: u32 = frac
-                        .chars()
-                        .next()
-                        .and_then(|c| c.to_digit(10))
-                        .unwrap_or(0);
-                    ds.permille = (w * 10 + f_digit).min(1000);
+                let bytes = other.as_bytes();
+                if !bytes.is_empty() && bytes[0].is_ascii_digit() {
+                    let mut i = 0;
+                    let mut whole: u64 = 0;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        whole = whole
+                            .saturating_mul(10)
+                            .saturating_add((bytes[i] - b'0') as u64);
+                        i += 1;
+                    }
+                    let mut permille = whole.saturating_mul(10);
+                    if i < bytes.len() && bytes[i] == b'.' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i].is_ascii_digit() {
+                            permille = permille.saturating_add((bytes[i] - b'0') as u64);
+                            i += 1;
+                            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                        }
+                    }
+                    if i != bytes.len() {
+                        errors.push(format!(
+                            "  Failed to parse dirstat cut-off percentage '{}'",
+                            other
+                        ));
+                    } else {
+                        ds.permille = permille.min(u32::MAX as u64) as u32;
+                    }
                 } else {
-                    let pct: u32 = num_str.parse().map_err(|_| {
-                        CliError::usage(format!("invalid --dirstat parameter '{}'", other))
-                    })?;
-                    ds.permille = (pct * 10).min(1000);
+                    errors.push(format!("  Unknown dirstat parameter '{}'", other));
                 }
             }
         }
+    }
+    (ds, errors)
+}
+
+/// Strictly parses CLI `--dirstat=<params>` / `-X<params>`, failing loudly with all unrecognized
+/// parameters listed and mentioning `--dirstat`.
+fn parse_dirstat_cli_params(raw: &str, base: DirstatOpts) -> Result<DirstatOpts, CliError> {
+    let (ds, errors) = parse_dirstat_params_collect(raw, base);
+    if !errors.is_empty() {
+        return Err(CliError::fatal(format!(
+            "Failed to parse --dirstat/-X option parameter:\n{}",
+            errors.join("\n")
+        )));
     }
     Ok(ds)
 }
@@ -877,19 +946,25 @@ pub fn parse_diff_opt(
                 opts.any_format_explicit = true;
             }
             "--dirstat" => {
-                opts.dirstat = Some(DirstatOpts::default());
+                if opts.dirstat.is_none() {
+                    opts.dirstat = Some(DirstatOpts::default());
+                }
+                opts.dirstat_cli_ops.push(DirstatCliOp::Enable);
                 opts.any_format_explicit = true;
             }
             "--cumulative" => {
                 let mut ds = opts.dirstat.unwrap_or_default();
                 ds.cumulative = true;
                 opts.dirstat = Some(ds);
+                opts.dirstat_cli_ops.push(DirstatCliOp::SetCumulative);
                 opts.any_format_explicit = true;
             }
             "--dirstat-by-file" => {
                 let mut ds = opts.dirstat.unwrap_or_default();
                 ds.by_files = true;
+                ds.by_lines = false;
                 opts.dirstat = Some(ds);
+                opts.dirstat_cli_ops.push(DirstatCliOp::SetFiles);
                 opts.any_format_explicit = true;
             }
             "--check" => {
@@ -1174,12 +1249,16 @@ pub fn parse_diff_opt(
                     opts.stat_opts.count = Some(parse_usize_opt("--stat-count", val)?);
                 } else if let Some(val) = arg.strip_prefix("--dirstat=") {
                     let base = opts.dirstat.unwrap_or_default();
-                    opts.dirstat = Some(parse_dirstat_params(val, base)?);
+                    opts.dirstat = Some(parse_dirstat_cli_params(val, base)?);
+                    opts.dirstat_cli_ops.push(DirstatCliOp::Params(val.to_string()));
                     opts.any_format_explicit = true;
                 } else if let Some(val) = arg.strip_prefix("--dirstat-by-file=") {
                     let mut base = opts.dirstat.unwrap_or_default();
                     base.by_files = true;
-                    opts.dirstat = Some(parse_dirstat_params(val, base)?);
+                    base.by_lines = false;
+                    opts.dirstat = Some(parse_dirstat_cli_params(val, base)?);
+                    opts.dirstat_cli_ops.push(DirstatCliOp::SetFiles);
+                    opts.dirstat_cli_ops.push(DirstatCliOp::Params(val.to_string()));
                     opts.any_format_explicit = true;
                 } else if let Some(val) = arg.strip_prefix("--abbrev=") {
                     let n = parse_usize_opt("--abbrev", val)?;
@@ -1475,6 +1554,22 @@ pub fn parse_diff_opt(
                 opts.order_file = Some(val_str);
                 break;
             }
+            'X' => {
+                if rest.is_empty() {
+                    if opts.dirstat.is_none() {
+                        opts.dirstat = Some(DirstatOpts::default());
+                    }
+                    opts.dirstat_cli_ops.push(DirstatCliOp::Enable);
+                    opts.any_format_explicit = true;
+                    ci += 1;
+                } else {
+                    let base = opts.dirstat.unwrap_or_default();
+                    opts.dirstat = Some(parse_dirstat_cli_params(&rest, base)?);
+                    opts.dirstat_cli_ops.push(DirstatCliOp::Params(rest));
+                    opts.any_format_explicit = true;
+                    break;
+                }
+            }
             'l' => {
                 let val_str = if !rest.is_empty() {
                     rest
@@ -1524,6 +1619,7 @@ fn is_short_diff_flag(c: char) -> bool {
             | 'S'
             | 'G'
             | 'O'
+            | 'X'
             | 'l'
     )
 }

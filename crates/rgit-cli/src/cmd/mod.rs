@@ -8,6 +8,7 @@ pub mod commit;
 pub mod diff;
 pub mod diff_algo;
 pub mod diff_collect;
+pub mod diff_format;
 pub mod diff_opts;
 pub mod diff_rename;
 pub mod diff_userdiff;
