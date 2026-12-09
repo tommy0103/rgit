@@ -3978,6 +3978,11 @@ impl PacketTracer {
         self.packet.is_some() || self.trace.is_some()
     }
 
+    /// True only when `GIT_TRACE_PACKET` (not just `GIT_TRACE`) is active.
+    pub(crate) fn packet_enabled(&self) -> bool {
+        self.packet.is_some()
+    }
+
     /// Traces one decoded pkt-line payload (`direction` is e.g. `upload-pack<`).
     pub(crate) fn packet(&mut self, direction: &str, payload: &[u8]) {
         let Some(target) = self.packet.as_mut() else {

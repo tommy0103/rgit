@@ -31,6 +31,15 @@
 //! updates it walks the source ODB from every selected fetch root (deduplicated by
 //! object id) and copies only objects genuinely absent from this repository,
 //! skipping anything already visible through `objects/info/alternates`.
+//!
+//! Client-side packet tracing is a projection over the same roots: when
+//! `GIT_TRACE_PACKET` is enabled, [`PacketTracer`] reports the `want` lines Git would
+//! put on the wire without opening another connection. Tip wants come from transport's
+//! authoritative [`rgit_transport::FetchReport::head_entries`] (the
+//! [`LocalQuickfetch::selected_roots`] source), filtered against the pre-fetch ODB; tag
+//! wants come from [`FetchSpecPlan::remote_refs`] and only follow tags whose peeled
+//! target is already a tip want or locally present. This keeps trace parsing (t5503)
+//! aligned with transport execution while leaving fetch connectivity untouched.
 
 use crate::cli_util::CliError;
 use crate::cmd::pack_idx::{self, CliPackIndex};
@@ -38,7 +47,7 @@ use crate::cmd::transport::{
     absolutize_path, collect_object_graph, collect_object_issues, config_bool, current_branch_short,
     default_fetch_remote_name, is_ancestor_in_odb, list_all_remotes, open_local_transfer_repo,
     protocol_from_config, resolve_local_repo_path, short_ref_display, FsckMode, LegacyRemoteSpec,
-    ObjectIssue, TransferFsckPolicy,
+    ObjectIssue, PacketTracer, TransferFsckPolicy,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -436,6 +445,97 @@ impl LocalQuickfetch {
             self.destination.write(object.kind(), object.data())?;
         }
         Ok(())
+    }
+}
+
+/// Pre-fetch object/ref presence used only by client-side packet tracing.
+///
+/// Captured before transport runs so the projection describes the request Git would
+/// have sent, not the repository state after new packs and tag refs were installed.
+#[derive(Default)]
+struct FetchTracePresence {
+    objects: HashSet<ObjectId>,
+    tag_refs: HashSet<String>,
+}
+
+impl FetchTracePresence {
+    fn capture(repo: &Repo, remote_refs: &[RemoteRef]) -> Result<Self, CliError> {
+        let odb = repo.odb();
+        let mut presence = Self::default();
+        for remote_ref in remote_refs {
+            if !remote_ref.id.is_null() && odb.exists(&remote_ref.id)? {
+                presence.objects.insert(remote_ref.id);
+            }
+            if let Some(peeled) = remote_ref.peeled {
+                if odb.exists(&peeled)? {
+                    presence.objects.insert(peeled);
+                }
+            }
+            if remote_ref.name.starts_with("refs/tags/")
+                && repo.refs().resolve(&remote_ref.name)?.is_some()
+            {
+                presence.tag_refs.insert(remote_ref.name.clone());
+            }
+        }
+        Ok(presence)
+    }
+}
+
+/// Projects Git's client `want` lines from transport's authoritative fetch roots.
+///
+/// Tips are the non-tag [`rgit_transport::FetchHeadEntry`] values in transport order,
+/// deduplicated and limited to objects missing before the fetch. Tag wants come from
+/// `FetchSpecPlan.remote_refs`, sorted by ref name, and only when both the tag object
+/// and `refs/tags/<name>` were absent and the peeled target is a tip want or was
+/// already local. Tags merely reachable from a wanted tip are intentionally omitted:
+/// the server's include-tag support ships those objects.
+fn plan_fetch_trace_wants(
+    entries: &[rgit_transport::FetchHeadEntry],
+    remote_refs: &[RemoteRef],
+    presence: &FetchTracePresence,
+) -> Vec<ObjectId> {
+    let mut wants: Vec<ObjectId> = Vec::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+
+    for entry in entries {
+        if entry.src_name.starts_with("refs/tags/") || presence.objects.contains(&entry.oid) {
+            continue;
+        }
+        if seen.insert(entry.oid) {
+            wants.push(entry.oid);
+        }
+    }
+
+    let mut tag_candidates: Vec<(&str, ObjectId)> = Vec::new();
+    for remote_ref in remote_refs {
+        if remote_ref.id.is_null() || !remote_ref.name.starts_with("refs/tags/") {
+            continue;
+        }
+        if presence.objects.contains(&remote_ref.id)
+            || presence.tag_refs.contains(&remote_ref.name)
+        {
+            continue;
+        }
+        let peeled = remote_ref.peeled.unwrap_or(remote_ref.id);
+        if !seen.contains(&peeled) && !presence.objects.contains(&peeled) {
+            continue;
+        }
+        if !seen.contains(&remote_ref.id) {
+            tag_candidates.push((remote_ref.name.as_str(), remote_ref.id));
+        }
+    }
+    tag_candidates.sort_by(|left, right| left.0.cmp(right.0));
+    for (_, oid) in tag_candidates {
+        if seen.insert(oid) {
+            wants.push(oid);
+        }
+    }
+    wants
+}
+
+fn emit_fetch_wants(tracer: &mut PacketTracer, wants: &[ObjectId]) {
+    for oid in wants {
+        tracer.packet("upload-pack<", format!("want {}\n", oid).as_bytes());
     }
 }
 
@@ -1211,6 +1311,15 @@ pub(crate) fn run_single_fetch(
     let resolved_fetch_url = plan.resolved_url.clone();
     let display_url = plan.display_url.clone();
 
+    // Capture tracing state before transport installs packs/refs so the projection
+    // reports the wants Git would have sent for this fetch (`t5503`).
+    let mut packet_tracer = PacketTracer::from_env();
+    let trace_presence = if packet_tracer.packet_enabled() {
+        Some(FetchTracePresence::capture(repo, &plan.remote_refs)?)
+    } else {
+        None
+    };
+
     // Validate fetch refspec destination conflicts & emit criss-cross warnings (`t5536`).
     validate_fetch_refspec_conflicts(&plan)?;
 
@@ -1232,6 +1341,13 @@ pub(crate) fn run_single_fetch(
         &fetch_target,
         &fopts,
     )?;
+
+    // Client-side packet tracing is a pure projection over transport's roots plus the
+    // plan's advertised tags; it never contacts the remote or changes fetch behavior.
+    if let Some(presence) = &trace_presence {
+        let wants = plan_fetch_trace_wants(&report.head_entries, &plan.remote_refs, presence);
+        emit_fetch_wants(&mut packet_tracer, &wants);
+    }
     let updated = report.updated;
 
     if !fopts.dry_run {
@@ -2318,6 +2434,113 @@ mod tests {
         let (plain, saw_tag) = expand_fetch_tag_arguments(&["one".to_string()]).unwrap();
         assert!(!saw_tag);
         assert_eq!(plain, vec!["one".to_string()]);
+    }
+
+    fn trace_oid(ch: char) -> ObjectId {
+        ObjectId::from_hex(&ch.to_string().repeat(40)).unwrap()
+    }
+
+    fn trace_entry(oid: ObjectId, src_name: &str) -> rgit_transport::FetchHeadEntry {
+        rgit_transport::FetchHeadEntry {
+            oid,
+            not_for_merge: true,
+            src_name: src_name.to_string(),
+        }
+    }
+
+    fn trace_ref(name: &str, id: ObjectId, peeled: Option<ObjectId>) -> RemoteRef {
+        RemoteRef {
+            name: name.to_string(),
+            id,
+            peeled,
+            symref_target: None,
+        }
+    }
+
+    fn trace_presence(objects: &[ObjectId], tag_refs: &[&str]) -> FetchTracePresence {
+        FetchTracePresence {
+            objects: objects.iter().copied().collect(),
+            tag_refs: tag_refs.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn trace_wants_follow_tips_then_reachable_tags() {
+        let (a, c, t) = (trace_oid('a'), trace_oid('c'), trace_oid('7'));
+        let entries = [
+            trace_entry(a, "refs/heads/main"),
+            trace_entry(c, "refs/heads/cat"),
+            trace_entry(t, "refs/tags/tag1"),
+        ];
+        let refs = [
+            trace_ref("refs/heads/main", a, None),
+            trace_ref("refs/heads/cat", c, None),
+            trace_ref("refs/tags/tag1", t, Some(a)),
+        ];
+        let wants = plan_fetch_trace_wants(&entries, &refs, &trace_presence(&[a], &[]));
+        assert_eq!(wants, vec![c, t]);
+    }
+
+    #[test]
+    fn trace_wants_skip_tags_reachable_only_from_a_tip() {
+        let (a, b, s, t) = (
+            trace_oid('a'),
+            trace_oid('b'),
+            trace_oid('5'),
+            trace_oid('7'),
+        );
+        // Fresh clone: after transport, tag1/tag2 are auto-added to head entries as
+        // well, but they are not tips and tag1's peeled target is merely reachable
+        // from B, so only tag2 (peeled to the tip) is requested.
+        let entries = [
+            trace_entry(b, "refs/heads/main"),
+            trace_entry(t, "refs/tags/tag1"),
+            trace_entry(s, "refs/tags/tag2"),
+        ];
+        let refs = [
+            trace_ref("refs/heads/main", b, None),
+            trace_ref("refs/tags/tag1", t, Some(a)),
+            trace_ref("refs/tags/tag2", s, Some(b)),
+        ];
+        let wants = plan_fetch_trace_wants(&entries, &refs, &trace_presence(&[], &[]));
+        assert_eq!(wants, vec![b, s]);
+    }
+
+    #[test]
+    fn trace_wants_sort_tags_by_refname_and_skip_existing() {
+        let (base, zz, aa, old) = (
+            trace_oid('1'),
+            trace_oid('2'),
+            trace_oid('3'),
+            trace_oid('4'),
+        );
+        let refs = [
+            trace_ref("refs/tags/zz", zz, Some(base)),
+            trace_ref("refs/tags/aa", aa, Some(base)),
+            trace_ref("refs/tags/old", old, Some(base)),
+        ];
+        let wants = plan_fetch_trace_wants(
+            &[],
+            &refs,
+            &trace_presence(&[base], &["refs/tags/old"]),
+        );
+        assert_eq!(wants, vec![aa, zz]);
+    }
+
+    #[test]
+    fn trace_wants_deduplicate_tip_oids_in_transport_order() {
+        let (a, b) = (trace_oid('a'), trace_oid('b'));
+        let entries = [
+            trace_entry(b, "refs/heads/main"),
+            trace_entry(a, "refs/heads/topic"),
+            trace_entry(b, "refs/remotes/origin/main"),
+        ];
+        let refs = [
+            trace_ref("refs/heads/main", b, None),
+            trace_ref("refs/heads/topic", a, None),
+        ];
+        let wants = plan_fetch_trace_wants(&entries, &refs, &trace_presence(&[], &[]));
+        assert_eq!(wants, vec![b, a]);
     }
 
     #[test]
