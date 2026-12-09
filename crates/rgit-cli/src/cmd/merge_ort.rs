@@ -14,6 +14,8 @@
 //! - Composable directory-rename detection & application delegated to `cmd/merge_dir_rename.rs`
 //!   (`plan_directory_renames` / `apply_directory_rename_post_merge`) honoring
 //!   `merge.directoryRenames` (`false` / `true` / `conflict`).
+//! - Zero-overhead `GIT_TRACE2_PERF` `region_enter` / `region_leave` tracing
+//!   (`collect_merge_info` initial + post-dir-rename recollection and `process_entries`).
 //! - Exact rename option parsing, config precedence (`merge.renames` > `diff.renames`,
 //!   `merge.renameLimit` > `diff.renameLimit`), inexact `renameLimit` enforcement, and 0-byte
 //!   empty-blob non-rename invariants delegated to `cmd/merge_rename.rs`, plus worktree mtime
@@ -53,10 +55,127 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Instant, SystemTime};
+
+static TRACE2_PERF_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Trace2PerfTarget {
+    Stderr,
+    File(PathBuf),
+}
+
+fn resolve_trace2_perf_target_value(val: &OsStr) -> Option<Trace2PerfTarget> {
+    if val.is_empty() {
+        return None;
+    }
+    let s = val.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    if lower == "0" || lower == "false" {
+        return None;
+    }
+    if lower == "1" || lower == "2" || lower == "true" {
+        return Some(Trace2PerfTarget::Stderr);
+    }
+    let p = PathBuf::from(val);
+    if p.is_dir() {
+        let seq = TRACE2_PERF_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        return Some(Trace2PerfTarget::File(
+            p.join(format!("rgit-trace2-perf-{}-{}.log", std::process::id(), seq)),
+        ));
+    }
+    Some(Trace2PerfTarget::File(p))
+}
+
+fn resolve_trace2_perf_target() -> Option<Trace2PerfTarget> {
+    let val = std::env::var_os("GIT_TRACE2_PERF")?;
+    resolve_trace2_perf_target_value(&val)
+}
+
+/// Returns `true` when `GIT_TRACE2_PERF` is configured to an active trace target.
+pub fn trace2_perf_enabled() -> bool {
+    resolve_trace2_perf_target().is_some()
+}
+
+/// RAII guard emitting balanced `region_enter` / `region_leave` trace2 perf records
+/// whenever `GIT_TRACE2_PERF` is configured, with zero overhead when unset.
+struct Trace2PerfRegion {
+    target: Option<Trace2PerfTarget>,
+    category: &'static str,
+    label: &'static str,
+    started: Option<Instant>,
+}
+
+impl Trace2PerfRegion {
+    fn enter(enabled: bool, category: &'static str, label: &'static str) -> Self {
+        if !enabled {
+            return Self {
+                target: None,
+                category,
+                label,
+                started: None,
+            };
+        }
+        let target = resolve_trace2_perf_target();
+        let started = target.as_ref().map(|_| Instant::now());
+        let guard = Self {
+            target,
+            category,
+            label,
+            started,
+        };
+        guard.emit("region_enter", None);
+        guard
+    }
+
+    #[cfg(test)]
+    fn enter_to_file(path: PathBuf, category: &'static str, label: &'static str) -> Self {
+        let guard = Self {
+            target: Some(Trace2PerfTarget::File(path)),
+            category,
+            label,
+            started: Some(Instant::now()),
+        };
+        guard.emit("region_enter", None);
+        guard
+    }
+
+    fn emit(&self, event: &str, elapsed_secs: Option<f64>) {
+        let Some(ref target) = self.target else {
+            return;
+        };
+        let rel_col = match elapsed_secs {
+            Some(secs) => format!("{:9.6}", secs),
+            None => "         ".to_string(),
+        };
+        let line = format!(
+            "00:00:00.000000 merge-ort.c:0                | d0 | main                     | {:12} | r0  |  0.000000 | {} | {:12} | ..label:{}\n",
+            event, rel_col, self.category, self.label
+        );
+        match target {
+            Trace2PerfTarget::Stderr => {
+                let _ = io::stderr().write_all(line.as_bytes());
+            }
+            Trace2PerfTarget::File(path) => {
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = f.write_all(line.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Trace2PerfRegion {
+    fn drop(&mut self) {
+        let elapsed = self.started.map(|t| t.elapsed().as_secs_f64());
+        self.emit("region_leave", elapsed);
+    }
+}
 
 /// Inner virtual merge-base label for side 1 (matches upstream Git `merge-ort.c`).
 const VIRTUAL_OURS_LABEL: &str = "Temporary merge branch 1";
@@ -548,30 +667,42 @@ pub fn merge_commits_cli(
     }
 
     // Single-LCA 3-way merge with directory-rename seam and rename-plan enforcement.
-    if bases.len() == 1
+    let is_ort = !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs");
+    let is_single_lca_non_trivial = bases.len() == 1
         && bases[0] != ours_cid
         && bases[0] != theirs_cid
-        && ours_cid != theirs_cid
-        && !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs")
-    {
+        && ours_cid != theirs_cid;
+    if is_single_lca_non_trivial && is_ort {
         let base_tree = *read_commit(repo.odb(), &bases[0])?.tree();
-        if let Some(dir_plan) =
+        let dir_plan = {
+            let _collect_guard = Trace2PerfRegion::enter(true, "merge", "collect_merge_info");
             plan_directory_renames(repo.odb(), &base_tree, &ours_tree, &theirs_tree, opts)?
-        {
-            let rename_plan = plan_merge_renames(
-                repo.odb(),
-                Some(&base_tree),
-                &dir_plan.adjusted_ours_tree,
-                &dir_plan.adjusted_theirs_tree,
-                &opts.rename_config(),
-            )?;
-            let mut result = merge_trees(
-                repo.odb(),
-                Some(&base_tree),
-                &dir_plan.adjusted_ours_tree,
-                &dir_plan.adjusted_theirs_tree,
-                &opts.to_merge_options_with_plan(&rename_plan),
-            )?;
+        };
+        if let Some(dir_plan) = dir_plan {
+            let rename_plan = {
+                let _recollect_guard = Trace2PerfRegion::enter(
+                    !dir_plan.applications.is_empty(),
+                    "merge",
+                    "collect_merge_info",
+                );
+                plan_merge_renames(
+                    repo.odb(),
+                    Some(&base_tree),
+                    &dir_plan.adjusted_ours_tree,
+                    &dir_plan.adjusted_theirs_tree,
+                    &opts.rename_config(),
+                )?
+            };
+            let mut result = {
+                let _process_guard = Trace2PerfRegion::enter(true, "merge", "process_entries");
+                merge_trees(
+                    repo.odb(),
+                    Some(&base_tree),
+                    &dir_plan.adjusted_ours_tree,
+                    &dir_plan.adjusted_theirs_tree,
+                    &opts.to_merge_options_with_plan(&rename_plan),
+                )?
+            };
             if rename_plan.has_empty_blob_rename_hazard && !rename_plan.only_empty_blob_candidates {
                 fix_mixed_empty_blob_renames(
                     repo.odb(),
@@ -612,11 +743,7 @@ pub fn merge_commits_cli(
         }
     }
 
-    let single_base_tree = if bases.len() == 1
-        && bases[0] != ours_cid
-        && bases[0] != theirs_cid
-        && ours_cid != theirs_cid
-    {
+    let single_base_tree = if is_single_lca_non_trivial {
         Some(*read_commit(repo.odb(), &bases[0])?.tree())
     } else {
         None
@@ -637,12 +764,19 @@ pub fn merge_commits_cli(
         }
     };
 
-    let mut result = merge_commits(
-        repo.odb(),
-        &ours_cid,
-        &theirs_cid,
-        &opts.to_merge_options_with_plan(&rename_plan),
-    )?;
+    let mut result = {
+        let _process_guard = Trace2PerfRegion::enter(
+            is_single_lca_non_trivial && is_ort,
+            "merge",
+            "process_entries",
+        );
+        merge_commits(
+            repo.odb(),
+            &ours_cid,
+            &theirs_cid,
+            &opts.to_merge_options_with_plan(&rename_plan),
+        )?
+    };
 
     if matches!(
         result.status,
@@ -701,32 +835,46 @@ fn run_three_way_merge_trees_pipeline(
     default_base_label: &str,
     opts: &CliMergeOpts,
 ) -> Result<MergeResult, CliError> {
-    let dir_plan = match base_tree {
-        Some(bt) if !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs") => {
-            plan_directory_renames(repo.odb(), bt, ours_tree, theirs_tree, opts)?
+    let is_ort = !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs");
+    let dir_plan = {
+        let _collect_guard = Trace2PerfRegion::enter(is_ort, "merge", "collect_merge_info");
+        match base_tree {
+            Some(bt) if is_ort => {
+                plan_directory_renames(repo.odb(), bt, ours_tree, theirs_tree, opts)?
+            }
+            _ => None,
         }
-        _ => None,
     };
     let (eff_ours_tree, eff_theirs_tree) = match &dir_plan {
         Some(p) => (p.adjusted_ours_tree, p.adjusted_theirs_tree),
         None => (*ours_tree, *theirs_tree),
     };
 
-    let rename_plan = plan_merge_renames(
-        repo.odb(),
-        base_tree,
-        &eff_ours_tree,
-        &eff_theirs_tree,
-        &opts.rename_config(),
-    )?;
+    let rename_plan = {
+        let _recollect_guard = Trace2PerfRegion::enter(
+            is_ort && dir_plan.as_ref().is_some_and(|p| !p.applications.is_empty()),
+            "merge",
+            "collect_merge_info",
+        );
+        plan_merge_renames(
+            repo.odb(),
+            base_tree,
+            &eff_ours_tree,
+            &eff_theirs_tree,
+            &opts.rename_config(),
+        )?
+    };
 
-    let mut result = merge_trees(
-        repo.odb(),
-        base_tree,
-        &eff_ours_tree,
-        &eff_theirs_tree,
-        &opts.to_merge_options_with_plan(&rename_plan),
-    )?;
+    let mut result = {
+        let _process_guard = Trace2PerfRegion::enter(is_ort, "merge", "process_entries");
+        merge_trees(
+            repo.odb(),
+            base_tree,
+            &eff_ours_tree,
+            &eff_theirs_tree,
+            &opts.to_merge_options_with_plan(&rename_plan),
+        )?
+    };
 
     if matches!(
         result.status,
@@ -4736,6 +4884,62 @@ mod tests {
         assert!(res.messages.iter().any(|m| {
             m == "warning: Cannot merge binary files: bin.txt (HEAD vs. bin-main)"
         }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace2_perf_region_target_parsing_and_balanced_records() {
+        assert_eq!(resolve_trace2_perf_target_value(OsStr::new("")), None);
+        assert_eq!(resolve_trace2_perf_target_value(OsStr::new("0")), None);
+        assert_eq!(resolve_trace2_perf_target_value(OsStr::new("false")), None);
+        assert_eq!(
+            resolve_trace2_perf_target_value(OsStr::new("1")),
+            Some(Trace2PerfTarget::Stderr)
+        );
+        assert_eq!(
+            resolve_trace2_perf_target_value(OsStr::new("true")),
+            Some(Trace2PerfTarget::Stderr)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_trace2_perf_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let trace_file = dir.join("trace.output");
+        assert_eq!(
+            resolve_trace2_perf_target_value(trace_file.as_os_str()),
+            Some(Trace2PerfTarget::File(trace_file.clone()))
+        );
+
+        {
+            let _g1 = Trace2PerfRegion::enter_to_file(
+                trace_file.clone(),
+                "merge",
+                "collect_merge_info",
+            );
+        }
+        {
+            let _g2 = Trace2PerfRegion::enter_to_file(
+                trace_file.clone(),
+                "merge",
+                "process_entries",
+            );
+        }
+
+        let content = fs::read_to_string(&trace_file).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("region_enter") && lines[0].ends_with("..label:collect_merge_info"));
+        assert!(lines[1].contains("region_leave") && lines[1].ends_with("..label:collect_merge_info"));
+        assert!(lines[2].contains("region_enter") && lines[2].ends_with("..label:process_entries"));
+        assert!(lines[3].contains("region_leave") && lines[3].ends_with("..label:process_entries"));
 
         let _ = fs::remove_dir_all(&dir);
     }

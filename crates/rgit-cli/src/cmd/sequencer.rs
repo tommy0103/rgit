@@ -2986,10 +2986,15 @@ fn execute_rebase_start_with_prestash(
 
     // Route non-interactive linear merge-rebase through `merge_trees_cli` +
     // `apply_merge_to_worktree_cli` whenever non-default `MergeRenameConfig`
-    // (`merge.renameLimit`, `merge.renames`, `diff.renameLimit`, `diff.renames`) or
-    // explicit `-s`/`-X` merge strategy options apply (`t6429` #10).
+    // (`merge.renameLimit`, `merge.renames`, `diff.renameLimit`, `diff.renames`),
+    // explicit `merge.directoryRenames` configuration, active `GIT_TRACE2_PERF` tracing,
+    // or explicit `-s`/`-X` merge strategy options apply (`t6429` #10, `t6423` #59).
     let rename_cfg = MergeRenameConfig::from_config(repo.config());
+    let has_dir_rename_config = repo.config().get("merge.directoryrenames").is_some();
+    let has_trace2_perf = crate::cmd::merge_ort::trace2_perf_enabled();
     let has_custom_merge_opts = rename_cfg.has_non_default_behavior()
+        || has_dir_rename_config
+        || has_trace2_perf
         || ctx.strategy.is_some()
         || !ctx.strategy_options.is_empty();
     if has_custom_merge_opts {
@@ -3023,6 +3028,7 @@ fn execute_rebase_start_with_prestash(
         }
         if !rebase_opts.interactive
             && !rebase_opts.rebase_merges
+            && !rebase_opts.update_refs
             && (!rebase_opts.root || rebase_opts.onto.is_some())
         {
             return execute_cli_merge_rebase_start(
@@ -8022,6 +8028,109 @@ mod tests {
         );
         assert_eq!(run(&opts, "rebase", &v(&["--skip"])).unwrap(), 0);
         assert!(!root.join(".git/rebase-merge").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rebase_directory_renames_relocates_across_multiple_picks() {
+        let root = make_test_repo("rebase-dir-rename-12f");
+        let opts = opts_for(&root);
+
+        // Commit O: dir/subdir/{a,b,c,d,e,Makefile}, dir/subdir/tweaked/{f,g,h,Makefile}.
+        fs::create_dir_all(root.join("dir/subdir/tweaked")).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(root.join(format!("dir/subdir/{}", name)), format!("{}\n", name)).unwrap();
+        }
+        let seq_str = |lo: usize, hi: usize| -> String {
+            (lo..=hi).map(|n| format!("{}\n", n)).collect()
+        };
+        fs::write(root.join("dir/subdir/e"), seq_str(1, 10)).unwrap();
+        fs::write(root.join("dir/subdir/Makefile"), seq_str(10, 20)).unwrap();
+        for name in ["f", "g", "h"] {
+            fs::write(
+                root.join(format!("dir/subdir/tweaked/{}", name)),
+                format!("{}\n", name),
+            )
+            .unwrap();
+        }
+        fs::write(root.join("dir/subdir/tweaked/Makefile"), seq_str(20, 30)).unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &v(&["-A"])).unwrap(), 0);
+        assert_eq!(crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "O"])).unwrap(), 0);
+        let o_oid = Repo::open(&opts).unwrap().refs().read_head().unwrap().id().unwrap();
+
+        // Branch A: remove f & g, move e into newsubdir, rename dir -> folder, modify e & Makefiles.
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "A"])).unwrap(),
+            0
+        );
+        fs::remove_file(root.join("dir/subdir/tweaked/f")).unwrap();
+        fs::remove_file(root.join("dir/subdir/tweaked/g")).unwrap();
+        fs::write(root.join("dir/subdir/e"), seq_str(2, 10)).unwrap();
+        fs::write(root.join("dir/subdir/Makefile"), seq_str(11, 20)).unwrap();
+        fs::write(root.join("dir/subdir/tweaked/Makefile"), seq_str(21, 30)).unwrap();
+        fs::create_dir_all(root.join("dir/subdir/newsubdir")).unwrap();
+        fs::rename(
+            root.join("dir/subdir/e"),
+            root.join("dir/subdir/newsubdir/e"),
+        )
+        .unwrap();
+        fs::rename(root.join("dir"), root.join("folder")).unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &v(&["-A"])).unwrap(), 0);
+        assert_eq!(crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "A"])).unwrap(), 0);
+
+        // Branch Bmod (from O): B1 adds newfile.c & newsubdir/newfile.py and modifies e & Makefiles;
+        // B2 adds newfile.rs and modifies e further.
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "Bmod", &o_oid.to_hex()]))
+                .unwrap(),
+            0
+        );
+        fs::create_dir_all(root.join("dir/subdir/newsubdir")).unwrap();
+        fs::write(root.join("dir/subdir/newfile.c"), "c code\n").unwrap();
+        fs::write(root.join("dir/subdir/newsubdir/newfile.py"), "python code\n").unwrap();
+        fs::write(root.join("dir/subdir/e"), seq_str(1, 11)).unwrap();
+        fs::write(root.join("dir/subdir/Makefile"), seq_str(10, 21)).unwrap();
+        fs::write(root.join("dir/subdir/tweaked/Makefile"), seq_str(20, 31)).unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &v(&["-A"])).unwrap(), 0);
+        assert_eq!(crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "B1"])).unwrap(), 0);
+
+        fs::write(root.join("dir/subdir/newfile.rs"), "rust code\n").unwrap();
+        fs::write(root.join("dir/subdir/e"), seq_str(1, 12)).unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &v(&["-A"])).unwrap(), 0);
+        assert_eq!(crate::cmd::worktree::run(&opts, "commit", &v(&["-m", "B2"])).unwrap(), 0);
+
+        let mut dir_opts = opts.clone();
+        dir_opts
+            .config_overrides
+            .push(("merge.directoryRenames".to_string(), Some("true".to_string())));
+        assert_eq!(run(&dir_opts, "rebase", &v(&["A", "Bmod"])).unwrap(), 0);
+
+        assert!(!root.join("dir").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("folder/subdir/newfile.c")).unwrap(),
+            "c code\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("folder/subdir/newsubdir/newfile.py")).unwrap(),
+            "python code\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("folder/subdir/newfile.rs")).unwrap(),
+            "rust code\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("folder/subdir/newsubdir/e")).unwrap(),
+            seq_str(2, 12)
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("folder/subdir/Makefile")).unwrap(),
+            seq_str(11, 21)
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("folder/subdir/tweaked/Makefile")).unwrap(),
+            seq_str(21, 31)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
