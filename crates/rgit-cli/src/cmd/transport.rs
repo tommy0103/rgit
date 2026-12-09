@@ -245,12 +245,12 @@ impl LegacyRemoteSpec {
                 ),
                 Some((u, _)) => (
                     u.to_string(),
-                    format!("HEAD:refs/heads/{}", name),
+                    format!("refs/heads/main:refs/heads/{}", name),
                     "HEAD:refs/heads/master".to_string(),
                 ),
                 None => (
                     first.to_string(),
-                    format!("HEAD:refs/heads/{}", name),
+                    format!("refs/heads/main:refs/heads/{}", name),
                     "HEAD:refs/heads/master".to_string(),
                 ),
             };
@@ -2336,6 +2336,7 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 false,
                 quiet,
                 verbose,
+                false,
             )?;
             first = false;
         }
@@ -2352,6 +2353,7 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             set_upstream,
             quiet,
             verbose,
+            false,
         )?;
     }
 

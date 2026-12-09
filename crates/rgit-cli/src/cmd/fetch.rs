@@ -18,8 +18,9 @@ use crate::cli_util::CliError;
 use crate::cmd::pack_idx::{self, CliPackIndex};
 use crate::cmd::transport::{
     absolutize_path, collect_object_issues, config_bool, current_branch_short,
-    default_fetch_remote_name, is_ancestor_in_odb, open_local_transfer_repo, protocol_from_config,
-    resolve_local_repo_path, short_ref_display, FsckMode, ObjectIssue, TransferFsckPolicy,
+    default_fetch_remote_name, is_ancestor_in_odb, list_all_remotes, open_local_transfer_repo,
+    protocol_from_config, resolve_local_repo_path, short_ref_display, FsckMode, LegacyRemoteSpec,
+    ObjectIssue, TransferFsckPolicy,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -28,8 +29,8 @@ use rgit_odb_pack::{index_pack, unpack_objects, IndexPackOptions, Odb, UnpackObj
 use rgit_refs_config::{Config, RefName, RefStore, RefValue};
 use rgit_transport::{
     connect_for_service, fetch, is_excluded_by_negative, ls_remote, map_ref_with_specs,
-    parse_refspec, parse_url, rewrite_url_with_config, FetchOptions, ProtocolVersion, RefSpec,
-    Remote, RemoteRef, Service, Url,
+    parse_refspec, parse_url, resolve_refspecs, rewrite_url_with_config, FetchOptions,
+    ProtocolVersion, RefSpec, Remote, RemoteRef, Service, Url,
 };
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -89,65 +90,37 @@ fn check_fetch_update_head_ok(
 /// Checks for conflicting destination mappings across active fetch refspecs (failing with
 /// `fatal: Cannot fetch both <src1> and <src2> to <dst>`) and emits criss-cross warnings
 /// when explicit CLI refspecs contradict configured `remote.<name>.fetch` mappings.
-fn validate_fetch_refspec_conflicts(
-    config: &Config,
-    remote_name: &str,
-    explicit_refspecs: &[String],
-    protocol: Option<ProtocolVersion>,
-) -> Result<(), CliError> {
-    let configured = Remote::from_config(config, remote_name)?;
-    let configured_specs = match &configured {
-        Some(rem) => rem.fetch_specs()?,
-        None => Vec::new(),
-    };
-
-    let active_specs = if !explicit_refspecs.is_empty() {
-        let mut parsed = Vec::with_capacity(explicit_refspecs.len());
-        for s in explicit_refspecs {
-            parsed.push(parse_refspec(s)?);
-        }
-        parsed
-    } else {
-        configured_specs.clone()
-    };
+///
+/// Operates entirely on the already-normalized [`FetchSpecPlan`], so collision detection
+/// and criss-cross diagnostics can never disagree with the refspecs transport will apply.
+fn validate_fetch_refspec_conflicts(plan: &FetchSpecPlan) -> Result<(), CliError> {
+    let configured_specs = &plan.configured_specs;
+    let active_specs = &plan.active_specs;
 
     // Only need remote ref inspection when there are >= 2 active specs (for dst collision)
     // OR explicit specs alongside configured specs (for criss-cross warnings).
     let need_collision_check = active_specs.len() >= 2;
-    let need_crisscross_check = !explicit_refspecs.is_empty() && !configured_specs.is_empty();
+    let need_crisscross_check = plan.explicit && !configured_specs.is_empty();
     if !need_collision_check && !need_crisscross_check {
         return Ok(());
     }
 
-    let url = configured
-        .as_ref()
-        .and_then(|r| r.effective_fetch_url(config))
-        .unwrap_or_else(|| rewrite_url_with_config(remote_name, config, false));
-
-    let Ok(remote_refs) = ls_remote(
-        &url,
-        &FetchOptions {
-            protocol,
-            ..FetchOptions::default()
-        },
-    ) else {
-        return Ok(());
-    };
-    let remote_names: Vec<&str> = remote_refs
+    let remote_names: Vec<&str> = plan
+        .remote_refs
         .iter()
-        .filter(|r| !r.id.is_null())
-        .map(|r| r.name.as_str())
+        .filter(|remote_ref| !remote_ref.id.is_null())
+        .map(|remote_ref| remote_ref.name.as_str())
         .collect();
 
     if need_collision_check {
         let mut dst_to_src: HashMap<String, String> = HashMap::new();
-        for spec in &active_specs {
+        for spec in active_specs {
             if spec.negative || spec.dst.is_empty() {
                 continue;
             }
             if spec.wildcard {
                 for &rname in &remote_names {
-                    if is_excluded_by_negative(&active_specs, rname) {
+                    if is_excluded_by_negative(active_specs, rname) {
                         continue;
                     }
                     if let Some(dst) = spec.map(rname) {
@@ -164,62 +137,35 @@ fn validate_fetch_refspec_conflicts(
                     }
                 }
             } else {
-                let matched = if remote_names.contains(&spec.src.as_str()) {
-                    spec.src.clone()
-                } else {
-                    let h = format!("refs/heads/{}", spec.src);
-                    let t = format!("refs/tags/{}", spec.src);
-                    if remote_names.contains(&h.as_str()) {
-                        h
-                    } else if remote_names.contains(&t.as_str()) {
-                        t
-                    } else {
-                        spec.src.clone()
-                    }
-                };
-                let dst = if spec.dst.starts_with("refs/") || spec.dst == "HEAD" {
-                    spec.dst.clone()
-                } else if matched.starts_with("refs/tags/") {
-                    format!("refs/tags/{}", spec.dst)
-                } else {
-                    format!("refs/heads/{}", spec.dst)
-                };
-                if let Some(prev) = dst_to_src.get(&dst) {
+                let matched = spec.src.clone();
+                if let Some(prev) = dst_to_src.get(&spec.dst) {
                     if prev != &matched {
                         return Err(CliError::fatal(format!(
                             "Cannot fetch both {} and {} to {}",
-                            prev, matched, dst
+                            prev, matched, spec.dst
                         )));
                     }
                 } else {
-                    dst_to_src.insert(dst, matched);
+                    dst_to_src.insert(spec.dst.clone(), matched);
                 }
             }
         }
     }
 
     if need_crisscross_check {
-        for spec in &active_specs {
+        for spec in active_specs {
             if spec.negative || spec.wildcard || spec.dst.is_empty() {
                 continue;
             }
-            let src = if spec.src.starts_with("refs/") {
-                spec.src.clone()
-            } else {
-                format!("refs/heads/{}", spec.src)
-            };
-            let dst = if spec.dst.starts_with("refs/") {
-                spec.dst.clone()
-            } else {
-                format!("refs/heads/{}", spec.dst)
-            };
+            let src = &spec.src;
+            let dst = &spec.dst;
             // Check if any configured fetch spec reverse-maps `dst` to a different source.
-            for cspec in &configured_specs {
+            for cspec in configured_specs {
                 if cspec.negative || cspec.dst.is_empty() {
                     continue;
                 }
-                if let Some(expected_src) = cspec.map_reverse(&dst) {
-                    if expected_src != src {
+                if let Some(expected_src) = cspec.map_reverse(dst) {
+                    if &expected_src != src {
                         eprintln!(
                             "warning: {} usually tracks {}, not {}",
                             dst, expected_src, src
@@ -386,28 +332,6 @@ fn open_local_fetch_source(url: &str) -> Result<Option<Odb>, CliError> {
     Ok(open_local_transfer_repo(url, &[])?.map(|repo| repo.odb))
 }
 
-/// The positive/negative refspecs that select what a fetch updates: explicit command-line
-/// refspecs when supplied, otherwise the remote's configured `remote.<name>.fetch` entries
-/// from the already-overridden effective config (`--refmap`, `--no-tags`).
-fn active_fetch_refspecs(
-    config: &Config,
-    remote_name: &str,
-    explicit: &[String],
-) -> Result<Vec<RefSpec>, CliError> {
-    let raw: Vec<String> = if !explicit.is_empty() {
-        explicit.to_vec()
-    } else {
-        Remote::from_config(config, remote_name)?
-            .map(|remote| remote.fetch)
-            .unwrap_or_default()
-    };
-    let mut specs = Vec::with_capacity(raw.len());
-    for spec in &raw {
-        specs.push(parse_refspec(spec)?);
-    }
-    Ok(specs)
-}
-
 /// Re-creates local symbolic refs selected by the fetch refspecs (`t5535`).
 ///
 /// A fetch advertises source symbolic refs (such as `refs/remotes/origin/HEAD`) as the
@@ -447,6 +371,538 @@ fn abbrev7(oid: &ObjectId) -> String {
     oid.to_hex()[..7].to_string()
 }
 
+fn is_full_hex_oid(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Applies Git's fetch destination DWIM to a single ref component.
+///
+/// - `refs/...` and `HEAD` stay verbatim;
+/// - `heads/`, `tags/`, and `remotes/` gain the `refs/` prefix (`remotes/rem/two` ->
+///   `refs/remotes/rem/two`);
+/// - everything else names a branch (`foo` -> `refs/heads/foo`).
+fn dwim_fetch_destination(name: &str) -> String {
+    if name.starts_with("refs/") || name == "HEAD" {
+        name.to_string()
+    } else if name.starts_with("heads/")
+        || name.starts_with("tags/")
+        || name.starts_with("remotes/")
+    {
+        format!("refs/{}", name)
+    } else {
+        format!("refs/heads/{}", name)
+    }
+}
+
+/// DWIMs an unqualified fetch source against the advertised remote refs.
+///
+/// Git prefers `refs/heads/<src>` when it exists, otherwise `refs/tags/<src>`.
+/// A name present in neither namespace is left untouched so transport can emit the
+/// upstream `couldn't find remote ref <name>` diagnostic instead of silently dropping it.
+fn dwim_fetch_source(name: &str, remote_names: &[&str]) -> String {
+    if name.is_empty()
+        || name == "HEAD"
+        || name.starts_with("refs/")
+        || is_full_hex_oid(name)
+    {
+        return name.to_string();
+    }
+    if name.contains('*') {
+        return dwim_fetch_destination(name);
+    }
+    let head = format!("refs/heads/{}", name);
+    let tag = format!("refs/tags/{}", name);
+    if remote_names.iter().any(|candidate| *candidate == head) {
+        head
+    } else if remote_names.iter().any(|candidate| *candidate == tag) {
+        tag
+    } else {
+        name.to_string()
+    }
+}
+
+/// Rewrites one refspec with DWIM-qualified source and destination names.
+fn normalize_fetch_refspec(raw: &str, remote_names: &[&str]) -> Result<String, CliError> {
+    let spec = parse_refspec(raw)?;
+    if spec.negative {
+        // Upstream deliberately does not DWIM negative pattern sources: `^main`
+        // excludes a literal `main` ref, not `refs/heads/main` (t5582).
+        return Ok(format!("^{}", spec.src));
+    }
+    let src = if spec.src.is_empty() {
+        String::new()
+    } else {
+        dwim_fetch_source(&spec.src, remote_names)
+    };
+    let dst = if spec.dst.is_empty() {
+        String::new()
+    } else {
+        dwim_fetch_destination(&spec.dst)
+    };
+    let mut out = String::new();
+    if spec.force {
+        out.push('+');
+    }
+    out.push_str(&src);
+    if !spec.dst.is_empty() {
+        out.push(':');
+        out.push_str(&dst);
+    }
+    Ok(out)
+}
+
+/// Expands Git's `fetch <url> tag <name>` argument pair into a fully-qualified
+/// `refs/tags/<name>:refs/tags/<name>` refspec (creating the local tag, unlike a bare
+/// tag source which only lands in `FETCH_HEAD`).
+fn expand_fetch_tag_arguments(raw: &[String]) -> Result<(Vec<String>, bool), CliError> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut saw_tag_keyword = false;
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == "tag" {
+            let name = raw
+                .get(i + 1)
+                .ok_or_else(|| CliError::usage("option 'tag' requires a value"))?;
+            let tag_ref = if name.starts_with("refs/") {
+                name.clone()
+            } else {
+                format!("refs/tags/{}", name)
+            };
+            out.push(format!("{}:{}", tag_ref, tag_ref));
+            saw_tag_keyword = true;
+            i += 2;
+        } else {
+            out.push(raw[i].clone());
+            i += 1;
+        }
+    }
+    Ok((out, saw_tag_keyword))
+}
+
+fn synthetic_url_remote_name(config: &Config) -> String {
+    let mut candidate = "rgit-fetch-url".to_string();
+    let mut suffix = 1;
+    loop {
+        let prefix = format!("remote.{}.", candidate);
+        if !config
+            .entries()
+            .iter()
+            .any(|(_, key, _)| key == &format!("remote.{}.url", candidate) || key.starts_with(&prefix))
+        {
+            return candidate;
+        }
+        candidate = format!("rgit-fetch-url-{}", suffix);
+        suffix += 1;
+    }
+}
+
+fn apply_fetch_refspec_override(config: &mut Config, remote: &str, specs: &[String]) {
+    let key = format!("remote.{}.fetch", remote);
+    // An empty value clears earlier entries in `Remote::from_config`, then the
+    // normalized entries re-populate the tracking refspec list.
+    config.add_command_override(&key, Some(""));
+    for spec in specs {
+        config.add_command_override(&key, Some(spec));
+    }
+}
+
+/// One planned fetch update, computed from the remote's advertised refs.
+#[derive(Clone, Debug)]
+struct PlannedFetchRef {
+    src: String,
+    dst: Option<String>,
+    oid: ObjectId,
+    force: bool,
+    for_merge: bool,
+}
+
+/// Resolved fetch source and fully-qualified refspec plan.
+///
+/// This is the private deep module between CLI argument parsing and
+/// `rgit_transport::fetch`. `run_single_fetch` gives it the requested remote/URL, the
+/// command-line refspecs, and the already-adjusted effective config (`--no-tags`,
+/// `--refmap`), and receives one plan that has already:
+///
+/// - resolved configured remotes, legacy `$GIT_DIR/remotes/<name>` /
+///   `$GIT_DIR/branches/<name>` definitions, and raw URLs into one transport target;
+/// - materialized a legacy definition as `remote.<name>.url` / `.fetch` command
+///   overrides (Git's own translation of the legacy file format);
+/// - DWIM-qualified every active source (`refs/heads/<src>` when advertised, else
+///   `refs/tags/<src>`) and destination (`refs/...`, `refs/heads/...`, `refs/remotes/...`);
+/// - computed planned `(src, dst, oid, force)` entries, fetch roots, explicit-vs-configured
+///   mode, `--tags`/`tag <name>` additions, and current-branch merge candidates.
+///
+/// Transport owns the pack exchange and ref writes, but never has to guess shorthand
+/// names: all destinations it receives are fully qualified.
+struct FetchSpecPlan {
+    /// Name exactly as supplied by the user (remote name or URL).
+    requested: String,
+    /// Transport lookup key (configured/legacy remote name or rewritten URL).
+    target: String,
+    /// Whether `target` is a named remote rather than a raw URL.
+    named_remote: bool,
+    /// Effective config containing legacy and normalized fetch overrides.
+    config: Config,
+    /// User-visible configured/raw URL used in descriptions.
+    display_url: String,
+    /// Local paths resolved to absolute Git directories for direct source access.
+    resolved_url: String,
+    /// True when command-line refspecs replace configured ones.
+    explicit: bool,
+    /// Fully-qualified refspecs active for this fetch.
+    active_specs: Vec<RefSpec>,
+    /// Normalized command-line refspec strings passed through `FetchOptions`.
+    explicit_refspecs: Vec<String>,
+    /// Fully-qualified configured tracking refspecs (opportunistic updates/pruning).
+    configured_specs: Vec<RefSpec>,
+    /// `branch.<current>.merge` sources selected for merge.
+    merge_candidates: Vec<String>,
+    /// Remote refs advertised at plan time (used for DWIM and entry planning).
+    remote_refs: Vec<RemoteRef>,
+    /// Planned updates; consumed by the FETCH_HEAD writer and fetch-root auditing.
+    #[allow(dead_code)]
+    planned: Vec<PlannedFetchRef>,
+}
+
+impl FetchSpecPlan {
+    fn resolve(
+        repo: &Repo,
+        base_config: &Config,
+        requested: &str,
+        explicit_raw: &[String],
+        tags_all: bool,
+        url_auto_follow_tags: bool,
+        protocol: Option<ProtocolVersion>,
+    ) -> Result<Self, CliError> {
+        let mut config = base_config.clone();
+        let mut named_remote = Remote::from_config(&config, requested)?.is_some();
+
+        // Legacy remotes are translated into command overrides exactly as Git's
+        // remote.c does before any refspec processing happens.
+        if !named_remote {
+            if let Some(legacy) = LegacyRemoteSpec::load(repo.paths().common_dir(), requested)? {
+                if let Some(url) = legacy.urls.first() {
+                    config.add_command_override(
+                        &format!("remote.{}.url", requested),
+                        Some(url),
+                    );
+                }
+                apply_fetch_refspec_override(&mut config, requested, &legacy.fetch);
+                if !legacy.push.is_empty() {
+                    let key = format!("remote.{}.push", requested);
+                    config.add_command_override(&key, Some(""));
+                    for spec in &legacy.push {
+                        config.add_command_override(&key, Some(spec));
+                    }
+                }
+                named_remote = true;
+            }
+        }
+
+        let mut target = if named_remote {
+            requested.to_string()
+        } else {
+            rewrite_url_with_config(requested, &config, false)
+        };
+
+        let display_url = Remote::from_config(&config, &target)?
+            .and_then(|remote| remote.effective_fetch_url(&config))
+            .unwrap_or_else(|| target.clone());
+
+        let mut resolved_url = display_url.clone();
+        if named_remote {
+            if let Some(remote) = Remote::from_config(&config, &target)? {
+                if let Some(url) = remote.effective_fetch_url(&config) {
+                    let resolved = resolve_local_url_if_local(&url, false)?;
+                    if resolved != url {
+                        config.add_command_override(
+                            &format!("remote.{}.url", target),
+                            Some(&resolved),
+                        );
+                        resolved_url = resolved;
+                    }
+                }
+            }
+        } else {
+            resolved_url = resolve_local_url_if_local(&target, false)?;
+
+            // A raw URL never auto-follows tags (configured remotes do). Model that
+            // internal named remote so transport's tag mode becomes `None`, while
+            // `--tags` still wins with `TagMode::All`. The remote URL stores the
+            // resolved local path so `enter_repo` suffix discovery (`foo` -> `foo.git`)
+            // is not lost; `display_url` keeps the user's original spelling.
+            let synthetic = synthetic_url_remote_name(&config);
+            config.add_command_override(
+                &format!("remote.{}.url", synthetic),
+                Some(&resolved_url),
+            );
+            if !url_auto_follow_tags {
+                config.add_command_override(
+                    &format!("remote.{}.tagopt", synthetic),
+                    Some("--no-tags"),
+                );
+            }
+            target = synthetic;
+            named_remote = true;
+        }
+
+        let configured_raw = Remote::from_config(&config, &target)?
+            .map(|remote| remote.fetch)
+            .unwrap_or_default();
+        let active_raw: Vec<String> = if explicit_raw.is_empty() {
+            configured_raw.clone()
+        } else {
+            explicit_raw.to_vec()
+        };
+
+        // One advertisement is shared by source/destination DWIM and planning. A
+        // transport error here is not fatal: the subsequent fetch reports it with the
+        // proper protocol diagnostics.
+        let remote_refs = ls_remote(
+            &resolved_url,
+            &FetchOptions {
+                protocol,
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap_or_default();
+        let remote_names: Vec<&str> = remote_refs
+            .iter()
+            .filter(|remote_ref| !remote_ref.id.is_null())
+            .map(|remote_ref| remote_ref.name.as_str())
+            .collect();
+
+        let mut normalized_active = Vec::with_capacity(active_raw.len());
+        for raw in &active_raw {
+            normalized_active.push(normalize_fetch_refspec(raw, &remote_names)?);
+        }
+        let mut normalized_configured = Vec::with_capacity(configured_raw.len());
+        for raw in &configured_raw {
+            normalized_configured.push(normalize_fetch_refspec(raw, &remote_names)?);
+        }
+
+        // Even with explicit CLI refspecs, transport consults `remote.<name>.fetch` for
+        // opportunistic tracking updates, so keep that namespace normalized as well.
+        if named_remote && (!configured_raw.is_empty() || !normalized_configured.is_empty()) {
+            apply_fetch_refspec_override(&mut config, &target, &normalized_configured);
+        }
+
+        let mut active_specs = Vec::with_capacity(normalized_active.len());
+        for raw in &normalized_active {
+            active_specs.push(parse_refspec(raw)?);
+        }
+        let mut configured_specs = Vec::with_capacity(normalized_configured.len());
+        for raw in &normalized_configured {
+            configured_specs.push(parse_refspec(raw)?);
+        }
+        let explicit = !explicit_raw.is_empty();
+        let explicit_refspecs = if explicit {
+            normalized_active.clone()
+        } else {
+            Vec::new()
+        };
+
+        let merge_candidates = current_branch_merge_candidates(
+            repo,
+            &config,
+            requested,
+            &target,
+            &display_url,
+            &resolved_url,
+            &remote_names,
+        );
+        let planned = compute_planned_fetch_entries(
+            explicit,
+            &active_specs,
+            &configured_specs,
+            &remote_refs,
+            &merge_candidates,
+            tags_all,
+        );
+
+        Ok(Self {
+            requested: requested.to_string(),
+            target,
+            named_remote,
+            config,
+            display_url,
+            resolved_url,
+            explicit,
+            active_specs,
+            explicit_refspecs,
+            configured_specs,
+            merge_candidates,
+            remote_refs,
+            planned,
+        })
+    }
+
+    /// Refspecs handed to `rgit_transport::fetch` as the explicit active set.
+    fn transport_refspecs(&self) -> Vec<String> {
+        if self.explicit {
+            self.explicit_refspecs.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn current_branch_merge_candidates(
+    repo: &Repo,
+    config: &Config,
+    requested: &str,
+    target: &str,
+    display_url: &str,
+    resolved_url: &str,
+    remote_names: &[&str],
+) -> Vec<String> {
+    let Some(branch) = current_branch_short(repo.refs()) else {
+        return Vec::new();
+    };
+    let Some(configured_remote) = config.get(&format!("branch.{}.remote", branch)) else {
+        return Vec::new();
+    };
+    if configured_remote.is_empty()
+        || (configured_remote != requested
+            && configured_remote != target
+            && configured_remote != display_url
+            && configured_remote != resolved_url)
+    {
+        return Vec::new();
+    }
+    config
+        .get_all(&format!("branch.{}.merge", branch))
+        .into_iter()
+        .filter(|merge| !merge.is_empty())
+        .map(|merge| dwim_fetch_source(&merge, remote_names))
+        .collect()
+}
+
+fn compute_planned_fetch_entries(
+    explicit: bool,
+    active_specs: &[RefSpec],
+    configured_specs: &[RefSpec],
+    remote_refs: &[RemoteRef],
+    merge_candidates: &[String],
+    tags_all: bool,
+) -> Vec<PlannedFetchRef> {
+    let concrete: Vec<&RemoteRef> = remote_refs
+        .iter()
+        .filter(|remote_ref| !remote_ref.id.is_null())
+        .collect();
+    let ref_by_name: HashMap<&str, &RemoteRef> = concrete
+        .iter()
+        .map(|remote_ref| (remote_ref.name.as_str(), *remote_ref))
+        .collect();
+    let ref_names: Vec<&str> = concrete
+        .iter()
+        .map(|remote_ref| remote_ref.name.as_str())
+        .collect();
+
+    let mut planned: Vec<PlannedFetchRef> = Vec::new();
+    if explicit {
+        for spec in active_specs {
+            if spec.negative || spec.is_delete() {
+                continue;
+            }
+            if spec.wildcard {
+                for remote_ref in &concrete {
+                    if is_excluded_by_negative(active_specs, &remote_ref.name)
+                        || !spec.matches_src(&remote_ref.name)
+                    {
+                        continue;
+                    }
+                    let dst = if spec.dst.is_empty() {
+                        map_ref_with_specs(configured_specs, &remote_ref.name)
+                            .map(|(dst, _)| dst)
+                    } else {
+                        spec.map(&remote_ref.name)
+                    };
+                    planned.push(PlannedFetchRef {
+                        src: remote_ref.name.clone(),
+                        dst,
+                        oid: remote_ref.id,
+                        force: spec.force,
+                        for_merge: true,
+                    });
+                }
+                continue;
+            }
+            let Some((matched_src, matched_oid)) = ref_by_name
+                .get(spec.src.as_str())
+                .map(|remote_ref| (remote_ref.name.clone(), remote_ref.id))
+                .or_else(|| {
+                    if is_full_hex_oid(&spec.src) {
+                        ObjectId::from_hex(&spec.src)
+                            .ok()
+                            .map(|oid| (spec.src.clone(), oid))
+                    } else {
+                        None
+                    }
+                })
+            else {
+                continue;
+            };
+            if is_excluded_by_negative(active_specs, &matched_src) {
+                continue;
+            }
+            let dst = if spec.dst.is_empty() {
+                map_ref_with_specs(configured_specs, &matched_src).map(|(dst, _)| dst)
+            } else {
+                spec.map(&matched_src)
+            };
+            planned.push(PlannedFetchRef {
+                src: matched_src,
+                dst,
+                oid: matched_oid,
+                force: spec.force,
+                for_merge: true,
+            });
+        }
+    } else if !active_specs.is_empty() {
+        for (src, dst, force) in resolve_refspecs(active_specs, &ref_names) {
+            if let Some(remote_ref) = ref_by_name.get(src.as_str()) {
+                let for_merge = merge_candidates.iter().any(|merge| merge == &src);
+                planned.push(PlannedFetchRef {
+                    src,
+                    dst: Some(dst),
+                    oid: remote_ref.id,
+                    force,
+                    for_merge,
+                });
+            }
+        }
+    } else if let Some(head) = concrete.iter().find(|remote_ref| remote_ref.name == "HEAD") {
+        planned.push(PlannedFetchRef {
+            src: "HEAD".to_string(),
+            dst: None,
+            oid: head.id,
+            force: false,
+            for_merge: true,
+        });
+    }
+
+    if tags_all {
+        for remote_ref in &concrete {
+            if !remote_ref.name.starts_with("refs/tags/")
+                || is_excluded_by_negative(active_specs, &remote_ref.name)
+                || planned.iter().any(|entry| entry.src == remote_ref.name)
+            {
+                continue;
+            }
+            planned.push(PlannedFetchRef {
+                src: remote_ref.name.clone(),
+                dst: Some(remote_ref.name.clone()),
+                oid: remote_ref.id,
+                force: false,
+                for_merge: false,
+            });
+        }
+    }
+
+    planned
+}
+
 pub(crate) fn run_single_fetch(
     repo: &Repo,
     remote_name: &str,
@@ -459,6 +915,7 @@ pub(crate) fn run_single_fetch(
     set_upstream: bool,
     quiet: bool,
     verbose: bool,
+    tag_keyword: bool,
 ) -> Result<(), CliError> {
     // Prepare effective config reflecting CLI `--no-tags` and `--refmap`.
     let mut eff_config = repo.config().clone();
@@ -491,39 +948,30 @@ pub(crate) fn run_single_fetch(
     };
 
     let mut fopts = fopts_base.clone();
-    fopts.refspecs = refspecs.to_vec();
     if no_tags {
         fopts.tags = false;
     }
 
-    let display_url = Remote::from_config(&eff_config, remote_name)?
-        .and_then(|r| r.effective_fetch_url(&eff_config))
-        .unwrap_or_else(|| remote_name.to_string());
-
-    // Resolve local URLs/paths via upstream `enter_repo` priority (`foo/.git` > `foo` >
-    // `foo.git/.git` > `foo.git`, including gitfiles).
-    let (fetch_target, resolved_fetch_url) =
-        if let Some(rem) = Remote::from_config(&eff_config, remote_name)? {
-            let mut resolved_url = display_url.clone();
-            if let Some(url) = rem.effective_fetch_url(&eff_config) {
-                let resolved = resolve_local_url_if_local(&url, false)?;
-                if resolved != url {
-                    eff_config.add_command_override(
-                        &format!("remote.{}.url", remote_name),
-                        Some(&resolved),
-                    );
-                    resolved_url = resolved;
-                }
-            }
-            (remote_name.to_string(), resolved_url)
-        } else {
-            let rewritten = rewrite_url_with_config(remote_name, &eff_config, false);
-            let resolved = resolve_local_url_if_local(&rewritten, false)?;
-            (resolved.clone(), resolved)
-        };
+    // Resolve configured/legacy/URL source and fully-qualify every refspec before
+    // transport sees it. Local paths are resolved via upstream `enter_repo` priority
+    // (`foo/.git` > `foo` > `foo.git/.git` > `foo.git`, including gitfiles).
+    let plan = FetchSpecPlan::resolve(
+        repo,
+        &eff_config,
+        remote_name,
+        refspecs,
+        fopts.tags,
+        tag_keyword && !no_tags,
+        fopts.protocol,
+    )?;
+    let eff_config = plan.config.clone();
+    fopts.refspecs = plan.transport_refspecs();
+    let fetch_target = plan.target.clone();
+    let resolved_fetch_url = plan.resolved_url.clone();
+    let display_url = plan.display_url.clone();
 
     // Validate fetch refspec destination conflicts & emit criss-cross warnings (`t5536`).
-    validate_fetch_refspec_conflicts(&eff_config, &fetch_target, refspecs, fopts.protocol)?;
+    validate_fetch_refspec_conflicts(&plan)?;
 
     // Load the strict fetch policy before contacting the remote so invalid skip lists and
     // non-downgradeable severities (`unterminatedheader`) fail without installing anything.
@@ -613,8 +1061,7 @@ pub(crate) fn run_single_fetch(
     // installed their concrete targets: the wire advertises them as direct OIDs (t5535).
     if !fopts.dry_run {
         if let Some(source) = open_local_transfer_repo(&resolved_fetch_url, &[])? {
-            let specs = active_fetch_refspecs(&eff_config, remote_name, refspecs)?;
-            preserve_fetched_symbolic_refs(repo.refs(), &source.refs, &specs)?;
+            preserve_fetched_symbolic_refs(repo.refs(), &source.refs, &plan.active_specs)?;
         }
     }
 
@@ -1048,7 +1495,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                 "fetch --all does not take a repository argument",
             ));
         }
-        let remotes = Remote::list_all(repo.config())?;
+        let remotes = list_all_remotes(repo.config(), Some(repo.paths().common_dir()))?;
         let mut first = true;
         let mut failed = false;
         for rem in remotes {
@@ -1074,6 +1521,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                 false,
                 quiet,
                 verbose,
+                false,
             ) {
                 err.print();
                 eprintln!("error: could not fetch {}", rem.name);
@@ -1106,6 +1554,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                 false,
                 quiet,
                 verbose,
+                false,
             ) {
                 err.print();
                 eprintln!("error: could not fetch {}", rem_name);
@@ -1160,6 +1609,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     false,
                     quiet,
                     verbose,
+                    false,
                 ) {
                     err.print();
                     eprintln!("error: could not fetch {}", member);
@@ -1181,6 +1631,11 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             }
         }
     }
+
+    // Expand Git's `fetch <url> tag <name>` pairs before normalization so the tag is
+    // created locally (`refs/tags/<name>:refs/tags/<name>`), not just recorded in FETCH_HEAD.
+    let (expanded_refspecs, tag_keyword) = expand_fetch_tag_arguments(&refspecs)?;
+    refspecs = expanded_refspecs;
 
     // Reject negative OID refspecs (`^<40-hex>`, per `t5582`).
     for raw in &refspecs {
@@ -1240,6 +1695,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         set_upstream,
         quiet,
         verbose,
+        tag_keyword,
     )?;
 
     Ok(0)
@@ -1462,3 +1918,100 @@ pub(crate) fn parse_fetch_head_for_merge(git_dir: &Path) -> Result<Vec<(ObjectId
     Ok(out)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_destination_dwim_matches_git() {
+        assert_eq!(dwim_fetch_destination("refs/heads/main"), "refs/heads/main");
+        assert_eq!(dwim_fetch_destination("HEAD"), "HEAD");
+        assert_eq!(dwim_fetch_destination("heads/main"), "refs/heads/main");
+        assert_eq!(dwim_fetch_destination("tags/v1"), "refs/tags/v1");
+        assert_eq!(
+            dwim_fetch_destination("remotes/rem/two"),
+            "refs/remotes/rem/two"
+        );
+        assert_eq!(dwim_fetch_destination("foo"), "refs/heads/foo");
+        assert_eq!(dwim_fetch_destination("a/b"), "refs/heads/a/b");
+        assert_eq!(
+            dwim_fetch_destination("remotes/rem/*"),
+            "refs/remotes/rem/*"
+        );
+    }
+
+    #[test]
+    fn normalize_refspec_qualifies_sources_and_destinations() {
+        let remote = [
+            "HEAD",
+            "refs/heads/main",
+            "refs/heads/two",
+            "refs/tags/tag-one",
+        ];
+        assert_eq!(
+            normalize_fetch_refspec("refs/heads/main:remotes/rem/main", &remote).unwrap(),
+            "refs/heads/main:refs/remotes/rem/main"
+        );
+        assert_eq!(
+            normalize_fetch_refspec("two:remotes/rem/two", &remote).unwrap(),
+            "refs/heads/two:refs/remotes/rem/two"
+        );
+        assert_eq!(
+            normalize_fetch_refspec("tag-one:foo", &remote).unwrap(),
+            "refs/tags/tag-one:refs/heads/foo"
+        );
+        assert_eq!(
+            normalize_fetch_refspec("refs/heads/*:refs/remotes/rem/*", &remote).unwrap(),
+            "refs/heads/*:refs/remotes/rem/*"
+        );
+        assert_eq!(
+            normalize_fetch_refspec("+main:heads/two", &remote).unwrap(),
+            "+refs/heads/main:refs/heads/two"
+        );
+    }
+
+    #[test]
+    fn normalize_refspec_leaves_negative_sources_literal() {
+        let remote = ["refs/heads/main", "refs/heads/alternate"];
+        assert_eq!(normalize_fetch_refspec("^main", &remote).unwrap(), "^main");
+        assert_eq!(
+            normalize_fetch_refspec("^refs/heads/main", &remote).unwrap(),
+            "^refs/heads/main"
+        );
+    }
+
+    #[test]
+    fn tag_keyword_expands_to_tag_destination_and_reports_presence() {
+        let raw = vec![
+            "one".to_string(),
+            "tag".to_string(),
+            "tag-one".to_string(),
+            "tag".to_string(),
+            "refs/tags/tag-three".to_string(),
+        ];
+        let (expanded, saw_tag) = expand_fetch_tag_arguments(&raw).unwrap();
+        assert!(saw_tag);
+        assert_eq!(
+            expanded,
+            vec![
+                "one".to_string(),
+                "refs/tags/tag-one:refs/tags/tag-one".to_string(),
+                "refs/tags/tag-three:refs/tags/tag-three".to_string(),
+            ]
+        );
+        let (plain, saw_tag) = expand_fetch_tag_arguments(&["one".to_string()]).unwrap();
+        assert!(!saw_tag);
+        assert_eq!(plain, vec!["one".to_string()]);
+    }
+
+    #[test]
+    fn synthetic_url_remote_name_avoids_existing_sections() {
+        let mut config = Config::parse("[remote \"rgit-fetch-url\"]\n\turl = x\n").unwrap();
+        let first = synthetic_url_remote_name(&config);
+        assert_ne!(first, "rgit-fetch-url");
+        let second = synthetic_url_remote_name(&config);
+        assert_eq!(first, second);
+        config.add_command_override(&format!("remote.{}.url", first), Some("y"));
+        assert_ne!(synthetic_url_remote_name(&config), first);
+    }
+}

@@ -2189,7 +2189,9 @@ mod tests {
 
         let brd = LegacyRemoteSpec::load(&gd, "br_default").unwrap().unwrap();
         assert_eq!(brd.urls, vec!["../.git"]);
-        assert_eq!(brd.fetch, vec!["HEAD:refs/heads/br_default"]);
+        // Git 2.39.5 fetches the hard-coded `refs/heads/main` for a fragment-less
+        // `$GIT_DIR/branches/<name>` definition (not the remote HEAD).
+        assert_eq!(brd.fetch, vec!["refs/heads/main:refs/heads/br_default"]);
         assert_eq!(brd.push, vec!["HEAD:refs/heads/master"]);
 
         let all = LegacyRemoteSpec::list_all(&gd).unwrap();
