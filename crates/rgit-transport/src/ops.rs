@@ -68,6 +68,9 @@ pub struct FetchOptions {
     pub dry_run: bool,
     /// Do not write FETCH_HEAD (`--no-write-fetch-head`).
     pub no_write_fetch_head: bool,
+    /// Additional merge-head sources (fully-qualified `branch.<name>.merge` values)
+    /// fetched into `FETCH_HEAD` only, even when no configured refspec maps them.
+    pub merge_heads: Vec<String>,
     /// Protocol version to request.
     pub protocol: Option<ProtocolVersion>,
 }
@@ -600,12 +603,25 @@ struct PlannedFetchRef {
     for_merge: bool,
 }
 
-/// One `FETCH_HEAD` entry.
+/// One `FETCH_HEAD` entry as planned by the fetch engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchHeadEntry {
+    /// Object ID recorded in the first column.
+    pub oid: ObjectId,
+    /// True when the entry is not an intended merge head.
+    pub not_for_merge: bool,
+    /// Advertised source ref name (`HEAD` for raw-URL fetches).
+    pub src_name: String,
+}
+
+/// Result of one fetch: updated refs plus the planned `FETCH_HEAD` entries.
 #[derive(Clone, Debug)]
-struct FetchHeadEntry {
-    oid: ObjectId,
-    not_for_merge: bool,
-    src_name: String,
+pub struct FetchReport {
+    /// `(refname, oid)` pairs created/updated (or fetched into `FETCH_HEAD` when no
+    /// destination ref applies).
+    pub updated: Vec<(String, ObjectId)>,
+    /// Planned entries, before display-URL formatting.
+    pub head_entries: Vec<FetchHeadEntry>,
 }
 
 /// Fetches from `remote` (a URL or a configured remote name) into the local repository.
@@ -620,6 +636,19 @@ pub fn fetch(
     remote: &str,
     options: &FetchOptions,
 ) -> Result<Vec<(String, ObjectId)>> {
+    Ok(fetch_with_report(repo, odb, refs, config, remote, options)?.updated)
+}
+
+/// Like [`fetch`], but also reports the planned `FETCH_HEAD` entries so callers can
+/// format and write the file themselves (the CLI's authoritative writer).
+pub fn fetch_with_report(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    config: &Config,
+    remote: &str,
+    options: &FetchOptions,
+) -> Result<FetchReport> {
     let (effective_url, configured_remote) = resolve_remote_fetch(config, remote)?;
     let parsed_url = parse_url(&effective_url)?;
     let protocol = effective_protocol(options.protocol, config);
@@ -671,6 +700,15 @@ pub fn fetch(
         None
     };
 
+    // Git's default-refspec path enters the configured-refspec branch whenever the
+    // remote has fetch refspecs *or* the current branch has a matching merge config.
+    // Only when neither holds does it fall back to fetching `HEAD`. Transport mirrors
+    // that: a branch merge list (explicit `merge_heads` from the CLI or the branch's
+    // own matching upstream) suppresses the implicit HEAD fetch even when
+    // `remote.<r>.fetch` is empty (t5515 case C).
+    let has_branch_merge_config =
+        !options.merge_heads.is_empty() || current_branch_upstream.is_some();
+
     // Plan primary ref updates from `active_specs`.
     let mut planned: Vec<PlannedFetchRef> = Vec::new();
     if explicit_mode {
@@ -698,15 +736,48 @@ pub fn fetch(
                 });
             }
         }
-    } else if let Some(remote_head) = concrete_refs.iter().find(|r| r.name == "HEAD") {
-        // Raw URL (or remote with no fetch refspecs) and no explicit refspecs: fetch HEAD.
-        planned.push(PlannedFetchRef {
-            src_name: "HEAD".to_string(),
-            dst_ref: None,
-            oid: remote_head.id,
-            force: options.force,
-            for_merge: true,
-        });
+    } else if !has_branch_merge_config {
+        if let Some(remote_head) = concrete_refs.iter().find(|r| r.name == "HEAD") {
+            // Raw URL (or remote with no fetch refspecs) and no explicit refspecs:
+            // fetch HEAD.
+            planned.push(PlannedFetchRef {
+                src_name: "HEAD".to_string(),
+                dst_ref: None,
+                oid: remote_head.id,
+                force: options.force,
+                for_merge: true,
+            });
+        }
+    }
+
+    // Branch merge heads are always fetched for merge, even when no configured refspec
+    // maps them (`branch.<name>.merge` may name a ref outside `remote.<name>.fetch`).
+    // Such extra heads land only in FETCH_HEAD (`dst_ref = None`), matching Git.
+    if !explicit_mode {
+        let ref_by_name: HashMap<&str, &RemoteRef> =
+            concrete_refs.iter().map(|r| (r.name.as_str(), *r)).collect();
+        let mut merge_sources: Vec<String> = options.merge_heads.clone();
+        if let Some(upstream) = current_branch_upstream.as_ref() {
+            if !merge_sources.iter().any(|src| src == upstream) {
+                merge_sources.push(upstream.clone());
+            }
+        }
+        for src in merge_sources {
+            let Some(rr) = ref_by_name.get(src.as_str()) else {
+                continue;
+            };
+            if let Some(existing) = planned.iter_mut().find(|p| p.src_name == src) {
+                existing.for_merge = true;
+            } else {
+                planned.push(PlannedFetchRef {
+                    src_name: src,
+                    dst_ref: None,
+                    oid: rr.id,
+                    force: false,
+                    for_merge: true,
+                });
+            }
+        }
     }
 
     // Add all remote tags immediately when `TagMode::All` (`--tags`).
@@ -902,6 +973,15 @@ pub fn fetch(
         Vec::new()
     };
 
+    let fh_entries: Vec<FetchHeadEntry> = planned
+        .iter()
+        .map(|p| FetchHeadEntry {
+            oid: p.oid,
+            not_for_merge: !p.for_merge,
+            src_name: p.src_name.clone(),
+        })
+        .collect();
+
     // Apply mutations unless `--dry-run`.
     if !options.dry_run {
         // Delete pruned refs BEFORE creating/updating new refs to avoid D/F conflicts.
@@ -921,14 +1001,6 @@ pub fn fetch(
         }
 
         if !options.no_write_fetch_head {
-            let fh_entries: Vec<FetchHeadEntry> = planned
-                .iter()
-                .map(|p| FetchHeadEntry {
-                    oid: p.oid,
-                    not_for_merge: !p.for_merge,
-                    src_name: p.src_name.clone(),
-                })
-                .collect();
             let display_remote = configured_remote
                 .as_ref()
                 .and_then(|r| r.url.as_deref())
@@ -937,7 +1009,10 @@ pub fn fetch(
         }
     }
 
-    Ok(returned)
+    Ok(FetchReport {
+        updated: returned,
+        head_entries: fh_entries,
+    })
 }
 
 /// Plans fetch targets from explicit command-line refspecs, supporting shorthand branch/tag

@@ -27,7 +27,10 @@ pub mod transports;
 pub mod url;
 
 pub use error::{Error, Result};
-pub use ops::{clone, fetch, ls_remote, push, CloneOptions, FetchOptions, PushOptions};
+pub use ops::{
+    clone, fetch, fetch_with_report, ls_remote, push, CloneOptions, FetchHeadEntry, FetchOptions,
+    FetchReport, PushOptions,
+};
 pub use pktline::{Packet, PktLineReader, PktLineWriter, SidebandReader, SidebandWriter};
 pub use protocol::{
     AdvertisedRef, Capabilities, Capability, LsRefsRequest, ProtocolVersion, V1Advertisement,

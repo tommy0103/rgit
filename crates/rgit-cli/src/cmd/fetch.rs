@@ -5,6 +5,17 @@
 //! remote-tracking namespace, tag following, symbolic-ref preservation, and the
 //! `fetch-pack` wire exchange.
 //!
+//! [`FetchHeadWriter`] is the single authoritative `.git/FETCH_HEAD` writer for the
+//! CLI path: `rgit_transport::fetch_with_report` is invoked with
+//! `no_write_fetch_head = true`, then this writer applies merge-marking/order rules,
+//! display-URL normalisation, and the `--append` prefix in one atomic locked write.
+//! Merge candidates come from explicit refspecs, the current branch's merge list
+//! (`branch_has_merge_config` mirrors Git's requirement that `branch.<name>.remote` is
+//! present), the implicit merge head from configured fetch item 0 only when that
+//! item is non-wildcard and the branch merge config is absent, or raw-URL `HEAD`;
+//! every candidate is downgraded to `not-for-merge` unless its object peels to a
+//! commit.
+//!
 //! The module boundary keeps transport *foundation* primitives in
 //! [`crate::cmd::transport`]: `LegacyRemoteSpec`, `TransferFsckPolicy`,
 //! `PacketTracer`, `BuiltinPackCommand`, `open_local_transfer_repo`,
@@ -28,7 +39,7 @@ use rgit_object::{ObjectId, ObjectKind};
 use rgit_odb_pack::{index_pack, unpack_objects, IndexPackOptions, Odb, UnpackObjectsOptions};
 use rgit_refs_config::{Config, RefName, RefStore, RefValue};
 use rgit_transport::{
-    connect_for_service, fetch, is_excluded_by_negative, ls_remote, map_ref_with_specs,
+    connect_for_service, fetch_with_report, is_excluded_by_negative, ls_remote, map_ref_with_specs,
     parse_refspec, parse_url, resolve_refspecs, rewrite_url_with_config, FetchOptions,
     ProtocolVersion, RefSpec, Remote, RemoteRef, Service, Url,
 };
@@ -557,6 +568,12 @@ struct FetchSpecPlan {
     configured_specs: Vec<RefSpec>,
     /// `branch.<current>.merge` sources selected for merge.
     merge_candidates: Vec<String>,
+    /// True when Git's `branch_has_merge_config()` holds for the current branch:
+    /// `branch.<current>.remote` is set (even to the empty string) and at least one
+    /// `branch.<current>.merge` value exists. Git only then suppresses the implicit
+    /// first-refspec merge head; the key's absence leaves `has_merge` false even when
+    /// merge entries are present.
+    branch_has_merge_config: bool,
     /// Remote refs advertised at plan time (used for DWIM and entry planning).
     remote_refs: Vec<RemoteRef>,
     /// Planned updates; consumed by the FETCH_HEAD writer and fetch-root auditing.
@@ -711,6 +728,7 @@ impl FetchSpecPlan {
             &resolved_url,
             &remote_names,
         );
+        let branch_has_merge_config = current_branch_has_merge_config(repo, &config);
         let planned = compute_planned_fetch_entries(
             explicit,
             &active_specs,
@@ -732,6 +750,7 @@ impl FetchSpecPlan {
             explicit_refspecs,
             configured_specs,
             merge_candidates,
+            branch_has_merge_config,
             remote_refs,
             planned,
         })
@@ -745,6 +764,21 @@ impl FetchSpecPlan {
             Vec::new()
         }
     }
+}
+
+fn current_branch_has_merge_config(repo: &Repo, config: &Config) -> bool {
+    let Some(branch) = current_branch_short(repo.refs()) else {
+        return false;
+    };
+    // Mirrors Git's `set_merge()`/`branch_has_merge_config()`: the remote key must
+    // exist (`branch.<name>.remote` present, possibly empty) before merge entries are
+    // considered at all.
+    if config.get(&format!("branch.{}.remote", branch)).is_none() {
+        return false;
+    }
+    !config
+        .get_all(&format!("branch.{}.merge", branch))
+        .is_empty()
 }
 
 fn current_branch_merge_candidates(
@@ -872,14 +906,16 @@ fn compute_planned_fetch_entries(
                 });
             }
         }
-    } else if let Some(head) = concrete.iter().find(|remote_ref| remote_ref.name == "HEAD") {
-        planned.push(PlannedFetchRef {
-            src: "HEAD".to_string(),
-            dst: None,
-            oid: head.id,
-            force: false,
-            for_merge: true,
-        });
+    } else if merge_candidates.is_empty() {
+        if let Some(head) = concrete.iter().find(|remote_ref| remote_ref.name == "HEAD") {
+            planned.push(PlannedFetchRef {
+                src: "HEAD".to_string(),
+                dst: None,
+                oid: head.id,
+                force: false,
+                for_merge: true,
+            });
+        }
     }
 
     if tags_all {
@@ -901,6 +937,266 @@ fn compute_planned_fetch_entries(
     }
 
     planned
+}
+
+/// One final `.git/FETCH_HEAD` line before formatting.
+#[derive(Clone, Debug)]
+struct FetchHeadRecord {
+    oid: ObjectId,
+    src_name: String,
+    for_merge: bool,
+}
+
+/// Normalises a remote URL for `FETCH_HEAD` descriptions exactly like Git 2.39.5
+/// `store_updated_refs()`:
+///
+/// ```c
+/// url_len = strlen(url);
+/// for (i = url_len - 1; url[i] == '/' && 0 <= i; i--)
+///     ;
+/// url_len = i + 1;
+/// if (4 < i && !strncmp(".git", url + i - 3, 4))
+///     url_len = i - 3;
+/// ```
+///
+/// So all trailing slashes are removed first, then a trailing `.git` is removed
+/// only when the remaining prefix is longer than five bytes. The separator in
+/// front of `.git` is deliberately kept (`../.git` -> `../`, while a bare
+/// `repo.git` -> `repo`).
+fn fetch_head_display_url(url: &str) -> String {
+    let bytes = url.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    // `i` in Git is `end - 1`; `4 < i` is therefore `end > 5`.
+    if end > 5 && bytes[end - 4..end] == *b".git" {
+        end -= 4;
+    }
+    url[..end].to_string()
+}
+
+/// True when an object (following annotated-tag chains) ultimately resolves to a commit.
+///
+/// Git's `store_updated_refs()` downgrades every merge-marked `FETCH_HEAD` entry whose
+/// object is not commit-ish, regardless of whether the merge mark came from CLI refspecs,
+/// `branch.<name>.merge`, or the implicit first configured refspec. Only tag payloads
+/// are read here (headers are cheap), so this stays bounded even on large packs.
+fn object_peels_to_commit(odb: &Odb, oid: &ObjectId) -> bool {
+    let mut current = *oid;
+    for _ in 0..32 {
+        match odb.read_header(&current) {
+            Ok(Some((ObjectKind::Commit, _))) => return true,
+            Ok(Some((ObjectKind::Tag, _))) => {
+                let Ok(Some(object)) = odb.read(&current) else {
+                    return false;
+                };
+                let Ok(tag) = rgit_object::Tag::parse(object.data()) else {
+                    return false;
+                };
+                current = *tag.object();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Commitish test for one planned entry. Prefers the advertised peeled target (avoids a
+/// tag-object read) and falls back to peeling the entry's own object.
+fn entry_peels_to_commit(
+    odb: &Odb,
+    ref_by_name: &HashMap<&str, &RemoteRef>,
+    entry: &rgit_transport::FetchHeadEntry,
+) -> bool {
+    if let Some(remote_ref) = ref_by_name.get(entry.src_name.as_str()) {
+        if let Some(peeled) = remote_ref.peeled {
+            return matches!(
+                odb.read_header(&peeled),
+                Ok(Some((ObjectKind::Commit, _)))
+            );
+        }
+    }
+    object_peels_to_commit(odb, &entry.oid)
+}
+
+/// The implicit `FETCH_HEAD` merge head contributed by configured fetch refspecs.
+///
+/// Git 2.39.5 (`get_ref_map`) marks the head of the ref_map produced by fetch item 0
+/// only when that item is not a pattern and `branch_has_merge_config()` is false:
+/// `if (!i && !has_merge && ref_map && !remote->fetch.items[0].pattern)`.
+/// Consequently a non-wildcard item later in the list never contributes, and explicit
+/// CLI refspecs or branch merge config suppress the implicit mark entirely.
+fn implicit_configured_merge_src(
+    configured_specs: &[RefSpec],
+    explicit: bool,
+    branch_has_merge_config: bool,
+) -> Option<String> {
+    if explicit || branch_has_merge_config {
+        return None;
+    }
+    configured_specs
+        .first()
+        .filter(|spec| {
+            !spec.negative && !spec.wildcard && !spec.is_delete() && !spec.src.is_empty()
+        })
+        .map(|spec| spec.src.clone())
+}
+
+/// The single authoritative `.git/FETCH_HEAD` writer.
+///
+/// Transport plans *which* refs are recorded and in which advertisement/refspec order;
+/// this writer owns Git 2.39.5's merge-marking rules, merge-head-first ordering, the
+/// `branch '<name>' of <url>` descriptions, display-URL normalisation, and the
+/// `--append` prefix. It writes exactly once through the atomic lock helper.
+struct FetchHeadWriter<'a> {
+    repo: &'a Repo,
+    display_url: String,
+    append_prefix: Option<Vec<u8>>,
+}
+
+impl<'a> FetchHeadWriter<'a> {
+    fn new(repo: &'a Repo, display_url: &str, append_prefix: Option<Vec<u8>>) -> Self {
+        Self {
+            repo,
+            display_url: fetch_head_display_url(display_url),
+            append_prefix,
+        }
+    }
+
+    /// Applies merge marking and ordering to the transport-planned entries.
+    ///
+    /// Marking precedence mirrors `git fetch`:
+    /// - explicit CLI refspecs;
+    /// - otherwise `branch.<current>.merge` entries when the current branch has merge
+    ///   config for the fetched remote (marking only; ordering stays in ref_map order);
+    /// - otherwise, when the current branch has no merge config (`has_merge` false),
+    ///   configured fetch item 0, but only when that item is non-wildcard;
+    /// - otherwise raw-URL `HEAD`.
+    ///
+    /// A candidate is only a merge head when its object peels to a commit, matching
+    /// Git's post-fetch `lookup_commit_reference_gently()` downgrade. Output follows
+    /// Git's `store_updated_refs()` status-grouped order: all merge heads first, then
+    /// all `not-for-merge` entries, preserving transport/ref_map order inside each
+    /// group (Git's `add_merge_config()` marks entries in place and only appends
+    /// missing merge refs at the tail).
+    fn plan(
+        &self,
+        plan: &FetchSpecPlan,
+        entries: &[rgit_transport::FetchHeadEntry],
+    ) -> Vec<FetchHeadRecord> {
+        let odb = self.repo.odb();
+        let ref_by_name: HashMap<&str, &RemoteRef> = plan
+            .remote_refs
+            .iter()
+            .filter(|remote_ref| !remote_ref.id.is_null())
+            .map(|remote_ref| (remote_ref.name.as_str(), remote_ref))
+            .collect();
+
+        // Git suppresses the implicit first-refspec merge head whenever the current
+        // branch has merge config (`branch_has_merge_config()`), even if that config
+        // points at a different remote. `branch.<name>.remote` must be present for
+        // Git to consider the merge list at all, hence the dedicated plan field.
+        //
+        // Git's check is literally `!i && !has_merge && ref_map &&
+        // !remote->fetch.items[0].pattern`: only fetch item 0 can supply the implicit
+        // merge head, and only when that item is non-wildcard. A non-wildcard item
+        // later in the list never contributes (t5515 case B).
+        let first_configured_src = implicit_configured_merge_src(
+            &plan.configured_specs,
+            plan.explicit,
+            plan.branch_has_merge_config,
+        );
+
+        // Git's `add_merge_config()` walks `branch.<current>.merge` and marks the
+        // *first* ref_map entry matching each item; later duplicates of the same
+        // source (e.g. a glob and an explicit spec mapping one branch to two
+        // destinations) stay `not-for-merge`. The implicit configured item 0 and the
+        // raw-URL HEAD fallback likewise each contribute at most one entry.
+        let mut non_explicit_marked: HashSet<&str> = HashSet::new();
+        let mut records: Vec<FetchHeadRecord> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let candidate = if plan.explicit {
+                plan.active_specs.iter().any(|spec| {
+                    !spec.negative && !spec.is_delete() && spec.matches_src(&entry.src_name)
+                })
+            } else {
+                let named_candidate = plan
+                    .merge_candidates
+                    .iter()
+                    .any(|merge| merge == &entry.src_name)
+                    || first_configured_src
+                        .as_deref()
+                        .is_some_and(|first| first == entry.src_name.as_str())
+                    || (entry.src_name == "HEAD" && plan.active_specs.is_empty());
+                named_candidate && non_explicit_marked.insert(entry.src_name.as_str())
+            };
+            let for_merge = candidate && entry_peels_to_commit(odb, &ref_by_name, entry);
+            records.push(FetchHeadRecord {
+                oid: entry.oid,
+                src_name: entry.src_name.clone(),
+                for_merge,
+            });
+        }
+
+        // Git's `store_updated_refs()` writes one pass per `fetch_head_status`
+        // (MERGE before NOT_FOR_MERGE), preserving `ref_map` order inside each pass.
+        // `add_merge_config()` only marks entries already produced by
+        // `remote.<r>.fetch`; it never moves them, so merge heads stay in
+        // configured-refspec/ref_map order (t5515 case A). Extra FETCH_HEAD-only
+        // merge heads were appended by transport in `branch.<cur>.merge` order, also
+        // matching Git's `add_merge_config()` tail append.
+        let mut ordered: Vec<FetchHeadRecord> = Vec::with_capacity(records.len());
+        ordered.extend(records.iter().filter(|record| record.for_merge).cloned());
+        ordered.extend(records.iter().filter(|record| !record.for_merge).cloned());
+        ordered
+    }
+
+    fn describe(&self, src_name: &str) -> String {
+        if src_name == "HEAD" {
+            return self.display_url.clone();
+        }
+        if let Some(branch) = src_name.strip_prefix("refs/heads/") {
+            return format!("branch '{}' of {}", branch, self.display_url);
+        }
+        if let Some(tag) = src_name.strip_prefix("refs/tags/") {
+            return format!("tag '{}' of {}", tag, self.display_url);
+        }
+        if let Some(remote_branch) = src_name.strip_prefix("refs/remotes/") {
+            return format!(
+                "remote-tracking branch '{}' of {}",
+                remote_branch, self.display_url
+            );
+        }
+        format!("'{}' of {}", src_name, self.display_url)
+    }
+
+    fn render(&self, records: &[FetchHeadRecord]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(prefix) = &self.append_prefix {
+            out.extend_from_slice(prefix);
+        }
+        for record in records {
+            let merge_col = if record.for_merge { "" } else { "not-for-merge" };
+            let description = self.describe(&record.src_name);
+            out.extend_from_slice(
+                format!(
+                    "{}\t{}\t{}\n",
+                    record.oid.to_hex(),
+                    merge_col,
+                    description
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+
+    fn write(&self, records: &[FetchHeadRecord]) -> Result<(), CliError> {
+        let path = self.repo.paths().git_dir().join("FETCH_HEAD");
+        let bytes = self.render(records);
+        crate::cmd::setup::write_file_atomic_locked(&path, &bytes)
+    }
 }
 
 pub(crate) fn run_single_fetch(
@@ -978,7 +1274,12 @@ pub(crate) fn run_single_fetch(
     let fetch_cwd = env::current_dir()?;
     let fsck_policy = TransferFsckPolicy::load(&eff_config, FsckMode::Fetch, &fetch_cwd)?;
 
-    let updated = fetch(
+    // The CLI's `FetchHeadWriter` is the only writer: suppress transport's own
+    // FETCH_HEAD formatting and pass branch merge heads so transport fetches every
+    // merge target (including refs outside the configured refspecs) and reports them.
+    fopts.no_write_fetch_head = true;
+    fopts.merge_heads = plan.merge_candidates.clone();
+    let report = fetch_with_report(
         repo.paths(),
         repo.odb(),
         repo.refs(),
@@ -986,6 +1287,7 @@ pub(crate) fn run_single_fetch(
         &fetch_target,
         &fopts,
     )?;
+    let updated = report.updated;
 
     if !fopts.dry_run {
         let mut fetched_roots: Vec<ObjectId> = updated.iter().map(|(_, oid)| *oid).collect();
@@ -1065,61 +1367,13 @@ pub(crate) fn run_single_fetch(
         }
     }
 
-    // Preserve `display_url` (e.g. `.` instead of resolved `/.../.git`) in newly written
-    // FETCH_HEAD entries so downstream `merge`/`pull` formats `branch 'side' of .` properly.
-    if !fopts.dry_run && !fopts.no_write_fetch_head && display_url != resolved_fetch_url {
-        if let Ok(fh_text) = fs::read_to_string(&fh_path) {
-            let of_old = format!(" of {}", resolved_fetch_url);
-            let mut rewritten = String::with_capacity(fh_text.len());
-            let mut changed = false;
-            for line in fh_text.split_inclusive('\n') {
-                let (body, nl) = match line.strip_suffix('\n') {
-                    Some(b) => (b, "\n"),
-                    None => (line, ""),
-                };
-                let mut parts = body.splitn(3, '\t');
-                if let (Some(oid_col), Some(merge_col), Some(desc_col)) =
-                    (parts.next(), parts.next(), parts.next())
-                {
-                    if let Some(prefix) = desc_col.strip_suffix(&of_old) {
-                        rewritten.push_str(oid_col);
-                        rewritten.push('\t');
-                        rewritten.push_str(merge_col);
-                        rewritten.push('\t');
-                        rewritten.push_str(prefix);
-                        rewritten.push_str(" of ");
-                        rewritten.push_str(&display_url);
-                        rewritten.push_str(nl);
-                        changed = true;
-                        continue;
-                    } else if desc_col == resolved_fetch_url {
-                        rewritten.push_str(oid_col);
-                        rewritten.push('\t');
-                        rewritten.push_str(merge_col);
-                        rewritten.push('\t');
-                        rewritten.push_str(&display_url);
-                        rewritten.push_str(nl);
-                        changed = true;
-                        continue;
-                    }
-                }
-                rewritten.push_str(line);
-            }
-            if changed {
-                crate::cmd::setup::write_file_atomic_locked(&fh_path, rewritten.as_bytes())?;
-            }
-        }
-    }
-
-    // Restore prepended FETCH_HEAD content when `-a` / `--append` is active.
-    if let Some(prev) = saved_fh {
-        if !prev.is_empty() {
-            let new_bytes = fs::read(&fh_path).unwrap_or_default();
-            let mut combined = Vec::with_capacity(prev.len() + new_bytes.len());
-            combined.extend_from_slice(&prev);
-            combined.extend_from_slice(&new_bytes);
-            crate::cmd::setup::write_file_atomic_locked(&fh_path, &combined)?;
-        }
+    // Write `.git/FETCH_HEAD` once, after all ref updates and fsck checks succeeded.
+    // The writer folds display-URL normalisation and the `--append` prefix into a single
+    // atomic locked write (no post-hoc rewrite pass).
+    if !fopts.dry_run && !fopts_base.no_write_fetch_head {
+        let writer = FetchHeadWriter::new(repo, &display_url, saved_fh);
+        let records = writer.plan(&plan, &report.head_entries);
+        writer.write(&records)?;
     }
 
     // Handle `-P` / `--prune-tags` (or `fetch.pruneTags = true` when pruning).
@@ -1486,6 +1740,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         force,
         dry_run,
         no_write_fetch_head: !write_fetch_head,
+        merge_heads: Vec::new(),
         protocol: protocol_from_config(repo.config()),
     };
 
@@ -1921,6 +2176,121 @@ pub(crate) fn parse_fetch_head_for_merge(git_dir: &Path) -> Result<Vec<(ObjectId
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_merge_head_uses_only_configured_item_zero() {
+        let glob = parse_refspec("+refs/heads/*:refs/remotes/origin/*").unwrap();
+        let main = parse_refspec("+refs/heads/main:refs/remotes/o/main").unwrap();
+
+        // Glob at item 0 followed by a non-wildcard item: Git marks nothing.
+        assert_eq!(
+            implicit_configured_merge_src(&[glob.clone(), main.clone()], false, false),
+            None
+        );
+        // Non-wildcard item 0 is the implicit merge head.
+        assert_eq!(
+            implicit_configured_merge_src(&[main.clone(), glob.clone()], false, false),
+            Some("refs/heads/main".to_string())
+        );
+        // Explicit CLI refspecs and branch merge config suppress the implicit head.
+        assert_eq!(
+            implicit_configured_merge_src(&[main.clone()], true, false),
+            None
+        );
+        assert_eq!(
+            implicit_configured_merge_src(&[main], false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn fetch_head_display_url_matches_store_updated_refs() {
+        // `.git` directories keep the separator that follows them.
+        assert_eq!(fetch_head_display_url("../.git"), "../");
+        assert_eq!(fetch_head_display_url("../.git/"), "../");
+        assert_eq!(fetch_head_display_url("/tmp/repo/.git"), "/tmp/repo/");
+        assert_eq!(fetch_head_display_url("/tmp/repo/.git/"), "/tmp/repo/");
+        // Plain `.git` suffixes are stripped when longer than five bytes.
+        assert_eq!(fetch_head_display_url("/tmp/origin.git"), "/tmp/origin");
+        assert_eq!(fetch_head_display_url("file:///tmp/origin.git"), "file:///tmp/origin");
+        assert_eq!(fetch_head_display_url("https://example.com/repo.git"), "https://example.com/repo");
+        assert_eq!(fetch_head_display_url("/tmp/repo.git///"), "/tmp/repo");
+        // All trailing slashes are stripped first (Git's `url_len` loop).
+        assert_eq!(fetch_head_display_url("../"), "..");
+        assert_eq!(fetch_head_display_url("https://example.com/repo/"), "https://example.com/repo");
+        // Too short for Git's `4 < i` guard.
+        assert_eq!(fetch_head_display_url(".git"), ".git");
+        assert_eq!(fetch_head_display_url("x.git"), "x.git");
+        assert_eq!(fetch_head_display_url("xx.git"), "xx");
+    }
+
+    #[test]
+    fn object_peels_to_commit_follows_tags_and_rejects_non_commits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = env::temp_dir().join(format!(
+            "rgit_fetch_head_peel_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let objects = dir.join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let odb = Odb::open(&objects).unwrap();
+
+        let blob = odb.write(ObjectKind::Blob, b"x").unwrap();
+        let commit = odb
+            .write(
+                ObjectKind::Commit,
+                b"tree 0000000000000000000000000000000000000000\n\nmsg\n",
+            )
+            .unwrap();
+        let tag_to_commit = odb
+            .write(
+                ObjectKind::Tag,
+                &rgit_object::Tag::new(
+                    commit,
+                    ObjectKind::Commit,
+                    "t1",
+                    None,
+                    "m",
+                )
+                .serialize(),
+            )
+            .unwrap();
+        let tag_to_blob = odb
+            .write(
+                ObjectKind::Tag,
+                &rgit_object::Tag::new(blob, ObjectKind::Blob, "t2", None, "m").serialize(),
+            )
+            .unwrap();
+        let tag_to_tag = odb
+            .write(
+                ObjectKind::Tag,
+                &rgit_object::Tag::new(
+                    tag_to_blob,
+                    ObjectKind::Tag,
+                    "t3",
+                    None,
+                    "m",
+                )
+                .serialize(),
+            )
+            .unwrap();
+
+        assert!(object_peels_to_commit(&odb, &commit));
+        assert!(object_peels_to_commit(&odb, &tag_to_commit));
+        assert!(!object_peels_to_commit(&odb, &blob));
+        assert!(!object_peels_to_commit(&odb, &tag_to_blob));
+        assert!(!object_peels_to_commit(&odb, &tag_to_tag));
+        assert!(!object_peels_to_commit(
+            &odb,
+            &ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap()
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn fetch_destination_dwim_matches_git() {
