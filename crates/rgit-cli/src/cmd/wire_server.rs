@@ -4,6 +4,10 @@
 //! This module is the server/archive half of the transfer family. The shared
 //! repository-discovery, config and remote plumbing lives in [`super::transport`]
 //! and is imported here; nothing in this file is re-exported for other commands.
+//!
+//! `upload-pack` preflights every advertised/reachable `want` by re-hashing and parsing the
+//! reachable object graph (`UploadRequestFilter`, `validate_upload_reachable`) and handles
+//! stateless clients that stop after an idle want block by replying with a lone flush packet.
 
 use crate::cli_util::{peel_to_tree, resolve_rev, CliError};
 use crate::cmd::pathspec::{
@@ -15,17 +19,417 @@ use crate::cmd::transport::{
 use crate::dispatch::split_cmdline;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
-use rgit_object::{FileMode, ObjectId, Tree};
+use rgit_object::{hash_object, Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{RefStore, RepoPaths};
+use rgit_refs_config::{RefStore, RefValue, RepoPaths};
 use rgit_transport::{
     build_invocation_from_env, parse_url, receive_pack, rewrite_url_with_config, upload_archive,
     upload_pack, Packet, PktLineReader, PktLineWriter, ProtocolVersion, ReceivePackOptions,
     Remote, SidebandReader, SshChild, UploadArchiveOptions, UploadPackOptions, Url,
 };
+use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Cursor, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+
+// ============================================================================
+// Upload-pack reachable-object validation
+// ============================================================================
+
+/// Maximum total length of a pkt-line, mirroring `rgit_transport::pktline::MAX_PKT_LEN`.
+const PKT_LINE_MAX: usize = 65520;
+
+/// One raw pkt-line decoded while preflighting an upload-pack request.
+enum RawPacket {
+    Data(Vec<u8>),
+    Flush,
+    Delim,
+    ResponseEnd,
+}
+
+/// Parses one complete pkt-line at `offset`. Returns `None` for an incomplete packet so the
+/// caller can wait for more input; malformed/oversized framing also stops scanning and is left
+/// for the library's own protocol diagnostics.
+fn next_raw_packet(buf: &[u8], offset: usize) -> Option<(usize, RawPacket)> {
+    let rest = buf.get(offset..)?;
+    if rest.len() < 4 {
+        return None;
+    }
+    let len_bytes = &rest[..4];
+    if !len_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let len = std::str::from_utf8(len_bytes)
+        .ok()
+        .and_then(|s| usize::from_str_radix(s, 16).ok())?;
+    match len {
+        0 => Some((4, RawPacket::Flush)),
+        1 => Some((4, RawPacket::Delim)),
+        2 => Some((4, RawPacket::ResponseEnd)),
+        3 => None,
+        n if n > PKT_LINE_MAX || n < 4 => None,
+        n => {
+            if rest.len() < n {
+                return None;
+            }
+            Some((n, RawPacket::Data(rest[4..n].to_vec())))
+        }
+    }
+}
+
+fn packet_text(raw: &[u8]) -> Option<&str> {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    std::str::from_utf8(raw).ok()
+}
+
+/// Extracts the OID from a v1/v2 `want <oid> [capabilities...]` line.
+fn want_line_oid(line: &str) -> Option<ObjectId> {
+    let rest = line.strip_prefix("want ")?;
+    let oid = rest.split_whitespace().next()?;
+    ObjectId::from_hex(oid).ok()
+}
+
+fn is_negotiation_line(line: &str) -> bool {
+    line == "done" || line.starts_with("have ")
+}
+
+/// Summary of the first want block in a fully-buffered stateless request.
+#[derive(Default)]
+struct PktRequestSummary {
+    wants: Vec<ObjectId>,
+    /// Byte offset immediately after the first flush packet (`None` when no flush was seen).
+    first_flush_end: Option<usize>,
+    /// Whether a `have`/`done` line appeared before the first flush (protocol v2 fetch).
+    saw_negotiation: bool,
+}
+
+/// Scans complete pkt-lines up to and including the first flush, collecting wants and
+/// detecting whether the client included any negotiation state in the same block.
+fn summarize_pkt_request(bytes: &[u8]) -> Option<PktRequestSummary> {
+    let mut summary = PktRequestSummary::default();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let (consumed, packet) = next_raw_packet(bytes, offset)?;
+        match packet {
+            RawPacket::Data(raw) => {
+                let line = packet_text(&raw)?;
+                if let Some(oid) = want_line_oid(line) {
+                    if !summary.wants.contains(&oid) {
+                        summary.wants.push(oid);
+                    }
+                } else if is_negotiation_line(line) {
+                    summary.saw_negotiation = true;
+                }
+            }
+            RawPacket::Flush => {
+                summary.first_flush_end = Some(offset + consumed);
+                break;
+            }
+            RawPacket::Delim | RawPacket::ResponseEnd => {}
+        }
+        offset += consumed;
+    }
+    Some(summary)
+}
+
+fn upload_missing_detail(oid: ObjectId, expected: Option<ObjectKind>) -> String {
+    match expected {
+        Some(ObjectKind::Tree) => format!("bad tree object {}", oid),
+        Some(ObjectKind::Commit) => format!("bad commit object {}", oid),
+        Some(ObjectKind::Tag) => format!("bad tag object {}", oid),
+        _ => format!("unable to read {}", oid),
+    }
+}
+
+fn upload_corrupt_detail(oid: ObjectId, kind: ObjectKind) -> String {
+    match kind {
+        ObjectKind::Tree => format!("bad tree object {}", oid),
+        ObjectKind::Commit => format!("bad commit object {}", oid),
+        ObjectKind::Tag => format!("bad tag object {}", oid),
+        ObjectKind::Blob => format!("unable to read {}", oid),
+    }
+}
+
+/// Collects OIDs the server advertises for upload-pack: `HEAD`, every `refs/*` tip, and
+/// peeled annotated-tag targets. Used to defer unadvertised `want`s to the library's
+/// `not our ref` ERR path instead of reporting them as corrupt/missing objects.
+fn upload_advertised_oids(odb: &Odb, refs: &RefStore) -> Result<HashSet<ObjectId>, CliError> {
+    let mut advertised = HashSet::new();
+    if let Some(oid) = refs.resolve("HEAD")? {
+        if odb.exists(&oid)? {
+            advertised.insert(oid);
+        }
+    }
+    for entry in refs.list("refs/")? {
+        let oid = match entry.value() {
+            RefValue::Direct(id) => Some(*id),
+            RefValue::Symbolic(_) => refs.resolve(entry.name().as_str())?,
+        };
+        let Some(oid) = oid else {
+            continue;
+        };
+        if oid.is_null() || !odb.exists(&oid)? {
+            continue;
+        }
+        advertised.insert(oid);
+
+        // Include peeled annotated-tag targets, matching upload-pack advertisement.
+        let mut cur = oid;
+        let mut seen = HashSet::new();
+        while seen.insert(cur) {
+            let Ok(Some(object)) = odb.read(&cur) else {
+                break;
+            };
+            if object.kind() != ObjectKind::Tag {
+                break;
+            }
+            let Ok(tag) = Tag::parse(object.data()) else {
+                break;
+            };
+            cur = *tag.object();
+            advertised.insert(cur);
+        }
+    }
+    Ok(advertised)
+}
+
+/// Returns the subset of `wants` safe to preflight. When any want is not advertised (and
+/// reachable wants are not explicitly allowed by config), returns empty so the library emits
+/// its exact `upload-pack: not our ref <oid>` ERR response.
+fn preflight_upload_wants(
+    odb: &Odb,
+    refs: &RefStore,
+    wants: &[ObjectId],
+    allow_reachable: bool,
+) -> Result<Vec<ObjectId>, CliError> {
+    if wants.is_empty() {
+        return Ok(Vec::new());
+    }
+    if allow_reachable {
+        // `allow-reachable-sha1-in-want`/`allow-any-sha1-in-want`: let the library do the
+        // precise reachability check; only preflight wants that actually exist.
+        for &want in wants {
+            if !odb.exists(&want)? {
+                return Ok(Vec::new());
+            }
+        }
+        return Ok(wants.to_vec());
+    }
+    let advertised = upload_advertised_oids(odb, refs)?;
+    if wants.iter().any(|want| !advertised.contains(want)) {
+        return Ok(Vec::new());
+    }
+    Ok(wants.to_vec())
+}
+
+/// Walks every object reachable from `wants`, verifying loose-object hash parity and
+/// structural validity. Returns one human-readable diagnostic per broken object.
+///
+/// `Odb::read` deliberately does not re-hash loose objects, so this preflight recomputes the
+/// canonical SHA-1 (`rgit_object::hash_object`) and compares it against the requested OID.
+fn validate_upload_reachable(odb: &Odb, wants: &[ObjectId]) -> Result<Vec<String>, CliError> {
+    let mut issues = Vec::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut stack: Vec<(ObjectId, Option<ObjectKind>)> =
+        wants.iter().map(|&oid| (oid, None)).collect();
+
+    while let Some((oid, expected)) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let object = match odb.read(&oid) {
+            Ok(Some(object)) => object,
+            Ok(None) | Err(_) => {
+                issues.push(upload_missing_detail(oid, expected));
+                continue;
+            }
+        };
+        let kind = object.kind();
+        let data = object.data();
+        if hash_object(kind, data) != oid {
+            issues.push(upload_corrupt_detail(oid, kind));
+            continue;
+        }
+
+        match kind {
+            ObjectKind::Blob => {}
+            ObjectKind::Commit => match Commit::parse(data) {
+                Ok(commit) => {
+                    stack.push((*commit.tree(), Some(ObjectKind::Tree)));
+                    for &parent in commit.parents() {
+                        stack.push((parent, Some(ObjectKind::Commit)));
+                    }
+                }
+                Err(_) => {
+                    issues.push(format!("bad commit object {}", oid));
+                    let lenient = crate::cmd::pretty::LenientCommit::parse(data);
+                    if let Some(tree) = lenient.tree {
+                        stack.push((tree, Some(ObjectKind::Tree)));
+                    }
+                    for parent in lenient.parents {
+                        stack.push((parent, Some(ObjectKind::Commit)));
+                    }
+                }
+            },
+            ObjectKind::Tree => match Tree::parse(data) {
+                Ok(tree) => {
+                    for entry in tree.entries() {
+                        match entry.mode() {
+                            FileMode::Tree => stack.push((*entry.id(), Some(ObjectKind::Tree))),
+                            FileMode::Gitlink => {}
+                            _ => stack.push((*entry.id(), Some(ObjectKind::Blob))),
+                        }
+                    }
+                }
+                Err(_) => issues.push(format!("bad tree object {}", oid)),
+            },
+            ObjectKind::Tag => match Tag::parse(data) {
+                Ok(tag) => stack.push((*tag.object(), Some(tag.target_kind()))),
+                Err(_) => issues.push(format!("bad tag object {}", oid)),
+            },
+        }
+    }
+
+    Ok(issues)
+}
+
+fn emit_upload_issues(issues: &[String]) {
+    for issue in issues {
+        eprintln!("error: {}", issue);
+    }
+}
+
+fn pack_objects_died_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "pack-objects died")
+}
+
+/// Interactive-safe validating `Read`/`BufRead` wrapper.
+///
+/// The wrapped `upload_pack` implementation writes the ref advertisement before its first read,
+/// so this wrapper never delays advertisement. As bytes arrive it scans complete pkt-lines; at
+/// each flush that terminates a block containing `want` lines it validates the reachable object
+/// graph. Corrupt/missing objects therefore abort before out-of-scope `shallow`/`deepen` lines
+/// are parsed by the library.
+struct UploadRequestFilter<'a, R: BufRead> {
+    inner: R,
+    odb: &'a Odb,
+    refs: &'a RefStore,
+    allow_reachable: bool,
+    pending: Vec<u8>,
+    pos: usize,
+    scan: usize,
+    block_wants: Vec<ObjectId>,
+}
+
+impl<'a, R: BufRead> UploadRequestFilter<'a, R> {
+    fn new(inner: R, odb: &'a Odb, refs: &'a RefStore, allow_reachable: bool) -> Self {
+        UploadRequestFilter {
+            inner,
+            odb,
+            refs,
+            allow_reachable,
+            pending: Vec::new(),
+            pos: 0,
+            scan: 0,
+            block_wants: Vec::new(),
+        }
+    }
+
+    fn scan_packets(&mut self) -> io::Result<()> {
+        let mut offset = self.scan;
+        loop {
+            let Some((consumed, packet)) = next_raw_packet(&self.pending, offset) else {
+                break;
+            };
+            offset += consumed;
+            match packet {
+                RawPacket::Flush => {
+                    if !self.block_wants.is_empty() {
+                        let wants = std::mem::take(&mut self.block_wants);
+                        self.validate(&wants)?;
+                    }
+                }
+                RawPacket::Data(raw) => {
+                    if let Some(line) = packet_text(&raw) {
+                        if let Some(oid) = want_line_oid(line) {
+                            if !self.block_wants.contains(&oid) {
+                                self.block_wants.push(oid);
+                            }
+                        }
+                    }
+                }
+                RawPacket::Delim | RawPacket::ResponseEnd => {}
+            }
+        }
+        self.scan = offset;
+        Ok(())
+    }
+
+    fn validate(&self, wants: &[ObjectId]) -> io::Result<()> {
+        let eligible = preflight_upload_wants(self.odb, self.refs, wants, self.allow_reachable)
+            .map_err(io::Error::other)?;
+        let issues = validate_upload_reachable(self.odb, &eligible).map_err(io::Error::other)?;
+        if issues.is_empty() {
+            return Ok(());
+        }
+        emit_upload_issues(&issues);
+        Err(pack_objects_died_io_error())
+    }
+
+    fn refill(&mut self) -> io::Result<()> {
+        if self.pos < self.pending.len() {
+            return Ok(());
+        }
+        if self.scan == self.pending.len() {
+            self.pending.clear();
+            self.pos = 0;
+            self.scan = 0;
+        }
+        let consumed = {
+            let chunk = self.inner.fill_buf()?;
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            self.pending.extend_from_slice(chunk);
+            chunk.len()
+        };
+        self.inner.consume(consumed);
+        self.scan_packets()
+    }
+}
+
+impl<R: BufRead> Read for UploadRequestFilter<'_, R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.pending.len() {
+            self.refill()?;
+        }
+        let available = &self.pending[self.pos..];
+        if available.is_empty() {
+            return Ok(0);
+        }
+        let take = dst.len().min(available.len());
+        dst[..take].copy_from_slice(&available[..take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
+
+impl<R: BufRead> BufRead for UploadRequestFilter<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.pending.len() {
+            self.refill()?;
+        }
+        Ok(&self.pending[self.pos..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let remaining = self.pending.len() - self.pos;
+        self.pos += amount.min(remaining);
+    }
+}
 
 // ============================================================================
 // Wire Server Commands: upload-pack, receive-pack, upload-archive, archive, shell
@@ -126,9 +530,42 @@ pub(crate) fn cmd_upload_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32,
 
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
 
+    if stateless_rpc && !advertise_refs {
+        // HTTP stateless requests are complete self-contained buffers, so buffer stdin to
+        // distinguish an idle want block (wants/shallow/deepen + flush with EOF) from a real
+        // negotiation and to preflight every wanted object before pack generation.
+        let mut request = Vec::new();
+        stdin.lock().read_to_end(&mut request)?;
+        if let Some(summary) = summarize_pkt_request(&request) {
+            let idle_want_block = summary.first_flush_end == Some(request.len())
+                && !summary.wants.is_empty()
+                && !summary.saw_negotiation;
+            if idle_want_block {
+                let mut writer = stdout.lock();
+                writer.write_all(b"0000")?;
+                writer.flush()?;
+                return Ok(0);
+            }
+            let eligible = preflight_upload_wants(&odb, &refs, &summary.wants, allow_reachable)?;
+            let issues = validate_upload_reachable(&odb, &eligible)?;
+            if !issues.is_empty() {
+                emit_upload_issues(&issues);
+                return Err(CliError::fatal("pack-objects died"));
+            }
+        }
+        let mut reader = BufReader::new(Cursor::new(request));
+        let mut writer = stdout.lock();
+        upload_pack(&paths, &odb, &refs, &mut reader, &mut writer, &up_opts)?;
+        writer.flush()?;
+        return Ok(0);
+    }
+
+    // Interactive/non-stateless: validate wants at the first want-block flush while still
+    // letting the library advertise refs before it starts reading.
+    let mut reader =
+        UploadRequestFilter::new(BufReader::new(stdin.lock()), &odb, &refs, allow_reachable);
+    let mut writer = stdout.lock();
     upload_pack(&paths, &odb, &refs, &mut reader, &mut writer, &up_opts)?;
     writer.flush()?;
     Ok(0)
@@ -768,3 +1205,70 @@ fn fetch_remote_archive(
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkt(payload: &str) -> Vec<u8> {
+        let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+        out.extend_from_slice(payload.as_bytes());
+        out
+    }
+
+    fn oid(byte: u8) -> ObjectId {
+        ObjectId::from_bytes([byte; 20])
+    }
+
+    #[test]
+    fn summary_detects_idle_stateless_want_block() {
+        let id = oid(0x11);
+        let mut request = pkt(&format!("want {}\n", id.to_hex()));
+        request.extend(pkt(&format!("shallow {}", id.to_hex())));
+        request.extend(pkt("deepen 1\n"));
+        request.extend_from_slice(b"0000");
+
+        let summary = summarize_pkt_request(&request).unwrap();
+        assert_eq!(summary.wants, vec![id]);
+        assert_eq!(summary.first_flush_end, Some(request.len()));
+        assert!(!summary.saw_negotiation);
+    }
+
+    #[test]
+    fn summary_does_not_treat_bytes_after_flush_as_idle() {
+        let id = oid(0x22);
+        let mut request = pkt(&format!("want {}\n", id.to_hex()));
+        request.extend_from_slice(b"0000");
+        request.extend(pkt("done\n"));
+
+        let summary = summarize_pkt_request(&request).unwrap();
+        assert_eq!(summary.wants, vec![id]);
+        assert!(summary.first_flush_end.unwrap() < request.len());
+    }
+
+    #[test]
+    fn summary_sees_v2_negotiation_before_flush() {
+        let id = oid(0x33);
+        let mut request = pkt("command=fetch\n");
+        request.extend_from_slice(b"0001");
+        request.extend(pkt(&format!("want {}\n", id.to_hex())));
+        request.extend(pkt(&format!("have {}\n", id.to_hex())));
+        request.extend_from_slice(b"0000");
+
+        let summary = summarize_pkt_request(&request).unwrap();
+        assert_eq!(summary.wants, vec![id]);
+        assert_eq!(summary.first_flush_end, Some(request.len()));
+        assert!(summary.saw_negotiation);
+    }
+
+    #[test]
+    fn want_line_accepts_capabilities_and_rejects_malformed_oids() {
+        let id = oid(0x44);
+        assert_eq!(
+            want_line_oid(&format!("want {} multi_ack_detailed\n", id.to_hex())),
+            Some(id)
+        );
+        assert_eq!(want_line_oid("want not-an-oid"), None);
+        assert_eq!(want_line_oid("want-ref refs/heads/main"), None);
+    }
+}
