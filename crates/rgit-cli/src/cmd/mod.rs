@@ -59,4 +59,5 @@ pub mod stash;
 pub mod status;
 pub mod trailer;
 pub mod transport;
+pub mod wire_server;
 pub mod worktree;
