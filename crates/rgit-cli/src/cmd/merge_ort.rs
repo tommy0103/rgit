@@ -19,13 +19,17 @@
 //!   empty-blob non-rename invariants delegated to `cmd/merge_rename.rs`, plus worktree mtime
 //!   preservation for unchanged unmerged files in `apply_merge_to_worktree_cli`.
 
-use crate::cli_util::{abbrev_oid, core_ignorecase, peel_to_commit, CliError};
+use crate::cli_util::{
+    abbrev_oid, clean_crlf_for_checkin, core_ignorecase, peel_to_commit, CliError,
+};
+use crate::cmd::apply_ws::convert_git_to_worktree;
 use crate::cmd::merge::{flatten_tree_leaves, read_commit, write_tree_from_leaves};
 use crate::cmd::merge_rename::{
     detect_side_renames_with_config, diff_tree_leaves_changed, fix_mixed_empty_blob_renames,
     plan_merge_renames, MergeRenameConfig, MergeRenamePlan, DEFAULT_MERGE_RENAME_LIMIT,
     DEFAULT_RENAME_THRESHOLD, EMPTY_BLOB_HEX,
 };
+use crate::cmd::merge_subtree::{shift_trees_for_subtree, SubtreeOption};
 use crate::repo::Repo;
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
 use rgit_merge_rebase::conflict::{
@@ -37,7 +41,7 @@ use rgit_merge_rebase::{
     BlobMergeAttrs, BlobMergeOptions, BlobMergeResult, ConflictKind, ConflictPath, ConflictStyle,
     MergeDriver, MergeFavor, MergeOptions, MergeResult, MergeStatus,
 };
-use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind, Tree};
+use rgit_object::{compare_tree_names, hash_object, FileMode, ObjectId, ObjectKind, Tree, TreeEntry};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{AttributeStack, Config, IgnoreStack, MatchResult};
 use rgit_revwalk_diff::DiffAlgorithm;
@@ -161,6 +165,10 @@ pub struct CliMergeOpts {
     pub marker_size: usize,
     /// Honor `.gitattributes` merge drivers and `conflict-marker-size`.
     pub attribute_drivers: bool,
+    /// Renormalize CRLF/LF line endings of virtual merge inputs (`merge.renormalize` / `-Xrenormalize`).
+    pub renormalize: bool,
+    /// Subtree shifting policy (`-s subtree` / `-Xsubtree[=<prefix>]`).
+    pub(crate) subtree: SubtreeOption,
     /// Label printed after `<<<<<<<`.
     pub ours_label: String,
     /// Label printed after `>>>>>>>`.
@@ -184,6 +192,8 @@ impl Default for CliMergeOpts {
             diff_algorithm: DiffAlgorithm::Myers,
             marker_size: DEFAULT_CONFLICT_MARKER_SIZE,
             attribute_drivers: true,
+            renormalize: false,
+            subtree: SubtreeOption::None,
             ours_label: "ours".to_string(),
             theirs_label: "theirs".to_string(),
             base_label_override: None,
@@ -210,6 +220,11 @@ impl CliMergeOpts {
     /// `IgnoreAllSpace`, `IgnoreSpaceAtEol`, and `IgnoreCrAtEol` runs in `post_process_merge_result`.
     pub fn to_merge_options(&self) -> MergeOptions {
         let rcfg = self.rename_config();
+        let lib_strategy = if self.strategy == "subtree" {
+            "ort".to_string()
+        } else {
+            self.strategy.clone()
+        };
         MergeOptions {
             diff3: matches!(
                 self.conflict_style,
@@ -219,7 +234,7 @@ impl CliMergeOpts {
             detect_renames: rcfg.detect_renames,
             rename_threshold: rcfg.effective_internal_threshold(),
             allow_unrelated: self.allow_unrelated,
-            strategy: self.strategy.clone(),
+            strategy: lib_strategy,
             favor_ours: self.favor == MergeFavor::Ours,
             favor_theirs: self.favor == MergeFavor::Theirs,
             ignore_whitespace: self.whitespace == WhitespaceStrategy::IgnoreSpaceChange,
@@ -248,11 +263,17 @@ pub fn parse_cli_merge_opts(
     theirs_label: &str,
 ) -> Result<CliMergeOpts, CliError> {
     let mut rename_cfg = MergeRenameConfig::from_config(config);
+    let default_renormalize = config
+        .get_bool("merge.renormalize")
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
     let mut opts = CliMergeOpts {
         strategy: strategy.to_string(),
         allow_unrelated,
         conflict_style: CliConflictStyle::from_config(config),
         dir_rename_mode: DirRenameMode::from_config(config),
+        renormalize: default_renormalize,
+        subtree: SubtreeOption::from_strategy_name(strategy),
         ours_label: ours_label.to_string(),
         theirs_label: theirs_label.to_string(),
         ..CliMergeOpts::default()
@@ -260,6 +281,9 @@ pub fn parse_cli_merge_opts(
 
     for opt in strategy_opts {
         if rename_cfg.apply_strategy_option(opt)? {
+            continue;
+        }
+        if opts.subtree.apply_strategy_option(opt) {
             continue;
         }
         match opt.as_str() {
@@ -270,7 +294,8 @@ pub fn parse_cli_merge_opts(
             "ignore-space-at-eol" => opts.whitespace = WhitespaceStrategy::IgnoreSpaceAtEol,
             "ignore-cr-at-eol" => opts.whitespace = WhitespaceStrategy::IgnoreCrAtEol,
             "patience" => opts.diff_algorithm = DiffAlgorithm::Patience,
-            "renormalize" | "no-renormalize" => {}
+            "renormalize" => opts.renormalize = true,
+            "no-renormalize" => opts.renormalize = false,
             s if s.starts_with("diff-algorithm=") => {
                 let algo = &s["diff-algorithm=".len()..];
                 opts.diff_algorithm = match algo {
@@ -286,7 +311,6 @@ pub fn parse_cli_merge_opts(
                     }
                 };
             }
-            s if s.starts_with("subtree") => {}
             other => {
                 return Err(CliError::fatal(format!(
                     "Unknown option for merge-ort: -X{}",
@@ -469,76 +493,80 @@ pub fn merge_commits_cli(
     let ours_tree = *read_commit(repo.odb(), &ours_cid)?.tree();
     let theirs_tree = *read_commit(repo.odb(), &theirs_cid)?.tree();
 
-    // Multi-LCA criss-cross merge: fold virtual merge bases in exact upstream order
-    // (oldest-to-newest after `paint_down_to_common` date-desc + FIFO discovery order).
-    if bases.len() > 1
-        && ours_cid != theirs_cid
-        && !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs")
+    let is_trivial_or_unrelated_denied = ours_cid == theirs_cid
+        || (bases.len() == 1 && (bases[0] == theirs_cid || bases[0] == ours_cid))
+        || (bases.is_empty() && !opts.allow_unrelated);
+
+    // Multi-LCA criss-cross merge, subtree shift (`-s subtree` / `-Xsubtree`), or EOL
+    // renormalization (`merge.renormalize` / `-Xrenormalize`): resolve base tree, apply
+    // subtree shifting and/or EOL renormalization, and run the full tree-merge pipeline.
+    if !is_trivial_or_unrelated_denied
+        && !matches!(opts.strategy.as_str(), "ours" | "theirs")
+        && ((bases.len() > 1 && opts.strategy != "resolve")
+            || opts.subtree.is_enabled()
+            || opts.renormalize)
     {
-        let virtual_base_tree = resolve_virtual_merge_base_upstream(repo, &bases, opts, 0)?;
-        let dir_plan = plan_directory_renames(
+        let (raw_base_tree, default_base_label) = match bases.len() {
+            0 => (None, "empty tree".to_string()),
+            1 => (
+                Some(*read_commit(repo.odb(), &bases[0])?.tree()),
+                abbrev_oid(repo.odb(), repo.config(), &bases[0], None),
+            ),
+            _ if opts.strategy == "resolve" => (
+                Some(*read_commit(repo.odb(), &bases[0])?.tree()),
+                abbrev_oid(repo.odb(), repo.config(), &bases[0], None),
+            ),
+            _ => {
+                let mut vopts = opts.clone();
+                vopts.subtree = SubtreeOption::None;
+                let vtree = resolve_virtual_merge_base_upstream(repo, &bases, &vopts, 0)?;
+                (Some(vtree), MERGED_COMMON_ANCESTORS_LABEL.to_string())
+            }
+        };
+
+        let (shifted_base, shifted_theirs) = shift_trees_for_subtree(
             repo.odb(),
-            &virtual_base_tree,
+            raw_base_tree.as_ref(),
             &ours_tree,
             &theirs_tree,
-            opts,
+            &opts.subtree,
         )?;
-        let (eff_ours_tree, eff_theirs_tree) = match &dir_plan {
-            Some(p) => (p.adjusted_ours_tree, p.adjusted_theirs_tree),
-            None => (ours_tree, theirs_tree),
+
+        let (eff_base, eff_ours_pre_dir, eff_theirs_pre_dir, renorm_map) = if opts.renormalize {
+            let attrs = load_merged_tree_attrs(
+                repo,
+                shifted_base.as_ref(),
+                &ours_tree,
+                &shifted_theirs,
+                false,
+            )?;
+            renormalize_trees_for_merge(
+                repo.odb(),
+                repo.config(),
+                &attrs,
+                shifted_base.as_ref(),
+                &ours_tree,
+                &shifted_theirs,
+            )?
+        } else {
+            (
+                shifted_base,
+                ours_tree,
+                shifted_theirs,
+                RenormalizedBlobMap::default(),
+            )
         };
-        let rename_plan = plan_merge_renames(
-            repo.odb(),
-            Some(&virtual_base_tree),
-            &eff_ours_tree,
-            &eff_theirs_tree,
-            &opts.rename_config(),
-        )?;
-        let mut result = merge_trees(
-            repo.odb(),
-            Some(&virtual_base_tree),
-            &eff_ours_tree,
-            &eff_theirs_tree,
-            &opts.to_merge_options_with_plan(&rename_plan),
-        )?;
-        if rename_plan.has_empty_blob_rename_hazard && !rename_plan.only_empty_blob_candidates {
-            fix_mixed_empty_blob_renames(
-                repo.odb(),
-                &virtual_base_tree,
-                &eff_ours_tree,
-                &eff_theirs_tree,
-                &opts.ours_label,
-                &opts.theirs_label,
-                &mut result,
-            )?;
-        }
-        let raw_base_prefix = short_oid_7(&virtual_base_tree);
-        if opts.conflict_style != CliConflictStyle::Merge {
-            let target_base_label = opts
-                .base_label_override
-                .as_deref()
-                .unwrap_or(MERGED_COMMON_ANCESTORS_LABEL);
-            rewrite_base_label_in_merge_result(
-                repo.odb(),
-                &mut result,
-                &raw_base_prefix,
-                target_base_label,
-            )?;
-        }
-        post_process_merge_result(
+
+        let mut res = run_three_way_merge_trees_pipeline(
             repo,
-            Stage0Base::Tree(virtual_base_tree),
-            &eff_ours_tree,
-            &eff_theirs_tree,
-            MERGED_COMMON_ANCESTORS_LABEL,
-            Some(&raw_base_prefix),
+            eff_base.as_ref(),
+            &eff_ours_pre_dir,
+            &eff_theirs_pre_dir,
+            &default_base_label,
             opts,
-            &mut result,
         )?;
-        if let Some(plan) = &dir_plan {
-            apply_directory_rename_post_merge(plan, opts, &mut result);
-        }
-        return Ok(result);
+        restore_renormalized_conflict_oids(&mut res, &renorm_map);
+        return Ok(res);
     }
 
     // Single-LCA 3-way merge with directory-rename seam and rename-plan enforcement.
@@ -687,20 +715,19 @@ pub fn merge_commits_cli(
     Ok(result)
 }
 
-/// Merges two trees against an optional explicit base tree via `rgit_merge_rebase::merge_trees`,
-/// then applies CLI-layer post-processing for `zdiff3`, `"empty tree"` / custom base labels,
-/// exact whitespace strategies, layered worktree/info `.gitattributes`, directory renames, and
-/// ignorecase/empty-file rename tie-breaking.
-pub fn merge_trees_cli(
+fn run_three_way_merge_trees_pipeline(
     repo: &Repo,
     base_tree: Option<&ObjectId>,
     ours_tree: &ObjectId,
     theirs_tree: &ObjectId,
+    default_base_label: &str,
     opts: &CliMergeOpts,
 ) -> Result<MergeResult, CliError> {
     let dir_plan = match base_tree {
-        Some(bt) => plan_directory_renames(repo.odb(), bt, ours_tree, theirs_tree, opts)?,
-        None => None,
+        Some(bt) if !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs") => {
+            plan_directory_renames(repo.odb(), bt, ours_tree, theirs_tree, opts)?
+        }
+        _ => None,
     };
     let (eff_ours_tree, eff_theirs_tree) = match &dir_plan {
         Some(p) => (p.adjusted_ours_tree, p.adjusted_theirs_tree),
@@ -745,12 +772,27 @@ pub fn merge_trees_cli(
         }
     }
 
-    let (stage0_base, default_base_label) = match base_tree {
-        Some(bt) => (
-            Stage0Base::Tree(*bt),
-            abbrev_oid(repo.odb(), repo.config(), bt, None),
-        ),
-        None => (Stage0Base::Empty, "empty tree".to_string()),
+    let raw_base_prefix = base_tree.map(short_oid_7);
+    if opts.conflict_style != CliConflictStyle::Merge {
+        if let Some(ref raw_pfx) = raw_base_prefix {
+            let target_base_label = opts
+                .base_label_override
+                .as_deref()
+                .unwrap_or(default_base_label);
+            if target_base_label != raw_pfx {
+                rewrite_base_label_in_merge_result(
+                    repo.odb(),
+                    &mut result,
+                    raw_pfx,
+                    target_base_label,
+                )?;
+            }
+        }
+    }
+
+    let stage0_base = match base_tree {
+        Some(bt) => Stage0Base::Tree(*bt),
+        None => Stage0Base::Empty,
     };
 
     post_process_merge_result(
@@ -758,8 +800,8 @@ pub fn merge_trees_cli(
         stage0_base,
         &eff_ours_tree,
         &eff_theirs_tree,
-        &default_base_label,
-        None,
+        default_base_label,
+        raw_base_prefix.as_deref(),
         opts,
         &mut result,
     )?;
@@ -771,28 +813,95 @@ pub fn merge_trees_cli(
     Ok(result)
 }
 
+/// Merges two trees against an optional explicit base tree via `rgit_merge_rebase::merge_trees`,
+/// then applies CLI-layer post-processing for subtree shifting, EOL renormalization, `zdiff3`,
+/// `"empty tree"` / custom base labels, exact whitespace strategies, layered worktree/info
+/// `.gitattributes`, directory renames, and ignorecase/empty-file rename tie-breaking.
+pub fn merge_trees_cli(
+    repo: &Repo,
+    base_tree: Option<&ObjectId>,
+    ours_tree: &ObjectId,
+    theirs_tree: &ObjectId,
+    opts: &CliMergeOpts,
+) -> Result<MergeResult, CliError> {
+    let default_base_label = match base_tree {
+        Some(bt) => abbrev_oid(repo.odb(), repo.config(), bt, None),
+        None => "empty tree".to_string(),
+    };
+
+    let (shifted_base, shifted_theirs) = shift_trees_for_subtree(
+        repo.odb(),
+        base_tree,
+        ours_tree,
+        theirs_tree,
+        &opts.subtree,
+    )?;
+
+    let (eff_base, eff_ours_pre_dir, eff_theirs_pre_dir, renorm_map) = if opts.renormalize {
+        let attrs = load_merged_tree_attrs(
+            repo,
+            shifted_base.as_ref(),
+            ours_tree,
+            &shifted_theirs,
+            false,
+        )?;
+        renormalize_trees_for_merge(
+            repo.odb(),
+            repo.config(),
+            &attrs,
+            shifted_base.as_ref(),
+            ours_tree,
+            &shifted_theirs,
+        )?
+    } else {
+        (
+            shifted_base,
+            *ours_tree,
+            shifted_theirs,
+            RenormalizedBlobMap::default(),
+        )
+    };
+
+    let mut res = run_three_way_merge_trees_pipeline(
+        repo,
+        eff_base.as_ref(),
+        &eff_ours_pre_dir,
+        &eff_theirs_pre_dir,
+        &default_base_label,
+        opts,
+    )?;
+    restore_renormalized_conflict_oids(&mut res, &renorm_map);
+    Ok(res)
+}
+
 /// Materializes `result` onto the working tree and updates `.git/index`, preserving exact target
 /// casing on case-insensitive filesystems (APFS / `core.ignorecase=true`) when a merge replaces
-/// an old-case path (e.g. `TestCase`) with a new-case path (e.g. `testcase`).
+/// an old-case path (e.g. `TestCase`) with a new-case path (e.g. `testcase`), and applying
+/// checkout CRLF smudging (`core.eol`, `core.autocrlf`, `text`/`text=auto`/`eol=crlf`).
 pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Result<(), CliError> {
     let ignorecase = core_ignorecase(repo.config());
     let work_tree = repo.paths().work_tree().map(|p| p.to_path_buf());
     let index_path = repo.paths().index_path();
 
+    let old_index: Option<Index> = if work_tree.is_some() && result.tree.is_some() {
+        Some(if index_path.exists() {
+            Index::read(&index_path).unwrap_or_else(|_| Index::new())
+        } else {
+            Index::new()
+        })
+    } else {
+        None
+    };
+
     let mut case_colliding_targets: Vec<Vec<u8>> = Vec::new();
     let mut preserved_unmerged_mtimes: Vec<(PathBuf, SystemTime)> = Vec::new();
-    if let (Some(wt), Some(tree_oid)) = (&work_tree, result.tree) {
+    if let (Some(wt), Some(tree_oid), Some(old_idx)) = (&work_tree, result.tree, &old_index) {
         if ignorecase || result.index.has_conflicts() {
-            let old_index = if index_path.exists() {
-                Index::read(&index_path).unwrap_or_else(|_| Index::new())
-            } else {
-                Index::new()
-            };
             let target_leaves = flatten_tree_leaves(repo.odb(), &tree_oid)?;
 
             if ignorecase {
                 let mut removed_lower: HashSet<Vec<u8>> = HashSet::new();
-                for entry in old_index.entries() {
+                for entry in old_idx.entries() {
                     if !target_leaves.contains_key(entry.path()) {
                         removed_lower.insert(entry.path().to_ascii_lowercase());
                     }
@@ -811,7 +920,7 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
                     if result.index.get(rel, 0).is_some() || !is_regular_file_mode(mode) {
                         continue;
                     }
-                    let Some(old_entry) = old_index.get(rel, 0) else {
+                    let Some(old_entry) = old_idx.get(rel, 0) else {
                         continue;
                     };
                     if old_entry.mode() == mode.to_octal() && *old_entry.id() == oid {
@@ -841,10 +950,10 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
         }
     }
 
+    let mut index_dirty = false;
     if ignorecase && !case_colliding_targets.is_empty() {
-        if let (Some(wt), Some(tree_oid)) = (work_tree, result.tree) {
+        if let (Some(wt), Some(tree_oid)) = (&work_tree, result.tree) {
             let target_leaves = flatten_tree_leaves(repo.odb(), &tree_oid)?;
-            let mut index_dirty = false;
 
             for rel in &case_colliding_targets {
                 let Some(&(mode, oid)) = target_leaves.get(rel) else {
@@ -860,7 +969,7 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
                     index_dirty = true;
                 } else {
                     // Ensure the exact on-disk directory entry casing matches `rel`.
-                    ensure_exact_path_casing(&wt, rel)?;
+                    ensure_exact_path_casing(wt, rel)?;
                 }
 
                 if let Some(entry) = result.index.get_mut(rel, 0) {
@@ -870,16 +979,775 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
                     }
                 }
             }
+        }
+    }
 
-            if index_dirty {
-                result
-                    .index
-                    .write_and_update_mtime(&index_path, &IndexWriteOptions::default())?;
+    if apply_crlf_smudge_after_merge(repo, old_index.as_ref(), result)? {
+        index_dirty = true;
+    }
+
+    if index_dirty {
+        result
+            .index
+            .write_and_update_mtime(&index_path, &IndexWriteOptions::default())?;
+    }
+
+    Ok(())
+}
+
+// ===========================================================================
+// EOL/CRLF Renormalization (`merge.renormalize` / `-Xrenormalize`) & Smudging
+// ===========================================================================
+
+fn lookup_blob_in_tree(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    dir: &[u8],
+    file_name: &[u8],
+) -> Result<Option<ObjectId>, CliError> {
+    let mut cur = *tree_oid;
+    if !dir.is_empty() {
+        for comp in dir.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            let Some(obj) = odb.read(&cur)? else {
+                return Ok(None);
+            };
+            if obj.kind() != ObjectKind::Tree {
+                return Ok(None);
+            }
+            let tree = Tree::parse(obj.data())?;
+            let Some(ent) = tree
+                .entries()
+                .iter()
+                .find(|e| e.name() == comp && e.mode() == FileMode::Tree)
+            else {
+                return Ok(None);
+            };
+            cur = *ent.id();
+        }
+    }
+    let Some(obj) = odb.read(&cur)? else {
+        return Ok(None);
+    };
+    if obj.kind() != ObjectKind::Tree {
+        return Ok(None);
+    }
+    let tree = Tree::parse(obj.data())?;
+    let Some(ent) = tree
+        .entries()
+        .iter()
+        .find(|e| e.name() == file_name && is_regular_file_mode(e.mode()))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(*ent.id()))
+}
+
+fn collect_changed_ancestor_dirs(
+    odb: &Odb,
+    base_tree: Option<&ObjectId>,
+    ours_tree: &ObjectId,
+    theirs_tree: &ObjectId,
+) -> Result<BTreeSet<(usize, Vec<u8>)>, CliError> {
+    let mut dirs: BTreeSet<(usize, Vec<u8>)> = BTreeSet::new();
+    dirs.insert((0, Vec::new()));
+
+    fn walk(
+        odb: &Odb,
+        dir_prefix: &[u8],
+        depth: usize,
+        b_opt: Option<ObjectId>,
+        o_opt: Option<ObjectId>,
+        t_opt: Option<ObjectId>,
+        dirs: &mut BTreeSet<(usize, Vec<u8>)>,
+    ) -> Result<(), CliError> {
+        if b_opt == o_opt || b_opt == t_opt || o_opt == t_opt {
+            return Ok(());
+        }
+        let read_ents = |oid_opt: Option<ObjectId>| -> Result<Vec<TreeEntry>, CliError> {
+            let Some(oid) = oid_opt else {
+                return Ok(Vec::new());
+            };
+            let Some(obj) = odb.read(&oid)? else {
+                return Ok(Vec::new());
+            };
+            if obj.kind() != ObjectKind::Tree {
+                return Ok(Vec::new());
+            }
+            Ok(Tree::parse(obj.data())?.entries().to_vec())
+        };
+        let mut by_name: BTreeMap<
+            Vec<u8>,
+            (Option<TreeEntry>, Option<TreeEntry>, Option<TreeEntry>),
+        > = BTreeMap::new();
+        for e in read_ents(b_opt)? {
+            let k = e.name().to_vec();
+            by_name.entry(k).or_default().0 = Some(e);
+        }
+        for e in read_ents(o_opt)? {
+            let k = e.name().to_vec();
+            by_name.entry(k).or_default().1 = Some(e);
+        }
+        for e in read_ents(t_opt)? {
+            let k = e.name().to_vec();
+            by_name.entry(k).or_default().2 = Some(e);
+        }
+
+        for (name, (be, oe, te)) in by_name {
+            let bk = be.as_ref().map(|e| (e.mode(), *e.id()));
+            let ok = oe.as_ref().map(|e| (e.mode(), *e.id()));
+            let tk = te.as_ref().map(|e| (e.mode(), *e.id()));
+            if bk == ok || bk == tk || ok == tk {
+                continue;
+            }
+            let b_sub = be
+                .as_ref()
+                .filter(|e| e.mode() == FileMode::Tree)
+                .map(|e| *e.id());
+            let o_sub = oe
+                .as_ref()
+                .filter(|e| e.mode() == FileMode::Tree)
+                .map(|e| *e.id());
+            let t_sub = te
+                .as_ref()
+                .filter(|e| e.mode() == FileMode::Tree)
+                .map(|e| *e.id());
+            if b_sub.is_some() || o_sub.is_some() || t_sub.is_some() {
+                let mut child_dir = dir_prefix.to_vec();
+                if !child_dir.is_empty() {
+                    child_dir.push(b'/');
+                }
+                child_dir.extend_from_slice(&name);
+                dirs.insert((depth + 1, child_dir.clone()));
+                walk(odb, &child_dir, depth + 1, b_sub, o_sub, t_sub, dirs)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk(
+        odb,
+        b"",
+        0,
+        base_tree.copied(),
+        Some(*ours_tree),
+        Some(*theirs_tree),
+        &mut dirs,
+    )?;
+    Ok(dirs)
+}
+
+/// Loads effective `.gitattributes` for a 3-way merge of `(base_tree, ours_tree, theirs_tree)`,
+/// honoring global attributes -> merged `.gitattributes` from the three trees (including
+/// `.gitattributes` added on `theirs`, e.g. `t6418` #4/#5) -> optional untracked/worktree
+/// `.gitattributes` (for `checkout -m`, `t6418` #8) -> `<common_dir>/info/attributes`.
+pub(crate) fn load_merged_tree_attrs(
+    repo: &Repo,
+    base_tree: Option<&ObjectId>,
+    ours_tree: &ObjectId,
+    theirs_tree: &ObjectId,
+    include_worktree: bool,
+) -> Result<AttributeStack, CliError> {
+    let mut stack = AttributeStack::new();
+    let _ = stack.load_global(repo.config());
+
+    let dirs = collect_changed_ancestor_dirs(repo.odb(), base_tree, ours_tree, theirs_tree)?;
+
+    for (_, dir_bytes) in &dirs {
+        let b_oid = match base_tree {
+            Some(bt) => lookup_blob_in_tree(repo.odb(), bt, dir_bytes, b".gitattributes")?,
+            None => None,
+        };
+        let o_oid = lookup_blob_in_tree(repo.odb(), ours_tree, dir_bytes, b".gitattributes")?;
+        let t_oid = lookup_blob_in_tree(repo.odb(), theirs_tree, dir_bytes, b".gitattributes")?;
+
+        let merged_bytes: Option<Vec<u8>> = if o_oid == t_oid {
+            match o_oid {
+                Some(oid) => repo.odb().read(&oid)?.map(|o| o.data().to_vec()),
+                None => None,
+            }
+        } else if o_oid == b_oid {
+            match t_oid {
+                Some(oid) => repo.odb().read(&oid)?.map(|o| o.data().to_vec()),
+                None => None,
+            }
+        } else if t_oid == b_oid {
+            match o_oid {
+                Some(oid) => repo.odb().read(&oid)?.map(|o| o.data().to_vec()),
+                None => None,
+            }
+        } else {
+            match (o_oid, t_oid) {
+                (Some(oo), Some(to)) => {
+                    let b_bytes = match b_oid {
+                        Some(bo) => repo
+                            .odb()
+                            .read(&bo)?
+                            .map(|o| o.data().to_vec())
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    let o_bytes = repo
+                        .odb()
+                        .read(&oo)?
+                        .map(|o| o.data().to_vec())
+                        .unwrap_or_default();
+                    let t_bytes = repo
+                        .odb()
+                        .read(&to)?
+                        .map(|o| o.data().to_vec())
+                        .unwrap_or_default();
+                    let merged =
+                        merge_blobs(&b_bytes, &o_bytes, &t_bytes, &BlobMergeOptions::default())?;
+                    Some(merged.content)
+                }
+                (Some(oo), None) => repo.odb().read(&oo)?.map(|o| o.data().to_vec()),
+                (None, Some(to)) => repo.odb().read(&to)?.map(|o| o.data().to_vec()),
+                (None, None) => None,
+            }
+        };
+
+        let base_path = Path::new(OsStr::from_bytes(dir_bytes));
+        if let Some(bytes) = merged_bytes {
+            let text = String::from_utf8_lossy(&bytes);
+            stack.add_rules(base_path, &text);
+        }
+
+        if include_worktree {
+            if let Some(wt) = repo.paths().work_tree() {
+                let attr_fs = if dir_bytes.is_empty() {
+                    wt.join(".gitattributes")
+                } else {
+                    wt.join(base_path).join(".gitattributes")
+                };
+                if attr_fs.is_file() {
+                    let _ = stack.add_file(base_path, &attr_fs);
+                }
             }
         }
     }
 
-    Ok(())
+    let _ = stack.add_info_attributes(repo.paths());
+    Ok(stack)
+}
+
+/// Maps synthetic renormalized blob OIDs back to their original pre-renormalization OIDs per
+/// conflict stage (`1` = base, `2` = ours, `3` = theirs), so conflict index stages preserve the
+/// original commit blob OIDs matching upstream `git ls-files -s`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RenormalizedBlobMap {
+    by_stage_path: HashMap<(u8, Vec<u8>, ObjectId), ObjectId>,
+    by_stage_oid: HashMap<(u8, ObjectId), ObjectId>,
+}
+
+impl RenormalizedBlobMap {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_stage_path.is_empty()
+    }
+
+    pub(crate) fn record(&mut self, stage: u8, path: &[u8], renorm_oid: ObjectId, orig_oid: ObjectId) {
+        if renorm_oid != orig_oid {
+            self.by_stage_path
+                .insert((stage, path.to_vec(), renorm_oid), orig_oid);
+            self.by_stage_oid
+                .entry((stage, renorm_oid))
+                .or_insert(orig_oid);
+        }
+    }
+
+    pub(crate) fn lookup(&self, stage: u8, path: &[u8], oid: ObjectId) -> Option<ObjectId> {
+        self.by_stage_path
+            .get(&(stage, path.to_vec(), oid))
+            .or_else(|| self.by_stage_oid.get(&(stage, oid)))
+            .copied()
+    }
+}
+
+/// Restores original un-renormalized commit blob OIDs in conflict index stages 1/2/3 and
+/// `result.conflicts` after running a renormalized 3-way merge.
+fn restore_renormalized_conflict_oids(result: &mut MergeResult, map: &RenormalizedBlobMap) {
+    if map.is_empty() || (!result.index.has_conflicts() && result.conflicts.is_empty()) {
+        return;
+    }
+    for entry in result.index.entries_mut() {
+        let stage = entry.stage();
+        if (1..=3).contains(&stage) {
+            if let Some(orig) = map.lookup(stage, entry.path(), *entry.id()) {
+                entry.set_id(orig);
+            }
+        }
+    }
+    for c in &mut result.conflicts {
+        if let Some(boid) = c.base {
+            if let Some(orig) = map.lookup(1, &c.path, boid) {
+                c.base = Some(orig);
+            }
+        }
+        if let Some(ooid) = c.ours {
+            if let Some(orig) = map.lookup(2, &c.path, ooid) {
+                c.ours = Some(orig);
+            }
+        }
+        if let Some(toid) = c.theirs {
+            if let Some(orig) = map.lookup(3, &c.path, toid) {
+                c.theirs = Some(orig);
+            }
+        }
+    }
+}
+
+/// Renormalizes regular-file blobs that changed on both sides (including modify/delete where
+/// one side only normalized CRLF->LF under `text=auto` / `text` / `eol=*` / `core.autocrlf`)
+/// in O(changed paths) without scanning untouched subtrees.
+///
+/// Returns `(renorm_base, renorm_ours, renorm_theirs, renorm_map)`.
+pub(crate) fn renormalize_trees_for_merge(
+    odb: &Odb,
+    config: &Config,
+    attrs: &AttributeStack,
+    base_tree: Option<&ObjectId>,
+    ours_tree: &ObjectId,
+    theirs_tree: &ObjectId,
+) -> Result<(Option<ObjectId>, ObjectId, ObjectId, RenormalizedBlobMap), CliError> {
+    let mut renorm_map = RenormalizedBlobMap::default();
+    if base_tree == Some(ours_tree)
+        || base_tree == Some(theirs_tree)
+        || ours_tree == theirs_tree
+    {
+        return Ok((base_tree.copied(), *ours_tree, *theirs_tree, renorm_map));
+    }
+
+    let (rb, ro, rt, _) = renormalize_dir_rec(
+        odb,
+        config,
+        attrs,
+        b"",
+        base_tree.copied(),
+        Some(*ours_tree),
+        Some(*theirs_tree),
+        &mut renorm_map,
+    )?;
+    Ok((
+        rb,
+        ro.unwrap_or(*ours_tree),
+        rt.unwrap_or(*theirs_tree),
+        renorm_map,
+    ))
+}
+
+fn build_sorted_tree_oid(odb: &Odb, mut entries: Vec<TreeEntry>) -> Result<ObjectId, CliError> {
+    entries.sort_by(|a, b| {
+        compare_tree_names(
+            a.name(),
+            a.mode() == FileMode::Tree,
+            b.name(),
+            b.mode() == FileMode::Tree,
+        )
+    });
+    let mut tree = Tree::new();
+    for entry in entries {
+        tree.insert(entry);
+    }
+    Ok(odb.write(ObjectKind::Tree, &tree.serialize())?)
+}
+
+fn renormalize_dir_rec(
+    odb: &Odb,
+    config: &Config,
+    attrs: &AttributeStack,
+    dir_prefix: &[u8],
+    b_opt: Option<ObjectId>,
+    o_opt: Option<ObjectId>,
+    t_opt: Option<ObjectId>,
+    renorm_map: &mut RenormalizedBlobMap,
+) -> Result<(Option<ObjectId>, Option<ObjectId>, Option<ObjectId>, bool), CliError> {
+    if b_opt == o_opt || b_opt == t_opt || o_opt == t_opt {
+        return Ok((b_opt, o_opt, t_opt, false));
+    }
+
+    let read_ents = |oid_opt: Option<ObjectId>| -> Result<Vec<TreeEntry>, CliError> {
+        let Some(oid) = oid_opt else {
+            return Ok(Vec::new());
+        };
+        let Some(obj) = odb.read(&oid)? else {
+            return Ok(Vec::new());
+        };
+        if obj.kind() != ObjectKind::Tree {
+            return Ok(Vec::new());
+        }
+        Ok(Tree::parse(obj.data())?.entries().to_vec())
+    };
+
+    let mut by_name: BTreeMap<
+        Vec<u8>,
+        (Option<TreeEntry>, Option<TreeEntry>, Option<TreeEntry>),
+    > = BTreeMap::new();
+    for e in read_ents(b_opt)? {
+        let k = e.name().to_vec();
+        by_name.entry(k).or_default().0 = Some(e);
+    }
+    for e in read_ents(o_opt)? {
+        let k = e.name().to_vec();
+        by_name.entry(k).or_default().1 = Some(e);
+    }
+    for e in read_ents(t_opt)? {
+        let k = e.name().to_vec();
+        by_name.entry(k).or_default().2 = Some(e);
+    }
+
+    let mut b_entries: Vec<TreeEntry> = Vec::new();
+    let mut o_entries: Vec<TreeEntry> = Vec::new();
+    let mut t_entries: Vec<TreeEntry> = Vec::new();
+    let mut b_dirty = false;
+    let mut o_dirty = false;
+    let mut t_dirty = false;
+
+    for (name, (mut be, mut oe, mut te)) in by_name {
+        let bk = be.as_ref().map(|e| (e.mode(), *e.id()));
+        let ok = oe.as_ref().map(|e| (e.mode(), *e.id()));
+        let tk = te.as_ref().map(|e| (e.mode(), *e.id()));
+
+        if bk != ok && bk != tk && ok != tk {
+            let mut rel = dir_prefix.to_vec();
+            if !rel.is_empty() {
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(&name);
+
+            let b_sub = be
+                .as_ref()
+                .filter(|e| e.mode() == FileMode::Tree)
+                .map(|e| *e.id());
+            let o_sub = oe
+                .as_ref()
+                .filter(|e| e.mode() == FileMode::Tree)
+                .map(|e| *e.id());
+            let t_sub = te
+                .as_ref()
+                .filter(|e| e.mode() == FileMode::Tree)
+                .map(|e| *e.id());
+
+            if b_sub.is_some() || o_sub.is_some() || t_sub.is_some() {
+                let (nb, no, nt, sub_changed) = renormalize_dir_rec(
+                    odb, config, attrs, &rel, b_sub, o_sub, t_sub, renorm_map,
+                )?;
+                if sub_changed {
+                    if let (Some(ref mut e), Some(new_oid)) = (&mut be, nb) {
+                        if e.mode() == FileMode::Tree && *e.id() != new_oid {
+                            *e = TreeEntry::new(FileMode::Tree, e.name().to_vec(), new_oid);
+                            b_dirty = true;
+                        }
+                    }
+                    if let (Some(ref mut e), Some(new_oid)) = (&mut oe, no) {
+                        if e.mode() == FileMode::Tree && *e.id() != new_oid {
+                            *e = TreeEntry::new(FileMode::Tree, e.name().to_vec(), new_oid);
+                            o_dirty = true;
+                        }
+                    }
+                    if let (Some(ref mut e), Some(new_oid)) = (&mut te, nt) {
+                        if e.mode() == FileMode::Tree && *e.id() != new_oid {
+                            *e = TreeEntry::new(FileMode::Tree, e.name().to_vec(), new_oid);
+                            t_dirty = true;
+                        }
+                    }
+                }
+            } else {
+                let read_blob = |oid: &ObjectId| -> Result<Vec<u8>, CliError> {
+                    let obj = odb
+                        .read(oid)?
+                        .ok_or_else(|| CliError::fatal(format!("missing blob {}", oid)))?;
+                    Ok(obj.data().to_vec())
+                };
+
+                match (&mut be, &mut oe, &mut te) {
+                    // 3-way or add/add regular file merge: renormalize all present regular sides.
+                    (b_side, Some(o_ent), Some(t_ent))
+                        if is_regular_file_mode(o_ent.mode())
+                            && is_regular_file_mode(t_ent.mode()) =>
+                    {
+                        let o_raw = read_blob(o_ent.id())?;
+                        let t_raw = read_blob(t_ent.id())?;
+                        let o_clean = clean_crlf_for_checkin(config, Some(attrs), &rel, &o_raw);
+                        let t_clean = clean_crlf_for_checkin(config, Some(attrs), &rel, &t_raw);
+                        let b_clean = if let Some(b_ent) =
+                            b_side.as_ref().filter(|e| is_regular_file_mode(e.mode()))
+                        {
+                            let b_raw = read_blob(b_ent.id())?;
+                            clean_crlf_for_checkin(config, Some(attrs), &rel, &b_raw)
+                        } else {
+                            None
+                        };
+
+                        if let Some(norm) = b_clean {
+                            if let Some(b_ent) = b_side.as_mut() {
+                                let orig_oid = *b_ent.id();
+                                let new_oid = odb.write(ObjectKind::Blob, &norm)?;
+                                if new_oid != orig_oid {
+                                    renorm_map.record(1, &rel, new_oid, orig_oid);
+                                    *b_ent = TreeEntry::new(
+                                        b_ent.mode(),
+                                        b_ent.name().to_vec(),
+                                        new_oid,
+                                    );
+                                    b_dirty = true;
+                                }
+                            }
+                        }
+                        if let Some(norm) = o_clean {
+                            let orig_oid = *o_ent.id();
+                            let new_oid = odb.write(ObjectKind::Blob, &norm)?;
+                            if new_oid != orig_oid {
+                                renorm_map.record(2, &rel, new_oid, orig_oid);
+                                *o_ent = TreeEntry::new(
+                                    o_ent.mode(),
+                                    o_ent.name().to_vec(),
+                                    new_oid,
+                                );
+                                o_dirty = true;
+                            }
+                        }
+                        if let Some(norm) = t_clean {
+                            let orig_oid = *t_ent.id();
+                            let new_oid = odb.write(ObjectKind::Blob, &norm)?;
+                            if new_oid != orig_oid {
+                                renorm_map.record(3, &rel, new_oid, orig_oid);
+                                *t_ent = TreeEntry::new(
+                                    t_ent.mode(),
+                                    t_ent.name().to_vec(),
+                                    new_oid,
+                                );
+                                t_dirty = true;
+                            }
+                        }
+                    }
+                    // Delete/normalize on theirs (`t6418` #10): when ours only normalized CRLF->LF
+                    // and kept the same mode, equalize base & ours so merge deletes cleanly.
+                    (Some(b_ent), Some(o_ent), None)
+                        if is_regular_file_mode(b_ent.mode())
+                            && b_ent.mode() == o_ent.mode() =>
+                    {
+                        let b_raw = read_blob(b_ent.id())?;
+                        let o_raw = read_blob(o_ent.id())?;
+                        let b_clean = clean_crlf_for_checkin(config, Some(attrs), &rel, &b_raw);
+                        let o_clean = clean_crlf_for_checkin(config, Some(attrs), &rel, &o_raw);
+                        if b_clean.is_some() || o_clean.is_some() {
+                            let b_norm = b_clean.as_deref().unwrap_or(&b_raw);
+                            let o_norm = o_clean.as_deref().unwrap_or(&o_raw);
+                            if b_norm == o_norm {
+                                let shared_oid = if o_clean.is_none() {
+                                    *o_ent.id()
+                                } else if b_clean.is_none() {
+                                    *b_ent.id()
+                                } else {
+                                    odb.write(ObjectKind::Blob, b_norm)?
+                                };
+                                if *b_ent.id() != shared_oid {
+                                    *b_ent = TreeEntry::new(
+                                        b_ent.mode(),
+                                        b_ent.name().to_vec(),
+                                        shared_oid,
+                                    );
+                                    b_dirty = true;
+                                }
+                                if *o_ent.id() != shared_oid {
+                                    *o_ent = TreeEntry::new(
+                                        o_ent.mode(),
+                                        o_ent.name().to_vec(),
+                                        shared_oid,
+                                    );
+                                    o_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    // Symmetric delete/normalize on ours: theirs only normalized CRLF->LF.
+                    (Some(b_ent), None, Some(t_ent))
+                        if is_regular_file_mode(b_ent.mode())
+                            && b_ent.mode() == t_ent.mode() =>
+                    {
+                        let b_raw = read_blob(b_ent.id())?;
+                        let t_raw = read_blob(t_ent.id())?;
+                        let b_clean = clean_crlf_for_checkin(config, Some(attrs), &rel, &b_raw);
+                        let t_clean = clean_crlf_for_checkin(config, Some(attrs), &rel, &t_raw);
+                        if b_clean.is_some() || t_clean.is_some() {
+                            let b_norm = b_clean.as_deref().unwrap_or(&b_raw);
+                            let t_norm = t_clean.as_deref().unwrap_or(&t_raw);
+                            if b_norm == t_norm {
+                                let shared_oid = if t_clean.is_none() {
+                                    *t_ent.id()
+                                } else if b_clean.is_none() {
+                                    *b_ent.id()
+                                } else {
+                                    odb.write(ObjectKind::Blob, b_norm)?
+                                };
+                                if *b_ent.id() != shared_oid {
+                                    *b_ent = TreeEntry::new(
+                                        b_ent.mode(),
+                                        b_ent.name().to_vec(),
+                                        shared_oid,
+                                    );
+                                    b_dirty = true;
+                                }
+                                if *t_ent.id() != shared_oid {
+                                    *t_ent = TreeEntry::new(
+                                        t_ent.mode(),
+                                        t_ent.name().to_vec(),
+                                        shared_oid,
+                                    );
+                                    t_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(e) = be {
+            b_entries.push(e);
+        }
+        if let Some(e) = oe {
+            o_entries.push(e);
+        }
+        if let Some(e) = te {
+            t_entries.push(e);
+        }
+    }
+
+    let new_b = if b_dirty {
+        Some(build_sorted_tree_oid(odb, b_entries)?)
+    } else {
+        b_opt
+    };
+    let new_o = if o_dirty {
+        Some(build_sorted_tree_oid(odb, o_entries)?)
+    } else {
+        o_opt
+    };
+    let new_t = if t_dirty {
+        Some(build_sorted_tree_oid(odb, t_entries)?)
+    } else {
+        t_opt
+    };
+
+    Ok((new_b, new_o, new_t, b_dirty || o_dirty || t_dirty))
+}
+
+/// Applies checkout CRLF smudging (`convert_git_to_worktree`) to stage-0 and conflicted regular
+/// files written or updated by a merge, refreshing `StatData` on smudged stage-0 index entries.
+///
+/// Fast-paths immediately with `Ok(false)` when neither `core.autocrlf=true`, `core.eol=crlf`,
+/// nor any `.gitattributes` file applies to the changed/conflicted paths.
+fn apply_crlf_smudge_after_merge(
+    repo: &Repo,
+    old_index: Option<&Index>,
+    result: &mut MergeResult,
+) -> Result<bool, CliError> {
+    let (Some(wt), Some(res_tree_oid)) = (repo.paths().work_tree(), result.tree) else {
+        return Ok(false);
+    };
+
+    // `(rel_path, raw_mode, blob_oid, is_stage0)`
+    let mut smudge_targets: Vec<(Vec<u8>, u32, ObjectId, bool)> = Vec::new();
+    for entry in result.index.entries() {
+        if entry.stage() != 0 || !is_regular_raw_mode(entry.mode()) {
+            continue;
+        }
+        let unchanged = old_index
+            .and_then(|oi| oi.get(entry.path(), 0))
+            .is_some_and(|oe| oe.mode() == entry.mode() && oe.id() == entry.id());
+        if !unchanged {
+            smudge_targets.push((entry.path().to_vec(), entry.mode(), *entry.id(), true));
+        }
+    }
+    if result.index.has_conflicts() || !result.conflicts.is_empty() {
+        let target_leaves = flatten_tree_leaves(repo.odb(), &res_tree_oid)?;
+        for (rel, &(mode, oid)) in &target_leaves {
+            if result.index.get(rel, 0).is_some() || !is_regular_file_mode(mode) {
+                continue;
+            }
+            smudge_targets.push((rel.clone(), mode.to_octal(), oid, false));
+        }
+    }
+    if smudge_targets.is_empty() {
+        return Ok(false);
+    }
+
+    let autocrlf_true = repo
+        .config()
+        .get("core.autocrlf")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let core_eol_crlf = repo
+        .config()
+        .get("core.eol")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("crlf"));
+
+    // Collect ancestor directories of changed/conflicted files to check for `.gitattributes`
+    // without scanning untouched subtrees.
+    let mut dirs: BTreeSet<(usize, Vec<u8>)> = BTreeSet::new();
+    dirs.insert((0, Vec::new()));
+    for (rel, _, _, _) in &smudge_targets {
+        let mut slice = rel.as_slice();
+        while let Some(pos) = slice.iter().rposition(|&b| b == b'/') {
+            let d = &slice[..pos];
+            let depth = d.iter().filter(|&&b| b == b'/').count() + 1;
+            dirs.insert((depth, d.to_vec()));
+            slice = d;
+        }
+    }
+
+    let mut stack = AttributeStack::new();
+    let _ = stack.load_global(repo.config());
+    let mut has_any_attrs = !stack.is_empty();
+    for (_, dir_bytes) in &dirs {
+        if let Some(attr_oid) =
+            lookup_blob_in_tree(repo.odb(), &res_tree_oid, dir_bytes, b".gitattributes")?
+        {
+            if let Some(obj) = repo.odb().read(&attr_oid)? {
+                let text = String::from_utf8_lossy(obj.data());
+                let base_path = Path::new(OsStr::from_bytes(dir_bytes));
+                stack.add_rules(base_path, &text);
+                has_any_attrs = true;
+            }
+        }
+    }
+    let _ = stack.add_info_attributes(repo.paths());
+    if !stack.is_empty() {
+        has_any_attrs = true;
+    }
+
+    if !autocrlf_true && !core_eol_crlf && !has_any_attrs {
+        return Ok(false);
+    }
+
+    let mut index_dirty = false;
+    for (rel, mode, oid, is_stage0) in smudge_targets {
+        let Some(obj) = repo.odb().read(&oid)? else {
+            continue;
+        };
+        let raw = obj.data();
+        let smudged = convert_git_to_worktree(repo.config(), Some(&stack), &rel, raw);
+        if smudged == raw {
+            continue;
+        }
+        let fs_path = wt.join(Path::new(OsStr::from_bytes(&rel)));
+        if let Some(parent) = fs_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&fs_path, &smudged)?;
+        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+        let _ = fs::set_permissions(&fs_path, fs::Permissions::from_mode(perm));
+        if is_stage0 {
+            if let Some(entry) = result.index.get_mut(&rel, 0) {
+                if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                    entry.set_stat(StatData::from_metadata(&meta));
+                    index_dirty = true;
+                }
+            }
+        }
+    }
+
+    Ok(index_dirty)
 }
 
 // ===========================================================================
@@ -4171,5 +5039,280 @@ mod tests {
             msgs[1],
             "CONFLICT (rename/delete): foo renamed to baz in A^0, but deleted in B^0."
         );
+    }
+
+    #[test]
+    fn parse_cli_merge_opts_renormalize_and_subtree_precedence() {
+        let cfg = Config::parse("[merge]\n\trenormalize = true\n").unwrap();
+        let o1 = parse_cli_merge_opts(&cfg, "subtree", &[], false, "HEAD", "side").unwrap();
+        assert!(o1.renormalize);
+        assert_eq!(o1.subtree, SubtreeOption::Auto);
+        assert_eq!(o1.to_merge_options().strategy, "ort");
+
+        let o2 = parse_cli_merge_opts(
+            &cfg,
+            "ort",
+            &[
+                "no-renormalize".to_string(),
+                "subtree=git-gui2/".to_string(),
+            ],
+            false,
+            "HEAD",
+            "side",
+        )
+        .unwrap();
+        assert!(!o2.renormalize);
+        assert_eq!(o2.subtree, SubtreeOption::Explicit("git-gui2".to_string()));
+
+        let cfg_off = Config::new();
+        let o3 = parse_cli_merge_opts(
+            &cfg_off,
+            "ort",
+            &["renormalize".to_string(), "subtree".to_string()],
+            false,
+            "HEAD",
+            "side",
+        )
+        .unwrap();
+        assert!(o3.renormalize);
+        assert_eq!(o3.subtree, SubtreeOption::Auto);
+
+        assert!(parse_cli_merge_opts(
+            &cfg_off,
+            "ort",
+            &["subtree-unknown".to_string()],
+            false,
+            "HEAD",
+            "side",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn eol_renormalize_text_auto_crlf_smudge_and_delete_normalize() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit-merge-ort-renorm-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tautocrlf = false\n\teol = crlf\n[merge]\n\trenormalize = true\n",
+        )
+        .unwrap();
+        let gopts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&gopts).unwrap();
+        let odb = repo.odb();
+
+        let mk_commit = |files: &[(&[u8], &[u8])], parents: &[ObjectId], ts: i64| -> ObjectId {
+            let mut leaves = BTreeMap::new();
+            for &(path, data) in files {
+                let blob = odb.write(ObjectKind::Blob, data).unwrap();
+                leaves.insert(path.to_vec(), (FileMode::Regular, blob));
+            }
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                parents.to_vec(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                "commit\n".to_string(),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        // `base`: CRLF file without `.gitattributes`.
+        let base = mk_commit(&[(b"file", b"first line\r\n")], &[], 1_000);
+        // `ours_b`: still CRLF, no `.gitattributes`, added CRLF line.
+        let ours_b = mk_commit(&[(b"file", b"first line\r\nsame line\r\n")], &[base], 2_000);
+        // `theirs_a`: added `.gitattributes` (`* text=auto`) and normalized to LF + same line.
+        let theirs_a = mk_commit(
+            &[
+                (b".gitattributes", b"* text=auto\n"),
+                (b"file", b"first line\nsame line\n"),
+            ],
+            &[base],
+            2_100,
+        );
+
+        let merge_opts =
+            parse_cli_merge_opts(repo.config(), "ort", &[], false, "HEAD", "a").unwrap();
+        let mut res = merge_commits_cli(&repo, &ours_b, &theirs_a, &merge_opts).unwrap();
+        assert_eq!(res.status, MergeStatus::Clean);
+        let merged_tree = res.tree.unwrap();
+        let leaves = flatten_tree_leaves(odb, &merged_tree).unwrap();
+        let file_oid = leaves.get(b"file".as_slice()).unwrap().1;
+        // ODB stores canonical LF bytes.
+        assert_eq!(
+            odb.read(&file_oid).unwrap().unwrap().data(),
+            b"first line\nsame line\n"
+        );
+        // Worktree gets smudged to CRLF under `core.eol=crlf` + `* text=auto` (`t6418` #5).
+        apply_merge_to_worktree_cli(&repo, &mut res).unwrap();
+        assert_eq!(
+            fs::read(dir.join("file")).unwrap(),
+            b"first line\r\nsame line\r\n"
+        );
+
+        // Delete/normalize (`t6418` #10): one side only normalized CRLF->LF, other deleted.
+        let norm_only = mk_commit(
+            &[
+                (b".gitattributes", b"* text=auto\n"),
+                (b"file", b"first line\n"),
+            ],
+            &[base],
+            3_000,
+        );
+        let deleted = mk_commit(&[], &[base], 3_100);
+        let del_res = merge_commits_cli(&repo, &norm_only, &deleted, &merge_opts).unwrap();
+        assert_eq!(del_res.status, MergeStatus::Clean);
+        let del_leaves = flatten_tree_leaves(odb, &del_res.tree.unwrap()).unwrap();
+        assert!(!del_leaves.contains_key(b"file".as_slice()));
+
+        // Without `merge.renormalize`, CRLF vs LF conflicts cleanly.
+        let no_renorm = parse_cli_merge_opts(
+            repo.config(),
+            "ort",
+            &["no-renormalize".to_string()],
+            false,
+            "HEAD",
+            "a",
+        )
+        .unwrap();
+        let conflict_res = merge_commits_cli(&repo, &ours_b, &theirs_a, &no_renorm).unwrap();
+        assert_eq!(conflict_res.status, MergeStatus::Conflicts);
+
+        // Renormalized conflict under `core.eol=crlf` + `* text=auto`:
+        // 1) Index stages 1/2/3 preserve original un-renormalized commit blob OIDs.
+        // 2) Conflicted worktree file is CRLF-smudged (including conflict markers).
+        let base_orig_oid = odb.write(ObjectKind::Blob, b"first line\r\n").unwrap();
+        let ours_conflict_oid = odb
+            .write(ObjectKind::Blob, b"first line\r\nmain line\r\n")
+            .unwrap();
+        let theirs_conflict_oid = odb
+            .write(ObjectKind::Blob, b"first line\nside line\n")
+            .unwrap();
+        let ours_c = mk_commit(&[(b"file", b"first line\r\nmain line\r\n")], &[base], 4_000);
+        let theirs_c = mk_commit(
+            &[
+                (b".gitattributes", b"* text=auto\n"),
+                (b"file", b"first line\nside line\n"),
+            ],
+            &[base],
+            4_100,
+        );
+        let renorm_opts = parse_cli_merge_opts(
+            repo.config(),
+            "ort",
+            &["renormalize".to_string()],
+            false,
+            "HEAD",
+            "side",
+        )
+        .unwrap();
+        let mut renorm_conflict =
+            merge_commits_cli(&repo, &ours_c, &theirs_c, &renorm_opts).unwrap();
+        assert_eq!(renorm_conflict.status, MergeStatus::Conflicts);
+        assert_eq!(
+            renorm_conflict.index.get(b"file", 1).map(|e| *e.id()),
+            Some(base_orig_oid)
+        );
+        assert_eq!(
+            renorm_conflict.index.get(b"file", 2).map(|e| *e.id()),
+            Some(ours_conflict_oid)
+        );
+        assert_eq!(
+            renorm_conflict.index.get(b"file", 3).map(|e| *e.id()),
+            Some(theirs_conflict_oid)
+        );
+        apply_merge_to_worktree_cli(&repo, &mut renorm_conflict).unwrap();
+        assert_eq!(
+            fs::read(dir.join("file")).unwrap(),
+            b"first line\r\n<<<<<<< HEAD\r\nmain line\r\n=======\r\nside line\r\n>>>>>>> side\r\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtree_unrelated_histories_with_subtree_only_ours_conflicts_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit-merge-ort-subtree-empty-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        let gopts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&gopts).unwrap();
+        let odb = repo.odb();
+
+        let mk_commit = |files: &[(&[u8], &[u8])], ts: i64| -> ObjectId {
+            let mut leaves = BTreeMap::new();
+            for &(path, data) in files {
+                let blob = odb.write(ObjectKind::Blob, data).unwrap();
+                leaves.insert(path.to_vec(), (FileMode::Regular, blob));
+            }
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                Vec::new(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                "commit\n".to_string(),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let main_c = mk_commit(&[(b"sub/foo.txt", b"v1\n")], 1_000);
+        let side_c = mk_commit(&[(b"foo.txt", b"v2\n")], 2_000);
+
+        for (strat, xopts) in [
+            ("subtree", Vec::new()),
+            ("ort", vec!["subtree=sub".to_string()]),
+        ] {
+            let opts =
+                parse_cli_merge_opts(repo.config(), strat, &xopts, true, "HEAD", "side").unwrap();
+            let res = merge_commits_cli(&repo, &main_c, &side_c, &opts).unwrap();
+            assert_eq!(res.status, MergeStatus::Conflicts);
+            assert!(res.index.get(b"sub/foo.txt", 1).is_none());
+            assert!(res.index.get(b"sub/foo.txt", 2).is_some());
+            assert!(res.index.get(b"sub/foo.txt", 3).is_some());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

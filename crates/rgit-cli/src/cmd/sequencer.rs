@@ -2873,7 +2873,10 @@ fn execute_rebase_start_with_prestash(
         || !ctx.strategy_options.is_empty();
     if has_custom_merge_opts {
         let eff_strategy = ctx.strategy.as_deref().unwrap_or("ort");
-        if !matches!(eff_strategy, "ort" | "recursive" | "resolve" | "ours") {
+        if !matches!(
+            eff_strategy,
+            "ort" | "recursive" | "resolve" | "ours" | "subtree"
+        ) {
             if let Some(st) = autostash_oid {
                 let _ = restore_autostash_oid(repo, &st, ctx.quiet);
             }

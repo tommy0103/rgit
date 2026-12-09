@@ -29,6 +29,7 @@ pub mod ls_files;
 pub mod merge;
 pub mod merge_ort;
 pub mod merge_rename;
+pub mod merge_subtree;
 pub mod merge_tree;
 pub mod odb;
 pub mod pack;

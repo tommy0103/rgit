@@ -279,6 +279,9 @@ fn flatten_tree_rec(
     out: &mut BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
 ) -> Result<(), CliError> {
     let Some(obj) = odb.read(tree_id)? else {
+        if *tree_id == empty_tree_oid() {
+            return Ok(());
+        }
         return Err(CliError::fatal(format!("missing tree object {}", tree_id)));
     };
     if obj.kind() != ObjectKind::Tree {
@@ -1147,9 +1150,9 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         return execute_octopus_merge(repo, &head_oid, &head_tree, req, show_stat, use_autostash);
     }
 
-    // Standard 2-parent merge (`ort`, `recursive`, `resolve`).
+    // Standard 2-parent merge (`ort`, `recursive`, `resolve`, `subtree`).
     match effective_strategy {
-        "ort" | "recursive" | "resolve" => {}
+        "ort" | "recursive" | "resolve" | "subtree" => {}
         other => {
             return Err(CliError::fatal(format!(
                 "Could not find merge strategy '{}'.",

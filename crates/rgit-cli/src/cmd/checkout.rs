@@ -1,12 +1,17 @@
 //! Checkout, switch, and restore porcelain subcommands (`git checkout`, `git switch`, `git restore`).
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, checkout_tree_case_aware, core_ignorecase, peel_to_commit,
-    peel_to_tree, resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref,
-    CliError,
+    abbrev_oid, build_pathspec, checkout_tree_case_aware, clean_crlf_for_checkin, core_ignorecase,
+    peel_to_commit, peel_to_tree, resolve_reflog_signature, resolve_rev, resolve_rev_with_index,
+    should_log_ref, CliError,
 };
+use crate::cmd::apply_ws::{convert_git_to_worktree, convert_worktree_to_git};
 use crate::cmd::index::{clear_reuc_extension, unresolve_paths_from_reuc};
 use crate::cmd::merge::write_tree_from_leaves;
+use crate::cmd::merge_ort::{
+    load_merged_tree_attrs, renormalize_trees_for_merge, RenormalizedBlobMap,
+};
+use crate::cmd::pathspec::load_repo_attributes_for_pathspec;
 use crate::cmd::worktree::{
     commit_subject, config_bool, flatten_tree, is_index_entry_modified_in_wt, join_wt,
     normalize_pathspecs_for_repo, parse_pathspec_flag, read_blob_bytes, read_head_commit_oid,
@@ -1839,6 +1844,7 @@ fn checkout_tree_with_merge(
     // Build `local_worktree_tree` from current tracked paths as they appear on disk, using the
     // stat-cache fast path on unmodified non-racy entries to avoid unnecessary reads.
     let mut wt_leaves: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = BTreeMap::new();
+    let mut current_attrs_cache: Option<Option<rgit_refs_config::AttributeStack>> = None;
     for (rel, entry) in &old_stage0 {
         let fs_path = join_wt(wt, rel);
         let Ok(meta) = fs::symlink_metadata(&fs_path) else {
@@ -1859,8 +1865,23 @@ fn checkout_tree_with_merge(
             let oid = odb.write(ObjectKind::Blob, target.as_os_str().as_bytes())?;
             wt_leaves.insert(rel.clone(), (FileMode::Symlink, oid));
         } else if meta.is_file() {
-            let bytes = fs::read(&fs_path)?;
-            let oid = odb.write(ObjectKind::Blob, &bytes)?;
+            let raw_bytes = fs::read(&fs_path)?;
+            let cleaned = if raw_bytes.windows(2).any(|w| w == b"\r\n") {
+                let attrs_opt = current_attrs_cache.get_or_insert_with(|| {
+                    load_repo_attributes_for_pathspec(repo, Some(index), None).ok()
+                });
+                convert_worktree_to_git(
+                    repo.config(),
+                    attrs_opt.as_ref(),
+                    rel,
+                    &raw_bytes,
+                    Some(index),
+                    Some(odb),
+                )
+            } else {
+                raw_bytes
+            };
+            let oid = odb.write(ObjectKind::Blob, &cleaned)?;
             let mode = if (meta.permissions().mode() & 0o111) != 0 {
                 FileMode::Executable
             } else {
@@ -1872,13 +1893,50 @@ fn checkout_tree_with_merge(
 
     let local_wt_tree = write_tree_from_leaves(odb, &wt_leaves)?;
 
+    let renormalize = repo
+        .config()
+        .get_bool("merge.renormalize")
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+    let merged_attrs = load_merged_tree_attrs(
+        repo,
+        old_tree_id,
+        target_tree_id,
+        &local_wt_tree,
+        true,
+    )?;
+
+    let (eff_old_tree, eff_target_tree, eff_local_wt_tree, renorm_map) = if renormalize {
+        renormalize_trees_for_merge(
+            odb,
+            repo.config(),
+            &merged_attrs,
+            old_tree_id,
+            target_tree_id,
+            &local_wt_tree,
+        )?
+    } else {
+        (
+            old_tree_id.copied(),
+            *target_tree_id,
+            local_wt_tree,
+            RenormalizedBlobMap::default(),
+        )
+    };
+
     let mut merge_opts = MergeOptions::default();
     merge_opts.detect_renames = true;
     merge_opts.diff3 = matches!(conflict_style, ConflictStyle::Diff3 | ConflictStyle::ZDiff3);
     merge_opts.ours_label = target_label.to_string();
     merge_opts.theirs_label = "local".to_string();
 
-    let wt_merge = merge_trees(odb, old_tree_id, target_tree_id, &local_wt_tree, &merge_opts)?;
+    let wt_merge = merge_trees(
+        odb,
+        eff_old_tree.as_ref(),
+        &eff_target_tree,
+        &eff_local_wt_tree,
+        &merge_opts,
+    )?;
 
     // If there were staged changes, also merge the staged index tree against `target_tree` so
     // clean staged edits carry across into the new stage-0 index.
@@ -1891,7 +1949,20 @@ fn checkout_tree_with_merge(
             })
             .collect();
         let idx_tree = write_tree_from_leaves(odb, &idx_leaves)?;
-        let idx_res = merge_trees(odb, old_tree_id, target_tree_id, &idx_tree, &merge_opts)?;
+        let (s_old, s_target, s_idx) = if renormalize {
+            let (rb, ro, rt, _) = renormalize_trees_for_merge(
+                odb,
+                repo.config(),
+                &merged_attrs,
+                old_tree_id,
+                target_tree_id,
+                &idx_tree,
+            )?;
+            (rb, ro, rt)
+        } else {
+            (old_tree_id.copied(), *target_tree_id, idx_tree)
+        };
+        let idx_res = merge_trees(odb, s_old.as_ref(), &s_target, &s_idx, &merge_opts)?;
         if idx_res.conflicts.is_empty() {
             let mut m = BTreeMap::new();
             for e in idx_res.index.entries() {
@@ -1971,7 +2042,31 @@ fn checkout_tree_with_merge(
             None => true,
         };
         if need_write {
-            materialize_blob_to_wt(odb, wt, rel, *merged_mode, merged_oid)?;
+            if *merged_mode == 0o100644 || *merged_mode == 0o100755 {
+                let raw = read_blob_bytes(odb, merged_oid)?;
+                let smudged =
+                    convert_git_to_worktree(repo.config(), Some(&merged_attrs), rel, &raw);
+                if smudged != raw {
+                    let dest = join_wt(wt, rel);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(&dest) {
+                        if meta.is_dir() {
+                            fs::remove_dir_all(&dest)?;
+                        } else {
+                            let _ = fs::remove_file(&dest);
+                        }
+                    }
+                    fs::write(&dest, &smudged)?;
+                    let perm = if *merged_mode == 0o100755 { 0o755 } else { 0o644 };
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
+                } else {
+                    materialize_blob_to_wt(odb, wt, rel, *merged_mode, merged_oid)?;
+                }
+            } else {
+                materialize_blob_to_wt(odb, wt, rel, *merged_mode, merged_oid)?;
+            }
         }
 
         // Stage-0 index entry aligns with `target_tree` (or merged staged index when staged
@@ -2005,34 +2100,37 @@ fn checkout_tree_with_merge(
     }
 
     // Materialize conflicted files with exact stage 1 (base) / stage 2 (target) / stage 3 (local)
-    // index entries and conflict markers honoring `target_label`, `old_head_label`, `"local"`,
-    // and `conflict_style`.
+    // index entries (preserving original un-renormalized OIDs) and conflict markers honoring
+    // `target_label`, `old_head_label`, `"local"`, `conflict_style`, and checkout CRLF smudging.
     for (rel, conflict) in &conflict_by_path {
         if let (Some(boid), Some(bm)) = (conflict.base, conflict.base_mode) {
+            let stage_oid = renorm_map.lookup(1, rel, boid).unwrap_or(boid);
             new_index.insert(IndexEntry::new(
                 StatData::default(),
                 bm,
-                boid,
+                stage_oid,
                 1,
                 rel.clone(),
                 EntryFlags::new(),
             ));
         }
         if let (Some(ooid), Some(om)) = (conflict.ours, conflict.ours_mode) {
+            let stage_oid = renorm_map.lookup(2, rel, ooid).unwrap_or(ooid);
             new_index.insert(IndexEntry::new(
                 StatData::default(),
                 om,
-                ooid,
+                stage_oid,
                 2,
                 rel.clone(),
                 EntryFlags::new(),
             ));
         }
         if let (Some(toid), Some(tm)) = (conflict.theirs, conflict.theirs_mode) {
+            let stage_oid = renorm_map.lookup(3, rel, toid).unwrap_or(toid);
             new_index.insert(IndexEntry::new(
                 StatData::default(),
                 tm,
-                toid,
+                stage_oid,
                 3,
                 rel.clone(),
                 EntryFlags::new(),
@@ -2063,8 +2161,18 @@ fn checkout_tree_with_merge(
                 m_opts.base_label = old_head_label.to_string();
                 m_opts.theirs_label = "local".to_string();
                 let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
-                fs::write(&dest, &merged.content)?;
                 let mode = conflict.ours_mode.or(conflict.theirs_mode).unwrap_or(0o100644);
+                let out_bytes = if mode == 0o100644 || mode == 0o100755 {
+                    convert_git_to_worktree(
+                        repo.config(),
+                        Some(&merged_attrs),
+                        rel,
+                        &merged.content,
+                    )
+                } else {
+                    merged.content
+                };
+                fs::write(&dest, &out_bytes)?;
                 let _ = fs::set_permissions(
                     &dest,
                     fs::Permissions::from_mode(if mode == 0o100755 { 0o755 } else { 0o644 }),
@@ -2072,11 +2180,37 @@ fn checkout_tree_with_merge(
             }
             (Some(ooid), None) => {
                 let mode = conflict.ours_mode.unwrap_or(0o100644);
-                materialize_blob_to_wt(odb, wt, rel, mode, &ooid)?;
+                if mode == 0o100644 || mode == 0o100755 {
+                    let raw = read_blob_bytes(odb, &ooid)?;
+                    let smudged =
+                        convert_git_to_worktree(repo.config(), Some(&merged_attrs), rel, &raw);
+                    if smudged != raw {
+                        fs::write(&dest, &smudged)?;
+                        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+                        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
+                    } else {
+                        materialize_blob_to_wt(odb, wt, rel, mode, &ooid)?;
+                    }
+                } else {
+                    materialize_blob_to_wt(odb, wt, rel, mode, &ooid)?;
+                }
             }
             (None, Some(toid)) => {
                 let mode = conflict.theirs_mode.unwrap_or(0o100644);
-                materialize_blob_to_wt(odb, wt, rel, mode, &toid)?;
+                if mode == 0o100644 || mode == 0o100755 {
+                    let raw = read_blob_bytes(odb, &toid)?;
+                    let smudged =
+                        convert_git_to_worktree(repo.config(), Some(&merged_attrs), rel, &raw);
+                    if smudged != raw {
+                        fs::write(&dest, &smudged)?;
+                        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+                        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
+                    } else {
+                        materialize_blob_to_wt(odb, wt, rel, mode, &toid)?;
+                    }
+                } else {
+                    materialize_blob_to_wt(odb, wt, rel, mode, &toid)?;
+                }
             }
             (None, None) => {}
         }
@@ -2100,31 +2234,53 @@ fn recreate_conflicts_from_index(
             paths.insert(e.path().to_vec());
         }
     }
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let renormalize = repo
+        .config()
+        .get_bool("merge.renormalize")
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+    let attrs = load_repo_attributes_for_pathspec(repo, Some(index), None).ok();
     let mut count = 0usize;
     for rel in paths {
-        let base_bytes = match index.get(&rel, 1) {
+        let mut base_bytes = match index.get(&rel, 1) {
             Some(e) => read_blob_bytes(repo.odb(), e.id())?,
             None => Vec::new(),
         };
-        let ours_bytes = match index.get(&rel, 2) {
+        let mut ours_bytes = match index.get(&rel, 2) {
             Some(e) => read_blob_bytes(repo.odb(), e.id())?,
             None => Vec::new(),
         };
-        let theirs_bytes = match index.get(&rel, 3) {
+        let mut theirs_bytes = match index.get(&rel, 3) {
             Some(e) => read_blob_bytes(repo.odb(), e.id())?,
             None => Vec::new(),
         };
+        if renormalize {
+            if let Some(norm) = clean_crlf_for_checkin(repo.config(), attrs.as_ref(), &rel, &base_bytes) {
+                base_bytes = norm;
+            }
+            if let Some(norm) = clean_crlf_for_checkin(repo.config(), attrs.as_ref(), &rel, &ours_bytes) {
+                ours_bytes = norm;
+            }
+            if let Some(norm) = clean_crlf_for_checkin(repo.config(), attrs.as_ref(), &rel, &theirs_bytes) {
+                theirs_bytes = norm;
+            }
+        }
         let mut m_opts = BlobMergeOptions::default();
         m_opts.style = conflict_style;
         m_opts.ours_label = "ours".to_string();
         m_opts.base_label = "base".to_string();
         m_opts.theirs_label = "theirs".to_string();
         let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
+        let out_bytes =
+            convert_git_to_worktree(repo.config(), attrs.as_ref(), &rel, &merged.content);
         let dest = join_wt(wt, &rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dest, &merged.content)?;
+        fs::write(&dest, &out_bytes)?;
         count += 1;
     }
     Ok(count)
