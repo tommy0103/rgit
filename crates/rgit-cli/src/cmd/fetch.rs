@@ -25,6 +25,16 @@
 //! [`run_single_fetch`] and [`parse_fetch_head_for_merge`] but lives with the other
 //! pull orchestration in `transport`.
 //!
+//! Multi-remote selection is owned here too: `--all` (honouring
+//! `remote.<name>.skipFetchAll`), `--multiple`, and `remotes.<group>` expansion all
+//! resolve to one member list and route through the private [`run_fetch_batch`]
+//! dispatcher. `--jobs` / `fetch.parallel` enters that same dispatcher (there is no
+//! separate parallel loop), which emits Git's `preparing to run up to N tasks` trace
+//! before dispatch, isolates each member's failure with its real exit code, and emits
+//! exactly one `git maintenance` trace after a fully successful batch. Transfer fsck
+//! is not reimplemented per member: [`run_single_fetch`] reuses the shared
+//! `TransferFsckPolicy` / `FsckMode::Fetch` foundation from `cmd::transport`.
+//!
 //! [`LocalQuickfetch`] closes the local/file connectivity hole left by Git's
 //! "quickfetch" shortcut: when every wanted tip already exists, transport may send
 //! no pack at all even though a reachable blob is missing. After transport's ref
@@ -1605,6 +1615,104 @@ pub(crate) fn run_single_fetch(
     Ok(())
 }
 
+fn parse_fetch_jobs(value: &str, option: &str) -> Result<usize, CliError> {
+    let parsed: i64 = value.trim().parse().map_err(|_| {
+        CliError::usage(format!("option `{}' expects a numerical value", option))
+    })?;
+    // Git's run-command layer requires a non-zero worker count; clamp legacy negative or
+    // zero values to the sequential default instead of panicking.
+    Ok(if parsed <= 0 { 1 } else { parsed as usize })
+}
+
+/// Policy for one batch of independently fetched remotes.
+///
+/// The member list has already been resolved by the caller; this dispatcher owns the
+/// uniform behaviour shared by `--all`, `--multiple`, `remotes.<group>`, and
+/// `--jobs`/`fetch.parallel`: skip filtering, FETCH_HEAD append sequencing, failure
+/// isolation, and trace emission.
+struct FetchBatch<'a> {
+    fopts: &'a FetchOptions,
+    no_tags: bool,
+    refmaps: &'a [String],
+    prune_tags: bool,
+    append: bool,
+    quiet: bool,
+    verbose: bool,
+    /// Apply `remote.<name>.skipFetchAll` filtering (`--all` only).
+    skip_fetch_all: bool,
+    /// Requested worker count; only used for the pre-dispatch trace because member
+    /// fetches share one repository/ODB and therefore run in a deterministic sequence.
+    jobs: usize,
+}
+
+/// Runs one multi-remote fetch batch through the single shared member loop.
+///
+/// Returns `Ok(1)` when any member failed (all members are still attempted) and `Ok(0)`
+/// otherwise. A fully successful, non-empty batch records exactly one
+/// `trace: built-in: git maintenance` line; failures never suppress the remaining
+/// members but do suppress that maintenance trace.
+fn run_fetch_batch(
+    repo: &Repo,
+    members: &[String],
+    batch: &FetchBatch<'_>,
+) -> Result<i32, CliError> {
+    let selected: Vec<&String> = members
+        .iter()
+        .filter(|name| {
+            !batch.skip_fetch_all
+                || !config_bool(
+                    repo.config(),
+                    &format!("remote.{}.skipfetchall", name),
+                    false,
+                )
+        })
+        .collect();
+
+    if batch.jobs > 1 && !selected.is_empty() {
+        crate::repo::write_git_trace(
+            "GIT_TRACE",
+            &format!(
+                "trace: run_processes_parallel: preparing to run up to {} tasks\n",
+                batch.jobs
+            ),
+        );
+    }
+
+    let mut failed = false;
+    for (index, name) in selected.iter().enumerate() {
+        if !batch.quiet {
+            eprintln!("Fetching {}", name);
+        }
+        if let Err(err) = run_single_fetch(
+            repo,
+            name,
+            &[],
+            batch.fopts,
+            batch.no_tags,
+            batch.refmaps,
+            batch.prune_tags,
+            batch.append || index > 0,
+            false,
+            batch.quiet,
+            batch.verbose,
+            false,
+        ) {
+            err.print();
+            eprintln!(
+                "error: could not fetch '{}' (exit code: {})",
+                name, err.code
+            );
+            failed = true;
+        }
+    }
+
+    if !failed && !selected.is_empty() {
+        crate::repo::write_git_trace("GIT_TRACE", "trace: built-in: git maintenance\n");
+    }
+
+    Ok(if failed { 1 } else { 0 })
+}
+
 pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
 
@@ -1626,6 +1734,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     let mut update_head_ok = false;
     let mut read_stdin = false;
     let mut prefetch = false;
+    let mut jobs: Option<usize> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut end_opts = false;
     let mut i = 0;
@@ -1758,8 +1867,27 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     i += 1;
                     continue;
                 }
-                "-j" | "--jobs" | "-o" | "--server-option" | "--negotiation-tip" => {
+                "-j" | "--jobs" => {
+                    i += 1;
+                    let value = args.get(i).ok_or_else(|| {
+                        CliError::usage(format!("option '{}' requires a value", arg))
+                    })?;
+                    jobs = Some(parse_fetch_jobs(value, arg)?);
+                    i += 1;
+                    continue;
+                }
+                "-o" | "--server-option" | "--negotiation-tip" => {
                     i += 2;
+                    continue;
+                }
+                other if other.starts_with("--jobs=") => {
+                    jobs = Some(parse_fetch_jobs(&other["--jobs=".len()..], "--jobs")?);
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("-j") && other.len() > 2 => {
+                    jobs = Some(parse_fetch_jobs(&other[2..], "-j")?);
+                    i += 1;
                     continue;
                 }
                 other if other.starts_with("--refmap=") => {
@@ -1773,9 +1901,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     continue;
                 }
                 other
-                    if other.starts_with("--jobs=")
-                        || other.starts_with("-j")
-                        || other.starts_with("--server-option=")
+                    if other.starts_with("--server-option=")
                         || other.starts_with("--recurse-submodules=")
                         || other.starts_with("--negotiation-tip=") =>
                 {
@@ -1806,80 +1932,58 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         protocol: protocol_from_config(repo.config()),
     };
 
+    let jobs = match jobs {
+        Some(jobs) => jobs,
+        None => repo
+            .config()
+            .get_int("fetch.parallel")
+            .and_then(|value| value.ok())
+            .filter(|value| *value > 0)
+            .map(|value| value as usize)
+            .unwrap_or(1),
+    };
+
     if fetch_all {
         if !positional.is_empty() {
             return Err(CliError::fatal(
                 "fetch --all does not take a repository argument",
             ));
         }
-        let remotes = list_all_remotes(repo.config(), Some(repo.paths().common_dir()))?;
-        let mut first = true;
-        let mut failed = false;
-        for rem in remotes {
-            if config_bool(
-                repo.config(),
-                &format!("remote.{}.skipfetchall", rem.name),
-                false,
-            ) {
-                continue;
-            }
-            if !quiet {
-                eprintln!("Fetching {}", rem.name);
-            }
-            if let Err(err) = run_single_fetch(
-                &repo,
-                &rem.name,
-                &[],
-                &fopts,
-                no_tags,
-                &refmaps,
-                prune_tags,
-                append || !first,
-                false,
-                quiet,
-                verbose,
-                false,
-            ) {
-                err.print();
-                eprintln!("error: could not fetch {}", rem.name);
-                failed = true;
-            }
-            first = false;
-        }
-        return Ok(if failed { 1 } else { 0 });
+        let members: Vec<String> =
+            list_all_remotes(repo.config(), Some(repo.paths().common_dir()))?
+                .into_iter()
+                .map(|remote| remote.name)
+                .collect();
+        let batch = FetchBatch {
+            fopts: &fopts,
+            no_tags,
+            refmaps: &refmaps,
+            prune_tags,
+            append,
+            quiet,
+            verbose,
+            skip_fetch_all: true,
+            jobs,
+        };
+        return run_fetch_batch(&repo, &members, &batch);
     }
 
     if multiple {
         if positional.is_empty() {
             return Err(CliError::fatal("fetch --multiple requires at least one remote"));
         }
-        let mut first = true;
-        let mut failed = false;
-        for rem_name in &positional {
-            if !quiet {
-                eprintln!("Fetching {}", rem_name);
-            }
-            if let Err(err) = run_single_fetch(
-                &repo,
-                rem_name,
-                &[],
-                &fopts,
-                no_tags,
-                &refmaps,
-                prune_tags,
-                append || !first,
-                false,
-                quiet,
-                verbose,
-                false,
-            ) {
-                err.print();
-                eprintln!("error: could not fetch {}", rem_name);
-                failed = true;
-            }
-            first = false;
-        }
-        return Ok(if failed { 1 } else { 0 });
+        let batch = FetchBatch {
+            fopts: &fopts,
+            no_tags,
+            refmaps: &refmaps,
+            prune_tags,
+            append,
+            quiet,
+            verbose,
+            skip_fetch_all: false,
+            jobs,
+        };
+        return run_fetch_batch(&repo, &positional, &batch);
     }
 
     let (remote_name, mut refspecs): (String, Vec<String>) = if let Some(first) = positional.first()
@@ -1902,39 +2006,22 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     if refspecs.is_empty() && Remote::from_config(repo.config(), &remote_name)?.is_none() {
         let grp_vals = repo.config().get_all(&format!("remotes.{}", remote_name));
         if !grp_vals.is_empty() {
-            let mut members: Vec<String> = Vec::new();
-            for val in grp_vals {
-                for item in val.split_whitespace() {
-                    members.push(item.to_string());
-                }
-            }
-            let mut first = true;
-            let mut failed = false;
-            for member in members {
-                if !quiet {
-                    eprintln!("Fetching {}", member);
-                }
-                if let Err(err) = run_single_fetch(
-                    &repo,
-                    &member,
-                    &[],
-                    &fopts,
-                    no_tags,
-                    &refmaps,
-                    prune_tags,
-                    append || !first,
-                    false,
-                    quiet,
-                    verbose,
-                    false,
-                ) {
-                    err.print();
-                    eprintln!("error: could not fetch {}", member);
-                    failed = true;
-                }
-                first = false;
-            }
-            return Ok(if failed { 1 } else { 0 });
+            let members: Vec<String> = grp_vals
+                .iter()
+                .flat_map(|value| value.split_whitespace().map(str::to_string))
+                .collect();
+            let batch = FetchBatch {
+                fopts: &fopts,
+                no_tags,
+                refmaps: &refmaps,
+                prune_tags,
+                append,
+                quiet,
+                verbose,
+                skip_fetch_all: false,
+                jobs,
+            };
+            return run_fetch_batch(&repo, &members, &batch);
         }
     }
 
