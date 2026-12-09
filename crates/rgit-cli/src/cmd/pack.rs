@@ -5,6 +5,9 @@
 
 use crate::cli_util::{adjust_shared_perm, resolve_rev, CliError};
 use crate::cmd::pack_idx::{self, CliPackIndex, IdxEntry, IndexVersionSpec, TolerantPackStore};
+use crate::cmd::transport::{
+    extract_fsck_msg_id, FsckMode, FsckSeverity, ObjectIssue, TransferFsckPolicy,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::{crc32, deflate_zlib, CompressionLevel, InflateStream, Sha1};
@@ -3182,6 +3185,18 @@ fn show_index_with_io<R: Read, W: Write>(
     Ok(())
 }
 
+/// Returns the first full 40-hex object id embedded in a core fsck diagnostic.
+fn first_fsck_oid(text: &str) -> Option<ObjectId> {
+    for token in text.split(|c: char| !c.is_ascii_hexdigit()) {
+        if token.len() == 40 {
+            if let Ok(oid) = ObjectId::from_hex(token) {
+                return Some(oid);
+            }
+        }
+    }
+    None
+}
+
 // ============================================================================
 // `git fsck`
 // ============================================================================
@@ -3411,7 +3426,46 @@ fn fsck_with_streams<W: Write, E: Write>(
 
     // 1. Run core object/pack/graph integrity check unless `--connectivity-only`.
     let mut exit_code = 0i32;
+    let policy = TransferFsckPolicy::load(repo.config(), FsckMode::Fsck, repo.cwd())?;
     if !connectivity_only {
+        // Gather detailed author/committer diagnostics first so the matching generic
+        // `invalid commit object ... identity line` core line can be suppressed (upstream
+        // emits only the detailed `missingEmail` line).
+        let mut commit_check_ids: Vec<ObjectId> = Vec::new();
+        let _ = repo.odb().for_each_id(&mut |id| {
+            commit_check_ids.push(id);
+            Ok(())
+        });
+        commit_check_ids.sort();
+        commit_check_ids.dedup();
+        let mut ident_groups: Vec<(ObjectId, Vec<ObjectIssue>)> = Vec::new();
+        for id in &commit_check_ids {
+            if let Ok(Some((ObjectKind::Commit, _))) = repo.odb().read_header(id) {
+                if let Ok(Some(obj)) = repo.odb().read(id) {
+                    let mut group = Vec::new();
+                    for msg in crate::cmd::pretty::validate_commit_ident_headers_fsck(id, obj.data())
+                    {
+                        let detail = msg
+                            .split_once(": ")
+                            .map(|(_, rest)| rest.to_string())
+                            .unwrap_or_else(|| msg.clone());
+                        group.push(ObjectIssue {
+                            oid: *id,
+                            kind: Some(ObjectKind::Commit),
+                            msg_id: extract_fsck_msg_id(&msg),
+                            detail,
+                            default_severity: FsckSeverity::Error,
+                        });
+                    }
+                    if !group.is_empty() {
+                        ident_groups.push((*id, group));
+                    }
+                }
+            }
+        }
+        let ident_oids: HashSet<ObjectId> =
+            ident_groups.iter().map(|(oid, _)| *oid).collect();
+
         let report = fsck(
             repo.paths(),
             repo.odb(),
@@ -3424,8 +3478,18 @@ fn fsck_with_streams<W: Write, E: Write>(
             },
         )?;
         let mut missing_reported: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut core_failed = false;
         for prob in &report.problems {
+            if let Some(oid) = first_fsck_oid(prob) {
+                if policy.is_skipped(&oid) {
+                    continue;
+                }
+                if ident_oids.contains(&oid) && prob.contains("identity line") {
+                    continue;
+                }
+            }
             emit_fsck_problem(&repo, prob, err)?;
+            core_failed = true;
             // Also emit upstream-compatible `missing <type> <oid>` lines for broken links.
             if let Some(rest) = prob.strip_prefix("broken link from ") {
                 if let Some((before_to, oid_str)) = rest.rsplit_once(" to missing object ") {
@@ -3448,28 +3512,14 @@ fn fsck_with_streams<W: Write, E: Write>(
         for (kind, oid_str) in &missing_reported {
             writeln!(out, "missing {} {}", kind, oid_str)?;
         }
-        if !report.is_clean() {
+        if core_failed {
             exit_code |= 1;
         }
 
-        // Validate commit author/committer header syntax strictly (`invalid author/committer line`).
-        let mut commit_check_ids: Vec<ObjectId> = Vec::new();
-        let _ = repo.odb().for_each_id(&mut |id| {
-            commit_check_ids.push(id);
-            Ok(())
-        });
-        commit_check_ids.sort();
-        commit_check_ids.dedup();
-        for id in &commit_check_ids {
-            if let Ok(Some((ObjectKind::Commit, _))) = repo.odb().read_header(id) {
-                if let Ok(Some(obj)) = repo.odb().read(id) {
-                    let ident_errs =
-                        crate::cmd::pretty::validate_commit_ident_headers_fsck(id, obj.data());
-                    for msg in ident_errs {
-                        writeln!(err, "{}", msg)?;
-                        exit_code |= 1;
-                    }
-                }
+        // Emit detailed ident diagnostics with configured `fsck.<msg-id>` severities.
+        for (_oid, issues) in &ident_groups {
+            if policy.emit_issues(issues, err)? {
+                exit_code |= 1;
             }
         }
     }

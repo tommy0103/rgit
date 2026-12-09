@@ -211,11 +211,53 @@ fn peel_tag_if_annotated(odb: &Odb, oid: ObjectId) -> Result<Option<ObjectId>> {
     Ok(peel_to_non_tag(odb, oid)?.map(|(target, _)| target))
 }
 
+/// Extracts the `tree` and `parent` links from a commit without validating its identity
+/// headers. Pack generation (like upstream `pack-objects`) must be able to transfer a commit
+/// whose author/committer is structurally bad when the receiving side's fsck policy allows it.
+fn parse_commit_links_lenient(payload: &[u8]) -> (Option<ObjectId>, Vec<ObjectId>) {
+    let mut tree = None;
+    let mut parents = Vec::new();
+    for raw_line in payload.split(|&b| b == b'\n') {
+        if raw_line.is_empty() {
+            break;
+        }
+        let Some(space) = raw_line.iter().position(|&b| b == b' ') else {
+            continue;
+        };
+        let key = &raw_line[..space];
+        let value = &raw_line[space + 1..];
+        let Ok(hex) = std::str::from_utf8(value) else {
+            continue;
+        };
+        let Ok(oid) = ObjectId::from_hex(hex.trim()) else {
+            continue;
+        };
+        match key {
+            b"tree" if tree.is_none() => tree = Some(oid),
+            b"parent" => parents.push(oid),
+            _ => {}
+        }
+    }
+    (tree, parents)
+}
+
+/// The canonical SHA-1 empty tree object id (`git hash-object -t tree /dev/null`).
+const EMPTY_TREE_HEX: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Returns `true` for the canonical empty-tree object id.
+///
+/// Git treats the empty tree as implicitly present even when no loose/packed object exists
+/// for it, so object-graph walks must neither report it as missing nor attempt to pack it.
+pub fn is_empty_tree_oid(oid: &ObjectId) -> bool {
+    oid.to_hex() == EMPTY_TREE_HEX
+}
+
 /// Walks all objects reachable from `roots` that exist in `odb`, inserting them into `out`.
 ///
 /// Missing root objects (for example client `have` OIDs unknown to the server) are silently
 /// ignored when `ignore_missing` is `true`, and passive `160000` (`FileMode::Gitlink`) tree
-/// entries are always skipped.
+/// entries are always skipped. The canonical empty tree is implicitly present and is never
+/// added to the output (matching upstream `pack-objects`).
 fn mark_reachable(
     odb: &Odb,
     roots: &[ObjectId],
@@ -238,6 +280,10 @@ fn mark_reachable(
 
     while let Some(id) = stack.pop() {
         let Some(obj) = odb.read(&id)? else {
+            if is_empty_tree_oid(&id) {
+                out.remove(&id);
+                continue;
+            }
             if ignore_missing {
                 out.remove(&id);
                 continue;
@@ -252,12 +298,16 @@ fn mark_reachable(
         match obj.kind() {
             ObjectKind::Blob => {}
             ObjectKind::Commit => {
-                let commit = Commit::parse(obj.data())?;
-                let tree_id = *commit.tree();
-                if !stop_set.is_some_and(|s| s.contains(&tree_id)) && out.insert(tree_id) {
-                    stack.push(tree_id);
+                let (tree_id, parents) = match Commit::parse(obj.data()) {
+                    Ok(commit) => (Some(*commit.tree()), commit.parents().to_vec()),
+                    Err(_) => parse_commit_links_lenient(obj.data()),
+                };
+                if let Some(tree_id) = tree_id {
+                    if !stop_set.is_some_and(|s| s.contains(&tree_id)) && out.insert(tree_id) {
+                        stack.push(tree_id);
+                    }
                 }
-                for &parent in commit.parents() {
+                for parent in parents {
                     if !stop_set.is_some_and(|s| s.contains(&parent)) && out.insert(parent) {
                         stack.push(parent);
                     }
@@ -1780,6 +1830,16 @@ fn verify_object_connectivity(
             continue;
         }
 
+        // The canonical empty tree is implicitly present in every repository, even though no
+        // loose/packed object exists for it, so it always satisfies tree connectivity.
+        if is_empty_tree_oid(&oid) {
+            if expected_kind.is_some_and(|exp| exp != ObjectKind::Tree) {
+                return Ok(false);
+            }
+            local_visited.insert(oid, ObjectKind::Tree);
+            continue;
+        }
+
         let Some((kind, _)) = odb.read_header(&oid)? else {
             return Ok(false);
         };
@@ -1806,11 +1866,17 @@ fn verify_object_connectivity(
         match kind {
             ObjectKind::Blob => {}
             ObjectKind::Commit => {
-                let Ok(commit) = Commit::parse(obj.data()) else {
-                    return Ok(false);
+                // Connectivity only needs tree/parent links. A structurally bad identity line
+                // is a receiving-side fsck policy decision, not a missing-object error, so fall
+                // back to lenient link extraction instead of rejecting the push outright.
+                let (tree, parents) = match Commit::parse(obj.data()) {
+                    Ok(commit) => (Some(*commit.tree()), commit.parents().to_vec()),
+                    Err(_) => parse_commit_links_lenient(obj.data()),
                 };
-                stack.push((*commit.tree(), Some(ObjectKind::Tree)));
-                for &parent in commit.parents() {
+                if let Some(tree) = tree {
+                    stack.push((tree, Some(ObjectKind::Tree)));
+                }
+                for parent in parents {
                     stack.push((parent, Some(ObjectKind::Commit)));
                 }
             }
@@ -3015,6 +3081,29 @@ mod tests {
         let got = dst.odb.read(&derived_id).unwrap().unwrap();
         assert_eq!(got.kind(), ObjectKind::Blob);
         assert_eq!(got.data(), derived_payload);
+    }
+
+    #[test]
+    fn canonical_empty_tree_is_implicitly_present_but_not_packed() {
+        let tr = TestRepo::new(true);
+        let empty_tree = ObjectId::from_hex("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
+        assert!(is_empty_tree_oid(&empty_tree));
+        assert!(!tr.odb.exists(&empty_tree).unwrap());
+
+        // A commit may reference the canonical empty tree without it ever being written.
+        let commit = tr.write_commit(empty_tree, vec![], "empty tree commit\n", 1700000700);
+        let oids = collect_objects_to_send(&tr.odb, &[commit], &[]).unwrap();
+        assert_eq!(oids, vec![commit]);
+        assert!(!oids.contains(&empty_tree));
+
+        // The empty tree must not abort pack generation, and index-pack accepts the pack.
+        let pack = build_pack_bytes(&tr.odb, &oids, false).unwrap();
+        verify_pack_with_index_pack(&pack);
+
+        // Receive-side connectivity also treats the unwritten empty tree as present.
+        let mut verified = HashMap::new();
+        assert!(verify_object_connectivity(&tr.odb, commit, &mut verified).unwrap());
+        assert_eq!(verified.get(&empty_tree), Some(&ObjectKind::Tree));
     }
 
     #[test]

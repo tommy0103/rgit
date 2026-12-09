@@ -37,8 +37,8 @@ pub use remote::{
     is_excluded_by_negative, map_ref_with_specs, parse_refspec, resolve_refspecs, RefSpec, Remote,
 };
 pub use server::{
-    receive_pack, upload_archive, upload_pack, ReceivePackOptions, UploadArchiveOptions,
-    UploadPackOptions,
+    is_empty_tree_oid, receive_pack, upload_archive, upload_pack, ReceivePackOptions,
+    UploadArchiveOptions, UploadPackOptions,
 };
 pub use ssh::{
     build_invocation, build_invocation_from_env, posix_single_quote, SshChild, SshCommand,

@@ -17,7 +17,7 @@ use rgit_odb_pack::{
     index_pack, repack, unpack_objects, IndexPackOptions, Odb, RepackOptions, UnpackObjectsOptions,
 };
 use rgit_refs_config::repo::{is_git_directory, parse_gitfile, resolve_common_dir};
-use rgit_refs_config::{Config, Head, RefName, RefStore, RefValue, RepoPaths};
+use rgit_refs_config::{Config, Head, RefName, RefStore, RefValue, RepoOverrides, RepoPaths};
 use rgit_transport::{
     clone, connect_for_service, default_clone_dir, fetch, is_excluded_by_negative, ls_remote,
     map_ref_with_specs, parse_refspec, parse_url, push, rewrite_url_with_config, CloneOptions,
@@ -2275,6 +2275,23 @@ fn rollback_failed_fetch(
     }
 }
 
+/// Opens the local/file source repository backing a fetch URL so the CLI can run the same
+/// reachable hash/connectivity preflight that a standalone upload-pack process would perform.
+/// Returns `None` for HTTP/SSH URLs (their server enforces the checks on the remote side).
+fn open_local_fetch_source(url: &str) -> Result<Option<Odb>, CliError> {
+    let path = match parse_url(url)? {
+        Url::Local { path } | Url::File { path } => path,
+        _ => return Ok(None),
+    };
+    let git_dir = resolve_local_repo_path(Path::new(&path), false)?;
+    let overrides = RepoOverrides {
+        git_dir: Some(git_dir.clone()),
+        ..RepoOverrides::default()
+    };
+    let paths = RepoPaths::discover(&git_dir, &overrides)?;
+    Ok(Some(Odb::open_repo(&paths)?))
+}
+
 fn run_single_fetch(
     repo: &Repo,
     remote_name: &str,
@@ -2353,6 +2370,11 @@ fn run_single_fetch(
     // Validate fetch refspec destination conflicts & emit criss-cross warnings (`t5536`).
     validate_fetch_refspec_conflicts(&eff_config, &fetch_target, refspecs, fopts.protocol)?;
 
+    // Load the strict fetch policy before contacting the remote so invalid skip lists and
+    // non-downgradeable severities (`unterminatedheader`) fail without installing anything.
+    let fetch_cwd = env::current_dir()?;
+    let fsck_policy = TransferFsckPolicy::load(&eff_config, FsckMode::Fetch, &fetch_cwd)?;
+
     let updated = fetch(
         repo.paths(),
         repo.odb(),
@@ -2361,6 +2383,57 @@ fn run_single_fetch(
         &fetch_target,
         &fopts,
     )?;
+
+    if !fopts.dry_run {
+        let mut fetched_roots: Vec<ObjectId> = updated.iter().map(|(_, oid)| *oid).collect();
+        fetched_roots.sort();
+        fetched_roots.dedup();
+
+        // Local transfers run upload-pack in-process, so reproduce the standalone server's
+        // reachable hash/connectivity preflight here (structural ident issues are handled by
+        // the fetch fsck policy below, not rejected unconditionally).
+        if let Some(source_odb) = open_local_fetch_source(&resolved_fetch_url)? {
+            let source_issues = collect_object_issues(&source_odb, &fetched_roots)?;
+            let blocking: Vec<&ObjectIssue> = source_issues
+                .iter()
+                .filter(|issue| issue.msg_id.is_none())
+                .collect();
+            if let Some(issue) = blocking.first() {
+                rollback_failed_fetch(
+                    repo.refs(),
+                    &pack_dir,
+                    &before_packs,
+                    &before_refs,
+                    &updated,
+                    &fh_path,
+                    before_fh.as_deref(),
+                );
+                return Err(CliError::fatal(issue.detail.clone()));
+            }
+        }
+
+        // Apply `fetch.fsckObjects` / `transfer.fsckObjects` and `fetch.fsck.*` to every object
+        // reachable from the fetched tips; any surviving error rolls the fetch back completely.
+        if fsck_policy.is_active() {
+            let issues = fsck_policy.check_reachable(repo.odb(), &fetched_roots)?;
+            let mut stderr = io::stderr().lock();
+            let has_error = fsck_policy.emit_issues(&issues, &mut stderr)?;
+            stderr.flush()?;
+            drop(stderr);
+            if has_error {
+                rollback_failed_fetch(
+                    repo.refs(),
+                    &pack_dir,
+                    &before_packs,
+                    &before_refs,
+                    &updated,
+                    &fh_path,
+                    before_fh.as_deref(),
+                );
+                return Err(CliError::fatal("fetch failed due to strict fsck checks"));
+            }
+        }
+    }
 
     // When `fetch` installed one or more new `.pack` files (e.g. `transfer.unpackLimit=1`),
     // verify overlapping objects against the pre-fetch local ODB (`repo.odb()`) so corrupt
@@ -5913,6 +5986,11 @@ pub(crate) fn collect_object_issues(
             continue;
         }
         let Some(obj) = odb.read(&oid)? else {
+            // Git treats the canonical empty tree as implicitly present; do not flag it as a
+            // missing object or attempt to read it (upstream pack-objects omits it too).
+            if rgit_transport::is_empty_tree_oid(&oid) {
+                continue;
+            }
             issues.push(missing_object_issue(oid, expected));
             continue;
         };
@@ -5936,21 +6014,15 @@ pub(crate) fn collect_object_issues(
         match kind {
             ObjectKind::Blob => {}
             ObjectKind::Commit => {
-                match Commit::parse(&data) {
+                let parse_failed = match Commit::parse(&data) {
                     Ok(commit) => {
                         stack.push((*commit.tree(), Some(ObjectKind::Tree)));
                         for &parent in commit.parents() {
                             stack.push((parent, Some(ObjectKind::Commit)));
                         }
+                        false
                     }
                     Err(_) => {
-                        issues.push(ObjectIssue {
-                            oid,
-                            kind: Some(kind),
-                            msg_id: None,
-                            detail: format!("bad commit object {}", oid),
-                            default_severity: FsckSeverity::Error,
-                        });
                         let lc = crate::cmd::pretty::LenientCommit::parse(&data);
                         if let Some(tree) = lc.tree {
                             stack.push((tree, Some(ObjectKind::Tree)));
@@ -5958,8 +6030,10 @@ pub(crate) fn collect_object_issues(
                         for parent in lc.parents {
                             stack.push((parent, Some(ObjectKind::Commit)));
                         }
+                        true
                     }
-                }
+                };
+                let mut ident_issues = Vec::new();
                 for ident_err in crate::cmd::pretty::validate_commit_ident_headers_fsck(&oid, &data)
                 {
                     let detail = ident_err
@@ -5972,7 +6046,7 @@ pub(crate) fn collect_object_issues(
                     } else {
                         FsckSeverity::Error
                     };
-                    issues.push(ObjectIssue {
+                    ident_issues.push(ObjectIssue {
                         oid,
                         kind: Some(kind),
                         msg_id,
@@ -5980,6 +6054,18 @@ pub(crate) fn collect_object_issues(
                         default_severity,
                     });
                 }
+                // A detailed ident diagnostic replaces the generic parse failure line;
+                // otherwise a `missingEmail=warn` policy would still see a hard parse error.
+                if parse_failed && ident_issues.is_empty() {
+                    issues.push(ObjectIssue {
+                        oid,
+                        kind: Some(kind),
+                        msg_id: None,
+                        detail: format!("bad commit object {}", oid),
+                        default_severity: FsckSeverity::Error,
+                    });
+                }
+                issues.extend(ident_issues);
             }
             ObjectKind::Tree => match parse_lenient_tree_entries(&data) {
                 Ok((entries, bad_mode)) => {

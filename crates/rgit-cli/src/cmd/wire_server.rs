@@ -227,7 +227,10 @@ fn preflight_upload_wants(
 ///
 /// `Odb::read` deliberately does not re-hash loose objects, so this preflight recomputes the
 /// canonical SHA-1 (`rgit_object::hash_object`) and compares it against the requested OID.
-fn validate_upload_reachable(odb: &Odb, wants: &[ObjectId]) -> Result<Vec<String>, CliError> {
+pub(crate) fn validate_upload_reachable(
+    odb: &Odb,
+    wants: &[ObjectId],
+) -> Result<Vec<String>, CliError> {
     let mut issues = Vec::new();
     let mut seen: HashSet<ObjectId> = HashSet::new();
     let mut stack: Vec<(ObjectId, Option<ObjectKind>)> =
