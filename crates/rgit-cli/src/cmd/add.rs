@@ -2,11 +2,11 @@
 //! tracked-entry updater (`update_tracked_entries`, reused by `git commit -a`).
 
 use crate::cli_util::{
-    adjust_shared_perm_repo, canonicalize_dir_case_for_index,
-    clean_crlf_for_checkin_with_cr_check, core_ignorecase, emit_odb_permission_denied,
-    freshen_object, has_symlink_leading_path, is_foreign_nested_git_repo,
-    is_odb_permission_denied_odb, load_repo_ignore_defaults, unquote_c_style,
-    write_object_and_freshen, CliError,
+    adjust_shared_perm_repo, apply_clean_filter, canonicalize_dir_case_for_index,
+    clean_crlf_for_checkin_with_cr_check, config_has_clean_filter, core_ignorecase,
+    emit_odb_permission_denied, freshen_object, has_symlink_leading_path,
+    is_foreign_nested_git_repo, is_odb_permission_denied_odb, load_repo_ignore_defaults,
+    unquote_c_style, write_object_and_freshen, CliError,
 };
 use crate::cmd::diff_opts::load_worktree_attrs;
 use crate::cmd::index::{
@@ -1524,7 +1524,15 @@ fn stage_single_file(
             .map(|t| t.as_os_str().as_bytes().to_vec())
             .map_err(StageError::WorktreeRead)?
     } else {
-        let raw = fs::read(fs_path).map_err(StageError::WorktreeRead)?;
+        let mut raw = fs::read(fs_path).map_err(StageError::WorktreeRead)?;
+        if config_has_clean_filter(ctx.repo.config()) {
+            let attrs = ctx.attrs.get_or_init(|| load_worktree_attrs(ctx.repo));
+            if let Some(cleaned) =
+                apply_clean_filter(ctx.repo.config(), attrs.as_ref(), rel, &raw)
+            {
+                raw = cleaned;
+            }
+        }
         if raw.windows(2).any(|w| w == b"\r\n") {
             let attrs = ctx.attrs.get_or_init(|| load_worktree_attrs(ctx.repo));
             let existing_idx_oid = index

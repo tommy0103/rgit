@@ -1,10 +1,10 @@
 //! `git commit` subcommand implementation (extracted from `cmd/worktree.rs`).
 
 use crate::cli_util::{
-    abbrev_oid, adjust_shared_perm_repo, build_pathspec, emit_odb_permission_denied,
-    freshen_object, freshen_tree_objects, is_odb_permission_denied_idx,
-    is_odb_permission_denied_odb, parse_git_date_now, peel_to_commit, peel_to_tree, resolve_rev,
-    CliError, IdentResolver,
+    abbrev_oid, adjust_shared_perm_repo, apply_clean_filter, build_pathspec,
+    config_has_clean_filter, emit_odb_permission_denied, freshen_object, freshen_tree_objects,
+    is_odb_permission_denied_idx, is_odb_permission_denied_odb, load_worktree_attrs_for_filter,
+    parse_git_date_now, peel_to_commit, peel_to_tree, resolve_rev, CliError, IdentResolver,
 };
 use crate::cmd::status::{
     apply_staged_renames_and_copies, parse_untracked_mode, resolve_status_rename_config,
@@ -683,7 +683,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 {
                     continue;
                 }
-                stage_or_remove_single_path(&wt, repo.odb(), &mut idx, rel, dry_run)?;
+                stage_or_remove_single_path(&repo, &wt, &mut idx, rel, dry_run)?;
             }
             if !dry_run {
                 real_index = idx.clone();
@@ -709,9 +709,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 {
                     continue;
                 }
-                stage_or_remove_single_path(&wt, repo.odb(), &mut temp_idx, rel, dry_run)?;
+                stage_or_remove_single_path(&repo, &wt, &mut temp_idx, rel, dry_run)?;
                 if !dry_run {
-                    stage_or_remove_single_path(&wt, repo.odb(), &mut real_index, rel, false)?;
+                    stage_or_remove_single_path(&repo, &wt, &mut real_index, rel, false)?;
                 }
             }
             temp_idx
@@ -1643,12 +1643,13 @@ fn validate_reused_author(sig: &Signature) -> Result<(), CliError> {
 }
 
 fn stage_or_remove_single_path(
+    repo: &Repo,
     wt: &Path,
-    odb: &Odb,
     index: &mut Index,
     rel: &[u8],
     dry_run: bool,
 ) -> Result<(), CliError> {
+    let odb = repo.odb();
     let fs_path = join_wt(wt, rel);
     match fs::symlink_metadata(&fs_path) {
         Ok(meta) if !meta.is_dir() => {
@@ -1661,7 +1662,16 @@ fn stage_or_remove_single_path(
                 } else {
                     0o100644u32
                 };
-                (mode, fs::read(&fs_path)?)
+                let mut raw = fs::read(&fs_path)?;
+                if config_has_clean_filter(repo.config()) {
+                    let attrs = load_worktree_attrs_for_filter(repo);
+                    if let Some(cleaned) =
+                        apply_clean_filter(repo.config(), Some(&attrs), rel, &raw)
+                    {
+                        raw = cleaned;
+                    }
+                }
+                (mode, raw)
             };
             let oid = if dry_run {
                 hash_object(ObjectKind::Blob, &data)

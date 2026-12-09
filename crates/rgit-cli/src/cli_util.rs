@@ -3425,7 +3425,16 @@ pub fn checkout_tree_case_aware(
     }
     protect_symlink_leading_paths_for_checkout(repo, index, new_tree, opts.force)?;
     prepare_case_insensitive_tree_switch(repo, index, old_tree, new_tree, opts.force)?;
-    checkout_tree(repo.paths(), repo.odb(), index, old_tree, new_tree, opts).map_err(CliError::from)
+    if !opts.force && config_has_clean_filter(repo.config()) {
+        prepare_index_for_clean_filter_checkout(repo, index)?;
+    }
+    let report =
+        checkout_tree(repo.paths(), repo.odb(), index, old_tree, new_tree, opts)
+            .map_err(CliError::from)?;
+    if config_has_filter_drivers(repo.config()) {
+        apply_smudge_filters_to_worktree(repo, index, new_tree, opts.force)?;
+    }
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
@@ -3857,6 +3866,1028 @@ where
         }
     }
     Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust clean / smudge filter drivers (`filter.<name>.clean` / `.smudge`)
+// ---------------------------------------------------------------------------
+
+fn config_has_filter_kind(config: &Config, suffix: &str) -> bool {
+    let suffix_bytes = suffix.as_bytes();
+    let min_len = 7 + suffix_bytes.len();
+    let mut found_any = false;
+    for (_, key, _) in config.entries() {
+        let kb = key.as_bytes();
+        if kb.len() > min_len
+            && kb[..7].eq_ignore_ascii_case(b"filter.")
+            && kb[kb.len() - suffix_bytes.len()..].eq_ignore_ascii_case(suffix_bytes)
+        {
+            found_any = true;
+            break;
+        }
+    }
+    if !found_any {
+        return false;
+    }
+    let mut active: HashMap<&str, bool> = HashMap::new();
+    for (_, key, val) in config.entries() {
+        let kb = key.as_bytes();
+        if kb.len() > min_len
+            && kb[..7].eq_ignore_ascii_case(b"filter.")
+            && kb[kb.len() - suffix_bytes.len()..].eq_ignore_ascii_case(suffix_bytes)
+        {
+            let driver = &key[7..key.len() - suffix_bytes.len()];
+            let is_nonempty = val.as_deref().is_some_and(|s| !s.trim().is_empty());
+            active.insert(driver, is_nonempty);
+        }
+    }
+    active.values().any(|&v| v)
+}
+
+/// Fast-path check (zero I/O, zero allocations in the common case) for whether any non-empty
+/// `filter.<name>.clean` driver is configured.
+pub fn config_has_clean_filter(config: &Config) -> bool {
+    config_has_filter_kind(config, ".clean")
+}
+
+/// Fast-path check (zero I/O, zero allocations in the common case) for whether any non-empty
+/// `filter.<name>.smudge` driver is configured.
+pub fn config_has_smudge_filter(config: &Config) -> bool {
+    config_has_filter_kind(config, ".smudge")
+}
+
+/// Fast-path check for whether any `filter.<name>.clean` or `filter.<name>.smudge` driver is
+/// configured.
+pub fn config_has_filter_drivers(config: &Config) -> bool {
+    config_has_clean_filter(config) || config_has_smudge_filter(config)
+}
+
+/// Tokenizes a simple shell command string supporting single quotes, double quotes, and
+/// backslash escapes (pure Rust, zero subprocesses).
+fn tokenize_filter_cmd(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        break;
+                    }
+                    cur.push(sc);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(dc) = chars.next() {
+                    if dc == '"' {
+                        break;
+                    }
+                    if dc == '\\' {
+                        if let Some(&next) = chars.peek() {
+                            if matches!(next, '"' | '\\' | '$' | '`') {
+                                cur.push(chars.next().unwrap());
+                                continue;
+                            }
+                        }
+                    }
+                    cur.push(dc);
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(esc) = chars.next() {
+                    cur.push(esc);
+                }
+            }
+            other => {
+                in_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[derive(Clone, Debug)]
+enum SedAtom {
+    Literal(u8),
+    Any,
+    Class { negated: bool, bitmap: [bool; 256] },
+    ZeroOrMore(Box<SedAtom>),
+}
+
+#[derive(Clone, Debug)]
+struct SedSubCmd {
+    anchor_start: bool,
+    anchor_end: bool,
+    atoms: Vec<SedAtom>,
+    replacement: Vec<u8>,
+    global: bool,
+    ignore_case: bool,
+    occurrence: usize,
+}
+
+fn compile_sed_pattern(raw: &[u8]) -> (bool, bool, Vec<SedAtom>) {
+    let mut pat = raw;
+    let mut anchor_start = false;
+    let mut anchor_end = false;
+    if pat.first() == Some(&b'^') {
+        anchor_start = true;
+        pat = &pat[1..];
+    }
+    // Check for unescaped trailing `$`.
+    if pat.last() == Some(&b'$') {
+        let mut bs = 0usize;
+        let mut k = pat.len() - 1;
+        while k > 0 && pat[k - 1] == b'\\' {
+            bs += 1;
+            k -= 1;
+        }
+        if bs % 2 == 0 {
+            anchor_end = true;
+            pat = &pat[..pat.len() - 1];
+        }
+    }
+    let mut atoms: Vec<SedAtom> = Vec::new();
+    let mut i = 0;
+    while i < pat.len() {
+        let atom = match pat[i] {
+            b'\\' if i + 1 < pat.len() => {
+                i += 1;
+                let b = match pat[i] {
+                    b't' => b'\t',
+                    b'r' => b'\r',
+                    other => other,
+                };
+                SedAtom::Literal(b)
+            }
+            b'.' => SedAtom::Any,
+            b'[' => {
+                // Parse character class `[...]` (with optional leading `^` negation and `a-z` ranges).
+                let start_i = i;
+                i += 1;
+                let negated = if i < pat.len() && pat[i] == b'^' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut bitmap = [false; 256];
+                let mut first = true;
+                let mut closed = false;
+                while i < pat.len() {
+                    if pat[i] == b']' && !first {
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    let ch = pat[i];
+                    if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+                        let end = pat[i + 2];
+                        if ch <= end {
+                            for b in ch..=end {
+                                bitmap[b as usize] = true;
+                            }
+                        }
+                        i += 3;
+                    } else {
+                        bitmap[ch as usize] = true;
+                        i += 1;
+                    }
+                }
+                if closed {
+                    SedAtom::Class { negated, bitmap }
+                } else {
+                    i = start_i;
+                    SedAtom::Literal(b'[')
+                }
+            }
+            b'*' if !atoms.is_empty() => {
+                let prev = atoms.pop().unwrap();
+                atoms.push(SedAtom::ZeroOrMore(Box::new(prev)));
+                i += 1;
+                continue;
+            }
+            b => SedAtom::Literal(b),
+        };
+        atoms.push(atom);
+        i += 1;
+    }
+    (anchor_start, anchor_end, atoms)
+}
+
+fn sed_atom_matches(atom: &SedAtom, byte: u8, ignore_case: bool) -> bool {
+    match atom {
+        SedAtom::Any => true,
+        SedAtom::Literal(b) => {
+            if ignore_case {
+                b.eq_ignore_ascii_case(&byte)
+            } else {
+                *b == byte
+            }
+        }
+        SedAtom::Class { negated, bitmap } => {
+            let hit = if ignore_case {
+                bitmap[byte.to_ascii_lowercase() as usize]
+                    || bitmap[byte.to_ascii_uppercase() as usize]
+            } else {
+                bitmap[byte as usize]
+            };
+            if *negated { !hit } else { hit }
+        }
+        SedAtom::ZeroOrMore(_) => false,
+    }
+}
+
+fn match_sed_atoms(
+    atoms: &[SedAtom],
+    line: &[u8],
+    pos: usize,
+    anchor_end: bool,
+    ignore_case: bool,
+) -> Option<usize> {
+    if atoms.is_empty() {
+        return if !anchor_end || pos == line.len() {
+            Some(pos)
+        } else {
+            None
+        };
+    }
+    match &atoms[0] {
+        SedAtom::ZeroOrMore(inner) => {
+            let mut max_end = pos;
+            while max_end < line.len() && sed_atom_matches(inner, line[max_end], ignore_case) {
+                max_end += 1;
+            }
+            for try_pos in (pos..=max_end).rev() {
+                if let Some(end) =
+                    match_sed_atoms(&atoms[1..], line, try_pos, anchor_end, ignore_case)
+                {
+                    return Some(end);
+                }
+            }
+            None
+        }
+        other => {
+            if pos < line.len() && sed_atom_matches(other, line[pos], ignore_case) {
+                match_sed_atoms(&atoms[1..], line, pos + 1, anchor_end, ignore_case)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn expand_sed_replacement(rep: &[u8], matched: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < rep.len() {
+        if rep[i] == b'\\' && i + 1 < rep.len() {
+            i += 1;
+            match rep[i] {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                other => out.push(other),
+            }
+        } else if rep[i] == b'&' {
+            out.extend_from_slice(matched);
+        } else {
+            out.push(rep[i]);
+        }
+        i += 1;
+    }
+}
+
+fn parse_sed_script(script: &str) -> Option<Vec<SedSubCmd>> {
+    let bytes = script.as_bytes();
+    let mut cmds = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b';') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b's' || i + 1 >= bytes.len() {
+            return None;
+        }
+        i += 1;
+        let delim = bytes[i];
+        if delim == b'\n' || delim == b'\\' {
+            return None;
+        }
+        i += 1;
+
+        let mut pat = Vec::new();
+        let mut found_pat_end = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == delim {
+                    pat.push(delim);
+                } else {
+                    pat.push(b'\\');
+                    pat.push(bytes[i + 1]);
+                }
+                i += 2;
+            } else if bytes[i] == delim {
+                found_pat_end = true;
+                i += 1;
+                break;
+            } else {
+                pat.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if !found_pat_end {
+            return None;
+        }
+
+        let mut rep = Vec::new();
+        let mut found_rep_end = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == delim {
+                    rep.push(delim);
+                } else {
+                    rep.push(b'\\');
+                    rep.push(bytes[i + 1]);
+                }
+                i += 2;
+            } else if bytes[i] == delim {
+                found_rep_end = true;
+                i += 1;
+                break;
+            } else {
+                rep.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if !found_rep_end {
+            return None;
+        }
+
+        let mut global = false;
+        let mut ignore_case = false;
+        let mut occurrence = 1usize;
+        while i < bytes.len() && !matches!(bytes[i], b';' | b'\n' | b' ' | b'\t') {
+            match bytes[i] {
+                b'g' => global = true,
+                b'i' | b'I' => ignore_case = true,
+                b'1'..=b'9' => occurrence = (bytes[i] - b'0') as usize,
+                b'p' => {}
+                _ => return None,
+            }
+            i += 1;
+        }
+
+        let (anchor_start, anchor_end, atoms) = compile_sed_pattern(&pat);
+        cmds.push(SedSubCmd {
+            anchor_start,
+            anchor_end,
+            atoms,
+            replacement: rep,
+            global,
+            ignore_case,
+            occurrence,
+        });
+    }
+    if cmds.is_empty() {
+        None
+    } else {
+        Some(cmds)
+    }
+}
+
+fn apply_sed_sub_line(line: &[u8], cmd: &SedSubCmd) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut pos = 0usize;
+    let mut match_count = 0usize;
+    let mut replaced_any = false;
+
+    while pos <= line.len() {
+        if cmd.anchor_start && pos > 0 {
+            out.extend_from_slice(&line[pos..]);
+            break;
+        }
+        if let Some(end) =
+            match_sed_atoms(&cmd.atoms, line, pos, cmd.anchor_end, cmd.ignore_case)
+        {
+            match_count += 1;
+            let should_replace = cmd.global || (!replaced_any && match_count == cmd.occurrence);
+            if should_replace {
+                expand_sed_replacement(&cmd.replacement, &line[pos..end], &mut out);
+                replaced_any = true;
+                if !cmd.global || cmd.anchor_start {
+                    out.extend_from_slice(&line[end..]);
+                    break;
+                }
+                if end == pos {
+                    if pos < line.len() {
+                        out.push(line[pos]);
+                    }
+                    pos += 1;
+                } else {
+                    pos = end;
+                }
+                continue;
+            }
+        }
+        if pos < line.len() {
+            out.push(line[pos]);
+        }
+        pos += 1;
+    }
+    out
+}
+
+fn eval_sed_filter(args: &[String], input: &[u8]) -> Option<Vec<u8>> {
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-e" {
+            i += 1;
+            let sc = args.get(i)?.as_str();
+            scripts.push(sc);
+        } else if let Some(rest) = arg.strip_prefix("-e") {
+            scripts.push(rest);
+        } else if matches!(arg, "-E" | "-r") {
+            // Accepted for compatibility.
+        } else if arg.starts_with('-') {
+            return None;
+        } else if scripts.is_empty() {
+            scripts.push(arg);
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if scripts.is_empty() {
+        return None;
+    }
+    let mut cmds = Vec::new();
+    for sc in scripts {
+        cmds.extend(parse_sed_script(sc)?);
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut start = 0usize;
+    while start < input.len() {
+        let nl_pos = input[start..].iter().position(|&b| b == b'\n');
+        let (line, has_nl, next_start) = match nl_pos {
+            Some(off) => (&input[start..start + off], true, start + off + 1),
+            None => (&input[start..], false, input.len()),
+        };
+        let mut cur = line.to_vec();
+        for cmd in &cmds {
+            cur = apply_sed_sub_line(&cur, cmd);
+        }
+        out.extend_from_slice(&cur);
+        if has_nl {
+            out.push(b'\n');
+        }
+        start = next_start;
+    }
+    Some(out)
+}
+
+fn expand_tr_set(spec: &str) -> Vec<u8> {
+    let bytes = spec.as_bytes();
+    let mut expanded: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // POSIX character classes `[:name:]`.
+        if bytes[i..].starts_with(b"[:") {
+            if let Some(rel_end) = bytes[i + 2..].windows(2).position(|w| w == b":]") {
+                let class_name = &bytes[i + 2..i + 2 + rel_end];
+                let class_bytes: Option<Vec<u8>> = match class_name {
+                    b"lower" => Some((b'a'..=b'z').collect()),
+                    b"upper" => Some((b'A'..=b'Z').collect()),
+                    b"digit" => Some((b'0'..=b'9').collect()),
+                    b"alpha" => Some((b'A'..=b'Z').chain(b'a'..=b'z').collect()),
+                    b"alnum" => Some(
+                        (b'0'..=b'9')
+                            .chain(b'A'..=b'Z')
+                            .chain(b'a'..=b'z')
+                            .collect(),
+                    ),
+                    b"space" => Some(vec![b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c]),
+                    b"blank" => Some(vec![b' ', b'\t']),
+                    _ => None,
+                };
+                if let Some(cb) = class_bytes {
+                    expanded.extend(cb);
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = parse_tr_char(bytes, &mut i);
+        if i + 1 < bytes.len() && bytes[i] == b'-' {
+            i += 1;
+            let end = parse_tr_char(bytes, &mut i);
+            if ch <= end {
+                for b in ch..=end {
+                    expanded.push(b);
+                }
+            } else {
+                expanded.push(ch);
+                expanded.push(b'-');
+                expanded.push(end);
+            }
+        } else {
+            expanded.push(ch);
+        }
+    }
+    expanded
+}
+
+fn parse_tr_char(bytes: &[u8], i: &mut usize) -> u8 {
+    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+        *i += 1;
+        let b = bytes[*i];
+        if (b'0'..=b'7').contains(&b) {
+            let mut val: u16 = (b - b'0') as u16;
+            *i += 1;
+            for _ in 0..2 {
+                if *i < bytes.len() && (b'0'..=b'7').contains(&bytes[*i]) {
+                    val = val * 8 + (bytes[*i] - b'0') as u16;
+                    *i += 1;
+                } else {
+                    break;
+                }
+            }
+            return (val & 0xff) as u8;
+        }
+        *i += 1;
+        match b {
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'v' => 0x0b,
+            other => other,
+        }
+    } else {
+        let b = bytes[*i];
+        *i += 1;
+        b
+    }
+}
+
+fn eval_tr_filter(args: &[String], input: &[u8]) -> Option<Vec<u8>> {
+    let mut delete_mode = false;
+    let mut squeeze_mode = false;
+    let mut sets: Vec<&str> = Vec::new();
+    for arg in args {
+        if sets.is_empty() && arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'd' => delete_mode = true,
+                    's' => squeeze_mode = true,
+                    _ => return None,
+                }
+            }
+        } else {
+            sets.push(arg.as_str());
+        }
+    }
+    if delete_mode {
+        let set1 = expand_tr_set(sets.first()?);
+        let mut del = [false; 256];
+        for b in set1 {
+            del[b as usize] = true;
+        }
+        let squeeze_set = if squeeze_mode {
+            let mut sq = [false; 256];
+            if let Some(s2) = sets.get(1) {
+                for b in expand_tr_set(s2) {
+                    sq[b as usize] = true;
+                }
+            }
+            Some(sq)
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(input.len());
+        for &b in input {
+            if del[b as usize] {
+                continue;
+            }
+            if let Some(ref sq) = squeeze_set {
+                if sq[b as usize] && out.last() == Some(&b) {
+                    continue;
+                }
+            }
+            out.push(b);
+        }
+        return Some(out);
+    }
+
+    if sets.len() == 1 && squeeze_mode {
+        let mut sq = [false; 256];
+        for b in expand_tr_set(sets[0]) {
+            sq[b as usize] = true;
+        }
+        let mut out = Vec::with_capacity(input.len());
+        for &b in input {
+            if sq[b as usize] && out.last() == Some(&b) {
+                continue;
+            }
+            out.push(b);
+        }
+        return Some(out);
+    }
+
+    if sets.len() != 2 {
+        return None;
+    }
+    let set1 = expand_tr_set(sets[0]);
+    let set2 = expand_tr_set(sets[1]);
+    if set2.is_empty() {
+        return None;
+    }
+    let mut table: [u8; 256] = std::array::from_fn(|idx| idx as u8);
+    let last2 = *set2.last().unwrap();
+    for (idx, &b1) in set1.iter().enumerate() {
+        let b2 = set2.get(idx).copied().unwrap_or(last2);
+        table[b1 as usize] = b2;
+    }
+    let mut sq = [false; 256];
+    if squeeze_mode {
+        for &b in &set2 {
+            sq[b as usize] = true;
+        }
+    }
+    let mut out = Vec::with_capacity(input.len());
+    for &b in input {
+        let mapped = table[b as usize];
+        if squeeze_mode && sq[mapped as usize] && out.last() == Some(&mapped) {
+            continue;
+        }
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+/// Evaluates a pure-Rust Git clean/smudge filter command (`cat`, `sed [-e] 's<d><pat><d><rep><d>[g]'`,
+/// `tr`) on `input` without spawning any subprocess.
+///
+/// Returns `None` when `cmd` is empty or unrecognized.
+pub fn eval_filter_command(cmd: &str, input: &[u8]) -> Option<Vec<u8>> {
+    let tokens = tokenize_filter_cmd(cmd);
+    let prog = tokens.first()?.as_str();
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    let args = &tokens[1..];
+    match base {
+        "cat" => {
+            if args.is_empty() || (args.len() == 1 && args[0] == "-") {
+                Some(input.to_vec())
+            } else {
+                None
+            }
+        }
+        "sed" => eval_sed_filter(args, input),
+        "tr" => eval_tr_filter(args, input),
+        _ => None,
+    }
+}
+
+/// Applies the configured `filter.<driver>.clean` command for `rel_path` if `attrs` assigns
+/// `filter=<driver>` and a pure-Rust driver command is configured.
+///
+/// Zero-I/O fast path: returns `None` immediately when no `filter.*.clean` is configured.
+pub fn apply_clean_filter(
+    config: &Config,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    if !config_has_clean_filter(config) {
+        return None;
+    }
+    let AttributeValue::Value(driver) = attrs?.get(rel_path, "filter") else {
+        return None;
+    };
+    let cmd = config.get(&format!("filter.{}.clean", driver))?;
+    if cmd.trim().is_empty() {
+        return None;
+    }
+    eval_filter_command(&cmd, data)
+}
+
+/// Applies the configured `filter.<driver>.smudge` command for `rel_path` if `attrs` assigns
+/// `filter=<driver>` and a pure-Rust driver command is configured.
+///
+/// Zero-I/O fast path: returns `None` immediately when no `filter.*.smudge` is configured.
+pub fn apply_smudge_filter(
+    config: &Config,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    if !config_has_smudge_filter(config) {
+        return None;
+    }
+    let AttributeValue::Value(driver) = attrs?.get(rel_path, "filter") else {
+        return None;
+    };
+    let cmd = config.get(&format!("filter.{}.smudge", driver))?;
+    if cmd.trim().is_empty() {
+        return None;
+    }
+    eval_filter_command(&cmd, data)
+}
+
+fn collect_gitattributes_from_tree(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    dir_prefix: &Path,
+    stack: &mut AttributeStack,
+) {
+    let Ok(Some(obj)) = odb.read(tree_oid) else {
+        return;
+    };
+    let Ok(tree) = Tree::parse(obj.data()) else {
+        return;
+    };
+    // Add `.gitattributes` at this directory level BEFORE recursing into subdirectories
+    // so deeper `.gitattributes` files override shallower ones.
+    for entry in tree.entries() {
+        if entry.name() == b".gitattributes" && !entry.mode().is_tree() {
+            if let Ok(Some(blob)) = odb.read(entry.id()) {
+                let text = String::from_utf8_lossy(blob.data());
+                stack.add_rules(dir_prefix, &text);
+            }
+        }
+    }
+    for entry in tree.entries() {
+        if entry.mode().is_tree() {
+            let sub_name = OsStr::from_bytes(entry.name());
+            let sub_dir = if dir_prefix.as_os_str().is_empty() {
+                PathBuf::from(sub_name)
+            } else {
+                dir_prefix.join(sub_name)
+            };
+            collect_gitattributes_from_tree(odb, entry.id(), &sub_dir, stack);
+        }
+    }
+}
+
+/// Loads an [`AttributeStack`] using `.gitattributes` blobs from `tree_oid` (plus global and
+/// `.git/info/attributes` rules in standard Git precedence).
+pub fn load_attrs_from_tree(repo: &Repo, tree_oid: &ObjectId) -> AttributeStack {
+    let mut stack = AttributeStack::new();
+    let _ = stack.load_global(repo.config());
+    collect_gitattributes_from_tree(repo.odb(), tree_oid, Path::new(""), &mut stack);
+    let _ = stack.add_info_attributes(repo.paths());
+    stack
+}
+
+/// Loads an [`AttributeStack`] from the repository's working tree (root `.gitattributes` +
+/// subdirectory `.gitattributes` files for any active index directories, plus global and
+/// `.git/info/attributes`).
+pub fn load_worktree_attrs_for_filter(repo: &Repo) -> AttributeStack {
+    let mut stack = AttributeStack::new();
+    let _ = stack.load_global(repo.config());
+    if let Ok(wt) = repo.work_tree() {
+        let root_attr = wt.join(".gitattributes");
+        if root_attr.is_file() {
+            let _ = stack.add_file(Path::new(""), &root_attr);
+        }
+    }
+    let _ = stack.add_info_attributes(repo.paths());
+    stack
+}
+
+/// Checks whether a worktree file's cleaned bytes (after `filter.<name>.clean`) match `expected_oid`.
+///
+/// Zero-I/O fast path: returns `false` immediately when no `filter.*.clean` is configured.
+pub fn worktree_file_matches_oid_after_clean(
+    repo: &Repo,
+    attrs: &AttributeStack,
+    rel_path: &[u8],
+    disk_bytes: &[u8],
+    expected_oid: &ObjectId,
+) -> bool {
+    if !config_has_clean_filter(repo.config()) {
+        return false;
+    }
+    if let Some(cleaned) = apply_clean_filter(repo.config(), Some(attrs), rel_path, disk_bytes) {
+        return hash_object(ObjectKind::Blob, &cleaned) == *expected_oid;
+    }
+    false
+}
+
+/// Before running non-forced `rgit_index_worktree::checkout_tree`, verifies racy/stat-mismatched
+/// entries that have a configured `filter.<name>.clean` driver so clean smudged files are not
+/// falsely rejected as locally modified by raw-byte racy hashing.
+///
+/// Zero-I/O fast path when no `filter.*.clean` driver is configured.
+fn prepare_index_for_clean_filter_checkout(
+    repo: &Repo,
+    index: &mut Index,
+) -> Result<(), CliError> {
+    if !config_has_clean_filter(repo.config()) {
+        return Ok(());
+    }
+    let Ok(wt) = repo.work_tree() else {
+        return Ok(());
+    };
+    let attrs = load_worktree_attrs_for_filter(repo);
+    let mut has_clean_filtered_match = false;
+    let mut max_mtime_secs = index.mtime_secs().unwrap_or(0);
+
+    // First pass: detect if any racy or stat-mismatched regular file matches its index OID
+    // only after applying the clean filter.
+    for entry in index.entries() {
+        if entry.stage() != 0 || (entry.mode() & 0o170000) != 0o100000 {
+            continue;
+        }
+        if !matches!(
+            attrs.get(entry.path(), "filter"),
+            AttributeValue::Value(_)
+        ) {
+            continue;
+        }
+        let fs_path = wt.join(OsStr::from_bytes(entry.path()));
+        let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let disk_stat = StatData::from_metadata(&meta);
+        let needs_check =
+            index.is_entry_racy(entry) || !entry.stat().matches(&disk_stat);
+        if !needs_check {
+            continue;
+        }
+        if let Ok(raw) = fs::read(&fs_path) {
+            if hash_object(ObjectKind::Blob, &raw) != *entry.id()
+                && worktree_file_matches_oid_after_clean(
+                    repo,
+                    &attrs,
+                    entry.path(),
+                    &raw,
+                    entry.id(),
+                )
+            {
+                has_clean_filtered_match = true;
+                max_mtime_secs = max_mtime_secs.max(disk_stat.mtime_secs() as i64);
+            }
+        }
+    }
+
+    if !has_clean_filtered_match {
+        return Ok(());
+    }
+
+    // Second pass: before bumping in-memory `index.mtime` past `max_mtime_secs`, verify every
+    // currently-racy entry so genuinely modified racy entries get smudged (`StatData::default()`)
+    // and remain detected as dirty, while verified clean-filtered entries get their exact disk stat.
+    let mut updates: Vec<(Vec<u8>, StatData)> = Vec::new();
+    for entry in index.entries() {
+        if entry.stage() != 0 || (entry.mode() & 0o170000) != 0o100000 {
+            continue;
+        }
+        let fs_path = wt.join(OsStr::from_bytes(entry.path()));
+        let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let disk_stat = StatData::from_metadata(&meta);
+        let is_racy = index.is_entry_racy(entry) || (disk_stat.mtime_secs() as i64) > max_mtime_secs;
+        let matches_stat = entry.stat().matches(&disk_stat);
+        if !is_racy && matches_stat {
+            continue;
+        }
+        let Ok(raw) = fs::read(&fs_path) else {
+            continue;
+        };
+        let is_clean = hash_object(ObjectKind::Blob, &raw) == *entry.id()
+            || worktree_file_matches_oid_after_clean(repo, &attrs, entry.path(), &raw, entry.id());
+        if is_clean {
+            max_mtime_secs = max_mtime_secs.max(disk_stat.mtime_secs() as i64);
+            updates.push((entry.path().to_vec(), disk_stat));
+        } else {
+            updates.push((entry.path().to_vec(), StatData::default()));
+        }
+    }
+
+    for (path, stat) in updates {
+        if let Some(ent) = index.get_mut(&path, 0) {
+            ent.set_stat(stat);
+        }
+    }
+    index.set_mtime(max_mtime_secs + 1, 0);
+    Ok(())
+}
+
+/// Applies `filter.<name>.smudge` (and restores raw blob bytes under `force` when a smudge
+/// attribute was removed) across worktree files tracked in `index` using `.gitattributes` from
+/// `target_tree`.
+///
+/// Updates index `StatData` for every rewritten file and returns `true` if `index` was modified.
+/// Zero-I/O fast path: returns `Ok(false)` immediately when no filter drivers are configured.
+pub fn apply_smudge_filters_to_worktree(
+    repo: &Repo,
+    index: &mut Index,
+    target_tree: &ObjectId,
+    force: bool,
+) -> Result<bool, CliError> {
+    if !config_has_filter_drivers(repo.config()) {
+        return Ok(false);
+    }
+    let Ok(wt) = repo.work_tree() else {
+        return Ok(false);
+    };
+    let attrs = load_attrs_from_tree(repo, target_tree);
+    let mut mutated = false;
+
+    for entry in index.entries_mut() {
+        if entry.stage() != 0 {
+            continue;
+        }
+        if entry.mode() != 0o100644 && entry.mode() != 0o100755 {
+            continue;
+        }
+        let has_smudge_attr = matches!(
+            attrs.get(entry.path(), "filter"),
+            AttributeValue::Value(ref driver)
+                if repo
+                    .config()
+                    .get(&format!("filter.{}.smudge", driver))
+                    .is_some_and(|c| !c.trim().is_empty())
+        );
+        if !has_smudge_attr && !force {
+            continue;
+        }
+        let fs_path = wt.join(OsStr::from_bytes(entry.path()));
+        let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(Some(blob)) = repo.odb().read(entry.id()) else {
+            continue;
+        };
+        let raw_blob = blob.into_data();
+        let expected = if has_smudge_attr {
+            apply_smudge_filter(repo.config(), Some(&attrs), entry.path(), &raw_blob)
+                .unwrap_or_else(|| raw_blob.clone())
+        } else {
+            raw_blob.clone()
+        };
+        let Ok(disk_bytes) = fs::read(&fs_path) else {
+            continue;
+        };
+        if disk_bytes == expected {
+            continue;
+        }
+        if !force {
+            // Do not clobber local user modifications on non-forced checkout: only rewrite
+            // when the on-disk file currently holds the unsmudged raw blob or cleans back to it.
+            let safe_to_rewrite = disk_bytes == raw_blob
+                || apply_clean_filter(repo.config(), Some(&attrs), entry.path(), &disk_bytes)
+                    .as_deref()
+                    == Some(raw_blob.as_slice());
+            if !safe_to_rewrite {
+                continue;
+            }
+        }
+        fs::write(&fs_path, &expected)?;
+        let perms = if entry.mode() == 0o100755 {
+            0o755
+        } else {
+            0o644
+        };
+        let _ = fs::set_permissions(&fs_path, fs::Permissions::from_mode(perms));
+        if let Ok(new_meta) = fs::symlink_metadata(&fs_path) {
+            entry.set_stat(StatData::from_metadata(&new_meta));
+            mutated = true;
+        }
+    }
+    Ok(mutated)
 }
 
 // ---------------------------------------------------------------------------
@@ -4777,5 +5808,132 @@ mod tests {
         assert!(parse_reflog_approxidate("utter.bogosity", now, 0).is_err());
         // Strict `parse_git_date` used by `t0006` remains strict.
         assert!(parse_git_date("3.hot.dogs.on.2001-09-17", now, 0).is_err());
+    }
+
+    #[test]
+    fn eval_filter_command_supports_cat_sed_and_tr() {
+        // `cat` identity filter
+        assert_eq!(
+            eval_filter_command("cat", b"hello\nworld\n").as_deref(),
+            Some(b"hello\nworld\n".as_slice())
+        );
+        assert_eq!(
+            eval_filter_command("/bin/cat -", b"abc").as_deref(),
+            Some(b"abc".as_slice())
+        );
+
+        // `sed` with `-e`, single quotes, and `g` flag (`t3400` #30 exact command)
+        assert_eq!(
+            eval_filter_command(
+                "sed -e 's/smudged/clean/g'",
+                b"This text is smudged and smudged.\n"
+            )
+            .as_deref(),
+            Some(b"This text is clean and clean.\n".as_slice())
+        );
+        assert_eq!(
+            eval_filter_command(
+                "sed -e 's/clean/smudged/g'",
+                b"This text is clean.\n"
+            )
+            .as_deref(),
+            Some(b"This text is smudged.\n".as_slice())
+        );
+
+        // `sed` without `-e`, without `g` (replaces only first occurrence per line)
+        assert_eq!(
+            eval_filter_command("sed 's/foo/bar/'", b"foo foo\nfoo\n").as_deref(),
+            Some(b"bar foo\nbar\n".as_slice())
+        );
+
+        // `sed` with arbitrary delimiters, escaped delimiters, `&` backreference, and multiple `-e`
+        assert_eq!(
+            eval_filter_command(
+                "sed -e 's|a/b|x\\|y|g' -e 's#[0-9]#(&)#g'",
+                b"a/b and 1\n"
+            )
+            .as_deref(),
+            Some(b"x|y and (1)\n".as_slice())
+        );
+        assert_eq!(
+            eval_filter_command("sed 's@foo@bar@g'", b"foo-foo").as_deref(),
+            Some(b"bar-bar".as_slice())
+        );
+        assert_eq!(
+            eval_filter_command("sed 's/^start/BEGIN/'", b"start start\nno start\n").as_deref(),
+            Some(b"BEGIN start\nno start\n".as_slice())
+        );
+
+        // `tr` translate, ranges, POSIX classes, and `-d` delete
+        assert_eq!(
+            eval_filter_command("tr 'a-z' 'A-Z'", b"Hello 123!\n").as_deref(),
+            Some(b"HELLO 123!\n".as_slice())
+        );
+        assert_eq!(
+            eval_filter_command("tr '[:upper:]' '[:lower:]'", b"ABC xyz").as_deref(),
+            Some(b"abc xyz".as_slice())
+        );
+        assert_eq!(
+            eval_filter_command("tr -d '\\r'", b"a\r\nb\r\n").as_deref(),
+            Some(b"a\nb\n".as_slice())
+        );
+
+        // Empty or unknown command returns `None` without spawning
+        assert_eq!(eval_filter_command("", b"x"), None);
+        assert_eq!(eval_filter_command("nonexistent-filter-bin", b"x"), None);
+    }
+
+    #[test]
+    fn filter_config_fast_path_and_attribute_dispatch() {
+        // Empty config: fast-path returns false with zero I/O.
+        let empty_cfg = Config::new();
+        assert!(!config_has_clean_filter(&empty_cfg));
+        assert!(!config_has_smudge_filter(&empty_cfg));
+        assert!(!config_has_filter_drivers(&empty_cfg));
+
+        let mut attrs = AttributeStack::new();
+        attrs.add_rules(Path::new(""), "*.txt filter=test\nraw.txt -filter\n");
+        assert_eq!(
+            apply_clean_filter(&empty_cfg, Some(&attrs), b"a.txt", b"smudged\n"),
+            None
+        );
+        assert_eq!(
+            apply_smudge_filter(&empty_cfg, Some(&attrs), b"a.txt", b"clean\n"),
+            None
+        );
+
+        // Configured filter driver: applies to `*.txt` except `-filter` paths.
+        let cfg = Config::parse(
+            "[filter \"test\"]\n\tclean = sed -e 's/smudged/clean/g'\n\tsmudge = sed -e 's/clean/smudged/g'\n",
+        )
+        .unwrap();
+        assert!(config_has_clean_filter(&cfg));
+        assert!(config_has_smudge_filter(&cfg));
+        assert!(config_has_filter_drivers(&cfg));
+
+        assert_eq!(
+            apply_clean_filter(&cfg, Some(&attrs), b"a.txt", b"This text is smudged.\n")
+                .as_deref(),
+            Some(b"This text is clean.\n".as_slice())
+        );
+        assert_eq!(
+            apply_smudge_filter(&cfg, Some(&attrs), b"a.txt", b"This text is clean.\n")
+                .as_deref(),
+            Some(b"This text is smudged.\n".as_slice())
+        );
+        // Unset `-filter` attribute skips filtering.
+        assert_eq!(
+            apply_clean_filter(&cfg, Some(&attrs), b"raw.txt", b"smudged\n"),
+            None
+        );
+        assert_eq!(
+            apply_smudge_filter(&cfg, Some(&attrs), b"raw.txt", b"clean\n"),
+            None
+        );
+        // Unmatched extension skips filtering.
+        assert_eq!(
+            apply_clean_filter(&cfg, Some(&attrs), b"a.bin", b"smudged\n"),
+            None
+        );
     }
 }

@@ -2800,6 +2800,7 @@ mod tests {
             explicit_interactive: false,
             strategy: None,
             strategy_options: Vec::new(),
+            range_base: None,
         };
         let repo = Repo::open(&opts).unwrap();
 

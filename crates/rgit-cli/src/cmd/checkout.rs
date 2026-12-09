@@ -1,9 +1,10 @@
 //! Checkout, switch, and restore porcelain subcommands (`git checkout`, `git switch`, `git restore`).
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, checkout_tree_case_aware, clean_crlf_for_checkin, core_ignorecase,
-    peel_to_commit, peel_to_tree, resolve_reflog_signature, resolve_rev, resolve_rev_with_index,
-    should_log_ref, CliError,
+    abbrev_oid, build_pathspec, checkout_tree_case_aware, clean_crlf_for_checkin,
+    config_has_clean_filter, core_ignorecase, load_worktree_attrs_for_filter, peel_to_commit,
+    peel_to_tree, resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref,
+    worktree_file_matches_oid_after_clean, CliError,
 };
 use crate::cmd::apply_ws::{convert_git_to_worktree, convert_worktree_to_git};
 use crate::cmd::index::{clear_reuc_extension, unresolve_paths_from_reuc};
@@ -1463,10 +1464,12 @@ where
 /// disk that would be overwritten by a safe checkout (missing files and directories replacing
 /// files return `false`, matching `rgit_index_worktree::checkout_tree`).
 fn is_entry_dirty_for_checkout(
+    repo: &Repo,
     index: &Index,
     entry: &IndexEntry,
     wt: &Path,
     file_mode: bool,
+    clean_attrs: &mut Option<rgit_refs_config::AttributeStack>,
 ) -> Result<bool, CliError> {
     if entry.flags().skip_worktree() || entry.flags().intent_to_add() {
         return Ok(false);
@@ -1519,7 +1522,17 @@ fn is_entry_dirty_for_checkout(
         Ok(hash_object(ObjectKind::Blob, target.as_os_str().as_bytes()) != *entry.id())
     } else {
         let bytes = fs::read(&fs_path)?;
-        Ok(hash_object(ObjectKind::Blob, &bytes) != *entry.id())
+        if hash_object(ObjectKind::Blob, &bytes) == *entry.id() {
+            return Ok(false);
+        }
+        if config_has_clean_filter(repo.config()) {
+            let attrs = clean_attrs.get_or_insert_with(|| load_worktree_attrs_for_filter(repo));
+            if worktree_file_matches_oid_after_clean(repo, attrs, entry.path(), &bytes, entry.id())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1578,6 +1591,7 @@ fn preflight_safe_checkout_check(
     let mut dirty_overwritten: BTreeSet<String> = BTreeSet::new();
     let mut lost_dirs: BTreeSet<String> = BTreeSet::new();
     let mut untracked_overwritten: BTreeSet<String> = BTreeSet::new();
+    let mut clean_attrs: Option<rgit_refs_config::AttributeStack> = None;
 
     for path in all_paths {
         let old = old_map.get(path).copied();
@@ -1602,7 +1616,14 @@ fn preflight_safe_checkout_check(
             (Some(c), Some(o), None) => {
                 if cur_pair != Some(o) {
                     dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
-                } else if is_entry_dirty_for_checkout(index, c, wt, file_mode)? {
+                } else if is_entry_dirty_for_checkout(
+                    repo,
+                    index,
+                    c,
+                    wt,
+                    file_mode,
+                    &mut clean_attrs,
+                )? {
                     dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
                 } else if !c.is_gitlink() {
                     let fs_path = join_wt(wt, path);
@@ -1626,7 +1647,14 @@ fn preflight_safe_checkout_check(
                 if cur_pair == Some(n) || o == n {
                     // Preserved cleanly.
                 } else if cur_pair == Some(o) {
-                    if is_entry_dirty_for_checkout(index, c, wt, file_mode)? {
+                    if is_entry_dirty_for_checkout(
+                        repo,
+                        index,
+                        c,
+                        wt,
+                        file_mode,
+                        &mut clean_attrs,
+                    )? {
                         dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
                     } else if n.0 != 0o160000 {
                         let fs_path = join_wt(wt, path);

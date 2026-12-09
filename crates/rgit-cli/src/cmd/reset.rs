@@ -1,7 +1,10 @@
 //! `git reset` subcommand implementation (--soft, --mixed, --hard, --merge,
 //! --keep, pathspec mode, unborn branch, and pure-Rust interactive `-p`).
 
-use crate::cli_util::{abbrev_oid, build_pathspec, peel_to_commit, peel_to_tree, CliError};
+use crate::cli_util::{
+    abbrev_oid, apply_smudge_filters_to_worktree, build_pathspec, config_has_filter_drivers,
+    peel_to_commit, peel_to_tree, CliError,
+};
 use crate::cmd::merge::{flatten_tree_leaves, read_commit};
 use crate::cmd::pretty::TextEncoding;
 use crate::global::GlobalOpts;
@@ -384,6 +387,11 @@ pub(crate) fn cmd_reset(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         };
         if let Some(cid) = resolved_commit {
             if let Ok(target_tree) = peel_to_tree(repo.odb(), &cid) {
+                if effective_kind == ResetKind::Hard && config_has_filter_drivers(repo.config()) {
+                    if apply_smudge_filters_to_worktree(&repo, &mut index, &target_tree, true)? {
+                        dirty_index = true;
+                    }
+                }
                 if let Some((root_ct, _)) =
                     build_cache_tree_from_odb_tree(repo.odb(), b"", target_tree)
                 {
