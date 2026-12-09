@@ -1,6 +1,7 @@
 //! `push` and `send-pack` subcommands: refspec planning, remote-tracking ref updates,
 //! compare-and-swap (`--force-with-lease` / `--force-if-includes`), receive-pack command
-//! overrides, and push-side packet tracing.
+//! overrides (config/env applied in-process), local `receive.denyDeleteCurrent` preflight,
+//! minimal post-push auto-gc, and push-side packet tracing.
 
 use crate::cli_util::{resolve_rev, CliError};
 use crate::cmd::transport::{
@@ -16,7 +17,7 @@ use rgit_odb_pack::Odb;
 use rgit_refs_config::{Head, RefName, RefValue};
 use rgit_transport::{
     connect_for_service, is_excluded_by_negative, map_ref_with_specs, parse_refspec, parse_url,
-    push, rewrite_url_with_config, PushOptions, RefSpec, Remote, Service,
+    push, rewrite_url_with_config, PushOptions, RefSpec, Remote, Service, Url,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
@@ -167,23 +168,6 @@ struct PlannedPushSource {
 
 fn is_full_hex_oid(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Expands a possibly-short push ref to the full refname Git displays (`main` ->
-/// `refs/heads/main`, `v1` -> `refs/tags/v1`) while preserving full refs, `HEAD`, and OIDs.
-fn qualify_push_display_ref(repo: &Repo, name: &str) -> Result<String, CliError> {
-    if name.is_empty() || name == "HEAD" || name.starts_with("refs/") || is_full_hex_oid(name) {
-        return Ok(name.to_string());
-    }
-    let heads = format!("refs/heads/{}", name);
-    if repo.refs().resolve(&heads)?.is_some() {
-        return Ok(heads);
-    }
-    let tags = format!("refs/tags/{}", name);
-    if repo.refs().resolve(&tags)?.is_some() {
-        return Ok(tags);
-    }
-    Ok(heads)
 }
 
 /// A single planned source -> destination update before transmit-time validation.
@@ -492,7 +476,6 @@ fn plan_push_updates_cli(
 
 /// Combines `-c key=value` entries from a parsed `--receive-pack` command with the
 /// repository-level `-c` overrides supplied on the rgit command line.
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn combined_local_overrides(
     base: &[(String, Option<String>)],
     receive_cmd: Option<&BuiltinPackCommand>,
@@ -516,7 +499,6 @@ fn combined_local_overrides(
 /// command for the duration of one local push. The in-process local transport loads
 /// its server config from `GIT_CONFIG_COUNT`, so this is how `git -c ... receive-pack`
 /// reaches the receiving side without spawning a process.
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn with_receive_pack_command<T>(cmd: Option<&BuiltinPackCommand>, f: impl FnOnce() -> T) -> T {
     let Some(cmd) = cmd else {
         return f();
@@ -567,7 +549,6 @@ fn with_receive_pack_command<T>(cmd: Option<&BuiltinPackCommand>, f: impl FnOnce
     result
 }
 
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn tracking_oid_for(
     repo: &Repo,
     tracking_specs: &[rgit_transport::RefSpec],
@@ -580,7 +561,6 @@ fn tracking_oid_for(
 /// True when the remote-tracking tip was integrated into the local branch, either as a
 /// direct ancestor or as an ancestor of one of the branch's reflog entries (which is how
 /// a local rewrite after `pull --rebase`/`rebase` still counts as "seen").
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn tracking_tip_integrated(repo: &Repo, branch: &str, tip: ObjectId) -> bool {
     if tip.is_null() {
         return true;
@@ -609,7 +589,6 @@ fn tracking_tip_integrated(repo: &Repo, branch: &str, tip: ObjectId) -> bool {
 
 /// Collects object ids advertised by alternate object stores (`.have` lines) that are not
 /// already covered by the destination's own ref advertisement, deduplicating repeated tips.
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn alternate_have_oids(display_url: &str, advertised: &HashSet<ObjectId>) -> Vec<ObjectId> {
     let Ok(Some(dest)) = open_local_transfer_repo(display_url, &[]) else {
         return Vec::new();
@@ -662,7 +641,6 @@ fn alternate_have_oids(display_url: &str, advertised: &HashSet<ObjectId>) -> Vec
     out
 }
 
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn emit_push_advertisement_trace(
     tracer: &mut PacketTracer,
     remote_refs: &[rgit_transport::RemoteRef],
@@ -686,10 +664,36 @@ fn emit_push_advertisement_trace(
     tracer.packet_marker("push<", "0000");
 }
 
+/// Connects to a push destination's receive-pack advertisement, returns its refs, and emits
+/// the client-side `push<` packet trace (refs plus deduplicated alternate `.have` tips).
+fn capture_push_advertisement(
+    display_url: &str,
+    protocol: Option<rgit_transport::ProtocolVersion>,
+    tracer: &mut PacketTracer,
+) -> Vec<rgit_transport::RemoteRef> {
+    let mut refs = Vec::new();
+    if let Ok(parsed) = parse_url(display_url) {
+        if let Ok(mut tr) = connect_for_service(&parsed, Service::ReceivePack, protocol) {
+            if let Ok(rrefs) = tr.refs() {
+                refs = rrefs;
+            }
+        }
+    }
+    if tracer.is_enabled() {
+        let advertised: HashSet<ObjectId> = refs
+            .iter()
+            .flat_map(|r| std::iter::once(r.id).chain(r.peeled))
+            .filter(|oid| !oid.is_null())
+            .collect();
+        let have_oids = alternate_have_oids(display_url, &advertised);
+        emit_push_advertisement_trace(tracer, &refs, &have_oids);
+    }
+    refs
+}
+
 /// Minimal `gc --auto` maintenance performed on a local push destination: when the pack
 /// count exceeds `gc.autoPackLimit`, prune stale `objects/tmp_*` temporary files older
 /// than the standard two-week grace period.
-#[allow(dead_code)] // Wired in follow-up push behavior children.
 fn maybe_auto_gc(dest: &LocalTransferRepo) {
     let limit = dest
         .config
@@ -728,6 +732,30 @@ fn maybe_auto_gc(dest: &LocalTransferRepo) {
         if expired {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// True when `receive.denyDeleteCurrent` permits deleting the checked-out branch.
+/// Upstream refuses by default, while `warn`, `ignore`, and `false` allow the deletion.
+fn deny_delete_current_allows(dest: &LocalTransferRepo) -> bool {
+    match dest.config.get("receive.denydeletecurrent") {
+        Some(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "no" | "off" | "0" | "ignore" | "warn"
+        ),
+        None => false,
+    }
+}
+
+/// Returns the checked-out branch of a local non-bare destination when deleting it is
+/// prohibited by `receive.denyDeleteCurrent` (default: refuse).
+fn deny_delete_current_branch(dest: &LocalTransferRepo) -> Option<String> {
+    if dest.paths.is_bare() || deny_delete_current_allows(dest) {
+        return None;
+    }
+    match dest.refs.read_head().ok()? {
+        Head::Attached { refname, .. } => Some(refname),
+        _ => None,
     }
 }
 
@@ -790,7 +818,7 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     let mut _no_verify = false;
     let mut quiet = false;
     let mut _verbose = false;
-    let mut _receive_pack_exec: Option<String> = None;
+    let mut receive_pack_exec: Option<String> = None;
     let mut repo_opt: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut end_opts = false;
@@ -920,7 +948,7 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
                     let v = args.get(i).ok_or_else(|| {
                         CliError::usage("option '--receive-pack' requires a value")
                     })?;
-                    _receive_pack_exec = Some(v.clone());
+                    receive_pack_exec = Some(v.clone());
                     i += 1;
                     continue;
                 }
@@ -956,12 +984,12 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
                     continue;
                 }
                 other if other.starts_with("--receive-pack=") => {
-                    _receive_pack_exec = Some(other["--receive-pack=".len()..].to_string());
+                    receive_pack_exec = Some(other["--receive-pack=".len()..].to_string());
                     i += 1;
                     continue;
                 }
                 other if other.starts_with("--exec=") => {
-                    _receive_pack_exec = Some(other["--exec=".len()..].to_string());
+                    receive_pack_exec = Some(other["--exec=".len()..].to_string());
                     i += 1;
                     continue;
                 }
@@ -1033,26 +1061,22 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         .and_then(|r| r.effective_push_url(repo.config()))
         .unwrap_or_else(|| rewrite_url_with_config(&remote_name, repo.config(), true));
 
-    let proto = protocol_from_config(repo.config());
-    let before_remote_map: HashMap<String, ObjectId> = {
-        if let Ok(parsed) = parse_url(&display_url) {
-            if let Ok(mut tr) = connect_for_service(&parsed, Service::ReceivePack, proto) {
-                if let Ok(rrefs) = tr.refs() {
-                    rrefs
-                        .into_iter()
-                        .filter(|r| !r.id.is_null())
-                        .map(|r| (r.name, r.id))
-                        .collect()
-                } else {
-                    HashMap::new()
-                }
-            } else {
-                HashMap::new()
-            }
-        } else {
-            HashMap::new()
-        }
+    let receive_pack_cmd = match receive_pack_exec.as_deref() {
+        Some(cmd) => Some(BuiltinPackCommand::parse(cmd)?),
+        None => None,
     };
+    let local_overrides =
+        combined_local_overrides(&opts.config_overrides, receive_pack_cmd.as_ref());
+    let mut tracer = PacketTracer::from_env();
+
+    let proto = protocol_from_config(repo.config());
+    // Capture the receive-pack advertisement once for ref planning and client packet tracing.
+    let before_remote_refs = capture_push_advertisement(&display_url, proto, &mut tracer);
+    let before_remote_map: HashMap<String, ObjectId> = before_remote_refs
+        .iter()
+        .filter(|r| !r.id.is_null())
+        .map(|r| (r.name.clone(), r.id))
+        .collect();
 
     // If no explicit refspecs were provided and `remote.<name>.push` contains matching
     // refspec `:` / `+:` (possibly alongside negative refspecs), pull those into `refspecs`
@@ -1395,6 +1419,24 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
 
     let mut updates = plan_push_updates_cli(&repo, &plan_specs, &before_remote_map)?;
 
+    // A local non-bare destination refuses deleting its checked-out branch by default,
+    // independently of `receive.denyCurrentBranch=warn` (`t5400`).
+    if !dry_run {
+        if let Some(dest) = open_local_transfer_repo(&display_url, &local_overrides)? {
+            if let Some(branch) = deny_delete_current_branch(&dest) {
+                for update in &mut updates {
+                    if update.deletion
+                        && update.rejection.is_none()
+                        && update.dst == branch
+                    {
+                        update.rejection =
+                            Some("deletion of the current branch prohibited".to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let tracking_specs: Vec<RefSpec> = match &configured_remote {
         Some(rem) => rem.fetch_specs().map_err(CliError::from)?,
         None => Vec::new(),
@@ -1550,7 +1592,7 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     // here before the library push and reject policy errors without touching destination refs.
     let mut strict_receive: Option<StrictReceiveState> = None;
     if !dry_run {
-        if let Some(dest) = open_local_transfer_repo(&display_url, &opts.config_overrides)? {
+        if let Some(dest) = open_local_transfer_repo(&display_url, &local_overrides)? {
             let policy =
                 TransferFsckPolicy::load(&dest.config, FsckMode::Receive, dest.paths.git_dir())?;
             if policy.is_active() {
@@ -1659,17 +1701,29 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         protocol: proto,
     };
 
+    let local_push = matches!(
+        parse_url(&display_url),
+        Ok(Url::Local { .. }) | Ok(Url::File { .. })
+    );
+    let receive_override = if local_push {
+        receive_pack_cmd.as_ref()
+    } else {
+        None
+    };
+
     let statuses = if wire_refspecs.is_empty() && !delegate_mirror {
         Vec::new()
     } else {
-        match push(
-            repo.paths(),
-            repo.odb(),
-            repo.refs(),
-            repo.config(),
-            library_remote,
-            &popts,
-        ) {
+        match with_receive_pack_command(receive_override, || {
+            push(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                repo.config(),
+                library_remote,
+                &popts,
+            )
+        }) {
             Ok(s) => s,
             Err(e) => {
                 if let Some(state) = strict_receive
@@ -1705,6 +1759,12 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
             }
         }
     };
+
+    if !dry_run {
+        if let Ok(Some(dest)) = open_local_transfer_repo(&display_url, &local_overrides) {
+            maybe_auto_gc(&dest);
+        }
+    }
 
     let status_by_dst: HashMap<&str, &str> = statuses
         .iter()
@@ -1850,6 +1910,7 @@ pub(crate) fn cmd_send_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
     let mut dry_run = false;
     let mut force = false;
     let mut read_stdin = false;
+    let mut receive_pack_exec: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut end_opts = false;
     let mut i = 0;
@@ -1888,14 +1949,31 @@ pub(crate) fn cmd_send_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                     i += 1;
                     continue;
                 }
-                "--receive-pack" | "--exec" | "--push-option" | "--force-with-lease" => {
+                "--receive-pack" | "--exec" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--receive-pack' requires a value")
+                    })?;
+                    receive_pack_exec = Some(v.clone());
+                    i += 1;
+                    continue;
+                }
+                "--push-option" | "--force-with-lease" => {
                     i += 2;
                     continue;
                 }
+                other if other.starts_with("--receive-pack=") => {
+                    receive_pack_exec = Some(other["--receive-pack=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--exec=") => {
+                    receive_pack_exec = Some(other["--exec=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
                 other
-                    if other.starts_with("--receive-pack=")
-                        || other.starts_with("--exec=")
-                        || other.starts_with("--push-option=")
+                    if other.starts_with("--push-option=")
                         || other.starts_with("--force-with-lease=") =>
                 {
                     i += 1;
@@ -1972,26 +2050,81 @@ pub(crate) fn cmd_send_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
         }
     }
 
+    let receive_pack_cmd = match receive_pack_exec.as_deref() {
+        Some(cmd) => Some(BuiltinPackCommand::parse(cmd)?),
+        None => None,
+    };
+    let local_overrides =
+        combined_local_overrides(&opts.config_overrides, receive_pack_cmd.as_ref());
+    let local_dest = open_local_transfer_repo(remote_url, &local_overrides)?;
+    let protocol = protocol_from_config(repo.config());
+
+    // Capture the advertisement for client packet tracing and deletion-target resolution.
+    let mut tracer = PacketTracer::from_env();
+    let mut remote_refs: Vec<rgit_transport::RemoteRef> = Vec::new();
+    if tracer.is_enabled() || local_dest.is_some() {
+        remote_refs = capture_push_advertisement(remote_url, protocol, &mut tracer);
+    }
+    let remote_ref_map: HashMap<String, ObjectId> = remote_refs
+        .iter()
+        .filter(|r| !r.id.is_null())
+        .map(|r| (r.name.clone(), r.id))
+        .collect();
+
+    // A local non-bare destination refuses deleting its checked-out branch by default,
+    // independently of `receive.denyCurrentBranch=warn` (`t5400`).
+    if let Some(dest) = &local_dest {
+        if let Some(branch) = deny_delete_current_branch(dest) {
+            let deletes_branch = deduped.iter().any(|raw| {
+                parse_refspec(raw).ok().is_some_and(|spec| {
+                    spec.is_delete()
+                        && resolve_push_delete_target(&spec.dst, &remote_ref_map)
+                            .map(|dst| dst == branch)
+                            .unwrap_or_else(|_| spec.dst == branch)
+                })
+            });
+            if deletes_branch {
+                eprintln!(
+                    " ! [remote rejected] {} (deletion of the current branch prohibited)",
+                    branch
+                );
+                return Ok(1);
+            }
+        }
+    }
+
     let popts = PushOptions {
         refspecs: deduped,
         force,
         dry_run,
-        protocol: protocol_from_config(repo.config()),
+        protocol,
         ..PushOptions::default()
     };
 
-    let statuses = push(
-        repo.paths(),
-        repo.odb(),
-        repo.refs(),
-        repo.config(),
-        remote_url,
-        &popts,
-    )?;
+    let receive_override = if local_dest.is_some() {
+        receive_pack_cmd.as_ref()
+    } else {
+        None
+    };
+    let statuses = with_receive_pack_command(receive_override, || {
+        push(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            repo.config(),
+            remote_url,
+            &popts,
+        )
+    })?;
+
+    if !dry_run {
+        if let Some(dest) = &local_dest {
+            maybe_auto_gc(dest);
+        }
+    }
 
     if had_duplicate_dst || statuses.iter().any(|(_, s)| s != "ok") {
         return Ok(1);
     }
     Ok(0)
 }
-
