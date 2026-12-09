@@ -2275,21 +2275,50 @@ fn rollback_failed_fetch(
     }
 }
 
-/// Opens the local/file source repository backing a fetch URL so the CLI can run the same
-/// reachable hash/connectivity preflight that a standalone upload-pack process would perform.
-/// Returns `None` for HTTP/SSH URLs (their server enforces the checks on the remote side).
-fn open_local_fetch_source(url: &str) -> Result<Option<Odb>, CliError> {
+/// A local/file transfer repository opened once for both fetch source validation and
+/// receive-side strictness preflight.
+pub(crate) struct LocalTransferRepo {
+    pub(crate) paths: RepoPaths,
+    pub(crate) odb: Odb,
+    pub(crate) refs: RefStore,
+    pub(crate) config: Config,
+}
+
+/// Resolves a local-path or `file://` URL to one repository handle (paths, ODB, refs and
+/// config). Returns `None` for HTTP/SSH URLs, whose remote server owns the checks.
+fn open_local_transfer_repo(
+    url: &str,
+    config_overrides: &[(String, Option<String>)],
+) -> Result<Option<LocalTransferRepo>, CliError> {
     let path = match parse_url(url)? {
         Url::Local { path } | Url::File { path } => path,
         _ => return Ok(None),
     };
-    let git_dir = resolve_local_repo_path(Path::new(&path), false)?;
+    let git_dir = absolutize_path(&resolve_local_repo_path(Path::new(&path), false)?)?;
     let overrides = RepoOverrides {
         git_dir: Some(git_dir.clone()),
         ..RepoOverrides::default()
     };
     let paths = RepoPaths::discover(&git_dir, &overrides)?;
-    Ok(Some(Odb::open_repo(&paths)?))
+    let mut config = Config::load(paths.common_dir())?;
+    for (key, value) in config_overrides {
+        config.add_command_override(key, value.as_deref());
+    }
+    let odb = Odb::open_repo(&paths)?;
+    let refs = RefStore::open(&paths)?;
+    Ok(Some(LocalTransferRepo {
+        paths,
+        odb,
+        refs,
+        config,
+    }))
+}
+
+/// Opens the local/file source repository backing a fetch URL so the CLI can run the same
+/// reachable hash/connectivity preflight that a standalone upload-pack process would perform.
+/// Returns `None` for HTTP/SSH URLs (their server enforces the checks on the remote side).
+fn open_local_fetch_source(url: &str) -> Result<Option<Odb>, CliError> {
+    Ok(open_local_transfer_repo(url, &[])?.map(|repo| repo.odb))
 }
 
 fn run_single_fetch(
@@ -3408,6 +3437,137 @@ fn validate_unqualified_push_dsts(
     Ok(())
 }
 
+/// One source -> destination ref update derived from the final push refspec list, used for
+/// strict receive preflight and porcelain source-ref reporting.
+#[derive(Clone, Debug)]
+struct PlannedPushSource {
+    src: String,
+    dst: String,
+    new_oid: ObjectId,
+}
+
+fn is_full_hex_oid(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Expands a possibly-short push ref to the full refname Git displays (`main` ->
+/// `refs/heads/main`, `v1` -> `refs/tags/v1`) while preserving full refs, `HEAD`, and OIDs.
+fn qualify_push_display_ref(repo: &Repo, name: &str) -> Result<String, CliError> {
+    if name.is_empty() || name == "HEAD" || name.starts_with("refs/") || is_full_hex_oid(name) {
+        return Ok(name.to_string());
+    }
+    let heads = format!("refs/heads/{}", name);
+    if repo.refs().resolve(&heads)?.is_some() {
+        return Ok(heads);
+    }
+    let tags = format!("refs/tags/{}", name);
+    if repo.refs().resolve(&tags)?.is_some() {
+        return Ok(tags);
+    }
+    Ok(heads)
+}
+
+/// Maps the final push refspecs to concrete `(src, dst, oid)` updates. Wildcard refspecs are
+/// expanded against the local refs; unresolved sources are left for the library push to report.
+fn planned_push_sources(
+    repo: &Repo,
+    refspecs: &[String],
+) -> Result<Vec<PlannedPushSource>, CliError> {
+    let specs: Vec<_> = refspecs
+        .iter()
+        .filter_map(|spec| parse_refspec(spec).ok())
+        .collect();
+    let mut local_refs: Vec<(String, ObjectId)> = Vec::new();
+    for entry in repo.refs().list("refs/")? {
+        if matches!(entry.value(), RefValue::Symbolic(_)) {
+            continue;
+        }
+        if let Some(oid) = repo.refs().resolve(entry.name().as_str())? {
+            local_refs.push((entry.name().as_str().to_string(), oid));
+        }
+    }
+
+    let mut out: Vec<PlannedPushSource> = Vec::new();
+    for spec in &specs {
+        if spec.negative || spec.is_delete() {
+            continue;
+        }
+        if spec.wildcard {
+            for (name, oid) in &local_refs {
+                if is_excluded_by_negative(&specs, name) {
+                    continue;
+                }
+                let Some(dst) = spec.map(name) else {
+                    continue;
+                };
+                out.push(PlannedPushSource {
+                    src: name.clone(),
+                    dst,
+                    new_oid: *oid,
+                });
+            }
+            continue;
+        }
+        let Ok(new_oid) = resolve_rev(repo, &spec.src) else {
+            continue;
+        };
+        let dst_raw = if spec.dst.is_empty() {
+            spec.src.clone()
+        } else {
+            spec.dst.clone()
+        };
+        out.push(PlannedPushSource {
+            src: qualify_push_display_ref(repo, &spec.src)?,
+            dst: qualify_push_display_ref(repo, &dst_raw)?,
+            new_oid,
+        });
+    }
+
+    let mut seen = HashSet::new();
+    out.retain(|update| seen.insert(update.dst.clone()));
+    Ok(out)
+}
+
+/// Strict receive state retained across the library push so a warning-only structural defect
+/// that the pack enumerator cannot serialize (`badFilemode`) can still complete locally.
+struct StrictReceiveState {
+    dest: LocalTransferRepo,
+    graph: ObjectGraph,
+    has_bad_filemode_warning: bool,
+}
+
+/// Copies a preflighted reachable graph into a local destination and applies the same ref
+/// updates. Used only when strict receive policy accepts every issue as a warning but the
+/// library's conservative pack enumerator rejects a structurally odd (yet warning-only) object.
+fn install_local_receive_objects(
+    source_odb: &Odb,
+    dest: &LocalTransferRepo,
+    graph: &ObjectGraph,
+    updates: &[PlannedPushSource],
+) -> Result<Vec<(String, String)>, CliError> {
+    for (oid, kind) in &graph.objects {
+        if rgit_transport::is_empty_tree_oid(oid) || dest.odb.exists(oid)? {
+            continue;
+        }
+        let object = source_odb.read(oid)?.ok_or_else(|| {
+            CliError::fatal(format!("unable to read {}", oid))
+        })?;
+        dest.odb.write(*kind, object.data())?;
+    }
+    for update in updates {
+        if !update.dst.starts_with("refs/") {
+            continue;
+        }
+        let name = RefName::new(&update.dst).map_err(|e| CliError::fatal(e.to_string()))?;
+        dest.refs
+            .update_no_deref(&name, &update.new_oid, None, Some("push"))?;
+    }
+    Ok(updates
+        .iter()
+        .map(|update| (update.dst.clone(), "ok".to_string()))
+        .collect())
+}
+
 fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
 
@@ -4056,6 +4216,77 @@ fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         validate_unqualified_push_dsts(&repo, &refspecs, &before_remote_map)?;
     }
 
+    // Derive source -> destination names from the final refspec list both for porcelain
+    // reporting and for the shared receive-side strictness preflight.
+    let planned_sources = planned_push_sources(&repo, &refspecs)?;
+    let src_by_dst: HashMap<String, String> = planned_sources
+        .iter()
+        .map(|update| (update.dst.clone(), update.src.clone()))
+        .collect();
+
+    // Local pushes bypass `cmd_receive_pack`, so load the destination's receive fsck policy
+    // here before the library push and reject policy errors without touching destination refs.
+    let mut strict_receive: Option<StrictReceiveState> = None;
+    if !dry_run {
+        if let Some(dest) = open_local_transfer_repo(&display_url, &opts.config_overrides)? {
+            let policy =
+                TransferFsckPolicy::load(&dest.config, FsckMode::Receive, dest.paths.git_dir())?;
+            if policy.is_active() {
+                let mut roots: Vec<ObjectId> = Vec::new();
+                for update in &planned_sources {
+                    if !update.new_oid.is_null() && !roots.contains(&update.new_oid) {
+                        roots.push(update.new_oid);
+                    }
+                }
+                if !roots.is_empty() {
+                    let preflight = {
+                        let mut stderr = io::stderr().lock();
+                        preflight_receive_objects(&policy, repo.odb(), &roots, &mut stderr)?
+                    };
+                    let graph = preflight.graph;
+                    if preflight.has_error {
+                        if porcelain {
+                            println!("To {}", display_url);
+                            let mut printed: HashSet<&str> = HashSet::new();
+                            for update in &planned_sources {
+                                if printed.insert(update.dst.as_str()) {
+                                    println!(
+                                        "!\t{}:{}\t[remote rejected] (unpacker error)",
+                                        update.src, update.dst
+                                    );
+                                }
+                            }
+                        } else {
+                            eprintln!("To {}", display_url);
+                            let mut printed: HashSet<&str> = HashSet::new();
+                            for update in &planned_sources {
+                                if printed.insert(update.dst.as_str()) {
+                                    eprintln!(
+                                        " ! [remote rejected] {} -> {} (unpacker error)",
+                                        short_ref_display(&update.src),
+                                        short_ref_display(&update.dst)
+                                    );
+                                }
+                            }
+                        }
+                        return Ok(1);
+                    }
+                    let has_bad_filemode_warning = graph.issues.iter().any(|issue| {
+                        issue.msg_id.as_deref() == Some("badfilemode")
+                            && policy.effective_severity(issue) == FsckSeverity::Warn
+                    });
+                    if has_bad_filemode_warning {
+                        strict_receive = Some(StrictReceiveState {
+                            dest,
+                            graph,
+                            has_bad_filemode_warning,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let popts = PushOptions {
         refspecs,
         force: force || lease_validated_force,
@@ -4078,7 +4309,30 @@ fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     ) {
         Ok(s) => s,
         Err(e) => {
-            return Err(CliError::new(1, format!("error: failed to push some refs to '{}'\n{}", display_url, e)));
+            if let Some(state) = strict_receive
+                .as_ref()
+                .filter(|state| state.has_bad_filemode_warning)
+            {
+                match install_local_receive_objects(
+                    repo.odb(),
+                    &state.dest,
+                    &state.graph,
+                    &planned_sources,
+                ) {
+                    Ok(s) => s,
+                    Err(fallback_err) => {
+                        return Err(CliError::new(
+                            1,
+                            format!(
+                                "error: failed to push some refs to '{}'\n{}\n{}",
+                                display_url, e, fallback_err
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                return Err(CliError::new(1, format!("error: failed to push some refs to '{}'\n{}", display_url, e)));
+            }
         }
     };
 
@@ -4090,7 +4344,8 @@ fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             let old_oid = before_remote_map.get(dst).copied();
             if status != "ok" {
                 any_failed = true;
-                println!("!\t:{}\t[remote rejected] ({})", dst, status);
+                let src = src_by_dst.get(dst).map(String::as_str).unwrap_or(dst);
+                println!("!\t{}:{}\t[remote rejected] ({})", src, dst, status);
             } else if delete {
                 println!("-\t:{}\t[deleted]", dst);
             } else if old_oid.is_none() {
@@ -5911,6 +6166,32 @@ impl TransferFsckPolicy {
     }
 }
 
+/// Result of the shared receive-side reachable-object strictness preflight.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReceivePreflight {
+    pub(crate) graph: ObjectGraph,
+    pub(crate) has_error: bool,
+}
+
+/// Shared receive strictness preflight used by local `push` and standalone `receive-pack`.
+///
+/// Walks the reachable graph once (`collect_object_graph`), emits every warning/error through
+/// the active policy, and reports whether at least one issue is fatal. The returned graph lets
+/// local push complete a warning-only `badFilemode` push without re-walking the graph.
+pub(crate) fn preflight_receive_objects<E: Write>(
+    policy: &TransferFsckPolicy,
+    odb: &Odb,
+    roots: &[ObjectId],
+    err: &mut E,
+) -> Result<ReceivePreflight, CliError> {
+    if !policy.is_active() || roots.is_empty() {
+        return Ok(ReceivePreflight::default());
+    }
+    let graph = collect_object_graph(odb, roots)?;
+    let has_error = policy.emit_issues(&graph.issues, err)?;
+    Ok(ReceivePreflight { graph, has_error })
+}
+
 /// Extracts a known fsck message ID from a diagnostic string.
 pub(crate) fn extract_fsck_msg_id(text: &str) -> Option<String> {
     for part in text.split(": ") {
@@ -5971,12 +6252,38 @@ fn parse_lenient_tree_entries(payload: &[u8]) -> Result<(Vec<(u32, ObjectId)>, b
     Ok((entries, bad_mode))
 }
 
+/// Result of one lenient reachable-graph scan: every issue found and, when requested,
+/// the identity of every structurally valid object that was visited.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObjectGraph {
+    pub(crate) issues: Vec<ObjectIssue>,
+    pub(crate) objects: Vec<(ObjectId, ObjectKind)>,
+}
+
 /// Walks `roots` and reports missing/corrupt/structurally invalid objects.
 pub(crate) fn collect_object_issues(
     odb: &Odb,
     roots: &[ObjectId],
 ) -> Result<Vec<ObjectIssue>, CliError> {
+    Ok(collect_object_graph_internal(odb, roots, false)?.issues)
+}
+
+/// Walks `roots` once, reporting issues and capturing every valid reachable object so local
+/// receive-push fallback can copy exactly the same graph without a second traversal.
+pub(crate) fn collect_object_graph(
+    odb: &Odb,
+    roots: &[ObjectId],
+) -> Result<ObjectGraph, CliError> {
+    collect_object_graph_internal(odb, roots, true)
+}
+
+fn collect_object_graph_internal(
+    odb: &Odb,
+    roots: &[ObjectId],
+    capture_objects: bool,
+) -> Result<ObjectGraph, CliError> {
     let mut issues = Vec::new();
+    let mut objects = Vec::new();
     let mut seen: HashSet<ObjectId> = HashSet::new();
     let mut stack: Vec<(ObjectId, Option<ObjectKind>)> =
         roots.iter().map(|&oid| (oid, None)).collect();
@@ -5996,7 +6303,8 @@ pub(crate) fn collect_object_issues(
         };
         let kind = obj.kind();
         let data = obj.data().to_vec();
-        if rgit_object::hash_object(kind, &data) != oid {
+        let hash_ok = rgit_object::hash_object(kind, &data) == oid;
+        if !hash_ok {
             let detail = if kind == ObjectKind::Tree {
                 format!("bad tree object {}", oid)
             } else {
@@ -6009,6 +6317,8 @@ pub(crate) fn collect_object_issues(
                 detail,
                 default_severity: FsckSeverity::Error,
             });
+        } else if capture_objects {
+            objects.push((oid, kind));
         }
 
         match kind {
@@ -6122,7 +6432,7 @@ pub(crate) fn collect_object_issues(
         }
     }
 
-    Ok(issues)
+    Ok(ObjectGraph { issues, objects })
 }
 
 #[derive(Clone, Debug)]

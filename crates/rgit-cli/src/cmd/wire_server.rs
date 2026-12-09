@@ -14,23 +14,26 @@ use crate::cmd::pathspec::{
     load_repo_attributes_for_pathspec, CliPathspec, CliPathspecFlags,
 };
 use crate::cmd::transport::{
-    config_bool, env_protocol_version, open_server_repo, protocol_from_config,
+    config_bool, env_protocol_version, open_server_repo, preflight_receive_objects,
+    protocol_from_config, FsckMode, TransferFsckPolicy,
 };
 use crate::dispatch::split_cmdline;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
+use rgit_hash_zlib::InflateStream;
 use rgit_object::{hash_object, Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
-use rgit_odb_pack::Odb;
+use rgit_odb_pack::{unpack_objects, Odb, UnpackObjectsOptions};
 use rgit_refs_config::{RefStore, RefValue, RepoPaths};
 use rgit_transport::{
     build_invocation_from_env, parse_url, receive_pack, rewrite_url_with_config, upload_archive,
     upload_pack, Packet, PktLineReader, PktLineWriter, ProtocolVersion, ReceivePackOptions,
-    Remote, SidebandReader, SshChild, UploadArchiveOptions, UploadPackOptions, Url,
+    Remote, SidebandReader, SidebandWriter, SshChild, UploadArchiveOptions, UploadPackOptions, Url,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ============================================================================
 // Upload-pack reachable-object validation
@@ -574,6 +577,279 @@ pub(crate) fn cmd_upload_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32,
     Ok(0)
 }
 
+/// One incoming receive-pack ref command parsed from the buffered request.
+struct IncomingReceiveCommand {
+    refname: String,
+    new_oid: ObjectId,
+}
+
+/// Result of preflighting one buffered receive-pack request.
+struct ReceiveRejection {
+    commands: Vec<IncomingReceiveCommand>,
+    unpack_message: Option<String>,
+    use_sideband_64k: bool,
+}
+
+/// Parses the command pkt-line block and returns the byte offset where the packfile starts
+/// plus whether the client negotiated side-band-64k for the status report.
+fn parse_receive_request_commands(
+    request: &[u8],
+) -> Option<(Vec<IncomingReceiveCommand>, usize, bool)> {
+    let mut commands = Vec::new();
+    let mut offset = 0usize;
+    let mut use_sideband_64k = false;
+    loop {
+        let (consumed, packet) = next_raw_packet(request, offset)?;
+        offset += consumed;
+        match packet {
+            RawPacket::Flush => return Some((commands, offset, use_sideband_64k)),
+            RawPacket::Data(raw) => {
+                let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                let (prefix, caps) = match raw.iter().position(|&b| b == 0) {
+                    Some(nul) => (&raw[..nul], Some(&raw[nul + 1..])),
+                    None => (raw, None),
+                };
+                if let Some(caps) = caps {
+                    if let Ok(caps) = std::str::from_utf8(caps) {
+                        use_sideband_64k = caps.split_whitespace().any(|cap| cap == "side-band-64k");
+                    }
+                }
+                let line = std::str::from_utf8(prefix).ok()?;
+                let mut parts = line.split_whitespace();
+                let _old = ObjectId::from_hex(parts.next()?).ok()?;
+                let new_oid = ObjectId::from_hex(parts.next()?).ok()?;
+                let refname = parts.next()?.to_string();
+                commands.push(IncomingReceiveCommand { refname, new_oid });
+            }
+            RawPacket::Delim | RawPacket::ResponseEnd => return None,
+        }
+    }
+}
+
+fn read_receive_byte<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> io::Result<u8> {
+    let mut byte = [0u8; 1];
+    reader.read_exact(&mut byte)?;
+    out.push(byte[0]);
+    Ok(byte[0])
+}
+
+/// Reads exactly one pkt-line command block (through its flush) without waiting for EOF.
+fn read_receive_command_block<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut len_bytes = [0u8; 4];
+        match reader.read_exact(&mut len_bytes) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && out.is_empty() => {
+                return Ok(out)
+            }
+            Err(err) => return Err(err),
+        }
+        let len = std::str::from_utf8(&len_bytes)
+            .ok()
+            .and_then(|text| usize::from_str_radix(text, 16).ok())
+            .filter(|len| *len == 0 || *len >= 4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad receive packet length"))?;
+        out.extend_from_slice(&len_bytes);
+        if len == 0 {
+            return Ok(out);
+        }
+        let mut payload = vec![0u8; len - 4];
+        reader.read_exact(&mut payload)?;
+        out.extend_from_slice(&payload);
+    }
+}
+
+/// Reads one raw packfile exactly, stopping after the 20-byte trailer. This never waits for
+/// EOF, so interactive SSH receive-pack (bidirectional pipe) can be preflighted safely.
+fn read_receive_pack_stream<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut header = [0u8; 12];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    if &header[0..4] != b"PACK" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "receive request pack is not PACK",
+        ));
+    }
+    let object_count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    out.extend_from_slice(&header);
+
+    for _ in 0..object_count {
+        let mut first = read_receive_byte(reader, out)?;
+        let object_type = (first >> 4) & 0x07;
+        while first & 0x80 != 0 {
+            first = read_receive_byte(reader, out)?;
+        }
+        match object_type {
+            6 => {
+                let mut byte = read_receive_byte(reader, out)?;
+                while byte & 0x80 != 0 {
+                    byte = read_receive_byte(reader, out)?;
+                }
+            }
+            7 => {
+                let mut base = [0u8; 20];
+                reader.read_exact(&mut base)?;
+                out.extend_from_slice(&base);
+            }
+            _ => {}
+        }
+
+        let mut inflater = InflateStream::new();
+        let mut scratch = Vec::new();
+        while !inflater.is_finished() {
+            let (consumed, available_len) = {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated receive pack stream",
+                    ));
+                }
+                let consumed = inflater
+                    .update_into(available, &mut scratch)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+                if consumed > 0 {
+                    out.extend_from_slice(&available[..consumed]);
+                }
+                scratch.clear();
+                (consumed, available.len())
+            };
+            if consumed == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("pack inflater stalled with {} bytes available", available_len),
+                ));
+            }
+            reader.consume(consumed);
+        }
+    }
+
+    let mut trailer = [0u8; 20];
+    reader.read_exact(&mut trailer)?;
+    out.extend_from_slice(&trailer);
+    Ok(())
+}
+
+/// Buffers one interactive receive-pack command block plus its packfile (no EOF dependency).
+fn read_interactive_receive_request<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut request = read_receive_command_block(reader)?;
+    let Some((commands, _, _)) = parse_receive_request_commands(&request) else {
+        return Ok(request);
+    };
+    if commands.iter().any(|command| !command.new_oid.is_null()) {
+        read_receive_pack_stream(reader, &mut request)?;
+    }
+    Ok(request)
+}
+
+static RECEIVE_PREFLIGHT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Preflights a fully buffered receive-pack request against the active receive fsck policy.
+///
+/// The incoming pack (if any) is unpacked into a private quarantine object directory whose
+/// `info/alternates` points back at the destination store, then the shared reachable-object
+/// preflight walks the newly written tips. On success the caller replays the untouched request
+/// through the library receive-pack; on failure nothing is installed in the destination.
+fn preflight_receive_request(
+    policy: &TransferFsckPolicy,
+    paths: &RepoPaths,
+    odb: &Odb,
+    request: &[u8],
+) -> Result<Option<ReceiveRejection>, CliError> {
+    let Some((commands, pack_offset, use_sideband_64k)) =
+        parse_receive_request_commands(request)
+    else {
+        return Ok(None);
+    };
+
+    let mut roots: Vec<ObjectId> = commands
+        .iter()
+        .filter(|command| !command.new_oid.is_null())
+        .map(|command| command.new_oid)
+        .collect();
+    roots.sort();
+    roots.dedup();
+
+    let mut temp_root: Option<PathBuf> = None;
+    let mut scan_odb: Option<Odb> = None;
+    if pack_offset < request.len() && !roots.is_empty() {
+        let seq = RECEIVE_PREFLIGHT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = paths.object_dir().join(format!(
+            ".rgit-receive-preflight-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("info"))?;
+        fs::write(root.join("info").join("alternates"), b"..\n")?;
+        let pack_path = root.join("incoming.pack");
+        fs::write(&pack_path, &request[pack_offset..])?;
+        let quarantine = Odb::open(&root)?;
+        if let Err(err) = unpack_objects(&quarantine, &pack_path, &UnpackObjectsOptions::default())
+        {
+            let _ = fs::remove_dir_all(&root);
+            return Ok(Some(ReceiveRejection {
+                commands,
+                unpack_message: Some(err.to_string()),
+                use_sideband_64k,
+            }));
+        }
+        temp_root = Some(root);
+        scan_odb = Some(quarantine);
+    }
+
+    let scan = scan_odb.as_ref().unwrap_or(odb);
+    let preflight = {
+        let mut stderr = io::stderr().lock();
+        preflight_receive_objects(policy, scan, &roots, &mut stderr)?
+    };
+    if let Some(root) = temp_root {
+        let _ = fs::remove_dir_all(root);
+    }
+    if preflight.has_error {
+        Ok(Some(ReceiveRejection {
+            commands,
+            unpack_message: None,
+            use_sideband_64k,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_receive_rejection<W: Write>(
+    writer: &mut W,
+    rejection: &ReceiveRejection,
+) -> Result<(), CliError> {
+    let mut report = Vec::new();
+    {
+        let mut pkt = PktLineWriter::new(&mut report);
+        match &rejection.unpack_message {
+            Some(message) => pkt.write_text(&format!("unpack {}", message))?,
+            None => pkt.write_text("unpack ok")?,
+        }
+        for command in &rejection.commands {
+            pkt.write_text(&format!("ng {} unpacker error", command.refname))?;
+        }
+        pkt.write_flush()?;
+    }
+    if rejection.use_sideband_64k {
+        let mut sideband = SidebandWriter::new(PktLineWriter::new(writer));
+        sideband.write_data(&report)?;
+        sideband.write_flush()?;
+        sideband.flush()?;
+    } else {
+        writer.write_all(&report)?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_receive_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     Repo::apply_chdirs(opts)?;
 
@@ -645,10 +921,52 @@ pub(crate) fn cmd_receive_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32
 
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
 
-    receive_pack(&paths, &odb, &refs, &mut reader, &mut writer, &rp_opts)?;
+    // Receive-mode strictness is opt-in (`receive.fsckObjects` / `transfer.fsckObjects`).
+    // Inactive policy keeps the historical transparent streaming pass-through.
+    let policy = TransferFsckPolicy::load(&config, FsckMode::Receive, paths.git_dir())?;
+    if !policy.is_active() {
+        let mut reader = BufReader::new(stdin.lock());
+        receive_pack(&paths, &odb, &refs, &mut reader, &mut writer, &rp_opts)?;
+        writer.flush()?;
+        return Ok(0);
+    }
+
+    if advertise_refs {
+        let mut reader = BufReader::new(Cursor::new(Vec::new()));
+        receive_pack(&paths, &odb, &refs, &mut reader, &mut writer, &rp_opts)?;
+        writer.flush()?;
+        return Ok(0);
+    }
+
+    // Interactive receive-pack: advertise first, then read exactly one command block plus
+    // packfile (never waiting for pipe EOF) so it can be preflighted before any ref update.
+    let mut request = Vec::new();
+    if stateless_rpc {
+        stdin.lock().read_to_end(&mut request)?;
+    } else {
+        let mut reader = BufReader::new(Cursor::new(Vec::new()));
+        let mut adv_opts = rp_opts.clone();
+        adv_opts.advertise_refs = true;
+        receive_pack(&paths, &odb, &refs, &mut reader, &mut writer, &adv_opts)?;
+        writer.flush()?;
+        let stdin_lock = stdin.lock();
+        let mut request_reader = BufReader::new(stdin_lock);
+        request = read_interactive_receive_request(&mut request_reader)?;
+        if request.is_empty() {
+            return Ok(0);
+        }
+    }
+    if let Some(rejection) = preflight_receive_request(&policy, &paths, &odb, &request)? {
+        write_receive_rejection(&mut writer, &rejection)?;
+        return Ok(0);
+    }
+
+    let mut reader = BufReader::new(Cursor::new(request));
+    let mut replay_opts = rp_opts;
+    replay_opts.stateless_rpc = true;
+    receive_pack(&paths, &odb, &refs, &mut reader, &mut writer, &replay_opts)?;
     writer.flush()?;
     Ok(0)
 }
