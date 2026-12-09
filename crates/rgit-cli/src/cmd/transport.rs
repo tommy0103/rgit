@@ -403,7 +403,7 @@ pub(crate) fn list_all_remotes(
     Ok(out)
 }
 
-fn env_protocol_version() -> Option<ProtocolVersion> {
+pub(crate) fn env_protocol_version() -> Option<ProtocolVersion> {
     env::var("GIT_PROTOCOL")
         .ok()
         .and_then(|v| ProtocolVersion::parse_env(&v))
@@ -413,7 +413,7 @@ fn env_protocol_version() -> Option<ProtocolVersion> {
 ///
 /// When `strict` is `false`: tries `<dir>/.git`, `<dir>`, and `<dir>.git`.
 /// When `strict` is `true`: tries `<dir>` directly only.
-fn open_server_repo(
+pub(crate) fn open_server_repo(
     opts: &GlobalOpts,
     dir: &Path,
     strict: bool,
@@ -517,11 +517,10 @@ pub(crate) fn upload_pack_is_strict(upload_pack_cmd: Option<&str>) -> bool {
     let Some(cmd) = upload_pack_cmd else {
         return false;
     };
-    if let Ok(tokens) = split_cmdline(cmd) {
-        tokens.iter().any(|t| t == "--strict")
-    } else {
-        cmd.split_whitespace().any(|t| t == "--strict")
+    if let Ok(parsed) = BuiltinPackCommand::parse(cmd) {
+        return parsed.args.iter().any(|t| t == "--strict");
     }
+    cmd.split_whitespace().any(|t| t == "--strict")
 }
 
 pub(crate) fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
@@ -6242,6 +6241,1165 @@ mod tests {
             .unwrap();
         assert_eq!(run(&opts, "pull", &s(&[&remote_url, "side"])).unwrap(), 0);
         assert_eq!(refs.resolve("HEAD").unwrap(), Some(c3));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// ============================================================================
+// Shared strict-transfer fsck policy, object defect walker, packet tracer, and
+// builtin upload-pack/receive-pack command parser.
+// ============================================================================
+
+/// Message IDs understood by Git 2.39.5's `fsck.<msg-id>` configuration.
+const KNOWN_FSCK_MSG_IDS: &[&str] = &[
+    "badDate",
+    "badDateOverflow",
+    "badEmail",
+    "badFilemode",
+    "badName",
+    "badObjectSha1",
+    "badParentSha1",
+    "badTagName",
+    "badTimezone",
+    "badTree",
+    "badTreeSha1",
+    "badType",
+    "duplicateEntries",
+    "emptyName",
+    "extraHeaderEntry",
+    "fullPathname",
+    "gitattributesBlob",
+    "gitattributesLarge",
+    "gitattributesLineLength",
+    "gitattributesMissing",
+    "gitattributesSymlink",
+    "gitignoreSymlink",
+    "gitmodulesBlob",
+    "gitmodulesLarge",
+    "gitmodulesMissing",
+    "gitmodulesName",
+    "gitmodulesParse",
+    "gitmodulesPath",
+    "gitmodulesSymlink",
+    "gitmodulesUpdate",
+    "gitmodulesUrl",
+    "hasDot",
+    "hasDotdot",
+    "hasDotgit",
+    "mailmapSymlink",
+    "missingAuthor",
+    "missingCommitter",
+    "missingEmail",
+    "missingNameBeforeEmail",
+    "missingObject",
+    "missingSpaceBeforeDate",
+    "missingSpaceBeforeEmail",
+    "missingTag",
+    "missingTagEntry",
+    "missingTaggerEntry",
+    "missingTree",
+    "missingType",
+    "missingTypeEntry",
+    "multipleAuthors",
+    "nulInCommit",
+    "nulInHeader",
+    "nullSha1",
+    "treeNotSorted",
+    "unknownType",
+    "unterminatedHeader",
+    "zeroPaddedDate",
+    "zeroPaddedFilemode",
+];
+
+fn known_fsck_msg_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    KNOWN_FSCK_MSG_IDS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(&lower))
+}
+
+/// Which fsck configuration family a policy is loaded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FsckMode {
+    /// `git fsck` itself: `fsck.*` only.
+    Fsck,
+    /// Fetching: `fetch.fsck.*`, falling back to `transfer.fsckObjects`.
+    Fetch,
+    /// Receiving/pushing: `receive.fsck.*`, falling back to `transfer.fsckObjects`.
+    Receive,
+}
+
+impl FsckMode {
+    fn section(self) -> &'static str {
+        match self {
+            FsckMode::Fsck => "fsck",
+            FsckMode::Fetch => "fetch.fsck",
+            FsckMode::Receive => "receive.fsck",
+        }
+    }
+
+    fn specific_objects_key(self) -> Option<&'static str> {
+        match self {
+            FsckMode::Fsck => None,
+            FsckMode::Fetch => Some("fetch.fsckobjects"),
+            FsckMode::Receive => Some("receive.fsckobjects"),
+        }
+    }
+
+    fn unknown_msg_warning(self, id: &str) -> Option<String> {
+        match self {
+            FsckMode::Fsck => None,
+            FsckMode::Fetch => Some(format!("warning: Skipping unknown msg id '{}'", id)),
+            FsckMode::Receive => Some(format!("warning: skipping unknown msg id '{}'", id)),
+        }
+    }
+}
+
+/// Severity assigned to one fsck message ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FsckSeverity {
+    Ignore,
+    Warn,
+    Error,
+}
+
+impl FsckSeverity {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ignore" => Some(FsckSeverity::Ignore),
+            "warn" => Some(FsckSeverity::Warn),
+            "error" => Some(FsckSeverity::Error),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            FsckSeverity::Ignore => "ignore",
+            FsckSeverity::Warn => "warning",
+            FsckSeverity::Error => "error",
+        }
+    }
+}
+
+/// One structural/object defect found while walking an object graph.
+#[derive(Clone, Debug)]
+pub(crate) struct ObjectIssue {
+    pub(crate) oid: ObjectId,
+    pub(crate) kind: Option<ObjectKind>,
+    pub(crate) msg_id: Option<String>,
+    pub(crate) detail: String,
+    pub(crate) default_severity: FsckSeverity,
+}
+
+impl ObjectIssue {
+    /// Formats this issue as `warning/error in <kind> <oid>: <detail>`.
+    pub(crate) fn line(&self, severity: FsckSeverity) -> String {
+        match self.kind {
+            Some(kind) => format!(
+                "{} in {} {}: {}",
+                severity.label(),
+                kind.as_str(),
+                self.oid,
+                self.detail
+            ),
+            None => format!("{}: {}", severity.label(), self.detail),
+        }
+    }
+}
+
+/// Unified parser for `transfer.fsckObjects`, `fetch/receive.fsckObjects`,
+/// `*.fsck.skipList`, and `*.fsck.<msg-id>` severity overrides.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TransferFsckPolicy {
+    mode: Option<FsckMode>,
+    active: bool,
+    skip: HashSet<ObjectId>,
+    severities: std::collections::HashMap<String, FsckSeverity>,
+}
+
+impl TransferFsckPolicy {
+    /// Loads the policy for `mode`. `skip_base` is the directory against which relative
+    /// skip-list paths are resolved (`cwd` for fsck/fetch, `$GIT_DIR` for receive-pack).
+    pub(crate) fn load(
+        config: &Config,
+        mode: FsckMode,
+        skip_base: &Path,
+    ) -> Result<Self, CliError> {
+        let active = match mode {
+            FsckMode::Fsck => true,
+            FsckMode::Fetch | FsckMode::Receive => {
+                let specific = mode
+                    .specific_objects_key()
+                    .and_then(|key| config.get_bool(key))
+                    .and_then(|r| r.ok());
+                let transfer = config
+                    .get_bool("transfer.fsckobjects")
+                    .and_then(|r| r.ok());
+                specific.or(transfer).unwrap_or(false)
+            }
+        };
+
+        let mut policy = TransferFsckPolicy {
+            mode: Some(mode),
+            active,
+            skip: HashSet::new(),
+            severities: std::collections::HashMap::new(),
+        };
+
+        let prefix = format!("{}.", mode.section());
+        for (_scope, key, value) in config.entries() {
+            let Some(raw_id) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if raw_id.contains('.') || raw_id == "skiplist" || raw_id == "fsckobjects" {
+                continue;
+            }
+            let id = raw_id.to_ascii_lowercase();
+            if !known_fsck_msg_id(&id) {
+                if let Some(msg) = mode.unknown_msg_warning(&id) {
+                    eprintln!("{}", msg);
+                    continue;
+                }
+                return Err(CliError::fatal(format!("Unhandled message id: {}", id)));
+            }
+            let Some(raw_value) = value.as_deref() else {
+                continue;
+            };
+            let Some(severity) = FsckSeverity::parse(raw_value) else {
+                return Err(CliError::fatal(format!(
+                    "Unknown fsck message type: '{}'",
+                    raw_value
+                )));
+            };
+            if id == "unterminatedheader" && severity != FsckSeverity::Error {
+                return Err(CliError::fatal(format!("Cannot demote {}", id)));
+            }
+            policy.severities.insert(id, severity);
+        }
+
+        if active {
+            let skip_key = format!("{}.skiplist", mode.section());
+            for raw_path in config.get_all(&skip_key) {
+                let path = Path::new(&raw_path);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    skip_base.join(path)
+                };
+                let text = match fs::read_to_string(&resolved) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return Err(CliError::fatal(format!(
+                            "could not open object name list: {}",
+                            raw_path
+                        )));
+                    }
+                };
+                for raw_line in text.lines() {
+                    let line = raw_line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let token = line.split_whitespace().next().unwrap_or("");
+                    if token.len() != 40 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(CliError::fatal(format!(
+                            "invalid object name: {}",
+                            token
+                        )));
+                    }
+                    let oid = ObjectId::from_hex(token)
+                        .map_err(|_| CliError::fatal(format!("invalid object name: {}", token)))?;
+                    policy.skip.insert(oid);
+                }
+            }
+        }
+
+        Ok(policy)
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn is_skipped(&self, oid: &ObjectId) -> bool {
+        self.skip.contains(oid)
+    }
+
+    pub(crate) fn severity_for(&self, msg_id: &str) -> FsckSeverity {
+        self.severities
+            .get(&msg_id.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(FsckSeverity::Error)
+    }
+
+    /// Effective severity for an issue, honoring skip-list and `<msg-id>` overrides.
+    pub(crate) fn effective_severity(&self, issue: &ObjectIssue) -> FsckSeverity {
+        if self.skip.contains(&issue.oid) {
+            return FsckSeverity::Ignore;
+        }
+        match &issue.msg_id {
+            Some(id) => self
+                .severities
+                .get(&id.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(issue.default_severity),
+            None => issue.default_severity,
+        }
+    }
+
+    /// Writes all non-ignored issues. Returns `true` when at least one error was emitted.
+    pub(crate) fn emit_issues<E: Write>(
+        &self,
+        issues: &[ObjectIssue],
+        err: &mut E,
+    ) -> io::Result<bool> {
+        let mut has_error = false;
+        for issue in issues {
+            let severity = self.effective_severity(issue);
+            match severity {
+                FsckSeverity::Ignore => {}
+                FsckSeverity::Warn => writeln!(err, "{}", issue.line(severity))?,
+                FsckSeverity::Error => {
+                    has_error = true;
+                    writeln!(err, "{}", issue.line(severity))?;
+                }
+            }
+        }
+        Ok(has_error)
+    }
+
+    /// Walks every object reachable from `roots`, collecting missing, corrupt, and
+    /// structurally invalid objects.
+    pub(crate) fn check_reachable(
+        &self,
+        odb: &Odb,
+        roots: &[ObjectId],
+    ) -> Result<Vec<ObjectIssue>, CliError> {
+        if !self.active {
+            return Ok(Vec::new());
+        }
+        collect_object_issues(odb, roots)
+    }
+}
+
+/// Extracts a known fsck message ID from a diagnostic string.
+pub(crate) fn extract_fsck_msg_id(text: &str) -> Option<String> {
+    for part in text.split(": ") {
+        let token = part.split_whitespace().next().unwrap_or("");
+        if known_fsck_msg_id(token) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn missing_object_issue(oid: ObjectId, expected: Option<ObjectKind>) -> ObjectIssue {
+    let detail = match expected {
+        Some(ObjectKind::Tree) => format!("bad tree object {}", oid),
+        Some(ObjectKind::Commit) => format!("bad commit object {}", oid),
+        _ => format!("unable to read {}", oid),
+    };
+    ObjectIssue {
+        oid,
+        kind: expected,
+        msg_id: None,
+        detail,
+        default_severity: FsckSeverity::Error,
+    }
+}
+
+fn parse_lenient_tree_entries(payload: &[u8]) -> Result<(Vec<(u32, ObjectId)>, bool), String> {
+    let mut entries = Vec::new();
+    let mut bad_mode = false;
+    let mut cursor = 0usize;
+    while cursor < payload.len() {
+        let rest = &payload[cursor..];
+        let space = rest
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| "tree entry missing space after mode".to_string())?;
+        let mode_bytes = &rest[..space];
+        let mode_str = std::str::from_utf8(mode_bytes)
+            .map_err(|_| "non-ASCII tree mode".to_string())?;
+        let mode = u32::from_str_radix(mode_str, 8)
+            .map_err(|_| format!("invalid octal mode: {}", mode_str))?;
+        if FileMode::from_tree_octal(mode).is_none() {
+            bad_mode = true;
+        }
+        let after_space = &rest[space + 1..];
+        let nul = after_space
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "tree entry missing NUL after name".to_string())?;
+        let oid_start = space + 1 + nul + 1;
+        if rest.len() < oid_start + 20 {
+            return Err("truncated object id in tree entry".to_string());
+        }
+        let oid = ObjectId::from_bytes(rest[oid_start..oid_start + 20].try_into().unwrap());
+        entries.push((mode, oid));
+        cursor += oid_start + 20;
+    }
+    Ok((entries, bad_mode))
+}
+
+/// Walks `roots` and reports missing/corrupt/structurally invalid objects.
+pub(crate) fn collect_object_issues(
+    odb: &Odb,
+    roots: &[ObjectId],
+) -> Result<Vec<ObjectIssue>, CliError> {
+    let mut issues = Vec::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut stack: Vec<(ObjectId, Option<ObjectKind>)> =
+        roots.iter().map(|&oid| (oid, None)).collect();
+
+    while let Some((oid, expected)) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let Some(obj) = odb.read(&oid)? else {
+            issues.push(missing_object_issue(oid, expected));
+            continue;
+        };
+        let kind = obj.kind();
+        let data = obj.data().to_vec();
+        if rgit_object::hash_object(kind, &data) != oid {
+            let detail = if kind == ObjectKind::Tree {
+                format!("bad tree object {}", oid)
+            } else {
+                format!("unable to read {}", oid)
+            };
+            issues.push(ObjectIssue {
+                oid,
+                kind: Some(kind),
+                msg_id: None,
+                detail,
+                default_severity: FsckSeverity::Error,
+            });
+        }
+
+        match kind {
+            ObjectKind::Blob => {}
+            ObjectKind::Commit => {
+                match Commit::parse(&data) {
+                    Ok(commit) => {
+                        stack.push((*commit.tree(), Some(ObjectKind::Tree)));
+                        for &parent in commit.parents() {
+                            stack.push((parent, Some(ObjectKind::Commit)));
+                        }
+                    }
+                    Err(_) => {
+                        issues.push(ObjectIssue {
+                            oid,
+                            kind: Some(kind),
+                            msg_id: None,
+                            detail: format!("bad commit object {}", oid),
+                            default_severity: FsckSeverity::Error,
+                        });
+                        let lc = crate::cmd::pretty::LenientCommit::parse(&data);
+                        if let Some(tree) = lc.tree {
+                            stack.push((tree, Some(ObjectKind::Tree)));
+                        }
+                        for parent in lc.parents {
+                            stack.push((parent, Some(ObjectKind::Commit)));
+                        }
+                    }
+                }
+                for ident_err in crate::cmd::pretty::validate_commit_ident_headers_fsck(&oid, &data)
+                {
+                    let detail = ident_err
+                        .split_once(": ")
+                        .map(|(_, rest)| rest.to_string())
+                        .unwrap_or(ident_err.clone());
+                    let msg_id = extract_fsck_msg_id(&ident_err);
+                    let default_severity = if msg_id.as_deref() == Some("missingtaggerentry") {
+                        FsckSeverity::Warn
+                    } else {
+                        FsckSeverity::Error
+                    };
+                    issues.push(ObjectIssue {
+                        oid,
+                        kind: Some(kind),
+                        msg_id,
+                        detail,
+                        default_severity,
+                    });
+                }
+            }
+            ObjectKind::Tree => match parse_lenient_tree_entries(&data) {
+                Ok((entries, bad_mode)) => {
+                    if bad_mode {
+                        issues.push(ObjectIssue {
+                            oid,
+                            kind: Some(kind),
+                            msg_id: Some("badfilemode".to_string()),
+                            detail: "badFilemode: contains bad file modes".to_string(),
+                            default_severity: FsckSeverity::Warn,
+                        });
+                    }
+                    for (mode, entry_oid) in entries {
+                        match FileMode::from_tree_octal(mode) {
+                            Some(FileMode::Tree) => {
+                                stack.push((entry_oid, Some(ObjectKind::Tree)));
+                            }
+                            Some(FileMode::Gitlink) => {}
+                            _ => stack.push((entry_oid, Some(ObjectKind::Blob))),
+                        }
+                    }
+                }
+                Err(_) => issues.push(ObjectIssue {
+                    oid,
+                    kind: Some(kind),
+                    msg_id: None,
+                    detail: format!("bad tree object {}", oid),
+                    default_severity: FsckSeverity::Error,
+                }),
+            },
+            ObjectKind::Tag => match Tag::parse(&data) {
+                Ok(tag) => {
+                    stack.push((*tag.object(), Some(tag.target_kind())));
+                    if tag.tagger().is_none() {
+                        issues.push(ObjectIssue {
+                            oid,
+                            kind: Some(kind),
+                            msg_id: Some("missingtaggerentry".to_string()),
+                            detail:
+                                "missingTaggerEntry: invalid format - expected 'tagger' line"
+                                    .to_string(),
+                            default_severity: FsckSeverity::Warn,
+                        });
+                    }
+                }
+                Err(_) => issues.push(ObjectIssue {
+                    oid,
+                    kind: Some(kind),
+                    msg_id: None,
+                    detail: format!("bad tag object {}", oid),
+                    default_severity: FsckSeverity::Error,
+                }),
+            },
+        }
+    }
+
+    Ok(issues)
+}
+
+#[derive(Clone, Debug)]
+enum TraceTarget {
+    Stderr,
+    File(PathBuf),
+    Fd(i32),
+}
+
+impl TraceTarget {
+    fn from_env(key: &str) -> Option<Self> {
+        let value = env::var_os(key)?;
+        TraceTarget::from_value(&value.to_string_lossy())
+    }
+
+    /// Decodes a `GIT_TRACE*` target value: disabled (`0`/false/off/no/empty),
+    /// stderr (`1`/`2`/true/yes/on), a file path, or an integer file descriptor.
+    fn from_value(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "off" | "no" => None,
+            "1" | "2" | "true" | "yes" | "on" => Some(TraceTarget::Stderr),
+            other => {
+                if let Ok(fd) = other.parse::<i32>() {
+                    if fd >= 0 {
+                        return Some(TraceTarget::Fd(fd));
+                    }
+                }
+                Some(TraceTarget::File(PathBuf::from(trimmed)))
+            }
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        match self {
+            TraceTarget::Stderr => eprint!("{}", text),
+            TraceTarget::File(path) => {
+                if let Ok(mut file) = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = file.write_all(text.as_bytes());
+                }
+            }
+            TraceTarget::Fd(fd) => {
+                let fd_path = if cfg!(target_os = "linux") {
+                    format!("/proc/self/fd/{}", fd)
+                } else {
+                    format!("/dev/fd/{}", fd)
+                };
+                if let Ok(mut file) = fs::OpenOptions::new().write(true).open(fd_path) {
+                    let _ = file.write_all(text.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight `GIT_TRACE_PACKET` / `GIT_TRACE` logger with zero overhead when unset.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PacketTracer {
+    packet: Option<TraceTarget>,
+    trace: Option<TraceTarget>,
+}
+
+impl PacketTracer {
+    pub(crate) fn from_env() -> Self {
+        PacketTracer {
+            packet: TraceTarget::from_env("GIT_TRACE_PACKET"),
+            trace: TraceTarget::from_env("GIT_TRACE"),
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.packet.is_some() || self.trace.is_some()
+    }
+
+    /// Traces one decoded pkt-line payload (`direction` is e.g. `upload-pack<`).
+    pub(crate) fn packet(&mut self, direction: &str, payload: &[u8]) {
+        let Some(target) = self.packet.as_mut() else {
+            return;
+        };
+        let text = String::from_utf8_lossy(payload);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        target.write(&format!("packet:          {} {}\n", direction, text));
+    }
+
+    /// Traces one flush/delim/response-end marker.
+    pub(crate) fn packet_marker(&mut self, direction: &str, marker: &str) {
+        let Some(target) = self.packet.as_mut() else {
+            return;
+        };
+        target.write(&format!("packet:          {} {}\n", direction, marker));
+    }
+
+    /// Emits a generic `GIT_TRACE` line (e.g. `run_command` or builtin dispatch).
+    pub(crate) fn trace(&mut self, line: &str) {
+        let Some(target) = self.trace.as_mut() else {
+            return;
+        };
+        target.write(&format!("trace: {}\n", line));
+    }
+}
+
+/// Parsed builtin `git upload-pack` / `git receive-pack` invocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuiltinPackCommand {
+    pub(crate) env: Vec<(String, Option<String>)>,
+    pub(crate) config: Vec<String>,
+    pub(crate) service: String,
+    pub(crate) args: Vec<String>,
+}
+
+impl BuiltinPackCommand {
+    /// Parses `--upload-pack` / `--receive-pack` strings such as
+    /// `git -c k=v upload-pack`, `ENV=VAL git-upload-pack`, or
+    /// `unset VAR; git-receive-pack`. External commands are rejected cleanly.
+    pub(crate) fn parse(command: &str) -> Result<Self, CliError> {
+        let tokens = split_cmdline(command)
+            .map_err(|e| CliError::fatal(format!("bad transport command '{}': {}", command, e)))?;
+        let mut parsed = BuiltinPackCommand::default();
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let token = tokens[idx].as_str();
+            if token == "unset" {
+                idx += 1;
+                let Some(name) = tokens.get(idx) else {
+                    return Err(CliError::fatal("bad 'unset' in transport command"));
+                };
+                let name = name.trim_end_matches(';').trim();
+                if !name.is_empty() {
+                    parsed.env.push((name.to_string(), None));
+                }
+                idx += 1;
+                continue;
+            }
+            if let Some((name, value)) = token.split_once('=') {
+                if !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    parsed.env.push((name.to_string(), Some(value.to_string())));
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let Some(command_token) = tokens.get(idx) else {
+            return Err(CliError::fatal("empty transport command"));
+        };
+        let basename = command_token.rsplit('/').next().unwrap_or(command_token);
+        idx += 1;
+        let service = if basename == "git" {
+            while let Some(arg) = tokens.get(idx) {
+                if arg == "-c" {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        return Err(CliError::fatal("'-c' requires a value in transport command"));
+                    };
+                    parsed.config.push(value.clone());
+                    idx += 2;
+                } else if let Some(value) = arg.strip_prefix("-c") {
+                    if !value.is_empty() {
+                        parsed.config.push(value.to_string());
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let Some(sub) = tokens.get(idx) else {
+                return Err(CliError::fatal("missing subcommand in transport command"));
+            };
+            idx += 1;
+            sub.clone()
+        } else if let Some(stripped) = basename.strip_prefix("git-") {
+            stripped.to_string()
+        } else {
+            return Err(CliError::fatal(format!(
+                "transport: cannot execute '{}'",
+                command_token
+            )));
+        };
+
+        if !matches!(
+            service.as_str(),
+            "upload-pack" | "receive-pack" | "upload-archive"
+        ) {
+            return Err(CliError::fatal(format!(
+                "transport: cannot execute '{}'",
+                service
+            )));
+        }
+
+        parsed.service = service;
+        parsed.args = tokens[idx..].to_vec();
+        Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod transfer_foundation_tests {
+    use super::*;
+    use rgit_refs_config::ConfigScope;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FOUNDATION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(prefix: &str) -> PathBuf {
+        let seq = FOUNDATION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "rgit_cli_transport_foundation_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn oid(byte: u8) -> ObjectId {
+        ObjectId::from_bytes([byte; 20])
+    }
+
+    fn config_with(entries: &[(&str, &str)]) -> Config {
+        let mut config = Config::new();
+        for (key, value) in entries {
+            config.set(ConfigScope::Command, key, value).unwrap();
+        }
+        config
+    }
+
+    #[test]
+    fn skip_list_accepts_comments_whitespace_and_arbitrary_order() {
+        let root = temp_root("skiplist_ok");
+        let first = oid(0x11);
+        let second = oid(0x22);
+        let third = oid(0x33);
+        let list_a = root.join("SKIP.unsorted");
+        let list_b = root.join("SKIP.extra");
+        fs::write(
+            &list_a,
+            format!(
+                "# a comment\n\n   \n  # indented comment\n{} # trailing comment\n\t{}\n",
+                second, first
+            ),
+        )
+        .unwrap();
+        fs::write(&list_b, format!("{}\n", third)).unwrap();
+        let config = config_with(&[
+            ("fsck.skipList", list_a.to_str().unwrap()),
+            ("fsck.skipList", list_b.to_str().unwrap()),
+            ("fsck.missingEmail", "warn"),
+        ]);
+
+        let policy = TransferFsckPolicy::load(&config, FsckMode::Fsck, &root).unwrap();
+        assert!(policy.is_active());
+        assert!(policy.is_skipped(&first));
+        assert!(policy.is_skipped(&second));
+        assert!(policy.is_skipped(&third));
+        assert!(!policy.is_skipped(&oid(0x44)));
+        assert_eq!(policy.severity_for("missingEmail"), FsckSeverity::Warn);
+        assert_eq!(policy.severity_for("MISSINGEMAIL"), FsckSeverity::Warn);
+        assert_eq!(policy.severity_for("unknownId"), FsckSeverity::Error);
+
+        let skipped_issue = ObjectIssue {
+            oid: second,
+            kind: Some(ObjectKind::Commit),
+            msg_id: Some("missingemail".to_string()),
+            detail: "missingEmail: invalid author/committer line".to_string(),
+            default_severity: FsckSeverity::Error,
+        };
+        assert_eq!(
+            policy.effective_severity(&skipped_issue),
+            FsckSeverity::Ignore
+        );
+        let mut sink = Vec::new();
+        assert!(!policy.emit_issues(&[skipped_issue], &mut sink).unwrap());
+        assert!(sink.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_list_errors_match_upstream_messages() {
+        let root = temp_root("skiplist_errors");
+
+        let missing = config_with(&[("fsck.skipList", "does-not-exist")]);
+        let err = TransferFsckPolicy::load(&missing, FsckMode::Fsck, &root).unwrap_err();
+        assert_eq!(err.code, 128);
+        assert_eq!(err.message, "could not open object name list: does-not-exist");
+
+        let invalid_path = root.join("SKIP.invalid");
+        fs::write(&invalid_path, "[core]\n").unwrap();
+        let invalid = config_with(&[("fsck.skipList", invalid_path.to_str().unwrap())]);
+        let err = TransferFsckPolicy::load(&invalid, FsckMode::Fsck, &root).unwrap_err();
+        assert_eq!(err.code, 128);
+        assert_eq!(err.message, "invalid object name: [core]");
+
+        let abbreviated_path = root.join("SKIP.abbreviated");
+        let full = oid(0xAB).to_hex();
+        fs::write(&abbreviated_path, &full[..20]).unwrap();
+        let abbreviated = config_with(&[(
+            "fsck.skipList",
+            abbreviated_path.to_str().unwrap(),
+        )]);
+        let err = TransferFsckPolicy::load(&abbreviated, FsckMode::Fsck, &root).unwrap_err();
+        assert_eq!(err.code, 128);
+        assert_eq!(
+            err.message,
+            format!("invalid object name: {}", &full[..20])
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fsck_modes_resolve_active_keys_and_unknown_ids() {
+        let root = temp_root("fsck_mode");
+        assert!(TransferFsckPolicy::load(&Config::new(), FsckMode::Fsck, &root)
+            .unwrap()
+            .is_active());
+
+        let transfer_only = config_with(&[("transfer.fsckObjects", "true")]);
+        assert!(TransferFsckPolicy::load(&transfer_only, FsckMode::Fetch, &root)
+            .unwrap()
+            .is_active());
+        assert!(TransferFsckPolicy::load(&transfer_only, FsckMode::Receive, &root)
+            .unwrap()
+            .is_active());
+
+        let specific_off = config_with(&[
+            ("transfer.fsckObjects", "true"),
+            ("fetch.fsckObjects", "false"),
+        ]);
+        assert!(!TransferFsckPolicy::load(&specific_off, FsckMode::Fetch, &root)
+            .unwrap()
+            .is_active());
+        assert!(TransferFsckPolicy::load(&specific_off, FsckMode::Receive, &root)
+            .unwrap()
+            .is_active());
+
+        let receive_off = config_with(&[
+            ("transfer.fsckObjects", "true"),
+            ("receive.fsckObjects", "false"),
+        ]);
+        assert!(!TransferFsckPolicy::load(&receive_off, FsckMode::Receive, &root)
+            .unwrap()
+            .is_active());
+
+        // The known-id set matches Git 2.39.5 exactly.
+        let bad_tree = config_with(&[("fsck.badTree", "ignore")]);
+        assert_eq!(
+            TransferFsckPolicy::load(&bad_tree, FsckMode::Fsck, &root)
+                .unwrap()
+                .severity_for("badTree"),
+            FsckSeverity::Ignore
+        );
+        let extra_header = config_with(&[("fsck.extraHeaderEntry", "warn")]);
+        assert_eq!(
+            TransferFsckPolicy::load(&extra_header, FsckMode::Fsck, &root)
+                .unwrap()
+                .severity_for("extraHeaderEntry"),
+            FsckSeverity::Warn
+        );
+
+        // `git fsck` rejects ids that only exist in newer Git releases (e.g. 2.43).
+        for retired in ["gitignoreBlob", "largePathname", "symlinkTargetBlob"] {
+            let unknown = config_with(&[(format!("fsck.{}", retired).as_str(), "ignore")]);
+            let err = TransferFsckPolicy::load(&unknown, FsckMode::Fsck, &root).unwrap_err();
+            assert_eq!(err.code, 128);
+            assert_eq!(
+                err.message,
+                format!("Unhandled message id: {}", retired.to_ascii_lowercase())
+            );
+        }
+
+        // Invalid severity spellings are fatal (case-sensitive, matching Git).
+        for bogus in ["bogus", "WARN", "Ignore", ""] {
+            let invalid = config_with(&[("fsck.missingEmail", bogus)]);
+            let err = TransferFsckPolicy::load(&invalid, FsckMode::Fsck, &root).unwrap_err();
+            assert_eq!(err.code, 128);
+            assert_eq!(
+                err.message,
+                format!("Unknown fsck message type: '{}'", bogus)
+            );
+        }
+
+        // `git fsck` rejects unknown ids outright.
+        let unknown = config_with(&[("fsck.whatEver", "ignore")]);
+        let err = TransferFsckPolicy::load(&unknown, FsckMode::Fsck, &root).unwrap_err();
+        assert_eq!(err.code, 128);
+        assert_eq!(err.message, "Unhandled message id: whatever");
+
+        // Fetch/receive warn and skip unknown ids, using upstream's exact spelling.
+        assert_eq!(
+            FsckMode::Fetch.unknown_msg_warning("whatever").as_deref(),
+            Some("warning: Skipping unknown msg id 'whatever'")
+        );
+        assert_eq!(
+            FsckMode::Receive.unknown_msg_warning("whatever").as_deref(),
+            Some("warning: skipping unknown msg id 'whatever'")
+        );
+        assert_eq!(FsckMode::Fsck.unknown_msg_warning("whatever"), None);
+
+        let fetch_unknown = config_with(&[("fetch.fsck.whatEver", "error")]);
+        let policy = TransferFsckPolicy::load(&fetch_unknown, FsckMode::Fetch, &root).unwrap();
+        assert_eq!(policy.severity_for("whatever"), FsckSeverity::Error);
+
+        // Known ids keep their configured severity regardless of spelling.
+        let known = config_with(&[("fetch.fsck.missingEmail", "warn")]);
+        let policy = TransferFsckPolicy::load(&known, FsckMode::Fetch, &root).unwrap();
+        assert_eq!(policy.severity_for("missingEmail"), FsckSeverity::Warn);
+        assert_eq!(policy.severity_for("MISSINGEMAIL"), FsckSeverity::Warn);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unterminated_header_cannot_be_demoted() {
+        let root = temp_root("unterminated");
+        for severity in ["warn", "ignore"] {
+            let config = config_with(&[("fsck.unterminatedHeader", severity)]);
+            let err = TransferFsckPolicy::load(&config, FsckMode::Fsck, &root).unwrap_err();
+            assert_eq!(err.code, 128);
+            assert_eq!(err.message, "Cannot demote unterminatedheader");
+        }
+        let config = config_with(&[("receive.fsck.unterminatedheader", "warn")]);
+        let err = TransferFsckPolicy::load(&config, FsckMode::Receive, &root).unwrap_err();
+        assert_eq!(err.message, "Cannot demote unterminatedheader");
+
+        let promoted = config_with(&[("fsck.unterminatedHeader", "error")]);
+        let policy = TransferFsckPolicy::load(&promoted, FsckMode::Fsck, &root).unwrap();
+        assert_eq!(
+            policy.severity_for("unterminatedHeader"),
+            FsckSeverity::Error
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bad_filemode_is_a_warning_by_default() {
+        let root = temp_root("badfilemode");
+        let objects = root.join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let odb = Odb::open(&objects).unwrap();
+        let blob = odb.write(ObjectKind::Blob, b"blob\n").unwrap();
+        let mut payload = b"123456 bad-mode\0".to_vec();
+        payload.extend_from_slice(blob.as_bytes());
+        let tree = odb.write(ObjectKind::Tree, &payload).unwrap();
+
+        let issues = collect_object_issues(&odb, &[tree]).unwrap();
+        let bad_mode = issues
+            .iter()
+            .find(|issue| issue.msg_id.as_deref() == Some("badfilemode"))
+            .expect("badFilemode issue");
+        assert_eq!(bad_mode.oid, tree);
+        assert_eq!(bad_mode.kind, Some(ObjectKind::Tree));
+        assert_eq!(bad_mode.default_severity, FsckSeverity::Warn);
+
+        let policy = TransferFsckPolicy::load(
+            &config_with(&[("transfer.fsckObjects", "true")]),
+            FsckMode::Fetch,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(policy.effective_severity(bad_mode), FsckSeverity::Warn);
+        let mut sink = Vec::new();
+        assert!(!policy.emit_issues(&[bad_mode.clone()], &mut sink).unwrap());
+        let line = String::from_utf8(sink).unwrap();
+        assert!(line.contains(&format!("warning in tree {}", tree)));
+        assert!(line.contains("badFilemode: contains bad file modes"));
+
+        let strict = TransferFsckPolicy::load(
+            &config_with(&[
+                ("transfer.fsckObjects", "true"),
+                ("fetch.fsck.badFilemode", "error"),
+            ]),
+            FsckMode::Fetch,
+            &root,
+        )
+        .unwrap();
+        let mut sink = Vec::new();
+        assert!(strict.emit_issues(&[bad_mode.clone()], &mut sink).unwrap());
+        assert!(String::from_utf8(sink)
+            .unwrap()
+            .starts_with(&format!("error in tree {}:", tree)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_objects_are_reported_as_unreadable() {
+        let root = temp_root("missing_objects");
+        let objects = root.join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let odb = Odb::open(&objects).unwrap();
+        let missing = oid(0x77);
+        let issues = collect_object_issues(&odb, &[missing]).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].oid, missing);
+        assert_eq!(issues[0].detail, format!("unable to read {}", missing));
+        assert_eq!(issues[0].default_severity, FsckSeverity::Error);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtin_pack_command_parses_git_config_env_and_unset_prefixes() {
+        let parsed = BuiltinPackCommand::parse(
+            "git -c uploadpack.hiderefs=refs/heads/private -cfoo.bar=baz upload-pack --strict --stateless-rpc /repo",
+        )
+        .unwrap();
+        assert_eq!(parsed.service, "upload-pack");
+        assert_eq!(
+            parsed.config,
+            vec![
+                "uploadpack.hiderefs=refs/heads/private".to_string(),
+                "foo.bar=baz".to_string()
+            ]
+        );
+        assert_eq!(
+            parsed.args,
+            vec!["--strict", "--stateless-rpc", "/repo"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert!(parsed.env.is_empty());
+
+        let parsed =
+            BuiltinPackCommand::parse("unset GIT_DIR; FOO=bar git-upload-pack --strict /x")
+                .unwrap();
+        assert_eq!(parsed.service, "upload-pack");
+        assert_eq!(
+            parsed.env,
+            vec![
+                ("GIT_DIR".to_string(), None),
+                ("FOO".to_string(), Some("bar".to_string()))
+            ]
+        );
+        assert_eq!(parsed.args, vec!["--strict", "/x"]);
+
+        let parsed = BuiltinPackCommand::parse("/usr/bin/git-receive-pack --stateless-rpc").unwrap();
+        assert_eq!(parsed.service, "receive-pack");
+        assert_eq!(parsed.args, vec!["--stateless-rpc"]);
+
+        let parsed = BuiltinPackCommand::parse("git receive-pack --advertise-refs").unwrap();
+        assert_eq!(parsed.service, "receive-pack");
+
+        let err = BuiltinPackCommand::parse("/usr/bin/rsync --server").unwrap_err();
+        assert_eq!(err.code, 128);
+        assert_eq!(err.message, "transport: cannot execute '/usr/bin/rsync'");
+        let err = BuiltinPackCommand::parse("git archive --format=tar").unwrap_err();
+        assert_eq!(err.message, "transport: cannot execute 'archive'");
+        let err = BuiltinPackCommand::parse("git upload-pack 'unclosed").unwrap_err();
+        assert!(err.message.starts_with("bad transport command"));
+        assert_eq!(
+            upload_pack_is_strict(Some("git -c foo=bar upload-pack --strict")),
+            true
+        );
+        assert_eq!(
+            upload_pack_is_strict(Some("TRACE=1 git-upload-pack --stateless-rpc")),
+            false
+        );
+    }
+
+    #[test]
+    fn packet_tracer_targets_and_formatting() {
+        assert!(matches!(TraceTarget::from_value(""), None));
+        assert!(matches!(TraceTarget::from_value("0"), None));
+        assert!(matches!(TraceTarget::from_value("false"), None));
+        assert!(matches!(
+            TraceTarget::from_value("1"),
+            Some(TraceTarget::Stderr)
+        ));
+        assert!(matches!(
+            TraceTarget::from_value("true"),
+            Some(TraceTarget::Stderr)
+        ));
+        assert!(matches!(
+            TraceTarget::from_value("7"),
+            Some(TraceTarget::Fd(7))
+        ));
+        assert!(matches!(
+            TraceTarget::from_value("/tmp/trace.log"),
+            Some(TraceTarget::File(_))
+        ));
+
+        let mut disabled = PacketTracer::default();
+        assert!(!disabled.is_enabled());
+        disabled.packet("upload-pack<", b"want ignored\n");
+        disabled.packet_marker("upload-pack<", "0000");
+        disabled.trace("ignored");
+
+        let root = temp_root("trace");
+        let path = root.join("trace.log");
+        let mut tracer = PacketTracer {
+            packet: Some(TraceTarget::File(path.clone())),
+            trace: Some(TraceTarget::File(path.clone())),
+        };
+        assert!(tracer.is_enabled());
+        tracer.packet("upload-pack<", b"want abc\n");
+        tracer.packet_marker("upload-pack<", "0000");
+        tracer.trace("builtin: upload-pack");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "packet:          upload-pack< want abc\n\
+             packet:          upload-pack< 0000\n\
+             trace: builtin: upload-pack\n"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
