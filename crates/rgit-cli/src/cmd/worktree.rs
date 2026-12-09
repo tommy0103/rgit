@@ -915,9 +915,50 @@ fn cmd_mv(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     }
 
+    // Record existing parent directories of moved source paths before calling `move_paths`
+    // because `rgit_index_worktree::move_paths` prunes newly empty parent directories, whereas
+    // upstream `git mv` leaves source parent directories intact (`t6402` #22/#23/#24:
+    // `git mv one/file two && rm -r one`).
+    let mut preserved_src_parents: Vec<PathBuf> = Vec::new();
+    for src in &src_paths {
+        let src_fs = join_wt(&work_tree, src.as_os_str().as_bytes());
+        if let Some(parent) = src_fs.parent() {
+            if parent != work_tree
+                && parent.starts_with(&work_tree)
+                && fs::symlink_metadata(parent)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                && !preserved_src_parents.iter().any(|p| p == parent)
+            {
+                preserved_src_parents.push(parent.to_path_buf());
+            }
+        }
+    }
+
     let mv_opts = MoveOptions { force, skip_errors };
     let moved = move_paths(repo.paths(), &mut index, &src_paths, &dst_path, &mv_opts)?;
     if !moved.is_empty() {
+        for parent_dir in &preserved_src_parents {
+            if fs::symlink_metadata(parent_dir).is_err() {
+                let mut blocked_by_non_dir = false;
+                let mut anc = parent_dir.as_path();
+                while anc != work_tree && anc.starts_with(&work_tree) {
+                    if let Ok(meta) = fs::symlink_metadata(anc) {
+                        if !meta.is_dir() {
+                            blocked_by_non_dir = true;
+                        }
+                        break;
+                    }
+                    let Some(p) = anc.parent() else {
+                        break;
+                    };
+                    anc = p;
+                }
+                if !blocked_by_non_dir {
+                    let _ = fs::create_dir_all(parent_dir);
+                }
+            }
+        }
         write_index(&repo, &mut index)?;
         if verbose {
             for (old, new) in &moved {
@@ -2110,4 +2151,23 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn mv_preserves_existing_parent_directory() {
+        let root = make_test_repo("mv_preserve_parent");
+        let opts = opts_for(&root);
+
+        fs::create_dir_all(root.join("one/nested")).unwrap();
+        fs::write(root.join("one/nested/file"), "stuff\n").unwrap();
+        assert_eq!(run(&opts, "add", &v(&["one/nested/file"])).unwrap(), 0);
+        assert_eq!(run(&opts, "commit", &v(&["-m", "init"])).unwrap(), 0);
+
+        assert_eq!(run(&opts, "mv", &v(&["one/nested/file", "two"])).unwrap(), 0);
+        assert!(root.join("two").is_file());
+        assert!(
+            root.join("one/nested").is_dir(),
+            "git mv must preserve now-empty parent directories of moved sources"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

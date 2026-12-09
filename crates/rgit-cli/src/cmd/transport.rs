@@ -6208,18 +6208,16 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
 
     // Resolve rebase mode from CLI > `branch.<cur>.rebase` > `pull.rebase` > False.
     let cur_branch = current_branch_short(repo.refs());
+    let cfg_rebase_val = cur_branch
+        .as_ref()
+        .and_then(|br| repo.config().get(&format!("branch.{}.rebase", br)))
+        .or_else(|| repo.config().get("pull.rebase"));
     let rebase_mode = match opt_rebase {
         Some(m) => m,
-        None => {
-            let cfg_val = cur_branch
-                .as_ref()
-                .and_then(|br| repo.config().get(&format!("branch.{}.rebase", br)))
-                .or_else(|| repo.config().get("pull.rebase"));
-            match cfg_val {
-                Some(v) => parse_rebase_mode(&v)?,
-                None => PullRebaseMode::False,
-            }
-        }
+        None => match cfg_rebase_val {
+            Some(ref v) => parse_rebase_mode(v)?,
+            None => PullRebaseMode::False,
+        },
     };
 
     if rebase_mode != PullRebaseMode::False && squash {
@@ -6229,11 +6227,12 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     // Resolve FF policy from CLI > `pull.ff`.
+    let pull_ff_cfg = repo.config().get("pull.ff");
     let (ff_only, no_ff) = if opt_ff_only {
         (true, false)
     } else if let Some(ff) = opt_ff {
         (false, !ff)
-    } else if let Some(val) = repo.config().get("pull.ff") {
+    } else if let Some(ref val) = pull_ff_cfg {
         match val.trim().to_ascii_lowercase().as_str() {
             "only" => (true, false),
             "false" | "no" | "0" => (false, true),
@@ -6242,6 +6241,11 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     } else {
         (false, false)
     };
+    let reconcile_specified = opt_rebase.is_some()
+        || cfg_rebase_val.is_some()
+        || opt_ff_only
+        || opt_ff.is_some()
+        || pull_ff_cfg.is_some();
 
     // Determine remote & fetch refspecs.
     let (remote_name, refspecs): (String, Vec<String>) = if let Some(first) = positional.first() {
@@ -6341,6 +6345,30 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         return Ok(0);
     }
 
+    // Git 2.39.5 requires an explicit reconcile mode (`--rebase`/`--no-rebase`/`--ff`/
+    // `--no-ff`/`--ff-only`/`pull.rebase`/`branch.<cur>.rebase`/`pull.ff`) whenever `HEAD`
+    // and `FETCH_HEAD` have diverged (`t6402` #9). Fast-forward and already-up-to-date pulls
+    // continue cleanly without requiring a reconcile option.
+    if !reconcile_specified {
+        if let Some(head_oid) = repo.refs().read_head()?.id() {
+            let head_commit =
+                rgit_revwalk_diff::peel_to_non_tag(repo.odb(), &head_oid).unwrap_or(head_oid);
+            let fetch_commit = rgit_revwalk_diff::peel_to_non_tag(repo.odb(), &fetch_head_oid)
+                .unwrap_or(fetch_head_oid);
+            let head_is_anc =
+                rgit_revwalk_diff::is_ancestor(repo.odb(), &head_commit, &fetch_commit)
+                    .unwrap_or(false);
+            let fetch_is_anc =
+                rgit_revwalk_diff::is_ancestor(repo.odb(), &fetch_commit, &head_commit)
+                    .unwrap_or(false);
+            if !head_is_anc && !fetch_is_anc {
+                return Err(CliError::fatal(
+                    "Need to specify how to reconcile divergent branches.",
+                ));
+            }
+        }
+    }
+
     // Step 3: Compose with `rebase_after_fetch` or `merge_after_fetch`.
     let autostash = opt_autostash.unwrap_or(false);
     match rebase_mode {
@@ -6373,6 +6401,8 @@ fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 onto: None,
                 quiet,
                 verbose,
+                strategy,
+                strategy_options: strategy_opts,
             };
             rebase_after_fetch(&mut repo, &fetch_head_oid, &ropts)
         }
@@ -7062,6 +7092,95 @@ mod tests {
             list_pack_filenames(&bit_error.join(".git/objects/pack")).is_empty(),
             "failed fetch must roll back newly installed pack"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pull_divergent_requires_reconcile_mode() {
+        let root = temp_dir("pull_divergent");
+        let repo_dir = root.join("repo");
+        let c1 = init_seed_repo(&repo_dir, &[("M", b"base\n")]);
+        let paths =
+            RepoPaths::from_git_dir(&repo_dir.join(".git"), Some(repo_dir.clone())).unwrap();
+        let odb = Odb::open_repo(&paths).unwrap();
+        let refs = RefStore::open(&paths).unwrap();
+
+        // Advance `main` to c2 and `side` to c3 (divergent histories).
+        let _c2 = write_commit(
+            &paths,
+            &odb,
+            &refs,
+            "refs/heads/main",
+            &[c1],
+            &[("M", b"main-change\n")],
+            "main change",
+            1_700_000_100,
+        );
+        let c3 = write_commit(
+            &paths,
+            &odb,
+            &refs,
+            "refs/heads/side",
+            &[c1],
+            &[("M", b"side-change\n")],
+            "side change",
+            1_700_000_200,
+        );
+        let mut idx = Index::new();
+        checkout_tree(
+            &paths,
+            &odb,
+            &mut idx,
+            None,
+            &_c2,
+            &CheckoutTreeOptions::forced(),
+        )
+        .unwrap();
+        idx.write(&paths.index_path(), &IndexWriteOptions::default())
+            .unwrap();
+
+        // Dirty `M` in worktree and verify unspecified divergent pull exits 128 without touching `M`.
+        fs::write(repo_dir.join("M"), b"main-change\nextra\n").unwrap();
+        let opts = repo_opts(&repo_dir);
+        let remote_url = repo_dir.to_string_lossy().into_owned();
+        let err = run(&opts, "pull", &s(&[&remote_url, "side"]))
+            .expect_err("divergent pull without reconcile mode must fail");
+        assert_eq!(err.code, 128);
+        assert!(
+            err.message
+                .contains("Need to specify how to reconcile divergent branches."),
+            "unexpected error message: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("M")).unwrap(),
+            "main-change\nextra\n"
+        );
+
+        // Already-up-to-date pull without reconcile mode still succeeds.
+        fs::write(repo_dir.join("M"), b"main-change\n").unwrap();
+        assert_eq!(run(&opts, "pull", &s(&[&remote_url, "main"])).unwrap(), 0);
+
+        // Fast-forward pull without reconcile mode still succeeds.
+        refs.update_no_deref(&RefName::new("refs/heads/ff_base").unwrap(), &c1, None, None)
+            .unwrap();
+        refs.set_symbolic(&RefName::from_raw("HEAD"), "refs/heads/ff_base", None)
+            .unwrap();
+        let mut idx2 = Index::new();
+        checkout_tree(
+            &paths,
+            &odb,
+            &mut idx2,
+            None,
+            &c1,
+            &CheckoutTreeOptions::forced(),
+        )
+        .unwrap();
+        idx2.write(&paths.index_path(), &IndexWriteOptions::default())
+            .unwrap();
+        assert_eq!(run(&opts, "pull", &s(&[&remote_url, "side"])).unwrap(), 0);
+        assert_eq!(refs.resolve("HEAD").unwrap(), Some(c3));
 
         let _ = fs::remove_dir_all(&root);
     }
