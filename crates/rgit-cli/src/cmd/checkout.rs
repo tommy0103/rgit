@@ -1,8 +1,9 @@
 //! Checkout, switch, and restore porcelain subcommands (`git checkout`, `git switch`, `git restore`).
 
 use crate::cli_util::{
-    abbrev_oid, build_pathspec, checkout_tree_case_aware, peel_to_commit, peel_to_tree,
-    resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref, CliError,
+    abbrev_oid, build_pathspec, checkout_tree_case_aware, core_ignorecase, peel_to_commit,
+    peel_to_tree, resolve_reflog_signature, resolve_rev, resolve_rev_with_index, should_log_ref,
+    CliError,
 };
 use crate::cmd::index::{clear_reuc_extension, unresolve_paths_from_reuc};
 use crate::cmd::merge::write_tree_from_leaves;
@@ -18,11 +19,11 @@ use rgit_index_worktree::{
     IndexEntry, RestoreOptions, StatData, WorktreeOps,
 };
 use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, ConflictStyle, MergeOptions};
-use rgit_object::{FileMode, ObjectId, ObjectKind};
+use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{Config, Head, IgnoreStack, Pathspec, RefName, RefValue};
+use rgit_refs_config::{Config, Head, IgnoreStack, MatchResult, Pathspec, RefName, RefValue};
 use rgit_revwalk_diff::{merge_base_all, IndexView, RevWalk};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1262,10 +1263,29 @@ pub(crate) enum UntrackedOverwriteOp {
     Merge,
 }
 
+fn is_wt_path_ignored(wt: &Path, rel_path: &[u8], is_dir: bool, base: &IgnoreStack) -> bool {
+    let mut stack = base.clone();
+    let root_gi = wt.join(".gitignore");
+    if root_gi.is_file() {
+        let _ = stack.add_file(Path::new(""), &root_gi);
+    }
+    for (i, &b) in rel_path.iter().enumerate() {
+        if b == b'/' {
+            let anc = &rel_path[..i];
+            let gi = join_wt(wt, anc).join(".gitignore");
+            if gi.is_file() {
+                let _ = stack.add_file(Path::new(std::ffi::OsStr::from_bytes(anc)), &gi);
+            }
+        }
+    }
+    stack.check_with_parents(rel_path, is_dir) == MatchResult::Ignored
+}
+
 fn dir_has_untracked_files(
     wt: &Path,
     dir_rel: &[u8],
     tracked: &BTreeSet<Vec<u8>>,
+    tracked_lower: Option<&HashSet<Vec<u8>>>,
     ignore: &IgnoreStack,
 ) -> bool {
     let dir_fs = join_wt(wt, dir_rel);
@@ -1278,6 +1298,9 @@ fn dir_has_untracked_files(
             let name = ent.file_name();
             let name_bytes = name.as_os_str().as_bytes();
             if name_bytes == b".git" {
+                if !rel_dir.is_empty() {
+                    return true;
+                }
                 continue;
             }
             let mut child_rel = rel_dir.clone();
@@ -1290,9 +1313,16 @@ fn dir_has_untracked_files(
                 continue;
             };
             if meta.is_dir() {
+                if is_wt_path_ignored(wt, &child_rel, true, ignore) {
+                    continue;
+                }
                 stack.push((child_fs, child_rel));
-            } else if !tracked.contains(&child_rel) && !ignore.is_ignored(&child_rel, false) {
-                return true;
+            } else {
+                let is_tracked = tracked.contains(&child_rel)
+                    || tracked_lower.is_some_and(|m| m.contains(&child_rel.to_ascii_lowercase()));
+                if !is_tracked && !is_wt_path_ignored(wt, &child_rel, false, ignore) {
+                    return true;
+                }
             }
         }
     }
@@ -1311,61 +1341,104 @@ where
     I: IntoIterator<Item = (&'a [u8], u32)>,
 {
     let wt = repo.work_tree()?;
+    let ignorecase = core_ignorecase(repo.config());
     let tracked: BTreeSet<Vec<u8>> = index.entries().iter().map(|e| e.path().to_vec()).collect();
+    let tracked_lower: Option<HashSet<Vec<u8>>> = if ignorecase {
+        Some(tracked.iter().map(|p| p.to_ascii_lowercase()).collect())
+    } else {
+        None
+    };
     let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
 
+    let mut lost_dirs: BTreeSet<String> = BTreeSet::new();
     let mut overwritten_files: BTreeSet<String> = BTreeSet::new();
     for (rel, mode) in target_paths {
         if mode == 0o160000 {
             continue;
         }
-        let fs_path = join_wt(wt, rel);
-        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
-            if meta.is_dir() {
-                if dir_has_untracked_files(wt, rel, &tracked, &ignore) {
-                    return Err(CliError::fatal(format!(
-                        "Updating '{}' would lose untracked files in it",
-                        String::from_utf8_lossy(rel)
-                    )));
-                }
-            } else if !tracked.contains(rel) && !ignore.is_ignored(rel, false) {
-                overwritten_files.insert(String::from_utf8_lossy(rel).into_owned());
-            }
-        }
-
-        // Check whether any parent directory component is currently an untracked file/symlink.
+        // Check leading directory components first so symlinks are never followed into another dir.
+        let mut leading_blocked = false;
         for (idx, &b) in rel.iter().enumerate() {
             if b != b'/' {
                 continue;
             }
             let parent = &rel[..idx];
-            if tracked.contains(parent) {
-                continue;
-            }
             let parent_fs = join_wt(wt, parent);
-            if let Ok(meta) = fs::symlink_metadata(&parent_fs) {
-                if !meta.is_dir() && !ignore.is_ignored(parent, false) {
-                    overwritten_files.insert(String::from_utf8_lossy(parent).into_owned());
+            match fs::symlink_metadata(&parent_fs) {
+                Ok(meta) if !meta.is_dir() => {
+                    leading_blocked = true;
+                    let is_tracked_parent = tracked.contains(parent)
+                        || tracked_lower
+                            .as_ref()
+                            .is_some_and(|m| m.contains(&parent.to_ascii_lowercase()));
+                    if !is_tracked_parent && !is_wt_path_ignored(wt, parent, false, &ignore) {
+                        overwritten_files.insert(String::from_utf8_lossy(parent).into_owned());
+                    }
+                    break;
                 }
+                Err(_) => {
+                    leading_blocked = true;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        if leading_blocked {
+            continue;
+        }
+
+        let is_tracked_rel = tracked.contains(rel)
+            || tracked_lower
+                .as_ref()
+                .is_some_and(|m| m.contains(&rel.to_ascii_lowercase()));
+        let fs_path = join_wt(wt, rel);
+        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if meta.is_dir() {
+                if dir_has_untracked_files(wt, rel, &tracked, tracked_lower.as_ref(), &ignore) {
+                    lost_dirs.insert(String::from_utf8_lossy(rel).into_owned());
+                }
+            } else if !is_tracked_rel && !is_wt_path_ignored(wt, rel, false, &ignore) {
+                overwritten_files.insert(String::from_utf8_lossy(rel).into_owned());
             }
         }
     }
 
-    if !overwritten_files.is_empty() {
+    if !lost_dirs.is_empty() || !overwritten_files.is_empty() {
         match op {
             UntrackedOverwriteOp::Checkout => {
-                let mut msg = String::from(
-                    "The following untracked working tree files would be overwritten by checkout:\n",
-                );
-                for f in &overwritten_files {
-                    msg.push('\t');
-                    msg.push_str(f);
+                let mut msg = String::new();
+                if !lost_dirs.is_empty() {
+                    msg.push_str(
+                        "error: Updating the following directories would lose untracked files in them:\n",
+                    );
+                    for d in &lost_dirs {
+                        msg.push('\t');
+                        msg.push_str(d);
+                        msg.push('\n');
+                    }
                     msg.push('\n');
                 }
-                msg.push_str("Please move or remove them before you switch branches.\nAborting");
-                return Err(CliError::fatal(msg));
+                if !overwritten_files.is_empty() {
+                    msg.push_str(
+                        "error: The following untracked working tree files would be overwritten by checkout:\n",
+                    );
+                    for f in &overwritten_files {
+                        msg.push('\t');
+                        msg.push_str(f);
+                        msg.push('\n');
+                    }
+                    msg.push_str("Please move or remove them before you switch branches.\n");
+                }
+                msg.push_str("Aborting");
+                return Err(CliError::fail(msg));
             }
             UntrackedOverwriteOp::Merge => {
+                if let Some(first_dir) = lost_dirs.iter().next() {
+                    return Err(CliError::fatal(format!(
+                        "Updating '{}' would lose untracked files in it",
+                        first_dir
+                    )));
+                }
                 let first = overwritten_files.iter().next().unwrap();
                 return Err(CliError::fatal(format!(
                     "Untracked working tree file '{}' would be overwritten by merge.",
@@ -1375,6 +1448,321 @@ where
         }
     }
 
+    Ok(())
+}
+
+/// Checks whether a tracked stage-0 index entry has an unstaged modification or type change on
+/// disk that would be overwritten by a safe checkout (missing files and directories replacing
+/// files return `false`, matching `rgit_index_worktree::checkout_tree`).
+fn is_entry_dirty_for_checkout(
+    index: &Index,
+    entry: &IndexEntry,
+    wt: &Path,
+    file_mode: bool,
+) -> Result<bool, CliError> {
+    if entry.flags().skip_worktree() || entry.flags().intent_to_add() {
+        return Ok(false);
+    }
+    let fs_path = join_wt(wt, entry.path());
+    let meta = match fs::symlink_metadata(&fs_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(CliError::from(e)),
+    };
+    if entry.mode() == 0o160000 {
+        return Ok(!meta.is_dir());
+    }
+    if meta.is_dir() {
+        return Ok(false);
+    }
+    if meta.file_type().is_symlink() {
+        if entry.mode() != 0o120000 {
+            return Ok(true);
+        }
+    } else if meta.is_file() {
+        if (entry.mode() & 0o170000) != 0o100000 {
+            return Ok(true);
+        }
+        if file_mode {
+            let disk_mode = if (meta.permissions().mode() & 0o111) != 0 {
+                0o100755u32
+            } else {
+                0o100644u32
+            };
+            if disk_mode != entry.mode() {
+                return Ok(true);
+            }
+        }
+    } else {
+        return Ok(true);
+    }
+
+    let disk_stat = StatData::from_metadata(&meta);
+    if !entry.flags().assume_unchanged()
+        && !entry.stat().is_zero()
+        && !index.is_entry_racy(entry)
+        && entry.stat().matches(&disk_stat)
+    {
+        return Ok(false);
+    }
+
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(&fs_path)?;
+        Ok(hash_object(ObjectKind::Blob, target.as_os_str().as_bytes()) != *entry.id())
+    } else {
+        let bytes = fs::read(&fs_path)?;
+        Ok(hash_object(ObjectKind::Blob, &bytes) != *entry.id())
+    }
+}
+
+/// Batched pre-flight safety check for non-forced, non-merge `checkout` / `switch`:
+/// collects ALL overwritten dirty/staged files (including staged deletions), ALL directories
+/// containing untracked files that would be replaced by files, and ALL untracked working tree
+/// files that would be overwritten, emitting upstream Git 2.39.5 porcelain diagnostics.
+fn preflight_safe_checkout_check(
+    repo: &Repo,
+    index: &Index,
+    old_tree_id: Option<&ObjectId>,
+    target_tree_id: &ObjectId,
+) -> Result<(), CliError> {
+    if index.has_conflicts() {
+        return Ok(());
+    }
+    let wt = repo.work_tree()?;
+    let old_map = match old_tree_id {
+        Some(tid) => flatten_tree(repo.odb(), tid)?,
+        None => BTreeMap::new(),
+    };
+    let target_map = flatten_tree(repo.odb(), target_tree_id)?;
+    let ignorecase = core_ignorecase(repo.config());
+    let file_mode = repo
+        .config()
+        .get_bool("core.filemode")
+        .and_then(|r| r.ok())
+        .unwrap_or(true);
+    let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+
+    let mut stage0: BTreeMap<Vec<u8>, &IndexEntry> = BTreeMap::new();
+    let mut tracked: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for e in index.entries() {
+        tracked.insert(e.path().to_vec());
+        if e.stage() == 0 {
+            stage0.insert(e.path().to_vec(), e);
+        }
+    }
+    let tracked_lower: Option<HashSet<Vec<u8>>> = if ignorecase {
+        Some(tracked.iter().map(|p| p.to_ascii_lowercase()).collect())
+    } else {
+        None
+    };
+
+    let mut all_paths: BTreeSet<&[u8]> = BTreeSet::new();
+    for p in old_map.keys() {
+        all_paths.insert(p.as_slice());
+    }
+    for p in target_map.keys() {
+        all_paths.insert(p.as_slice());
+    }
+    for p in stage0.keys() {
+        all_paths.insert(p.as_slice());
+    }
+
+    let mut dirty_overwritten: BTreeSet<String> = BTreeSet::new();
+    let mut lost_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut untracked_overwritten: BTreeSet<String> = BTreeSet::new();
+
+    for path in all_paths {
+        let old = old_map.get(path).copied();
+        let new = target_map.get(path).copied();
+        let cur = stage0.get(path).copied();
+        let cur_pair = cur.map(|e| (e.mode(), *e.id()));
+
+        match (cur, old, new) {
+            // Staged deletion overwritten when target differs from old.
+            (None, Some(o), Some(n)) => {
+                if o != n {
+                    dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                }
+            }
+            // Staged addition overwritten when target differs from staged entry.
+            (Some(_), None, Some(n)) => {
+                if cur_pair != Some(n) {
+                    dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                }
+            }
+            // Deleted in target: reject staged edits, unstaged edits, or obstructing untracked dir.
+            (Some(c), Some(o), None) => {
+                if cur_pair != Some(o) {
+                    dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                } else if is_entry_dirty_for_checkout(index, c, wt, file_mode)? {
+                    dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                } else if !c.is_gitlink() {
+                    let fs_path = join_wt(wt, path);
+                    if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                        if meta.is_dir()
+                            && dir_has_untracked_files(
+                                wt,
+                                path,
+                                &tracked,
+                                tracked_lower.as_ref(),
+                                &ignore,
+                            )
+                        {
+                            lost_dirs.insert(String::from_utf8_lossy(path).into_owned());
+                        }
+                    }
+                }
+            }
+            // Present in index, old, and target.
+            (Some(c), Some(o), Some(n)) => {
+                if cur_pair == Some(n) || o == n {
+                    // Preserved cleanly.
+                } else if cur_pair == Some(o) {
+                    if is_entry_dirty_for_checkout(index, c, wt, file_mode)? {
+                        dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                    } else if n.0 != 0o160000 {
+                        let fs_path = join_wt(wt, path);
+                        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                            if meta.is_dir()
+                                && dir_has_untracked_files(
+                                    wt,
+                                    path,
+                                    &tracked,
+                                    tracked_lower.as_ref(),
+                                    &ignore,
+                                )
+                            {
+                                lost_dirs.insert(String::from_utf8_lossy(path).into_owned());
+                            }
+                        }
+                    }
+                } else {
+                    dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                }
+            }
+            // Newly added in target: check leading components first (never traverse through
+            // symlinks such as a tracked symlink replaced by a directory in `t2007`), then check
+            // any obstructing untracked dir/file at `path`.
+            (None, None, Some(n)) => {
+                let mut leading_blocked = false;
+                for (idx, &b) in path.iter().enumerate() {
+                    if b != b'/' {
+                        continue;
+                    }
+                    let parent = &path[..idx];
+                    let parent_fs = join_wt(wt, parent);
+                    match fs::symlink_metadata(&parent_fs) {
+                        Ok(meta) if !meta.is_dir() => {
+                            leading_blocked = true;
+                            let is_tracked_parent = tracked.contains(parent)
+                                || tracked_lower
+                                    .as_ref()
+                                    .is_some_and(|m| m.contains(&parent.to_ascii_lowercase()));
+                            if !is_tracked_parent
+                                && !is_wt_path_ignored(wt, parent, false, &ignore)
+                            {
+                                untracked_overwritten
+                                    .insert(String::from_utf8_lossy(parent).into_owned());
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            leading_blocked = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                if !leading_blocked && n.0 != 0o160000 {
+                    let is_case_tracked = tracked_lower
+                        .as_ref()
+                        .is_some_and(|m| m.contains(&path.to_ascii_lowercase()));
+                    let fs_path = join_wt(wt, path);
+                    if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                        if meta.is_dir() {
+                            if dir_has_untracked_files(
+                                wt,
+                                path,
+                                &tracked,
+                                tracked_lower.as_ref(),
+                                &ignore,
+                            ) {
+                                lost_dirs.insert(String::from_utf8_lossy(path).into_owned());
+                            }
+                        } else if !is_case_tracked
+                            && !is_wt_path_ignored(wt, path, false, &ignore)
+                        {
+                            untracked_overwritten
+                                .insert(String::from_utf8_lossy(path).into_owned());
+                        }
+                    }
+                }
+            }
+            // Absent in target and either absent in index or only in index (staged add kept).
+            (None, None, None) | (None, Some(_), None) | (Some(_), None, None) => {}
+        }
+    }
+
+    if !dirty_overwritten.is_empty() || !lost_dirs.is_empty() || !untracked_overwritten.is_empty()
+    {
+        let mut msg = String::new();
+        if !dirty_overwritten.is_empty() {
+            msg.push_str(
+                "error: Your local changes to the following files would be overwritten by checkout:\n",
+            );
+            for p in &dirty_overwritten {
+                msg.push('\t');
+                msg.push_str(p);
+                msg.push('\n');
+            }
+            msg.push_str("Please commit your changes or stash them before you switch branches.\n");
+        }
+        if !lost_dirs.is_empty() {
+            msg.push_str(
+                "error: Updating the following directories would lose untracked files in them:\n",
+            );
+            for d in &lost_dirs {
+                msg.push('\t');
+                msg.push_str(d);
+                msg.push('\n');
+            }
+            msg.push('\n');
+        }
+        if !untracked_overwritten.is_empty() {
+            msg.push_str(
+                "error: The following untracked working tree files would be overwritten by checkout:\n",
+            );
+            for f in &untracked_overwritten {
+                msg.push('\t');
+                msg.push_str(f);
+                msg.push('\n');
+            }
+            msg.push_str("Please move or remove them before you switch branches.\n");
+        }
+        msg.push_str("Aborting");
+        return Err(CliError::fail(msg));
+    }
+
+    Ok(())
+}
+
+fn safe_or_forced_checkout_tree(
+    repo: &Repo,
+    index: &mut Index,
+    old_tree_id: Option<&ObjectId>,
+    target_tree_id: &ObjectId,
+    force: bool,
+) -> Result<(), CliError> {
+    if !force {
+        preflight_safe_checkout_check(repo, index, old_tree_id, target_tree_id)?;
+    }
+    let co_opts = if force {
+        CheckoutTreeOptions::forced()
+    } else {
+        CheckoutTreeOptions::safe()
+    };
+    checkout_tree_case_aware(repo, index, old_tree_id, target_tree_id, &co_opts)
+        .map_err(format_checkout_overwrite_error)?;
     Ok(())
 }
 
@@ -1918,19 +2306,13 @@ fn perform_branch_switch(
                 ))
             })?;
             let target_tree = peel_to_tree(repo.odb(), &sp_oid)?;
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
+            safe_or_forced_checkout_tree(
                 repo,
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
-                &co_opts,
-            )
-            .map_err(format_checkout_overwrite_error)?;
+                force,
+            )?;
             clear_reuc_extension(&mut index);
             write_index(repo, &mut index)?;
             let _ = rgit_merge_rebase::clear_merge_state(repo.paths());
@@ -2073,19 +2455,13 @@ fn perform_branch_switch(
                 conflict_style,
             )?;
         } else {
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
+            safe_or_forced_checkout_tree(
                 repo,
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
-                &co_opts,
-            )
-            .map_err(format_checkout_overwrite_error)?;
+                force,
+            )?;
         }
         clear_reuc_extension(&mut index);
         write_index(repo, &mut index)?;
@@ -2220,19 +2596,13 @@ fn perform_branch_switch(
                 conflict_style,
             )?;
         } else {
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
+            safe_or_forced_checkout_tree(
                 repo,
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
-                &co_opts,
-            )
-            .map_err(format_checkout_overwrite_error)?;
+                force,
+            )?;
         }
         clear_reuc_extension(&mut index);
         write_index(repo, &mut index)?;
@@ -2302,19 +2672,13 @@ fn perform_branch_switch(
                 conflict_style,
             )?;
         } else {
-            let co_opts = if force {
-                CheckoutTreeOptions::forced()
-            } else {
-                CheckoutTreeOptions::safe()
-            };
-            checkout_tree_case_aware(
+            safe_or_forced_checkout_tree(
                 repo,
                 &mut index,
                 effective_old_tree_id.as_ref(),
                 &target_tree,
-                &co_opts,
-            )
-            .map_err(format_checkout_overwrite_error)?;
+                force,
+            )?;
         }
         clear_reuc_extension(&mut index);
         write_index(repo, &mut index)?;
@@ -2395,19 +2759,13 @@ fn perform_branch_switch(
             conflict_style,
         )?;
     } else {
-        let co_opts = if force {
-            CheckoutTreeOptions::forced()
-        } else {
-            CheckoutTreeOptions::safe()
-        };
-        checkout_tree_case_aware(
+        safe_or_forced_checkout_tree(
             repo,
             &mut index,
             effective_old_tree_id.as_ref(),
             &target_tree,
-            &co_opts,
-        )
-        .map_err(format_checkout_overwrite_error)?;
+            force,
+        )?;
     }
     clear_reuc_extension(&mut index);
     write_index(repo, &mut index)?;
@@ -4454,6 +4812,106 @@ mod tests {
         assert_eq!(cmd_checkout(&opts, &v(&["side"])).unwrap(), 0);
         let idx = Index::read(&root.join(".git/index")).unwrap();
         assert!(crate::cmd::index::collect_reuc_oids(&idx).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_batches_dirty_staged_and_untracked_dir_overwrites() {
+        let (root, _) = make_test_repo("batched-overwrite-diag");
+        let opts = opts_for(&root);
+
+        // Create `branch` without `rep/one`, `rep/two`, then add them on `main`.
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-b", "branch"])).unwrap(), 0);
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "main"])).unwrap(), 0);
+        fs::create_dir_all(root.join("rep")).unwrap();
+        fs::write(root.join("rep/one"), b"one\n").unwrap();
+        fs::write(root.join("rep/two"), b"two\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["rep/one", "rep/two"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "add rep"])).unwrap(),
+            0
+        );
+
+        // 1. Batched unstaged overwrite diagnostic (`t6439` #4).
+        fs::write(root.join("rep/one"), b"uno\n").unwrap();
+        fs::write(root.join("rep/two"), b"dos\n").unwrap();
+        let err_wt = cmd_checkout(&opts, &v(&["branch"])).unwrap_err();
+        let expect_dirty = "error: Your local changes to the following files would be overwritten by checkout:\n\
+                            \trep/one\n\
+                            \trep/two\n\
+                            Please commit your changes or stash them before you switch branches.\n\
+                            Aborting";
+        assert_eq!(err_wt.message, expect_dirty);
+
+        // 2. Batched staged overwrite diagnostic (`t6439` #5).
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["rep/one", "rep/two"])).unwrap(),
+            0
+        );
+        let err_staged = cmd_checkout(&opts, &v(&["branch"])).unwrap_err();
+        assert_eq!(err_staged.message, expect_dirty);
+
+        // 3. Batched untracked directories replaced by files (`t6439` #6), plus Merge op wording.
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-f", "branch"])).unwrap(), 0);
+        fs::create_dir_all(root.join("d1")).unwrap();
+        fs::create_dir_all(root.join("d2")).unwrap();
+        fs::write(root.join("d1/foo"), b"a\n").unwrap();
+        fs::write(root.join("d2/foo"), b"b\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["d1/foo", "d2/foo"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "dirs"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-b", "files"])).unwrap(), 0);
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "rm", &v(&["-q", "-r", "d1", "d2"])).unwrap(),
+            0
+        );
+        fs::write(root.join("d1"), b"file1\n").unwrap();
+        fs::write(root.join("d2"), b"file2\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["d1", "d2"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "files"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "branch"])).unwrap(), 0);
+        fs::write(root.join("d1/untracked"), b"u1\n").unwrap();
+        fs::write(root.join("d2/untracked"), b"u2\n").unwrap();
+
+        let err_dirs = cmd_checkout(&opts, &v(&["files"])).unwrap_err();
+        assert_eq!(
+            err_dirs.message,
+            "error: Updating the following directories would lose untracked files in them:\n\
+             \td1\n\
+             \td2\n\
+             \n\
+             Aborting"
+        );
+
+        // Verify `UntrackedOverwriteOp::Merge` preserves single-dir wording (`reset --merge`).
+        let repo = Repo::open(&opts).unwrap();
+        let idx = repo.index().unwrap();
+        let err_merge_op = check_untracked_overwrite_for_paths(
+            &repo,
+            &idx,
+            [(b"d1".as_slice(), 0o100644u32), (b"d2".as_slice(), 0o100644u32)],
+            UntrackedOverwriteOp::Merge,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_merge_op.message,
+            "Updating 'd1' would lose untracked files in it"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

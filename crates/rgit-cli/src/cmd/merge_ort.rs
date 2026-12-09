@@ -12,10 +12,10 @@
 //!   `binary` / `-merge` / `merge=union` / `merge=ours` / `conflict-marker-size` apply
 //!   consistently with `-Xours`/`-Xtheirs`.
 
-use crate::cli_util::{abbrev_oid, CliError};
+use crate::cli_util::{abbrev_oid, core_ignorecase, CliError};
 use crate::cmd::merge::{flatten_tree_leaves, read_commit, write_tree_from_leaves};
 use crate::repo::Repo;
-use rgit_index_worktree::{EntryFlags, IndexEntry, StatData};
+use rgit_index_worktree::{EntryFlags, Index, IndexEntry, StatData};
 use rgit_merge_rebase::conflict::{
     format_add_add_conflict, format_binary_warning, format_content_conflict,
     AUTOMATIC_MERGE_FAILED_MSG, DEFAULT_CONFLICT_MARKER_SIZE,
@@ -25,14 +25,15 @@ use rgit_merge_rebase::{
     BlobMergeAttrs, BlobMergeOptions, BlobMergeResult, ConflictKind, ConflictPath, ConflictStyle,
     MergeDriver, MergeFavor, MergeOptions, MergeResult, MergeStatus,
 };
-use rgit_object::{FileMode, ObjectId, ObjectKind};
+use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::{AttributeStack, Config};
+use rgit_refs_config::{AttributeStack, Config, IgnoreStack, MatchResult};
 use rgit_revwalk_diff::DiffAlgorithm;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Whitespace handling strategy requested via `-Xignore-*` or `merge-recursive --ignore-*`.
@@ -1201,6 +1202,320 @@ fn is_regular_raw_mode(mode: u32) -> bool {
     mode == FileMode::Regular.to_octal() || mode == FileMode::Executable.to_octal()
 }
 
+/// Validates that transitioning the working tree from `old_tree` (`HEAD`) to `new_tree` during a
+/// merge will not clobber local staged/unstaged changes or untracked working tree files.
+///
+/// Collects both `dirty_overwritten` (staged vs `HEAD` and unstaged vs index on paths touched by
+/// the merge) and `untracked_overwritten` in one pass, then formats upstream Git's `\t`-indented
+/// multi-section porcelain diagnostic followed by `Aborting` (and
+/// `Merge with strategy <strat> failed.` when `strategy_failed` is `Some(strat)`).
+///
+/// When `require_clean_index` is `true` (non-fast-forward 3-way/octopus merges), any staged
+/// difference between `index` and `old_tree` is included in `dirty_overwritten` so local staged
+/// edits and untracked overwrites are batched together instead of aborting early.
+pub fn ensure_merge_worktree_safe(
+    repo: &Repo,
+    index: &Index,
+    old_tree: &ObjectId,
+    new_tree: &ObjectId,
+    overwrite_ignore: bool,
+    require_clean_index: bool,
+    strategy_failed: Option<&str>,
+) -> Result<(), CliError> {
+    let wt = repo.work_tree()?;
+    let old_leaves = flatten_tree_leaves(repo.odb(), old_tree)?;
+    let new_leaves = flatten_tree_leaves(repo.odb(), new_tree)?;
+    let base_ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+    let ignorecase = core_ignorecase(repo.config());
+    let file_mode = repo
+        .config()
+        .get_bool("core.filemode")
+        .and_then(|r| r.ok())
+        .unwrap_or(true);
+
+    let mut stage0: HashMap<&[u8], &IndexEntry> = HashMap::new();
+    let mut stage0_lower: HashMap<Vec<u8>, &IndexEntry> = HashMap::new();
+    for e in index.entries() {
+        if e.stage() == 0 {
+            stage0.insert(e.path(), e);
+            if ignorecase {
+                stage0_lower.insert(e.path().to_ascii_lowercase(), e);
+            }
+        }
+    }
+
+    let mut dirty_overwritten: BTreeSet<String> = BTreeSet::new();
+    let mut untracked_overwritten: BTreeSet<String> = BTreeSet::new();
+
+    if require_clean_index {
+        for (path, &(old_mode, old_oid)) in &old_leaves {
+            match stage0.get(path.as_slice()) {
+                Some(&e) if e.mode() == old_mode.to_octal() && *e.id() == old_oid => {}
+                _ => {
+                    dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                }
+            }
+        }
+        for (&path, _) in &stage0 {
+            if !old_leaves.contains_key(path) {
+                dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+    }
+
+    for (path, &(new_mode, new_oid)) in &new_leaves {
+        let old_leaf = old_leaves.get(path).copied();
+        if old_leaf == Some((new_mode, new_oid)) {
+            continue;
+        }
+
+        // Check leading directory components first so symlinks are never followed into another dir.
+        let mut leading_blocked = false;
+        for (idx, &b) in path.iter().enumerate() {
+            if b != b'/' {
+                continue;
+            }
+            let prefix = &path[..idx];
+            let lead_fs = wt.join(OsStr::from_bytes(prefix));
+            match fs::symlink_metadata(&lead_fs) {
+                Ok(meta) if !meta.is_dir() => {
+                    leading_blocked = true;
+                    let tracked_lead = stage0.contains_key(prefix)
+                        || (ignorecase && stage0_lower.contains_key(&prefix.to_ascii_lowercase()));
+                    if !tracked_lead {
+                        let is_ign = is_wt_path_ignored(wt, prefix, false, &base_ignore);
+                        if !(overwrite_ignore && is_ign) {
+                            untracked_overwritten
+                                .insert(String::from_utf8_lossy(prefix).into_owned());
+                        }
+                    }
+                    break;
+                }
+                Err(_) => {
+                    leading_blocked = true;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+
+        let fs_path = wt.join(OsStr::from_bytes(path));
+        if let Some(&idx_entry) = stage0.get(path.as_slice()) {
+            let idx_pair = (idx_entry.mode(), *idx_entry.id());
+            let matches_old = old_leaf.map(|(m, id)| (m.to_octal(), id)) == Some(idx_pair);
+            let matches_new = (new_mode.to_octal(), new_oid) == idx_pair;
+            if !matches_old && !matches_new {
+                dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                continue;
+            }
+            if !leading_blocked
+                && is_merge_entry_dirty_in_wt(index, idx_entry, &fs_path, file_mode)
+            {
+                dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        } else if old_leaf.is_some() {
+            // Staged deletion on a path modified by the merge.
+            dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+        } else if leading_blocked
+            || (ignorecase && stage0_lower.contains_key(&path.to_ascii_lowercase()))
+        {
+            // Blocked by a leading symlink/missing dir, or a case-colliding tracked stage-0 entry
+            // (`camelcase` -> `CamelCase`); do not follow symlinks or treat as untracked.
+            continue;
+        } else if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if !meta.is_dir() {
+                let is_ign = is_wt_path_ignored(wt, path, false, &base_ignore);
+                if !(overwrite_ignore && is_ign) {
+                    untracked_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                }
+            } else {
+                collect_untracked_under_dir(
+                    wt,
+                    &fs_path,
+                    &stage0,
+                    if ignorecase { Some(&stage0_lower) } else { None },
+                    &base_ignore,
+                    overwrite_ignore,
+                    &mut untracked_overwritten,
+                );
+            }
+        }
+    }
+
+    // Check files deleted in `new_tree` that have local staged or unstaged modifications.
+    for (path, &(old_mode, old_oid)) in &old_leaves {
+        if new_leaves.contains_key(path) {
+            continue;
+        }
+        if let Some(&idx_entry) = stage0.get(path.as_slice()) {
+            if (old_mode.to_octal(), old_oid) != (idx_entry.mode(), *idx_entry.id()) {
+                dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+                continue;
+            }
+            let fs_path = wt.join(OsStr::from_bytes(path));
+            if is_merge_entry_dirty_in_wt(index, idx_entry, &fs_path, file_mode) {
+                dirty_overwritten.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+    }
+
+    if !dirty_overwritten.is_empty() || !untracked_overwritten.is_empty() {
+        let mut msg = String::new();
+        if !dirty_overwritten.is_empty() {
+            msg.push_str(
+                "error: Your local changes to the following files would be overwritten by merge:\n",
+            );
+            for p in &dirty_overwritten {
+                msg.push('\t');
+                msg.push_str(p);
+                msg.push('\n');
+            }
+            msg.push_str("Please commit your changes or stash them before you merge.\n");
+        }
+        if !untracked_overwritten.is_empty() {
+            msg.push_str(
+                "error: The following untracked working tree files would be overwritten by merge:\n",
+            );
+            for p in &untracked_overwritten {
+                msg.push('\t');
+                msg.push_str(p);
+                msg.push('\n');
+            }
+            msg.push_str("Please move or remove them before you merge.\n");
+        }
+        msg.push_str("Aborting");
+        let code = if let Some(strat) = strategy_failed {
+            msg.push('\n');
+            msg.push_str(&format!("Merge with strategy {} failed.", strat));
+            2
+        } else {
+            1
+        };
+        return Err(CliError::new(code, msg));
+    }
+    Ok(())
+}
+
+fn is_wt_path_ignored(wt: &Path, rel_path: &[u8], is_dir: bool, base: &IgnoreStack) -> bool {
+    let mut stack = base.clone();
+    let root_gi = wt.join(".gitignore");
+    if root_gi.is_file() {
+        let _ = stack.add_file(Path::new(""), &root_gi);
+    }
+    for (i, &b) in rel_path.iter().enumerate() {
+        if b == b'/' {
+            let anc = &rel_path[..i];
+            let gi = wt.join(OsStr::from_bytes(anc)).join(".gitignore");
+            if gi.is_file() {
+                let _ = stack.add_file(Path::new(OsStr::from_bytes(anc)), &gi);
+            }
+        }
+    }
+    stack.check_with_parents(rel_path, is_dir) == MatchResult::Ignored
+}
+
+fn is_merge_entry_dirty_in_wt(
+    index: &Index,
+    idx_entry: &IndexEntry,
+    fs_path: &Path,
+    file_mode: bool,
+) -> bool {
+    if idx_entry.flags().skip_worktree() || idx_entry.flags().assume_unchanged() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(fs_path) else {
+        return false;
+    };
+    if idx_entry.mode() == 0o160000 {
+        return !meta.is_dir();
+    }
+    if meta.is_dir() {
+        return false;
+    }
+    if meta.file_type().is_symlink() {
+        if idx_entry.mode() != 0o120000 {
+            return true;
+        }
+    } else if meta.is_file() {
+        if (idx_entry.mode() & 0o170000) != 0o100000 {
+            return true;
+        }
+        if file_mode {
+            let disk_mode = if (meta.permissions().mode() & 0o111) != 0 {
+                0o100755u32
+            } else {
+                0o100644u32
+            };
+            if disk_mode != idx_entry.mode() {
+                return true;
+            }
+        }
+    } else {
+        return true;
+    }
+    let st = StatData::from_metadata(&meta);
+    let stat_matches = !idx_entry.stat().is_zero()
+        && idx_entry.stat().matches(&st)
+        && !index.is_entry_racy(idx_entry);
+    if stat_matches {
+        return false;
+    }
+    if meta.file_type().is_symlink() {
+        fs::read_link(fs_path)
+            .map(|t| hash_object(ObjectKind::Blob, t.as_os_str().as_bytes()) != *idx_entry.id())
+            .unwrap_or(true)
+    } else {
+        fs::read(fs_path)
+            .map(|bytes| hash_object(ObjectKind::Blob, &bytes) != *idx_entry.id())
+            .unwrap_or(true)
+    }
+}
+
+fn collect_untracked_under_dir(
+    wt: &Path,
+    dir: &Path,
+    stage0: &HashMap<&[u8], &IndexEntry>,
+    stage0_lower: Option<&HashMap<Vec<u8>, &IndexEntry>>,
+    base_ignore: &IgnoreStack,
+    overwrite_ignore: bool,
+    out: &mut BTreeSet<String>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                continue;
+            }
+            collect_untracked_under_dir(
+                wt,
+                &p,
+                stage0,
+                stage0_lower,
+                base_ignore,
+                overwrite_ignore,
+                out,
+            );
+        } else if let Ok(rel) = p.strip_prefix(wt) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let is_tracked = stage0.contains_key(rel_str.as_bytes())
+                || stage0_lower
+                    .is_some_and(|m| m.contains_key(&rel_str.as_bytes().to_ascii_lowercase()));
+            if !is_tracked {
+                let is_ign = is_wt_path_ignored(wt, rel_str.as_bytes(), false, base_ignore);
+                if !(overwrite_ignore && is_ign) {
+                    out.insert(rel_str);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,5 +1649,123 @@ mod tests {
         assert_eq!(ext2.base_label, "");
         assert_eq!(ext2.theirs_label, "R^0");
         assert_eq!(ext2.marker_size, 7);
+    }
+
+    #[test]
+    fn ensure_merge_worktree_safe_batches_dirty_and_untracked_ff_and_non_ff() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_merge_ort_safe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
+             [user]\n\tname = Test User\n\temail = test@example.com\n",
+        )
+        .unwrap();
+        let opts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        fs::write(dir.join("one"), b"one\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["one"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "first"])).unwrap(),
+            0
+        );
+
+        assert_eq!(
+            crate::cmd::checkout::cmd_checkout(&opts, &v(&["-q", "-b", "branch"])).unwrap(),
+            0
+        );
+        for name in ["two", "three", "four", "five"] {
+            fs::write(dir.join(name), format!("{}\n", name)).unwrap();
+        }
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["two", "three", "four", "five"])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "second"])).unwrap(),
+            0
+        );
+
+        assert_eq!(
+            crate::cmd::checkout::cmd_checkout(&opts, &v(&["-q", "main"])).unwrap(),
+            0
+        );
+        for name in ["two", "three", "four", "five"] {
+            fs::write(dir.join(name), b"other\n").unwrap();
+        }
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["two", "three", "four"])).unwrap(),
+            0
+        );
+
+        let repo = Repo::open(&opts).unwrap();
+        let idx = repo.index().unwrap();
+        let head_oid = repo.refs().resolve("HEAD").unwrap().unwrap();
+        let branch_oid = repo.refs().resolve("refs/heads/branch").unwrap().unwrap();
+        let head_tree = *read_commit(repo.odb(), &head_oid).unwrap().tree();
+        let branch_tree = *read_commit(repo.odb(), &branch_oid).unwrap().tree();
+
+        // Fast-forward combined dirty + untracked diagnostic (`t6439` #3).
+        let err_ff = ensure_merge_worktree_safe(
+            &repo,
+            &idx,
+            &head_tree,
+            &branch_tree,
+            true,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_ff.code, 1);
+        assert_eq!(
+            err_ff.message,
+            "error: Your local changes to the following files would be overwritten by merge:\n\
+             \tfour\n\
+             \tthree\n\
+             \ttwo\n\
+             Please commit your changes or stash them before you merge.\n\
+             error: The following untracked working tree files would be overwritten by merge:\n\
+             \tfive\n\
+             Please move or remove them before you merge.\n\
+             Aborting"
+        );
+
+        // Non-FF adds `Merge with strategy ort failed.` (`t6439` #2).
+        let err_non_ff = ensure_merge_worktree_safe(
+            &repo,
+            &idx,
+            &head_tree,
+            &branch_tree,
+            true,
+            true,
+            Some("ort"),
+        )
+        .unwrap_err();
+        assert_eq!(err_non_ff.code, 2);
+        assert!(err_non_ff
+            .message
+            .ends_with("\nAborting\nMerge with strategy ort failed."));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
