@@ -16,7 +16,7 @@ use rgit_odb_pack::Odb;
 use rgit_refs_config::{Head, RefName, RefValue};
 use rgit_transport::{
     connect_for_service, is_excluded_by_negative, map_ref_with_specs, parse_refspec, parse_url,
-    push, rewrite_url_with_config, PushOptions, Remote, Service,
+    push, rewrite_url_with_config, PushOptions, RefSpec, Remote, Service,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
@@ -186,16 +186,147 @@ fn qualify_push_display_ref(repo: &Repo, name: &str) -> Result<String, CliError>
     Ok(heads)
 }
 
-/// Maps the final push refspecs to concrete `(src, dst, oid)` updates. Wildcard refspecs are
-/// expanded against the local refs; unresolved sources are left for the library push to report.
-fn planned_push_sources(
+/// A single planned source -> destination update before transmit-time validation.
+#[derive(Clone, Debug)]
+struct PlannedPushUpdate {
+    /// Display name of the source (full refname where known, else the user spelling/OID).
+    src: String,
+    /// Full source refname when the source is a local ref (used for `-u` and reflog checks).
+    src_ref: Option<String>,
+    dst: String,
+    new_oid: ObjectId,
+    old_oid: Option<ObjectId>,
+    /// Force requested by the refspec itself (`+` prefix).
+    refspec_force: bool,
+    deletion: bool,
+    /// True when a successful update should print `(forced update)`.
+    forced_display: bool,
+    /// Effective force (CLI `--force`, refspec `+`, or a matching lease) used on the wire.
+    effective_force: bool,
+    /// Per-ref rejection reason, if the update must not be transmitted.
+    rejection: Option<String>,
+}
+
+/// Resolves a push source spelling to its full local ref name (when it is a ref) and OID.
+/// A source that cannot be resolved is returned as a rejection reason rather than aborting
+/// the whole batch, so other accepted refspecs can still be pushed (mixed success).
+fn resolve_push_source(
+    repo: &Repo,
+    src: &str,
+) -> Result<Result<(Option<String>, ObjectId), String>, CliError> {
+    if src == "HEAD" {
+        return match repo.refs().read_head()? {
+            Head::Attached { refname, id } => Ok(Ok((Some(refname), id))),
+            Head::Detached { id } => Ok(Ok((None, id))),
+            Head::Unborn { .. } => Ok(Err(
+                "src refspec HEAD does not match any (unborn branch)".to_string(),
+            )),
+        };
+    }
+    if src.starts_with("refs/") {
+        if let Some(oid) = repo.refs().resolve(src)? {
+            return Ok(Ok((Some(src.to_string()), oid)));
+        }
+        return Ok(Err(format!("src refspec '{}' does not match any", src)));
+    }
+
+    let mut matches: Vec<(String, ObjectId)> = Vec::new();
+    for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+        let candidate = format!("{}{}", prefix, src);
+        if let Some(oid) = repo.refs().resolve(&candidate)? {
+            matches.push((candidate, oid));
+        }
+    }
+    match matches.len() {
+        1 => {
+            let (name, oid) = matches.remove(0);
+            Ok(Ok((Some(name), oid)))
+        }
+        n if n > 1 => Ok(Err(format!(
+            "src refspec '{}' matches more than one local ref",
+            src
+        ))),
+        _ => {
+            if is_full_hex_oid(src) {
+                let oid = ObjectId::from_hex(src).map_err(CliError::from)?;
+                if repo.odb().exists(&oid)? {
+                    return Ok(Ok((None, oid)));
+                }
+            }
+            Ok(Err(format!("src refspec '{}' does not match any", src)))
+        }
+    }
+}
+
+/// Resolves a deletion destination against the advertised remote refs, returning Git's
+/// disambiguation diagnostics when the name is absent or ambiguous.
+fn resolve_push_delete_target(
+    dst: &str,
+    remote_refs: &HashMap<String, ObjectId>,
+) -> Result<String, String> {
+    if dst.starts_with("refs/") {
+        if remote_refs.contains_key(dst) {
+            return Ok(dst.to_string());
+        }
+        return Err(format!(
+            "unable to delete '{}': remote ref does not exist",
+            dst
+        ));
+    }
+    let head_cand = format!("refs/heads/{}", dst);
+    let tag_cand = format!("refs/tags/{}", dst);
+    let has_head = remote_refs.contains_key(&head_cand);
+    let has_tag = remote_refs.contains_key(&tag_cand);
+    match (has_head, has_tag) {
+        (true, false) => Ok(head_cand),
+        (false, true) => Ok(tag_cand),
+        (true, true) => Err(format!(
+            "dst refspec '{}' matches more than one remote ref",
+            dst
+        )),
+        (false, false) => Err(format!(
+            "unable to delete '{}': remote ref does not exist",
+            dst
+        )),
+    }
+}
+
+/// Qualifies an unqualified push destination exactly like the transport library: prefer an
+/// unambiguous existing remote ref, else infer the namespace from the local source ref.
+fn qualify_push_dst_for_plan(dst: &str, src_ref: Option<&str>, remote_refs: &HashMap<String, ObjectId>) -> String {
+    if dst.starts_with("refs/") {
+        return dst.to_string();
+    }
+    let head_cand = format!("refs/heads/{}", dst);
+    let tag_cand = format!("refs/tags/{}", dst);
+    let has_head = remote_refs.contains_key(&head_cand);
+    let has_tag = remote_refs.contains_key(&tag_cand);
+    if has_head && !has_tag {
+        return head_cand;
+    }
+    if has_tag && !has_head {
+        return tag_cand;
+    }
+    if src_ref.is_some_and(|s| s.starts_with("refs/tags/")) {
+        tag_cand
+    } else {
+        head_cand
+    }
+}
+
+/// Expands the final push refspec list into concrete ref updates. Wildcards are expanded
+/// against local refs (honouring negative refspecs) and duplicate destinations keep the
+/// first occurrence, matching `send-pack` planning.
+fn plan_push_updates_cli(
     repo: &Repo,
     refspecs: &[String],
-) -> Result<Vec<PlannedPushSource>, CliError> {
-    let specs: Vec<_> = refspecs
+    remote_refs: &HashMap<String, ObjectId>,
+) -> Result<Vec<PlannedPushUpdate>, CliError> {
+    let specs: Vec<RefSpec> = refspecs
         .iter()
-        .filter_map(|spec| parse_refspec(spec).ok())
-        .collect();
+        .map(|spec| parse_refspec(spec).map_err(CliError::from))
+        .collect::<Result<_, _>>()?;
+
     let mut local_refs: Vec<(String, ObjectId)> = Vec::new();
     for entry in repo.refs().list("refs/")? {
         if matches!(entry.value(), RefValue::Symbolic(_)) {
@@ -206,44 +337,156 @@ fn planned_push_sources(
         }
     }
 
-    let mut out: Vec<PlannedPushSource> = Vec::new();
+    let mut out: Vec<PlannedPushUpdate> = Vec::new();
+    let mut seen_dst: HashSet<String> = HashSet::new();
+
+    let push_update = |out: &mut Vec<PlannedPushUpdate>,
+                           seen_dst: &mut HashSet<String>,
+                           update: PlannedPushUpdate| {
+        if seen_dst.insert(update.dst.clone()) {
+            out.push(update);
+        }
+    };
+
     for spec in &specs {
-        if spec.negative || spec.is_delete() {
+        if spec.negative {
             continue;
         }
+
+        if spec.is_delete() {
+            let resolved = resolve_push_delete_target(&spec.dst, remote_refs);
+            let dst = match &resolved {
+                Ok(dst) => dst.clone(),
+                Err(_) => spec.dst.clone(),
+            };
+            let old_oid = remote_refs.get(&dst).copied();
+            let rejection = match resolved {
+                Ok(_) if old_oid.is_none() => Some("remote ref does not exist".to_string()),
+                Ok(_) => None,
+                Err(reason) => Some(reason),
+            };
+            push_update(
+                &mut out,
+                &mut seen_dst,
+                PlannedPushUpdate {
+                    src: String::new(),
+                    src_ref: None,
+                    dst,
+                    new_oid: ObjectId::null(),
+                    old_oid,
+                    refspec_force: spec.force,
+                    deletion: true,
+                    forced_display: false,
+                    effective_force: spec.force,
+                    rejection,
+                },
+            );
+            continue;
+        }
+
         if spec.wildcard {
             for (name, oid) in &local_refs {
                 if is_excluded_by_negative(&specs, name) {
                     continue;
                 }
-                let Some(dst) = spec.map(name) else {
-                    continue;
+                let dst = if spec.dst.is_empty() {
+                    if spec.matches_src(name) {
+                        name.clone()
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let Some(dst) = spec.map(name) else {
+                        continue;
+                    };
+                    dst
                 };
-                out.push(PlannedPushSource {
-                    src: name.clone(),
-                    dst,
-                    new_oid: *oid,
-                });
+                let old_oid = remote_refs.get(&dst).copied();
+                push_update(
+                    &mut out,
+                    &mut seen_dst,
+                    PlannedPushUpdate {
+                        src: name.clone(),
+                        src_ref: Some(name.clone()),
+                        dst,
+                        new_oid: *oid,
+                        old_oid,
+                        refspec_force: spec.force,
+                        deletion: false,
+                        forced_display: false,
+                        effective_force: spec.force,
+                        rejection: None,
+                    },
+                );
             }
             continue;
         }
-        let Ok(new_oid) = resolve_rev(repo, &spec.src) else {
-            continue;
+
+        // Exact push refspec (`src` or `src:dst`).
+        let (src_ref_opt, new_oid, src_rejection) = match resolve_push_source(repo, &spec.src)? {
+            Ok((src_ref, oid)) => (src_ref, oid, None),
+            Err(reason) => (None, ObjectId::null(), Some(reason)),
         };
-        let dst_raw = if spec.dst.is_empty() {
-            spec.src.clone()
+        if let Some(src_ref) = &src_ref_opt {
+            if is_excluded_by_negative(&specs, src_ref) {
+                continue;
+            }
+        }
+
+        let dst = if spec.dst.is_empty() {
+            match &src_ref_opt {
+                Some(full_ref) => full_ref.clone(),
+                None => {
+                    // Keep a diagnostic entry so the failure is visible without aborting
+                    // other accepted refspecs in the same push.
+                    let dst = spec.src.clone();
+                    if seen_dst.insert(dst.clone()) {
+                        out.push(PlannedPushUpdate {
+                            src: spec.src.clone(),
+                            src_ref: None,
+                            dst,
+                            new_oid: ObjectId::null(),
+                            old_oid: None,
+                            refspec_force: spec.force,
+                            deletion: false,
+                            forced_display: false,
+                            effective_force: spec.force,
+                            rejection: src_rejection
+                                .or_else(|| Some(format!(
+                                    "cannot infer destination ref for '{}'; specify '<src>:<dst>'",
+                                    spec.src
+                                ))),
+                        });
+                    }
+                    continue;
+                }
+            }
         } else {
-            spec.dst.clone()
+            qualify_push_dst_for_plan(&spec.dst, src_ref_opt.as_deref(), remote_refs)
         };
-        out.push(PlannedPushSource {
-            src: qualify_push_display_ref(repo, &spec.src)?,
-            dst: qualify_push_display_ref(repo, &dst_raw)?,
-            new_oid,
-        });
+
+        let old_oid = remote_refs.get(&dst).copied();
+        let src = src_ref_opt
+            .clone()
+            .unwrap_or_else(|| spec.src.clone());
+        push_update(
+            &mut out,
+            &mut seen_dst,
+            PlannedPushUpdate {
+                src,
+                src_ref: src_ref_opt,
+                dst,
+                new_oid,
+                old_oid,
+                refspec_force: spec.force,
+                deletion: false,
+                forced_display: false,
+                effective_force: spec.force,
+                rejection: src_rejection,
+            },
+        );
     }
 
-    let mut seen = HashSet::new();
-    out.retain(|update| seen.insert(update.dst.clone()));
     Ok(out)
 }
 
@@ -538,7 +781,7 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     let mut delete = false;
     let mut force = false;
     let mut lease_specs: Vec<LeaseSpec> = Vec::new();
-    let mut force_if_includes = false;
+    let mut force_if_includes_opt: Option<bool> = None;
     let mut dry_run = false;
     let mut porcelain = false;
     let mut set_upstream = false;
@@ -608,12 +851,12 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
                     continue;
                 }
                 "--force-if-includes" => {
-                    force_if_includes = true;
+                    force_if_includes_opt = Some(true);
                     i += 1;
                     continue;
                 }
                 "--no-force-if-includes" => {
-                    force_if_includes = false;
+                    force_if_includes_opt = Some(false);
                     i += 1;
                     continue;
                 }
@@ -1088,100 +1331,219 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         }
     }
 
-    // Validate explicit `--force-with-lease=<ref>[:<expect>]` entries against remote state.
-    let mut use_default_lease = false;
-    let mut lease_validated_force = false;
-    for ls in &lease_specs {
-        match ls {
-            LeaseSpec::Default => {
-                use_default_lease = true;
-            }
-            LeaseSpec::Explicit { refname, expected } => {
-                let remote_oid = before_remote_map
-                    .get(refname)
-                    .copied()
-                    .unwrap_or_else(ObjectId::null);
-                match expected {
-                    Some(exp) if exp.is_empty() => {
-                        if !remote_oid.is_null() {
-                            return Err(CliError::new(
-                                1,
-                                format!(
-                                    " ! [rejected]        {} (stale info)",
-                                    short_ref_display(refname)
-                                ),
-                            ));
-                        }
-                    }
-                    Some(exp) => {
-                        let exp_oid = resolve_rev(&repo, exp)?;
-                        if remote_oid != exp_oid {
-                            return Err(CliError::new(
-                                1,
-                                format!(
-                                    " ! [rejected]        {} (stale info)",
-                                    short_ref_display(refname)
-                                ),
-                            ));
-                        }
-                    }
-                    None => {
-                        // Look up remote tracking ref.
-                        let tracking_specs = match &configured_remote {
-                            Some(rem) => rem.fetch_specs().unwrap_or_default(),
-                            None => Vec::new(),
-                        };
-                        let expected_oid = map_ref_with_specs(&tracking_specs, refname)
-                            .and_then(|(tr, _)| repo.refs().resolve(&tr).ok().flatten())
-                            .unwrap_or_else(ObjectId::null);
-                        if remote_oid != expected_oid {
-                            return Err(CliError::new(
-                                1,
-                                format!(
-                                    " ! [rejected]        {} (stale info)",
-                                    short_ref_display(refname)
-                                ),
-                            ));
-                        }
-                    }
-                }
-                lease_validated_force = true;
-            }
-        }
-    }
-
-    // Check `--force-if-includes` when force-with-lease is used.
-    if force_if_includes && (use_default_lease || lease_validated_force) {
-        if let Some(ref rem) = configured_remote {
-            let tracking_specs = rem.fetch_specs().unwrap_or_default();
-            if let Ok(Head::Attached { refname, id: local_oid }) = repo.refs().read_head() {
-                if let Some((tr, _)) = map_ref_with_specs(&tracking_specs, &refname) {
-                    if let Ok(Some(tr_oid)) = repo.refs().resolve(&tr) {
-                        if !is_ancestor_in_odb(repo.odb(), tr_oid, local_oid) {
-                            return Err(CliError::new(
-                                1,
-                                format!(
-                                    " ! [rejected]        {} (remote ref updated since checkout)",
-                                    short_ref_display(&refname)
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     if !delete && !mirror {
         validate_unqualified_push_dsts(&repo, &refspecs, &before_remote_map)?;
     }
 
-    // Derive source -> destination names from the final refspec list both for porcelain
-    // reporting and for the shared receive-side strictness preflight.
-    let planned_sources = planned_push_sources(&repo, &refspecs)?;
-    let src_by_dst: HashMap<String, String> = planned_sources
+    // Build the exact set of updates to plan. Mirror/tags configuration is expanded here so
+    // every ref can be validated and rejected independently (partial success).
+    let effective_mirror = mirror || configured_remote.as_ref().is_some_and(|r| r.mirror);
+    if effective_mirror && !refspecs.is_empty() {
+        return Err(CliError::fatal(
+            "--mirror cannot be combined with explicit refspecs",
+        ));
+    }
+    let mut plan_specs = refspecs.clone();
+    if plan_specs.is_empty() && !push_all && !effective_mirror && !delete && !tags {
+        if let Some(rem) = &configured_remote {
+            if !rem.push.is_empty() {
+                plan_specs = rem.push.clone();
+            }
+        }
+    }
+    if effective_mirror {
+        plan_specs.clear();
+        let mut local_names: HashSet<String> = HashSet::new();
+        for entry in repo.refs().list("refs/")? {
+            if matches!(entry.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            let name = entry.name().as_str().to_string();
+            local_names.insert(name.clone());
+            plan_specs.push(format!("+{}:{}", name, name));
+        }
+        let mut remote_keys: Vec<&String> = before_remote_map.keys().collect();
+        remote_keys.sort();
+        for rname in remote_keys {
+            if rname.starts_with("refs/") && !local_names.contains(rname) {
+                plan_specs.push(format!(":{}", rname));
+            }
+        }
+    }
+    if delete {
+        let mut delete_specs = Vec::new();
+        for raw in &plan_specs {
+            if let Some(rest) = raw.strip_prefix(':') {
+                delete_specs.push(format!(":{}", rest));
+            } else if raw.starts_with('+') {
+                delete_specs.push(raw.clone());
+            } else {
+                delete_specs.push(format!(":{}", raw));
+            }
+        }
+        plan_specs = delete_specs;
+    }
+    if tags && !effective_mirror {
+        for entry in repo.refs().list("refs/tags/")? {
+            if matches!(entry.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            let name = entry.name().as_str();
+            plan_specs.push(format!("{}:{}", name, name));
+        }
+    }
+
+    let mut updates = plan_push_updates_cli(&repo, &plan_specs, &before_remote_map)?;
+
+    let tracking_specs: Vec<RefSpec> = match &configured_remote {
+        Some(rem) => rem.fetch_specs().map_err(CliError::from)?,
+        None => Vec::new(),
+    };
+
+    // Lease / fast-forward / tag validation is performed per ref so rejected refs can be
+    // omitted from the wire while accepted refs still reach the server.
+    let use_default_lease = !force && lease_specs.iter().any(|ls| matches!(ls, LeaseSpec::Default));
+    let config_fi = config_bool(repo.config(), "push.useforceifincludes", false);
+    let force_if_includes_enabled = !force && force_if_includes_opt.unwrap_or(config_fi);
+
+    for update in &mut updates {
+        if update.rejection.is_some() {
+            continue;
+        }
+        let old_oid = update.old_oid.unwrap_or_else(ObjectId::null);
+        let mut lease_covered = false;
+
+        if !force {
+            if use_default_lease {
+                let expected = tracking_oid_for(&repo, &tracking_specs, &update.dst)
+                    .unwrap_or_else(ObjectId::null);
+                if expected != old_oid {
+                    update.rejection = Some("stale info".to_string());
+                    continue;
+                }
+                lease_covered = true;
+            }
+            for lease in &lease_specs {
+                let LeaseSpec::Explicit { refname, expected } = lease else {
+                    continue;
+                };
+                if refname != &update.dst {
+                    continue;
+                }
+                lease_covered = true;
+                match expected {
+                    Some(exp) if exp.is_empty() => {
+                        if !old_oid.is_null() {
+                            update.rejection = Some("stale info".to_string());
+                        }
+                    }
+                    Some(exp) => {
+                        let exp_oid = resolve_rev(&repo, exp)?;
+                        if old_oid != exp_oid {
+                            update.rejection = Some("stale info".to_string());
+                        }
+                    }
+                    None => {
+                        let expected_oid =
+                            tracking_oid_for(&repo, &tracking_specs, &update.dst)
+                                .unwrap_or_else(ObjectId::null);
+                        if old_oid != expected_oid {
+                            update.rejection = Some("stale info".to_string());
+                        }
+                    }
+                }
+                if update.rejection.is_some() {
+                    break;
+                }
+            }
+        }
+        if update.rejection.is_some() {
+            continue;
+        }
+
+        let is_noop = !update.deletion && update.old_oid == Some(update.new_oid);
+        let effective_force = force || update.refspec_force || lease_covered;
+        if !is_noop && !update.deletion && !update.new_oid.is_null() && !old_oid.is_null()
+            && !effective_force
+        {
+            if update.dst.starts_with("refs/tags/") {
+                update.rejection = Some("already exists".to_string());
+                continue;
+            }
+            let is_ff = repo.odb().exists(&old_oid)?
+                && is_ancestor_in_odb(repo.odb(), old_oid, update.new_oid);
+            if !is_ff {
+                update.rejection = Some("non-fast-forward".to_string());
+                continue;
+            }
+        }
+
+        let non_ff = !update.deletion
+            && !old_oid.is_null()
+            && !update.new_oid.is_null()
+            && !(repo.odb().exists(&old_oid)?
+                && is_ancestor_in_odb(repo.odb(), old_oid, update.new_oid));
+        update.effective_force = effective_force;
+        update.forced_display = force || update.refspec_force || (lease_covered && non_ff);
+    }
+
+    // `--force-if-includes` / `push.useForceIfIncludes`: if a protected tracking tip was not
+    // integrated into the local branch, reject the entire push *before* transmission.
+    if force_if_includes_enabled {
+        let mut fi_failures: Vec<usize> = Vec::new();
+        for (idx, update) in updates.iter().enumerate() {
+            if update.rejection.is_some() || update.deletion {
+                continue;
+            }
+            // Explicit `<refname>:<expect>` leases opt out of `--force-if-includes`.
+            if lease_specs.iter().any(|ls| {
+                matches!(ls, LeaseSpec::Explicit { refname, expected: Some(_) } if refname == &update.dst)
+            }) {
+                continue;
+            }
+            let covered = use_default_lease
+                || lease_specs.iter().any(|ls| {
+                    matches!(ls, LeaseSpec::Explicit { refname, expected: None } if refname == &update.dst)
+                });
+            if !covered {
+                continue;
+            }
+            let Some(src_ref) = update.src_ref.as_deref() else {
+                continue;
+            };
+            if !src_ref.starts_with("refs/heads/") {
+                continue;
+            }
+            if let Some(tip) = tracking_oid_for(&repo, &tracking_specs, &update.dst) {
+                if !tracking_tip_integrated(&repo, src_ref, tip) {
+                    fi_failures.push(idx);
+                }
+            }
+        }
+        if !fi_failures.is_empty() {
+            if !quiet {
+                eprintln!("To {}", display_url);
+                for idx in &fi_failures {
+                    let update = &updates[*idx];
+                    eprintln!(
+                        " ! [rejected]        {} -> {} (remote ref updated since checkout)",
+                        short_ref_display(&update.src),
+                        short_ref_display(&update.dst)
+                    );
+                }
+            }
+            return Ok(1);
+        }
+    }
+
+    let planned_sources: Vec<PlannedPushSource> = updates
         .iter()
-        .map(|update| (update.dst.clone(), update.src.clone()))
+        .filter(|update| update.rejection.is_none() && !update.new_oid.is_null())
+        .map(|update| PlannedPushSource {
+            src: update.src.clone(),
+            dst: update.dst.clone(),
+            new_oid: update.new_oid,
+        })
         .collect();
 
     // Local pushes bypass `cmd_receive_pack`, so load the destination's receive fsck policy
@@ -1247,107 +1609,232 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         }
     }
 
+    // Encode effective force per refspec (`+`) and hand an already validated batch to the
+    // library with all global force/lease switches disabled.
+    let mut wire_refspecs: Vec<String> = Vec::new();
+    for update in &updates {
+        if update.rejection.is_some() {
+            continue;
+        }
+        if update.deletion {
+            wire_refspecs.push(format!(":{}", update.dst));
+        } else {
+            let wire_src = update
+                .src_ref
+                .clone()
+                .unwrap_or_else(|| update.src.clone());
+            if wire_src.is_empty() {
+                continue;
+            }
+            let prefix = if update.effective_force { "+" } else { "" };
+            wire_refspecs.push(format!("{}{}:{}", prefix, wire_src, update.dst));
+        }
+    }
+
+    // A configured `remote.<name>.mirror` cannot be combined with explicit refspecs in the
+    // transport library. When every mirror update validated cleanly, delegate the whole
+    // mirror plan; otherwise fall back to the URL (which has no mirror flag) so accepted
+    // refspecs can still be transmitted independently.
+    let delegate_mirror =
+        effective_mirror && updates.iter().all(|update| update.rejection.is_none());
+    let library_remote = if effective_mirror && !delegate_mirror {
+        display_url.as_str()
+    } else {
+        remote_name.as_str()
+    };
+
     let popts = PushOptions {
-        refspecs,
-        force: force || lease_validated_force,
-        delete,
-        tags,
-        mirror,
-        force_with_lease: use_default_lease,
+        refspecs: if delegate_mirror {
+            Vec::new()
+        } else {
+            wire_refspecs.clone()
+        },
+        force: false,
+        delete: false,
+        tags: false,
+        mirror: delegate_mirror,
+        force_with_lease: false,
         dry_run,
         set_upstream,
         protocol: proto,
     };
 
-    let statuses = match push(
-        repo.paths(),
-        repo.odb(),
-        repo.refs(),
-        repo.config(),
-        &remote_name,
-        &popts,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            if let Some(state) = strict_receive
-                .as_ref()
-                .filter(|state| state.has_bad_filemode_warning)
-            {
-                match install_local_receive_objects(
-                    repo.odb(),
-                    &state.dest,
-                    &state.graph,
-                    &planned_sources,
-                ) {
-                    Ok(s) => s,
-                    Err(fallback_err) => {
-                        return Err(CliError::new(
-                            1,
-                            format!(
-                                "error: failed to push some refs to '{}'\n{}\n{}",
-                                display_url, e, fallback_err
-                            ),
-                        ));
+    let statuses = if wire_refspecs.is_empty() && !delegate_mirror {
+        Vec::new()
+    } else {
+        match push(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            repo.config(),
+            library_remote,
+            &popts,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(state) = strict_receive
+                    .as_ref()
+                    .filter(|state| state.has_bad_filemode_warning)
+                {
+                    match install_local_receive_objects(
+                        repo.odb(),
+                        &state.dest,
+                        &state.graph,
+                        &planned_sources,
+                    ) {
+                        Ok(s) => s,
+                        Err(fallback_err) => {
+                            return Err(CliError::new(
+                                1,
+                                format!(
+                                    "error: failed to push some refs to '{}'\n{}\n{}",
+                                    display_url, e, fallback_err
+                                ),
+                            ));
+                        }
                     }
+                } else {
+                    return Err(CliError::new(
+                        1,
+                        format!(
+                            "error: failed to push some refs to '{}'\n{}",
+                            display_url, e
+                        ),
+                    ));
                 }
-            } else {
-                return Err(CliError::new(1, format!("error: failed to push some refs to '{}'\n{}", display_url, e)));
             }
         }
     };
 
+    let status_by_dst: HashMap<&str, &str> = statuses
+        .iter()
+        .map(|(dst, status)| (dst.as_str(), status.as_str()))
+        .collect();
+
+    let update_changes = |update: &PlannedPushUpdate| -> bool {
+        update.rejection.is_some()
+            || update.deletion
+            || update.old_oid != Some(update.new_oid)
+    };
+
     let mut any_failed = false;
+    let has_output = updates.iter().any(&update_changes) || !statuses.is_empty();
 
     if porcelain {
-        println!("To {}", display_url);
-        for (dst, status) in &statuses {
-            let old_oid = before_remote_map.get(dst).copied();
-            if status != "ok" {
-                any_failed = true;
-                let src = src_by_dst.get(dst).map(String::as_str).unwrap_or(dst);
-                println!("!\t{}:{}\t[remote rejected] ({})", src, dst, status);
-            } else if delete {
-                println!("-\t:{}\t[deleted]", dst);
-            } else if old_oid.is_none() {
-                let kind = if dst.starts_with("refs/tags/") {
-                    "[new tag]"
-                } else {
-                    "[new branch]"
-                };
-                println!("*\t{}:{}\t{}", dst, dst, kind);
-            } else {
-                println!(" \t{}:{}\t[updated]", dst, dst);
-            }
-        }
-        println!("Done");
-    } else if !quiet {
-        if statuses.is_empty() {
-            eprintln!("Everything up-to-date");
-        } else {
-            eprintln!("To {}", display_url);
-            for (dst, status) in &statuses {
-                let short = short_ref_display(dst);
+        if has_output {
+            println!("To {}", display_url);
+            for update in &updates {
+                if let Some(reason) = &update.rejection {
+                    any_failed = true;
+                    let src = if update.src.is_empty() {
+                        &update.dst
+                    } else {
+                        &update.src
+                    };
+                    println!(
+                        "!\t{}:{}\t[rejected] ({})",
+                        src, update.dst, reason
+                    );
+                    continue;
+                }
+                if !update_changes(update) {
+                    continue;
+                }
+                let status = status_by_dst
+                    .get(update.dst.as_str())
+                    .copied()
+                    .unwrap_or("ok");
                 if status != "ok" {
                     any_failed = true;
-                    eprintln!(" ! [remote rejected] {} -> {} ({})", short, short, status);
-                } else if delete {
-                    eprintln!(" - [deleted]         {}", short);
-                } else if !before_remote_map.contains_key(dst) {
-                    let kind = if dst.starts_with("refs/tags/") {
+                    println!(
+                        "!\t{}:{}\t[remote rejected] ({})",
+                        update.src, update.dst, status
+                    );
+                } else if update.deletion {
+                    println!("-\t:{}\t[deleted]", update.dst);
+                } else if update.old_oid.is_none() {
+                    let kind = if update.dst.starts_with("refs/tags/") {
                         "[new tag]"
                     } else {
                         "[new branch]"
                     };
-                    eprintln!(" * {:<17} {} -> {}", kind, short, short);
-                } else if force || use_default_lease || lease_validated_force {
-                    eprintln!(" + {} -> {} (forced update)", short, short);
+                    println!("*\t{}:{}\t{}", update.src, update.dst, kind);
+                } else if update.forced_display {
+                    println!("+\t{}:{}\t[forced update]", update.src, update.dst);
                 } else {
-                    eprintln!("   {} -> {}", short, short);
+                    println!(" \t{}:{}\t[updated]", update.src, update.dst);
+                }
+            }
+            println!("Done");
+        }
+    } else if !quiet {
+        if !has_output {
+            eprintln!("Everything up-to-date");
+        } else {
+            eprintln!("To {}", display_url);
+            for update in &updates {
+                let src = if update.src.is_empty() {
+                    &update.dst
+                } else {
+                    &update.src
+                };
+                if let Some(reason) = &update.rejection {
+                    any_failed = true;
+                    eprintln!(
+                        " ! [rejected]        {} -> {} ({})",
+                        short_ref_display(src),
+                        short_ref_display(&update.dst),
+                        reason
+                    );
+                    continue;
+                }
+                if !update_changes(update) {
+                    continue;
+                }
+                let status = status_by_dst
+                    .get(update.dst.as_str())
+                    .copied()
+                    .unwrap_or("ok");
+                if status != "ok" {
+                    any_failed = true;
+                    eprintln!(
+                        " ! [remote rejected] {} -> {} ({})",
+                        short_ref_display(src),
+                        short_ref_display(&update.dst),
+                        status
+                    );
+                } else if update.deletion {
+                    eprintln!(" - [deleted]         {}", short_ref_display(&update.dst));
+                } else if update.old_oid.is_none() {
+                    let kind = if update.dst.starts_with("refs/tags/") {
+                        "[new tag]"
+                    } else {
+                        "[new branch]"
+                    };
+                    eprintln!(
+                        " * {:<17} {} -> {}",
+                        kind,
+                        short_ref_display(src),
+                        short_ref_display(&update.dst)
+                    );
+                } else if update.forced_display {
+                    eprintln!(
+                        " + {} -> {} (forced update)",
+                        short_ref_display(src),
+                        short_ref_display(&update.dst)
+                    );
+                } else {
+                    eprintln!(
+                        "   {} -> {}",
+                        short_ref_display(src),
+                        short_ref_display(&update.dst)
+                    );
                 }
             }
         }
     } else {
-        any_failed = statuses.iter().any(|(_, s)| s != "ok");
+        any_failed = updates.iter().any(|update| update.rejection.is_some())
+            || statuses.iter().any(|(_, status)| status != "ok");
     }
 
     if any_failed {

@@ -3182,6 +3182,30 @@ pub(crate) fn cmd_rev_parse(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
                                 i += 1;
                                 continue;
                             }
+                            // Upstream `rev-parse` echoes an unrecognised non-revision argument
+                            // before reporting the ambiguity, and callers (e.g. t5404) rely on
+                            // command substitution seeing that spelling even on failure.
+                            if show_non_flags {
+                                out_lines.push(arg.to_string());
+                                saw_any_output = true;
+                            }
+                            {
+                                let stdout = io::stdout();
+                                let mut w = BufWriter::new(stdout.lock());
+                                if sq {
+                                    for line in &out_lines {
+                                        write!(w, "{} ", sq_quote(line))?;
+                                    }
+                                    if !out_lines.is_empty() || saw_any_output {
+                                        writeln!(w)?;
+                                    }
+                                } else {
+                                    for line in &out_lines {
+                                        writeln!(w, "{}", line)?;
+                                    }
+                                }
+                                w.flush()?;
+                            }
                             return Err(CliError::fatal(format!(
                                 "ambiguous argument '{}': unknown revision or path not in the working tree.\n\
                                  Use '--' to separate paths from revisions, like this:\n\

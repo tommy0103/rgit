@@ -387,9 +387,18 @@ impl Repo {
         &self.refs
     }
 
-    /// Reads the index for this worktree (honouring `GIT_INDEX_FILE`).
+    /// Reads the index for this worktree (honouring `GIT_INDEX_FILE`). A missing index is
+    /// indistinguishable from an empty index in Git, so callers get a fresh `Index::new()`.
     pub fn index(&self) -> Result<Index, CliError> {
-        Index::read(&self.index_path).map_err(CliError::from)
+        match Index::read(&self.index_path) {
+            Ok(index) => Ok(index),
+            Err(rgit_index_worktree::Error::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(Index::new())
+            }
+            Err(err) => Err(CliError::from(err)),
+        }
     }
 
     /// Working tree root, or a fatal error for a bare repository (or when `core.bare` and
