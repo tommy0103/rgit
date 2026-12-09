@@ -20,8 +20,8 @@ use rgit_refs_config::repo::{is_git_directory, parse_gitfile, resolve_common_dir
 use rgit_refs_config::{Config, Head, RefName, RefStore, RefValue, RepoOverrides, RepoPaths};
 use rgit_transport::{
     clone, connect_for_service, default_clone_dir, fetch, is_excluded_by_negative, ls_remote,
-    parse_refspec, parse_url, rewrite_url_with_config, CloneOptions, FetchOptions, ProtocolVersion,
-    Remote, RemoteRef, Service, Url,
+    map_ref_with_specs, parse_refspec, parse_url, rewrite_url_with_config, CloneOptions,
+    FetchOptions, ProtocolVersion, RefSpec, Remote, RemoteRef, Service, Url,
 };
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
@@ -2321,6 +2321,63 @@ fn open_local_fetch_source(url: &str) -> Result<Option<Odb>, CliError> {
     Ok(open_local_transfer_repo(url, &[])?.map(|repo| repo.odb))
 }
 
+/// The positive/negative refspecs that select what a fetch updates: explicit command-line
+/// refspecs when supplied, otherwise the remote's configured `remote.<name>.fetch` entries
+/// from the already-overridden effective config (`--refmap`, `--no-tags`).
+fn active_fetch_refspecs(
+    config: &Config,
+    remote_name: &str,
+    explicit: &[String],
+) -> Result<Vec<RefSpec>, CliError> {
+    let raw: Vec<String> = if !explicit.is_empty() {
+        explicit.to_vec()
+    } else {
+        Remote::from_config(config, remote_name)?
+            .map(|remote| remote.fetch)
+            .unwrap_or_default()
+    };
+    let mut specs = Vec::with_capacity(raw.len());
+    for spec in &raw {
+        specs.push(parse_refspec(spec)?);
+    }
+    Ok(specs)
+}
+
+/// Re-creates local symbolic refs selected by the fetch refspecs (`t5535`).
+///
+/// A fetch advertises source symbolic refs (such as `refs/remotes/origin/HEAD`) as the
+/// direct OID they resolve to, so the normal ref update would clobber a local symbolic
+/// link with that OID. After a successful fetch, walk the source repository's symbolic
+/// `refs/*` entries, map each entry (and, where a refspec matches, its target) through the
+/// active refspecs, and restore the link locally. Direct source refs are never touched.
+fn preserve_fetched_symbolic_refs(
+    local_refs: &RefStore,
+    source_refs: &RefStore,
+    specs: &[RefSpec],
+) -> Result<(), CliError> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    for entry in source_refs.list("refs/")? {
+        let RefValue::Symbolic(target) = entry.value() else {
+            continue;
+        };
+        let Some((dst, _force)) = map_ref_with_specs(specs, entry.name().as_str()) else {
+            continue;
+        };
+        let Ok(dst_ref) = RefName::new(&dst) else {
+            continue;
+        };
+        // Carry the target through the same refspec set when it is selected; otherwise
+        // keep the source target verbatim (e.g. a target outside the fetched namespace).
+        let mapped_target = map_ref_with_specs(specs, target)
+            .map(|(target_dst, _force)| target_dst)
+            .unwrap_or_else(|| target.clone());
+        local_refs.set_symbolic(&dst_ref, &mapped_target, None)?;
+    }
+    Ok(())
+}
+
 fn run_single_fetch(
     repo: &Repo,
     remote_name: &str,
@@ -2480,6 +2537,15 @@ fn run_single_fetch(
                 before_fh.as_deref(),
             );
             return Err(err);
+        }
+    }
+
+    // Restore source-side symbolic refs (e.g. `refs/remotes/origin/HEAD`) after the fetcher
+    // installed their concrete targets: the wire advertises them as direct OIDs (t5535).
+    if !fopts.dry_run {
+        if let Some(source) = open_local_transfer_repo(&resolved_fetch_url, &[])? {
+            let specs = active_fetch_refspecs(&eff_config, remote_name, refspecs)?;
+            preserve_fetched_symbolic_refs(repo.refs(), &source.refs, &specs)?;
         }
     }
 
@@ -4367,6 +4433,69 @@ mod tests {
         assert!(upload_pack_is_strict(Some("git-upload-pack --strict")));
         assert!(!upload_pack_is_strict(Some("git upload-pack")));
         assert!(!upload_pack_is_strict(None));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_preserve_fetched_symbolic_refs_maps_source_symrefs() {
+        let root = temp_dir("fetch_symrefs");
+        let src_gd = root.join("src.git");
+        init_bare_repo(&src_gd);
+        let src_paths = RepoPaths::from_git_dir(&src_gd, None).unwrap();
+        let src_refs = RefStore::open(&src_paths).unwrap();
+        let dst_gd = root.join("dst.git");
+        init_bare_repo(&dst_gd);
+        let dst_paths = RepoPaths::from_git_dir(&dst_gd, None).unwrap();
+        let dst_refs = RefStore::open(&dst_paths).unwrap();
+
+        let oid = ObjectId::from_hex(&"1".repeat(40)).unwrap();
+        let origin_main = RefName::new("refs/remotes/origin/main").unwrap();
+        let origin_head = RefName::new("refs/remotes/origin/HEAD").unwrap();
+        src_refs
+            .update_no_deref(&origin_main, &oid, None, None)
+            .unwrap();
+        src_refs
+            .set_symbolic(&origin_head, "refs/remotes/origin/main", None)
+            .unwrap();
+
+        // Simulate a fetch that clobbered the local symref with the advertised direct OID.
+        dst_refs
+            .update_no_deref(&origin_head, &oid, None, None)
+            .unwrap();
+        dst_refs
+            .update_no_deref(&origin_main, &oid, None, None)
+            .unwrap();
+
+        let specs = vec![parse_refspec("refs/remotes/*:refs/remotes/*").unwrap()];
+        preserve_fetched_symbolic_refs(&dst_refs, &src_refs, &specs).unwrap();
+
+        assert_eq!(
+            dst_refs.read("refs/remotes/origin/HEAD").unwrap(),
+            Some(RefValue::Symbolic(
+                "refs/remotes/origin/main".to_string()
+            ))
+        );
+        assert_eq!(dst_refs.resolve("refs/remotes/origin/HEAD").unwrap(), Some(oid));
+        // The direct source entry maps to a concrete ref and must stay concrete.
+        assert!(matches!(
+            dst_refs.read("refs/remotes/origin/main").unwrap(),
+            Some(RefValue::Direct(_))
+        ));
+
+        // A negative refspec excludes the symbolic source entry from being re-created.
+        dst_refs
+            .update_no_deref(&origin_head, &oid, None, None)
+            .unwrap();
+        let negative = vec![
+            parse_refspec("refs/remotes/*:refs/remotes/*").unwrap(),
+            parse_refspec("^refs/remotes/origin/HEAD").unwrap(),
+        ];
+        preserve_fetched_symbolic_refs(&dst_refs, &src_refs, &negative).unwrap();
+        assert!(matches!(
+            dst_refs.read("refs/remotes/origin/HEAD").unwrap(),
+            Some(RefValue::Direct(_))
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }
