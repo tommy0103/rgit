@@ -24,11 +24,18 @@
 //! fetch-specific orchestration above that foundation. `cmd_pull` reuses
 //! [`run_single_fetch`] and [`parse_fetch_head_for_merge`] but lives with the other
 //! pull orchestration in `transport`.
+//!
+//! [`LocalQuickfetch`] closes the local/file connectivity hole left by Git's
+//! "quickfetch" shortcut: when every wanted tip already exists, transport may send
+//! no pack at all even though a reachable blob is missing. After transport's ref
+//! updates it walks the source ODB from every selected fetch root (deduplicated by
+//! object id) and copies only objects genuinely absent from this repository,
+//! skipping anything already visible through `objects/info/alternates`.
 
 use crate::cli_util::CliError;
 use crate::cmd::pack_idx::{self, CliPackIndex};
 use crate::cmd::transport::{
-    absolutize_path, collect_object_issues, config_bool, current_branch_short,
+    absolutize_path, collect_object_graph, collect_object_issues, config_bool, current_branch_short,
     default_fetch_remote_name, is_ancestor_in_odb, list_all_remotes, open_local_transfer_repo,
     protocol_from_config, resolve_local_repo_path, short_ref_display, FsckMode, LegacyRemoteSpec,
     ObjectIssue, TransferFsckPolicy,
@@ -36,12 +43,14 @@ use crate::cmd::transport::{
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_object::{ObjectId, ObjectKind};
-use rgit_odb_pack::{index_pack, unpack_objects, IndexPackOptions, Odb, UnpackObjectsOptions};
+use rgit_odb_pack::{
+    index_pack, unpack_objects, IndexPackOptions, ObjectSource, Odb, UnpackObjectsOptions,
+};
 use rgit_refs_config::{Config, RefName, RefStore, RefValue};
 use rgit_transport::{
     connect_for_service, fetch_with_report, is_excluded_by_negative, ls_remote, map_ref_with_specs,
-    parse_refspec, parse_url, resolve_refspecs, rewrite_url_with_config, FetchOptions,
-    ProtocolVersion, RefSpec, Remote, RemoteRef, Service, Url,
+    parse_refspec, parse_url, rewrite_url_with_config, FetchOptions, ProtocolVersion, RefSpec,
+    Remote, RemoteRef, Service, Url,
 };
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -343,6 +352,93 @@ fn open_local_fetch_source(url: &str) -> Result<Option<Odb>, CliError> {
     Ok(open_local_transfer_repo(url, &[])?.map(|repo| repo.odb))
 }
 
+/// Repairs missing reachable objects after a local/file fetch.
+///
+/// Git's quickfetch optimisation skips the pack exchange when every wanted tip already
+/// exists locally. That is only sound for a *connected* local graph: a commit and tree
+/// can be present while one of their blobs is missing (t5502 #5). This module restores
+/// connectivity from a local/file source after transport has applied ref updates, while
+/// never duplicating objects already visible through `objects/info/alternates`
+/// (t5502 #6).
+///
+/// Roots are transport's own selected fetch roots (`FetchReport`'s head entries),
+/// sorted and deduplicated so N refs pointing at one commit cost a single graph walk
+/// (t5502 #7).
+struct LocalQuickfetch {
+    source: Odb,
+    destination: Odb,
+    roots: Vec<ObjectId>,
+}
+
+impl LocalQuickfetch {
+    /// Sorted, unique object ids selected by transport for this fetch.
+    fn selected_roots(entries: &[rgit_transport::FetchHeadEntry]) -> Vec<ObjectId> {
+        let mut roots: Vec<ObjectId> = entries.iter().map(|entry| entry.oid).collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// Opens the local/file source plus a fresh destination handle.
+    ///
+    /// Returns `None` for non-local transports (there is no source ODB to walk) and when
+    /// nothing was selected. The destination is reopened so packs installed by transport
+    /// during this fetch are visible to the presence checks.
+    fn open(
+        destination: &Odb,
+        source_url: &str,
+        roots: Vec<ObjectId>,
+    ) -> Result<Option<Self>, CliError> {
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let Some(source) = open_local_fetch_source(source_url)? else {
+            return Ok(None);
+        };
+        let destination = Odb::open(destination.objects_dir())?;
+        Ok(Some(Self {
+            source,
+            destination,
+            roots,
+        }))
+    }
+
+    /// Runs the source connectivity preflight, then repairs only genuinely missing objects.
+    fn run(&self) -> Result<(), CliError> {
+        // Reproduce upload-pack's reachable hash/connectivity check before touching the
+        // destination. Structural ident issues stay with the fetch fsck policy below.
+        let source_issues = collect_object_issues(&self.source, &self.roots)?;
+        let blocking: Vec<&ObjectIssue> = source_issues
+            .iter()
+            .filter(|issue| issue.msg_id.is_none())
+            .collect();
+        if let Some(issue) = blocking.first() {
+            return Err(CliError::fatal(issue.detail.clone()));
+        }
+
+        // `collect_object_graph` is `collect_object_issues` with object capture; it also
+        // treats the canonical empty tree as implicitly present, matching upload-pack.
+        let graph = collect_object_graph(&self.source, &self.roots)?;
+        for (oid, _kind) in &graph.objects {
+            // Any local source counts as present: pack, loose, or alternate. An object
+            // visible through `objects/info/alternates` must never be copied locally.
+            if self.destination.read_with_source(oid)?.is_some() {
+                continue;
+            }
+            let Some((object, source)) = self.source.read_with_source(oid)? else {
+                continue;
+            };
+            // A source object that only lives in *its* alternate store is already shared;
+            // copying it would duplicate an alternate.
+            if source == ObjectSource::Alternate {
+                continue;
+            }
+            self.destination.write(object.kind(), object.data())?;
+        }
+        Ok(())
+    }
+}
+
 /// Re-creates local symbolic refs selected by the fetch refspecs (`t5535`).
 ///
 /// A fetch advertises source symbolic refs (such as `refs/remotes/origin/HEAD`) as the
@@ -517,16 +613,6 @@ fn apply_fetch_refspec_override(config: &mut Config, remote: &str, specs: &[Stri
     }
 }
 
-/// One planned fetch update, computed from the remote's advertised refs.
-#[derive(Clone, Debug)]
-struct PlannedFetchRef {
-    src: String,
-    dst: Option<String>,
-    oid: ObjectId,
-    force: bool,
-    for_merge: bool,
-}
-
 /// Resolved fetch source and fully-qualified refspec plan.
 ///
 /// This is the private deep module between CLI argument parsing and
@@ -540,11 +626,11 @@ struct PlannedFetchRef {
 ///   overrides (Git's own translation of the legacy file format);
 /// - DWIM-qualified every active source (`refs/heads/<src>` when advertised, else
 ///   `refs/tags/<src>`) and destination (`refs/...`, `refs/heads/...`, `refs/remotes/...`);
-/// - computed planned `(src, dst, oid, force)` entries, fetch roots, explicit-vs-configured
-///   mode, `--tags`/`tag <name>` additions, and current-branch merge candidates.
+/// - resolved explicit-vs-configured mode and current-branch merge candidates.
 ///
-/// Transport owns the pack exchange and ref writes, but never has to guess shorthand
-/// names: all destinations it receives are fully qualified.
+/// Selected roots and destination mappings come from transport's single planner
+/// (`FetchReport.head_entries` / `.updated`); this plan deliberately does not keep a
+/// parallel copy, so refspec matching has exactly one implementation.
 struct FetchSpecPlan {
     /// Name exactly as supplied by the user (remote name or URL).
     requested: String,
@@ -576,9 +662,6 @@ struct FetchSpecPlan {
     branch_has_merge_config: bool,
     /// Remote refs advertised at plan time (used for DWIM and entry planning).
     remote_refs: Vec<RemoteRef>,
-    /// Planned updates; consumed by the FETCH_HEAD writer and fetch-root auditing.
-    #[allow(dead_code)]
-    planned: Vec<PlannedFetchRef>,
 }
 
 impl FetchSpecPlan {
@@ -587,7 +670,6 @@ impl FetchSpecPlan {
         base_config: &Config,
         requested: &str,
         explicit_raw: &[String],
-        tags_all: bool,
         url_auto_follow_tags: bool,
         protocol: Option<ProtocolVersion>,
     ) -> Result<Self, CliError> {
@@ -729,14 +811,6 @@ impl FetchSpecPlan {
             &remote_names,
         );
         let branch_has_merge_config = current_branch_has_merge_config(repo, &config);
-        let planned = compute_planned_fetch_entries(
-            explicit,
-            &active_specs,
-            &configured_specs,
-            &remote_refs,
-            &merge_candidates,
-            tags_all,
-        );
 
         Ok(Self {
             requested: requested.to_string(),
@@ -752,7 +826,6 @@ impl FetchSpecPlan {
             merge_candidates,
             branch_has_merge_config,
             remote_refs,
-            planned,
         })
     }
 
@@ -810,133 +883,6 @@ fn current_branch_merge_candidates(
         .filter(|merge| !merge.is_empty())
         .map(|merge| dwim_fetch_source(&merge, remote_names))
         .collect()
-}
-
-fn compute_planned_fetch_entries(
-    explicit: bool,
-    active_specs: &[RefSpec],
-    configured_specs: &[RefSpec],
-    remote_refs: &[RemoteRef],
-    merge_candidates: &[String],
-    tags_all: bool,
-) -> Vec<PlannedFetchRef> {
-    let concrete: Vec<&RemoteRef> = remote_refs
-        .iter()
-        .filter(|remote_ref| !remote_ref.id.is_null())
-        .collect();
-    let ref_by_name: HashMap<&str, &RemoteRef> = concrete
-        .iter()
-        .map(|remote_ref| (remote_ref.name.as_str(), *remote_ref))
-        .collect();
-    let ref_names: Vec<&str> = concrete
-        .iter()
-        .map(|remote_ref| remote_ref.name.as_str())
-        .collect();
-
-    let mut planned: Vec<PlannedFetchRef> = Vec::new();
-    if explicit {
-        for spec in active_specs {
-            if spec.negative || spec.is_delete() {
-                continue;
-            }
-            if spec.wildcard {
-                for remote_ref in &concrete {
-                    if is_excluded_by_negative(active_specs, &remote_ref.name)
-                        || !spec.matches_src(&remote_ref.name)
-                    {
-                        continue;
-                    }
-                    let dst = if spec.dst.is_empty() {
-                        map_ref_with_specs(configured_specs, &remote_ref.name)
-                            .map(|(dst, _)| dst)
-                    } else {
-                        spec.map(&remote_ref.name)
-                    };
-                    planned.push(PlannedFetchRef {
-                        src: remote_ref.name.clone(),
-                        dst,
-                        oid: remote_ref.id,
-                        force: spec.force,
-                        for_merge: true,
-                    });
-                }
-                continue;
-            }
-            let Some((matched_src, matched_oid)) = ref_by_name
-                .get(spec.src.as_str())
-                .map(|remote_ref| (remote_ref.name.clone(), remote_ref.id))
-                .or_else(|| {
-                    if is_full_hex_oid(&spec.src) {
-                        ObjectId::from_hex(&spec.src)
-                            .ok()
-                            .map(|oid| (spec.src.clone(), oid))
-                    } else {
-                        None
-                    }
-                })
-            else {
-                continue;
-            };
-            if is_excluded_by_negative(active_specs, &matched_src) {
-                continue;
-            }
-            let dst = if spec.dst.is_empty() {
-                map_ref_with_specs(configured_specs, &matched_src).map(|(dst, _)| dst)
-            } else {
-                spec.map(&matched_src)
-            };
-            planned.push(PlannedFetchRef {
-                src: matched_src,
-                dst,
-                oid: matched_oid,
-                force: spec.force,
-                for_merge: true,
-            });
-        }
-    } else if !active_specs.is_empty() {
-        for (src, dst, force) in resolve_refspecs(active_specs, &ref_names) {
-            if let Some(remote_ref) = ref_by_name.get(src.as_str()) {
-                let for_merge = merge_candidates.iter().any(|merge| merge == &src);
-                planned.push(PlannedFetchRef {
-                    src,
-                    dst: Some(dst),
-                    oid: remote_ref.id,
-                    force,
-                    for_merge,
-                });
-            }
-        }
-    } else if merge_candidates.is_empty() {
-        if let Some(head) = concrete.iter().find(|remote_ref| remote_ref.name == "HEAD") {
-            planned.push(PlannedFetchRef {
-                src: "HEAD".to_string(),
-                dst: None,
-                oid: head.id,
-                force: false,
-                for_merge: true,
-            });
-        }
-    }
-
-    if tags_all {
-        for remote_ref in &concrete {
-            if !remote_ref.name.starts_with("refs/tags/")
-                || is_excluded_by_negative(active_specs, &remote_ref.name)
-                || planned.iter().any(|entry| entry.src == remote_ref.name)
-            {
-                continue;
-            }
-            planned.push(PlannedFetchRef {
-                src: remote_ref.name.clone(),
-                dst: Some(remote_ref.name.clone()),
-                oid: remote_ref.id,
-                force: false,
-                for_merge: false,
-            });
-        }
-    }
-
-    planned
 }
 
 /// One final `.git/FETCH_HEAD` line before formatting.
@@ -1256,7 +1202,6 @@ pub(crate) fn run_single_fetch(
         &eff_config,
         remote_name,
         refspecs,
-        fopts.tags,
         tag_keyword && !no_tags,
         fopts.protocol,
     )?;
@@ -1294,16 +1239,17 @@ pub(crate) fn run_single_fetch(
         fetched_roots.sort();
         fetched_roots.dedup();
 
-        // Local transfers run upload-pack in-process, so reproduce the standalone server's
-        // reachable hash/connectivity preflight here (structural ident issues are handled by
-        // the fetch fsck policy below, not rejected unconditionally).
-        if let Some(source_odb) = open_local_fetch_source(&resolved_fetch_url)? {
-            let source_issues = collect_object_issues(&source_odb, &fetched_roots)?;
-            let blocking: Vec<&ObjectIssue> = source_issues
-                .iter()
-                .filter(|issue| issue.msg_id.is_none())
-                .collect();
-            if let Some(issue) = blocking.first() {
+        // Local quickfetch: transport may have skipped the pack exchange because the
+        // wanted tips already exist, even though their closure is incomplete. Repair
+        // only missing objects from a local/file source; a failed source preflight
+        // rolls back the ref and FETCH_HEAD updates transport just made.
+        let quickfetch_roots = LocalQuickfetch::selected_roots(&report.head_entries);
+        if let Some(quickfetch) = LocalQuickfetch::open(
+            repo.odb(),
+            &resolved_fetch_url,
+            quickfetch_roots,
+        )? {
+            if let Err(err) = quickfetch.run() {
                 rollback_failed_fetch(
                     repo.refs(),
                     &pack_dir,
@@ -1313,7 +1259,7 @@ pub(crate) fn run_single_fetch(
                     &fh_path,
                     before_fh.as_deref(),
                 );
-                return Err(CliError::fatal(issue.detail.clone()));
+                return Err(err);
             }
         }
 
