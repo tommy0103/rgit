@@ -32,8 +32,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-pub use crate::cmd::rebase::{rebase_after_fetch, PullRebaseOpts};
-
 /// Empty tree canonical SHA-1 (`tree 0\0`).
 const EMPTY_TREE_HEX: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -2014,7 +2012,10 @@ fn decode_base64_bytes(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::rebase::{rebase_will_write_commits, RebaseEmptyMode, RebaseRunContext};
+    use crate::cmd::rebase::{
+        rebase_after_fetch, rebase_will_write_commits, PullRebaseOpts, RebaseEmptyMode,
+        RebaseRunContext,
+    };
     use rgit_merge_rebase::RebaseOptions;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 

@@ -39,7 +39,7 @@ use std::path::Path;
 /// Empty tree canonical SHA-1 (`tree 0\0`).
 const EMPTY_TREE_HEX: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// Options passed from `cmd::transport`'s `pull` into [`merge_after_fetch`].
+/// Options passed from [`crate::cmd::pull`]'s `pull` into [`merge_after_fetch`].
 #[derive(Clone, Debug, Default)]
 pub struct PullMergeOpts {
     /// Refuse non-fast-forward merges (`--ff-only`).
@@ -58,12 +58,20 @@ pub struct PullMergeOpts {
     pub strategy_opts: Vec<String>,
     /// Optional custom merge commit message (`-m <msg>`).
     pub message: Option<String>,
-    /// Automatically stash/unstash dirty worktree (`--autostash`).
-    pub autostash: bool,
+    /// Tri-state autostash: `None` follows `merge.autostash`, `Some(false)` overrides it.
+    pub autostash: Option<bool>,
     /// Quiet output (`-q`).
     pub quiet: bool,
     /// Verbose output (`-v`).
     pub verbose: bool,
+    /// Shortlog limit from `--log[=<n>]` / `--no-log` (`Some(0)` disables it).
+    pub log_count: Option<usize>,
+    /// Append `Signed-off-by:` (`--signoff`).
+    pub signoff: bool,
+    /// Commit message cleanup mode (`--cleanup[=<mode>]`).
+    pub cleanup: Option<String>,
+    /// Reflog action prefix for pull (`pull <args>`); `None` keeps `merge <label>`.
+    pub reflog_action: Option<String>,
 }
 
 /// Integrates a fetched commit into `HEAD` using the merge engine (called by `git pull`).
@@ -97,14 +105,15 @@ pub fn merge_after_fetch(
         strategy: opts.strategy.clone(),
         strategy_opts: opts.strategy_opts.clone(),
         allow_unrelated_histories: opts.allow_unrelated_histories,
-        signoff: false,
+        signoff: opts.signoff,
         show_stat: None,
-        log_count: None,
+        log_count: opts.log_count,
         overwrite_ignore: true,
-        cleanup: None,
-        autostash: Some(opts.autostash),
+        cleanup: opts.cleanup.clone(),
+        autostash: opts.autostash,
         rerere_autoupdate: None,
         into_name: None,
+        reflog_action: opts.reflog_action.clone(),
         quiet: opts.quiet,
         verbose: opts.verbose,
         heads: vec![(*fetch_head, label.to_string(), fh_desc)],
@@ -570,9 +579,22 @@ struct MergeRequest {
     autostash: Option<bool>,
     rerere_autoupdate: Option<bool>,
     into_name: Option<String>,
+    /// Reflog action prefix (set by `pull`; `None` defaults to `merge <label>`).
+    reflog_action: Option<String>,
     quiet: bool,
     verbose: bool,
     heads: Vec<(ObjectId, String, Option<String>)>,
+}
+
+impl MergeRequest {
+    /// Reflog prefix for a merge of `label`: `pull <args>` when called from pull,
+    /// otherwise the historical `merge <label>` form.
+    fn reflog_action_for(&self, label: &str) -> String {
+        match &self.reflog_action {
+            Some(action) => action.clone(),
+            None => format!("merge {}", label),
+        }
+    }
 }
 
 fn cmd_merge(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
@@ -851,6 +873,7 @@ fn cmd_merge(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         autostash,
         rerere_autoupdate,
         into_name,
+        reflog_action: None,
         quiet,
         verbose,
         heads,
@@ -958,7 +981,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
             update_head_to_commit(
                 repo,
                 &target_oid,
-                &format!("merge {}: initial", target_label),
+                &format!("{}: initial", req.reflog_action_for(target_label)),
                 false,
             )?;
         }
@@ -1055,7 +1078,10 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                     update_head_to_commit(
                         repo,
                         &remote_oid,
-                        &format!("merge {}: Fast-forward", remote_label),
+                        &format!(
+                            "{}: Fast-forward",
+                            req.reflog_action_for(remote_label)
+                        ),
                         true,
                     )?;
                 }
@@ -1131,7 +1157,10 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
             update_head_to_commit(
                 repo,
                 &commit_oid,
-                &format!("merge {}: Merge made by the 'ours' strategy.", label),
+                &format!(
+                    "{}: Merge made by the 'ours' strategy.",
+                    req.reflog_action_for(&label)
+                ),
                 true,
             )?;
             clear_merge_state(repo.paths())?;
@@ -1292,8 +1321,9 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         repo,
         &commit_oid,
         &format!(
-            "merge {}: Merge made by the '{}' strategy.",
-            remote_label, strat_display
+            "{}: Merge made by the '{}' strategy.",
+            req.reflog_action_for(remote_label),
+            strat_display
         ),
         true,
     )?;
@@ -1425,7 +1455,10 @@ fn execute_octopus_merge(
         update_head_to_commit(
             repo,
             &commit_oid,
-            &format!("merge {}: Merge made by the 'octopus' strategy.", label),
+            &format!(
+                "{}: Merge made by the 'octopus' strategy.",
+                req.reflog_action_for(&label)
+            ),
             true,
         )?;
         clear_merge_state(repo.paths())?;
@@ -3366,6 +3399,42 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(root.join("p.txt")).unwrap(), "remote-div\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_after_fetch_fast_forward_reflog_uses_pull_action() {
+        let root = make_test_repo("pull-reflog");
+        let opts = opts_for(&root);
+
+        commit_file(&opts, &root, "p.txt", "base\n", "base");
+        checkout_branch(&opts, &["-b", "remote-tip"]);
+        let r1 = commit_file(&opts, &root, "p.txt", "remote1\n", "remote1");
+        checkout_branch(&opts, &["main"]);
+
+        let mut repo = Repo::open(&opts).unwrap();
+        assert_eq!(
+            merge_after_fetch(
+                &mut repo,
+                &r1,
+                "branch 'remote-tip' of .",
+                &PullMergeOpts {
+                    quiet: true,
+                    reflog_action: Some("pull --no-rebase . remote-tip".to_string()),
+                    ..PullMergeOpts::default()
+                },
+            )
+            .unwrap(),
+            0
+        );
+
+        let log = fs::read_to_string(root.join(".git/logs/HEAD")).unwrap();
+        let last = log.lines().last().unwrap();
+        assert!(
+            last.ends_with("pull --no-rebase . remote-tip: Fast-forward"),
+            "unexpected reflog: {last}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -23,7 +23,7 @@
 //! because push, remote, and wire-server code share them. This file only owns the
 //! fetch-specific orchestration above that foundation. `cmd_pull` reuses
 //! [`run_single_fetch`] and [`parse_fetch_head_for_merge`] but lives with the other
-//! pull orchestration in `transport`.
+//! pull orchestration in [`crate::cmd::pull`].
 //!
 //! Multi-remote selection is owned here too: `--all` (honouring
 //! `remote.<name>.skipFetchAll`), `--multiple`, and `remotes.<group>` expansion all

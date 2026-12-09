@@ -52,7 +52,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-/// Options passed from `cmd::transport`'s `pull --rebase` into [`rebase_after_fetch`].
+/// Options passed from [`crate::cmd::pull`]'s `pull --rebase` into [`rebase_after_fetch`].
 #[derive(Clone, Debug, Default)]
 pub struct PullRebaseOpts {
     /// Preserve/recreate merge topology (`--rebase=merges`).
@@ -71,6 +71,10 @@ pub struct PullRebaseOpts {
     pub strategy: Option<String>,
     /// Optional merge strategy options (`-X`).
     pub strategy_options: Vec<String>,
+    /// Optional fork-point range base (pull resolves it from upstream reflog).
+    pub range_base: Option<ObjectId>,
+    /// Force rebase even when the upstream is an ancestor (`-f`).
+    pub force: bool,
 }
 
 /// Rebases the current branch onto `upstream` after a fetch (called by `git pull --rebase`).
@@ -92,7 +96,7 @@ pub fn rebase_after_fetch(
         upstream: Some(*upstream),
         root: false,
         rebase_merges: opts.rebase_merges,
-        force: false,
+        force: opts.force,
         fork_point: false,
         whitespace: None,
         signoff: false,
@@ -114,11 +118,11 @@ pub fn rebase_after_fetch(
         drop_orig_empty: false,
         ask_empty: false,
         explicit_interactive: opts.interactive,
-        explicit_force_rebase: false,
+        explicit_force_rebase: opts.force,
         onto_name,
         strategy: opts.strategy.clone(),
         strategy_options: opts.strategy_options.clone(),
-        range_base: None,
+        range_base: opts.range_base,
         autosquash: opts.interactive && config_autosquash,
         explicit_no_autosquash: false,
         rerere_autoupdate: None,
