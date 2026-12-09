@@ -14,9 +14,18 @@
 //! - Composable directory-rename detection & application seam (`plan_directory_renames` /
 //!   `apply_directory_rename_post_merge`) honoring `merge.directoryRenames` (`false` / `true` /
 //!   `conflict`) and serving as the plug-in seam for `cmd/merge_dir_rename.rs`.
+//! - Exact rename option parsing, config precedence (`merge.renames` > `diff.renames`,
+//!   `merge.renameLimit` > `diff.renameLimit`), inexact `renameLimit` enforcement, and 0-byte
+//!   empty-blob non-rename invariants delegated to `cmd/merge_rename.rs`, plus worktree mtime
+//!   preservation for unchanged unmerged files in `apply_merge_to_worktree_cli`.
 
 use crate::cli_util::{abbrev_oid, core_ignorecase, peel_to_commit, CliError};
 use crate::cmd::merge::{flatten_tree_leaves, read_commit, write_tree_from_leaves};
+use crate::cmd::merge_rename::{
+    detect_side_renames_with_config, diff_tree_leaves_changed, fix_mixed_empty_blob_renames,
+    plan_merge_renames, MergeRenameConfig, MergeRenamePlan, DEFAULT_MERGE_RENAME_LIMIT,
+    DEFAULT_RENAME_THRESHOLD, EMPTY_BLOB_HEX,
+};
 use crate::repo::Repo;
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
 use rgit_merge_rebase::conflict::{
@@ -31,19 +40,15 @@ use rgit_merge_rebase::{
 use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{AttributeStack, Config, IgnoreStack, MatchResult};
-use rgit_revwalk_diff::{
-    detect_renames_with_odb, DiffAlgorithm, DiffFile, DiffOptions, DiffStatus, RenameOptions,
-};
+use rgit_revwalk_diff::DiffAlgorithm;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-
-/// Canonical SHA-1 of the 0-byte empty blob (`blob 0\0`).
-const EMPTY_BLOB_HEX: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Inner virtual merge-base label for side 1 (matches upstream Git `merge-ort.c`).
 const VIRTUAL_OURS_LABEL: &str = "Temporary merge branch 1";
@@ -146,6 +151,8 @@ pub struct CliMergeOpts {
     pub detect_renames: bool,
     /// Rename similarity percentage threshold (`0..=100`).
     pub rename_threshold: u8,
+    /// Inexact rename matrix limit (`merge.renameLimit` > `diff.renameLimit`).
+    pub rename_limit: usize,
     /// Directory rename detection policy (`merge.directoryRenames`).
     pub dir_rename_mode: DirRenameMode,
     /// Underlying diff algorithm (`-Xpatience`, `-Xdiff-algorithm=...`).
@@ -171,7 +178,8 @@ impl Default for CliMergeOpts {
             conflict_style: CliConflictStyle::Merge,
             whitespace: WhitespaceStrategy::None,
             detect_renames: true,
-            rename_threshold: 50,
+            rename_threshold: DEFAULT_RENAME_THRESHOLD,
+            rename_limit: DEFAULT_MERGE_RENAME_LIMIT,
             dir_rename_mode: DirRenameMode::Conflict,
             diff_algorithm: DiffAlgorithm::Myers,
             marker_size: DEFAULT_CONFLICT_MARKER_SIZE,
@@ -184,20 +192,32 @@ impl Default for CliMergeOpts {
 }
 
 impl CliMergeOpts {
+    /// Returns the resolved [`MergeRenameConfig`] view of this option set.
+    pub fn rename_config(&self) -> MergeRenameConfig {
+        MergeRenameConfig {
+            detect_renames: self.detect_renames,
+            rename_threshold: self.rename_threshold,
+            rename_limit: self.rename_limit,
+            renames_explicit: false,
+            rename_limit_explicit: false,
+        }
+    }
+
     /// Converts into `rgit_merge_rebase::MergeOptions` for the underlying `ort` merge engine.
     ///
     /// Note: `ignore_whitespace` is only enabled for `IgnoreSpaceChange` because the library
     /// maps `ignore_whitespace: true` exclusively to `ignore_space_change`. Exact handling for
     /// `IgnoreAllSpace`, `IgnoreSpaceAtEol`, and `IgnoreCrAtEol` runs in `post_process_merge_result`.
     pub fn to_merge_options(&self) -> MergeOptions {
+        let rcfg = self.rename_config();
         MergeOptions {
             diff3: matches!(
                 self.conflict_style,
                 CliConflictStyle::Diff3 | CliConflictStyle::ZDiff3
             ),
             marker_size: self.marker_size,
-            detect_renames: self.detect_renames,
-            rename_threshold: self.rename_threshold,
+            detect_renames: rcfg.detect_renames,
+            rename_threshold: rcfg.effective_internal_threshold(),
             allow_unrelated: self.allow_unrelated,
             strategy: self.strategy.clone(),
             favor_ours: self.favor == MergeFavor::Ours,
@@ -207,6 +227,14 @@ impl CliMergeOpts {
             ours_label: self.ours_label.clone(),
             theirs_label: self.theirs_label.clone(),
         }
+    }
+
+    /// Converts into `rgit_merge_rebase::MergeOptions` applying a precomputed [`MergeRenamePlan`].
+    pub fn to_merge_options_with_plan(&self, plan: &MergeRenamePlan) -> MergeOptions {
+        let mut opts = self.to_merge_options();
+        opts.detect_renames = plan.effective_detect_renames;
+        opts.rename_threshold = plan.effective_rename_threshold;
+        opts
     }
 }
 
@@ -219,6 +247,7 @@ pub fn parse_cli_merge_opts(
     ours_label: &str,
     theirs_label: &str,
 ) -> Result<CliMergeOpts, CliError> {
+    let mut rename_cfg = MergeRenameConfig::from_config(config);
     let mut opts = CliMergeOpts {
         strategy: strategy.to_string(),
         allow_unrelated,
@@ -229,22 +258,10 @@ pub fn parse_cli_merge_opts(
         ..CliMergeOpts::default()
     };
 
-    if let Some(ren) = config
-        .get("merge.renames")
-        .or_else(|| config.get("diff.renames"))
-    {
-        let lower = ren.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "false" | "no" | "off" | "0") {
-            opts.detect_renames = false;
-        } else if matches!(
-            lower.as_str(),
-            "true" | "yes" | "on" | "1" | "copies" | "copy"
-        ) {
-            opts.detect_renames = true;
-        }
-    }
-
     for opt in strategy_opts {
+        if rename_cfg.apply_strategy_option(opt)? {
+            continue;
+        }
         match opt.as_str() {
             "ours" => opts.favor = MergeFavor::Ours,
             "theirs" => opts.favor = MergeFavor::Theirs,
@@ -252,29 +269,8 @@ pub fn parse_cli_merge_opts(
             "ignore-all-space" => opts.whitespace = WhitespaceStrategy::IgnoreAllSpace,
             "ignore-space-at-eol" => opts.whitespace = WhitespaceStrategy::IgnoreSpaceAtEol,
             "ignore-cr-at-eol" => opts.whitespace = WhitespaceStrategy::IgnoreCrAtEol,
-            "no-renames" => opts.detect_renames = false,
-            "find-renames" => {
-                opts.detect_renames = true;
-                opts.rename_threshold = 50;
-            }
             "patience" => opts.diff_algorithm = DiffAlgorithm::Patience,
             "renormalize" | "no-renormalize" => {}
-            s if s.starts_with("find-renames=") => {
-                let pct = s["find-renames=".len()..].trim_end_matches('%');
-                let n = pct
-                    .parse::<u8>()
-                    .map_err(|_| CliError::fatal(format!("invalid rename threshold '{}'", s)))?;
-                opts.detect_renames = true;
-                opts.rename_threshold = n.min(100);
-            }
-            s if s.starts_with("rename-threshold=") => {
-                let pct = s["rename-threshold=".len()..].trim_end_matches('%');
-                let n = pct
-                    .parse::<u8>()
-                    .map_err(|_| CliError::fatal(format!("invalid rename threshold '{}'", s)))?;
-                opts.detect_renames = true;
-                opts.rename_threshold = n.min(100);
-            }
             s if s.starts_with("diff-algorithm=") => {
                 let algo = &s["diff-algorithm=".len()..];
                 opts.diff_algorithm = match algo {
@@ -299,6 +295,10 @@ pub fn parse_cli_merge_opts(
             }
         }
     }
+
+    opts.detect_renames = rename_cfg.detect_renames;
+    opts.rename_threshold = rename_cfg.rename_threshold;
+    opts.rename_limit = rename_cfg.rename_limit;
 
     Ok(opts)
 }
@@ -487,13 +487,31 @@ pub fn merge_commits_cli(
             Some(p) => (p.adjusted_ours_tree, p.adjusted_theirs_tree),
             None => (ours_tree, theirs_tree),
         };
+        let rename_plan = plan_merge_renames(
+            repo.odb(),
+            Some(&virtual_base_tree),
+            &eff_ours_tree,
+            &eff_theirs_tree,
+            &opts.rename_config(),
+        )?;
         let mut result = merge_trees(
             repo.odb(),
             Some(&virtual_base_tree),
             &eff_ours_tree,
             &eff_theirs_tree,
-            &opts.to_merge_options(),
+            &opts.to_merge_options_with_plan(&rename_plan),
         )?;
+        if rename_plan.has_empty_blob_rename_hazard && !rename_plan.only_empty_blob_candidates {
+            fix_mixed_empty_blob_renames(
+                repo.odb(),
+                &virtual_base_tree,
+                &eff_ours_tree,
+                &eff_theirs_tree,
+                &opts.ours_label,
+                &opts.theirs_label,
+                &mut result,
+            )?;
+        }
         let raw_base_prefix = short_oid_7(&virtual_base_tree);
         if opts.conflict_style != CliConflictStyle::Merge {
             let target_base_label = opts
@@ -523,7 +541,7 @@ pub fn merge_commits_cli(
         return Ok(result);
     }
 
-    // Single-LCA 3-way merge with directory-rename seam when enabled and applicable.
+    // Single-LCA 3-way merge with directory-rename seam and rename-plan enforcement.
     if bases.len() == 1
         && bases[0] != ours_cid
         && bases[0] != theirs_cid
@@ -534,13 +552,31 @@ pub fn merge_commits_cli(
         if let Some(dir_plan) =
             plan_directory_renames(repo.odb(), &base_tree, &ours_tree, &theirs_tree, opts)?
         {
+            let rename_plan = plan_merge_renames(
+                repo.odb(),
+                Some(&base_tree),
+                &dir_plan.adjusted_ours_tree,
+                &dir_plan.adjusted_theirs_tree,
+                &opts.rename_config(),
+            )?;
             let mut result = merge_trees(
                 repo.odb(),
                 Some(&base_tree),
                 &dir_plan.adjusted_ours_tree,
                 &dir_plan.adjusted_theirs_tree,
-                &opts.to_merge_options(),
+                &opts.to_merge_options_with_plan(&rename_plan),
             )?;
+            if rename_plan.has_empty_blob_rename_hazard && !rename_plan.only_empty_blob_candidates {
+                fix_mixed_empty_blob_renames(
+                    repo.odb(),
+                    &base_tree,
+                    &dir_plan.adjusted_ours_tree,
+                    &dir_plan.adjusted_theirs_tree,
+                    &opts.ours_label,
+                    &opts.theirs_label,
+                    &mut result,
+                )?;
+            }
             let raw_base_prefix = short_oid_7(&base_tree);
             let default_base_label = abbrev_oid(repo.odb(), repo.config(), &bases[0], None);
             if opts.conflict_style != CliConflictStyle::Merge {
@@ -570,7 +606,37 @@ pub fn merge_commits_cli(
         }
     }
 
-    let mut result = merge_commits(repo.odb(), &ours_cid, &theirs_cid, &opts.to_merge_options())?;
+    let single_base_tree = if bases.len() == 1
+        && bases[0] != ours_cid
+        && bases[0] != theirs_cid
+        && ours_cid != theirs_cid
+    {
+        Some(*read_commit(repo.odb(), &bases[0])?.tree())
+    } else {
+        None
+    };
+    let rename_plan = if let Some(bt) = single_base_tree {
+        plan_merge_renames(
+            repo.odb(),
+            Some(&bt),
+            &ours_tree,
+            &theirs_tree,
+            &opts.rename_config(),
+        )?
+    } else {
+        MergeRenamePlan {
+            effective_detect_renames: opts.detect_renames,
+            effective_rename_threshold: opts.rename_config().effective_internal_threshold(),
+            ..MergeRenamePlan::default()
+        }
+    };
+
+    let mut result = merge_commits(
+        repo.odb(),
+        &ours_cid,
+        &theirs_cid,
+        &opts.to_merge_options_with_plan(&rename_plan),
+    )?;
 
     if matches!(
         result.status,
@@ -578,6 +644,20 @@ pub fn merge_commits_cli(
     ) || result.tree.is_none()
     {
         return Ok(result);
+    }
+
+    if let Some(bt) = single_base_tree {
+        if rename_plan.has_empty_blob_rename_hazard && !rename_plan.only_empty_blob_candidates {
+            fix_mixed_empty_blob_renames(
+                repo.odb(),
+                &bt,
+                &ours_tree,
+                &theirs_tree,
+                &opts.ours_label,
+                &opts.theirs_label,
+                &mut result,
+            )?;
+        }
     }
 
     let (stage0_base_tree, default_base_label) = match bases.len() {
@@ -627,12 +707,20 @@ pub fn merge_trees_cli(
         None => (*ours_tree, *theirs_tree),
     };
 
+    let rename_plan = plan_merge_renames(
+        repo.odb(),
+        base_tree,
+        &eff_ours_tree,
+        &eff_theirs_tree,
+        &opts.rename_config(),
+    )?;
+
     let mut result = merge_trees(
         repo.odb(),
         base_tree,
         &eff_ours_tree,
         &eff_theirs_tree,
-        &opts.to_merge_options(),
+        &opts.to_merge_options_with_plan(&rename_plan),
     )?;
 
     if matches!(
@@ -641,6 +729,20 @@ pub fn merge_trees_cli(
     ) || result.tree.is_none()
     {
         return Ok(result);
+    }
+
+    if let Some(bt) = base_tree {
+        if rename_plan.has_empty_blob_rename_hazard && !rename_plan.only_empty_blob_candidates {
+            fix_mixed_empty_blob_renames(
+                repo.odb(),
+                bt,
+                &eff_ours_tree,
+                &eff_theirs_tree,
+                &opts.ours_label,
+                &opts.theirs_label,
+                &mut result,
+            )?;
+        }
     }
 
     let (stage0_base, default_base_label) = match base_tree {
@@ -677,33 +779,67 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
     let work_tree = repo.paths().work_tree().map(|p| p.to_path_buf());
     let index_path = repo.paths().index_path();
 
-    let case_colliding_targets: Vec<Vec<u8>> = if ignorecase {
-        if let (Some(_), Some(tree_oid)) = (&work_tree, result.tree) {
+    let mut case_colliding_targets: Vec<Vec<u8>> = Vec::new();
+    let mut preserved_unmerged_mtimes: Vec<(PathBuf, SystemTime)> = Vec::new();
+    if let (Some(wt), Some(tree_oid)) = (&work_tree, result.tree) {
+        if ignorecase || result.index.has_conflicts() {
             let old_index = if index_path.exists() {
                 Index::read(&index_path).unwrap_or_else(|_| Index::new())
             } else {
                 Index::new()
             };
             let target_leaves = flatten_tree_leaves(repo.odb(), &tree_oid)?;
-            let mut removed_lower: HashSet<Vec<u8>> = HashSet::new();
-            for entry in old_index.entries() {
-                if !target_leaves.contains_key(entry.path()) {
-                    removed_lower.insert(entry.path().to_ascii_lowercase());
+
+            if ignorecase {
+                let mut removed_lower: HashSet<Vec<u8>> = HashSet::new();
+                for entry in old_index.entries() {
+                    if !target_leaves.contains_key(entry.path()) {
+                        removed_lower.insert(entry.path().to_ascii_lowercase());
+                    }
+                }
+                case_colliding_targets = target_leaves
+                    .keys()
+                    .filter(|p| removed_lower.contains(&p.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+            }
+
+            // Preserve worktree mtime on unmerged paths (e.g. modify/delete where ours kept the
+            // modified file, `t6402` #36) whose target leaf already matches `old_index` stage 0.
+            if result.index.has_conflicts() {
+                for (rel, &(mode, oid)) in &target_leaves {
+                    if result.index.get(rel, 0).is_some() || !is_regular_file_mode(mode) {
+                        continue;
+                    }
+                    let Some(old_entry) = old_index.get(rel, 0) else {
+                        continue;
+                    };
+                    if old_entry.mode() == mode.to_octal() && *old_entry.id() == oid {
+                        let fs_path = wt.join(Path::new(OsStr::from_bytes(rel)));
+                        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                            if meta.is_file() {
+                                if let Ok(mtime) = meta.modified() {
+                                    preserved_unmerged_mtimes.push((fs_path, mtime));
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            target_leaves
-                .keys()
-                .filter(|p| removed_lower.contains(&p.to_ascii_lowercase()))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
         }
-    } else {
-        Vec::new()
-    };
+    }
 
     apply_merge_to_worktree(repo.paths(), repo.odb(), result)?;
+
+    for (fs_path, mtime) in preserved_unmerged_mtimes {
+        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if meta.is_file() {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&fs_path) {
+                    let _ = f.set_modified(mtime);
+                }
+            }
+        }
+    }
 
     if ignorecase && !case_colliding_targets.is_empty() {
         if let (Some(wt), Some(tree_oid)) = (work_tree, result.tree) {
@@ -1077,11 +1213,18 @@ fn merge_sides_for_virtual_base_cli(
     } else {
         opts.marker_size
     };
+    let rename_plan = plan_merge_renames(
+        repo.odb(),
+        base_tree.as_ref(),
+        &a.tree,
+        &b.tree,
+        &opts.rename_config(),
+    )?;
     let inner_opts = MergeOptions {
         diff3: opts.conflict_style != CliConflictStyle::Merge,
         marker_size: base_ms.saturating_add(2 * call_depth),
-        detect_renames: opts.detect_renames,
-        rename_threshold: opts.rename_threshold,
+        detect_renames: rename_plan.effective_detect_renames,
+        rename_threshold: rename_plan.effective_rename_threshold,
         allow_unrelated: true,
         strategy: "ort".to_string(),
         favor_ours: false,
@@ -2825,10 +2968,11 @@ pub fn plan_directory_renames(
         return Ok(None);
     }
 
+    let rcfg = opts.rename_config();
     let (ours_by_src, ours_by_dst) =
-        detect_side_renames(odb, &ours_del, &ours_add, opts.rename_threshold)?;
+        detect_side_renames_with_config(odb, &ours_del, &ours_add, &rcfg)?;
     let (theirs_by_src, theirs_by_dst) =
-        detect_side_renames(odb, &theirs_del, &theirs_add, opts.rename_threshold)?;
+        detect_side_renames_with_config(odb, &theirs_del, &theirs_add, &rcfg)?;
 
     let ours_dir_renames = if ours_may_rename_dir {
         infer_dir_renames(odb, ours_tree, &ours_by_src)?
@@ -3083,97 +3227,6 @@ fn message_primary_path(msg: &str) -> Option<&str> {
     None
 }
 
-fn diff_tree_leaves_changed(
-    odb: &Odb,
-    old_tree: Option<&ObjectId>,
-    new_tree: Option<&ObjectId>,
-    prefix: &[u8],
-    deleted: &mut Vec<(Vec<u8>, FileMode, ObjectId)>,
-    added: &mut Vec<(Vec<u8>, FileMode, ObjectId)>,
-) -> Result<(), CliError> {
-    if old_tree == new_tree {
-        return Ok(());
-    }
-
-    let old_map = read_tree_entry_map(odb, old_tree)?;
-    let new_map = read_tree_entry_map(odb, new_tree)?;
-
-    let mut all_names: BTreeSet<&[u8]> = BTreeSet::new();
-    for k in old_map.keys() {
-        all_names.insert(k.as_slice());
-    }
-    for k in new_map.keys() {
-        all_names.insert(k.as_slice());
-    }
-
-    for name in all_names {
-        let mut path = Vec::with_capacity(prefix.len() + 1 + name.len());
-        if !prefix.is_empty() {
-            path.extend_from_slice(prefix);
-            path.push(b'/');
-        }
-        path.extend_from_slice(name);
-
-        match (old_map.get(name), new_map.get(name)) {
-            (Some(&(FileMode::Tree, oid1)), Some(&(FileMode::Tree, oid2))) => {
-                if oid1 != oid2 {
-                    diff_tree_leaves_changed(
-                        odb,
-                        Some(&oid1),
-                        Some(&oid2),
-                        &path,
-                        deleted,
-                        added,
-                    )?;
-                }
-            }
-            (Some(&(FileMode::Tree, oid1)), None) => {
-                diff_tree_leaves_changed(odb, Some(&oid1), None, &path, deleted, added)?;
-            }
-            (None, Some(&(FileMode::Tree, oid2))) => {
-                diff_tree_leaves_changed(odb, None, Some(&oid2), &path, deleted, added)?;
-            }
-            (Some(&(FileMode::Tree, oid1)), Some(&(m2, oid2))) => {
-                diff_tree_leaves_changed(odb, Some(&oid1), None, &path, deleted, added)?;
-                added.push((path, m2, oid2));
-            }
-            (Some(&(m1, oid1)), Some(&(FileMode::Tree, oid2))) => {
-                deleted.push((path.clone(), m1, oid1));
-                diff_tree_leaves_changed(odb, None, Some(&oid2), &path, deleted, added)?;
-            }
-            (Some(&(m1, oid1)), None) => {
-                deleted.push((path, m1, oid1));
-            }
-            (None, Some(&(m2, oid2))) => {
-                added.push((path, m2, oid2));
-            }
-            (Some(_), Some(_)) | (None, None) => {}
-        }
-    }
-    Ok(())
-}
-
-fn read_tree_entry_map(
-    odb: &Odb,
-    tree_id: Option<&ObjectId>,
-) -> Result<BTreeMap<Vec<u8>, (FileMode, ObjectId)>, CliError> {
-    let mut map = BTreeMap::new();
-    let Some(tid) = tree_id else {
-        return Ok(map);
-    };
-    let Some(obj) = odb.read(tid)? else {
-        return Err(CliError::fatal(format!("missing tree object {}", tid)));
-    };
-    if obj.kind() != ObjectKind::Tree {
-        return Err(CliError::fatal(format!("object {} is not a tree", tid)));
-    }
-    let tree = Tree::parse(obj.data())?;
-    for entry in tree.entries() {
-        map.insert(entry.name().to_vec(), (entry.mode(), *entry.id()));
-    }
-    Ok(map)
-}
-
 fn tree_has_dir(odb: &Odb, tree_id: &ObjectId, dir: &[u8]) -> Result<bool, CliError> {
     if dir.is_empty() {
         return Ok(true);
@@ -3232,73 +3285,6 @@ fn tree_lookup_leaf(
         cur = *ent.id();
     }
     Ok(None)
-}
-
-type RenameMaps = (HashMap<Vec<u8>, Vec<u8>>, HashMap<Vec<u8>, Vec<u8>>);
-
-fn detect_side_renames(
-    odb: &Odb,
-    deleted: &[(Vec<u8>, FileMode, ObjectId)],
-    added: &[(Vec<u8>, FileMode, ObjectId)],
-    threshold: u8,
-) -> Result<RenameMaps, CliError> {
-    if deleted.is_empty() || added.is_empty() {
-        return Ok((HashMap::new(), HashMap::new()));
-    }
-    let mut files = Vec::with_capacity(deleted.len() + added.len());
-    for (path, mode, oid) in deleted {
-        files.push(DiffFile {
-            old_path: Some(path.clone()),
-            new_path: None,
-            old_mode: Some(mode.to_octal()),
-            new_mode: None,
-            old_id: Some(*oid),
-            new_id: None,
-            status: DiffStatus::Deleted,
-            similarity: None,
-            hunks: Vec::new(),
-            binary: false,
-        });
-    }
-    for (path, mode, oid) in added {
-        files.push(DiffFile {
-            old_path: None,
-            new_path: Some(path.clone()),
-            old_mode: None,
-            new_mode: Some(mode.to_octal()),
-            old_id: None,
-            new_id: Some(*oid),
-            status: DiffStatus::Added,
-            similarity: None,
-            hunks: Vec::new(),
-            binary: false,
-        });
-    }
-
-    let rename_opts = RenameOptions {
-        rename_threshold: threshold,
-        ..RenameOptions::default()
-    };
-    detect_renames_with_odb(
-        odb,
-        &mut files,
-        &[],
-        &rename_opts,
-        false,
-        &DiffOptions::default(),
-    )?;
-
-    let mut by_src = HashMap::new();
-    let mut by_dst = HashMap::new();
-    for f in files {
-        if f.status == DiffStatus::Renamed {
-            if let (Some(src), Some(dst)) = (f.old_path, f.new_path) {
-                by_src.insert(src.clone(), dst.clone());
-                by_dst.insert(dst, src);
-            }
-        }
-    }
-    Ok((by_src, by_dst))
 }
 
 fn parent_dir_bytes(path: &[u8]) -> &[u8] {

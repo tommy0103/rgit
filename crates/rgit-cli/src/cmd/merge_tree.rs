@@ -6,12 +6,11 @@ use crate::cmd::merge::{empty_tree_oid, flatten_tree_leaves};
 use crate::cmd::merge_ort::{
     apply_merge_to_worktree_cli, merge_commits_cli, merge_trees_cli, parse_cli_merge_opts,
 };
+use crate::cmd::merge_rename::normalize_merge_recursive_rename_delete;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::Index;
-use rgit_merge_rebase::{
-    merge_blobs, merge_trees, BlobMergeOptions, MergeFavor, MergeOptions, MergeStatus,
-};
+use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, MergeFavor, MergeStatus};
 use rgit_object::ObjectId;
 use rgit_odb_pack::Odb;
 use rgit_revwalk_diff::{diff_blobs, DiffOptions, LineKind};
@@ -722,13 +721,17 @@ pub(crate) fn cmd_merge_recursive(
                 Some(&empty_tree_oid()),
                 &base_tree,
                 &next_tree,
-                &MergeOptions::default(),
+                &cli_opts.to_merge_options(),
             )?;
             base_tree = folded.tree.unwrap_or(base_tree);
         }
         cli_opts.base_label_override = Some("merged common ancestors".to_string());
         merge_trees_cli(&repo, Some(&base_tree), &h_tree, &r_tree, &cli_opts)?
     };
+
+    // Match upstream `git merge-recursive` staging for `rename/delete` conflicts (stage 2 or 3
+    // only, omitting stage 1, required by `t6434`).
+    normalize_merge_recursive_rename_delete(&mut result);
 
     for m in &result.messages {
         println!("{}", m);
