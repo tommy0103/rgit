@@ -8,6 +8,7 @@ use crate::cmd::merge_ort::{
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
+use rgit_index_worktree::Index;
 use rgit_merge_rebase::{
     merge_blobs, merge_trees, BlobMergeOptions, MergeFavor, MergeOptions, MergeStatus,
 };
@@ -22,9 +23,10 @@ use std::io::{self, BufRead, Write};
 // 1. `git merge-tree` (`--write-tree` and `--trivial-merge`)
 // ===========================================================================
 
-pub(crate) fn cmd_merge_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let repo = Repo::open(opts)?;
+const MERGE_TREE_COMPLETION_OPTS: &str =
+    "--write-tree --trivial-merge --messages --name-only --allow-unrelated-histories --stdin --no-messages";
 
+pub(crate) fn cmd_merge_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut write_tree = false;
     let mut trivial_merge = false;
     let mut show_messages: Option<bool> = None;
@@ -33,6 +35,7 @@ pub(crate) fn cmd_merge_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, 
     let mut allow_unrelated = false;
     let mut merge_base_spec: Option<String> = None;
     let mut stdin_mode = false;
+    let mut other_opt_seen = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -46,18 +49,40 @@ pub(crate) fn cmd_merge_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, 
         }
         match arg {
             "--" => after_dd = true,
+            "--git-completion-helper" | "--git-completion-helper-all" => {
+                println!("{}", MERGE_TREE_COMPLETION_OPTS);
+                return Ok(0);
+            }
             "--write-tree" => write_tree = true,
             "--trivial-merge" => trivial_merge = true,
-            "--messages" => show_messages = Some(true),
-            "--no-messages" => show_messages = Some(false),
-            "--name-only" => name_only = true,
-            "-z" => nul_term = true,
-            "--allow-unrelated-histories" => allow_unrelated = true,
-            "--no-allow-unrelated-histories" => allow_unrelated = false,
+            "--messages" => {
+                show_messages = Some(true);
+                other_opt_seen = true;
+            }
+            "--no-messages" => {
+                show_messages = Some(false);
+                other_opt_seen = true;
+            }
+            "--name-only" => {
+                name_only = true;
+                other_opt_seen = true;
+            }
+            "-z" => {
+                nul_term = true;
+                other_opt_seen = true;
+            }
+            "--allow-unrelated-histories" => {
+                allow_unrelated = true;
+                other_opt_seen = true;
+            }
+            "--no-allow-unrelated-histories" => {
+                allow_unrelated = false;
+                other_opt_seen = true;
+            }
             "--stdin" => {
                 stdin_mode = true;
-                write_tree = true;
                 nul_term = true;
+                other_opt_seen = true;
             }
             "--merge-base" => {
                 i += 1;
@@ -65,9 +90,11 @@ pub(crate) fn cmd_merge_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, 
                     .get(i)
                     .ok_or_else(|| CliError::usage("option '--merge-base' requires a value"))?;
                 merge_base_spec = Some(v.clone());
+                other_opt_seen = true;
             }
             s if s.starts_with("--merge-base=") => {
                 merge_base_spec = Some(s["--merge-base=".len()..].to_string());
+                other_opt_seen = true;
             }
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(CliError::usage(format!("unknown option `{}`", s)));
@@ -79,12 +106,29 @@ pub(crate) fn cmd_merge_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, 
 
     if write_tree && trivial_merge {
         return Err(CliError::usage(
-            "--write-tree and --trivial-merge are mutually exclusive",
+            "option `write-tree' is incompatible with --trivial-merge",
         ));
     }
 
+    if trivial_merge && other_opt_seen {
+        return Err(CliError::fatal(
+            "--trivial-merge is incompatible with all other options",
+        ));
+    }
+
+    if stdin_mode {
+        write_tree = true;
+    }
+
+    let repo = Repo::open(opts)?;
+
     // Auto-detect mode if neither explicit flag was given.
     if !write_tree && !trivial_merge && positional.len() == 3 {
+        if other_opt_seen {
+            return Err(CliError::fatal(
+                "--trivial-merge is incompatible with all other options",
+            ));
+        }
         trivial_merge = true;
     }
 
@@ -268,7 +312,8 @@ pub(crate) fn run_single_merge_tree_write(
             if nul_term {
                 out.write_all(&[0])?;
                 for m in &info_msgs {
-                    let (paths, kind_label) = classify_merge_tree_message(m);
+                    let (paths, kind_label) =
+                        classify_merge_tree_message_with_index(m, Some(&result.index));
                     write!(out, "{}\0", paths.len())?;
                     for p in &paths {
                         write!(out, "{}\0", p)?;
@@ -292,8 +337,42 @@ pub(crate) fn run_single_merge_tree_write(
 }
 
 pub(crate) fn classify_merge_tree_message(msg: &str) -> (Vec<String>, &'static str) {
+    classify_merge_tree_message_with_index(msg, None)
+}
+
+pub(crate) fn classify_merge_tree_message_with_index(
+    msg: &str,
+    index: Option<&Index>,
+) -> (Vec<String>, &'static str) {
     if let Some(rest) = msg.strip_prefix("Auto-merging ") {
         return (vec![rest.to_string()], "Auto-merging");
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (file location): ") {
+        let new_dest = rest
+            .rsplit_once("suggesting it should perhaps be moved to ")
+            .and_then(|(_, s)| s.strip_suffix('.'))
+            .unwrap_or("");
+        let before_inside = rest
+            .rsplit_once(", inside a directory that was renamed in ")
+            .map(|(a, _)| a)
+            .or_else(|| {
+                rest.rsplit_once(" inside a directory that was renamed in ")
+                    .map(|(a, _)| a)
+            })
+            .unwrap_or(rest);
+        let before_in = before_inside
+            .rsplit_once(" in ")
+            .map(|(a, _)| a)
+            .unwrap_or(before_inside);
+        let old_dest = if let Some((_, dst)) = before_in.split_once(" renamed to ") {
+            dst
+        } else {
+            before_in.strip_suffix(" added").unwrap_or(before_in)
+        };
+        return (
+            vec![new_dest.to_string(), old_dest.to_string()],
+            "CONFLICT (directory rename suggested)",
+        );
     }
     if let Some(rest) = msg.strip_prefix("CONFLICT (content): Merge conflict in ") {
         return (vec![rest.to_string()], "CONFLICT (contents)");
@@ -351,7 +430,24 @@ pub(crate) fn classify_merge_tree_message(msg: &str) -> (Vec<String>, &'static s
             .next()
             .unwrap_or("")
             .to_string();
-        return (vec![p], "CONFLICT (distinct modes)");
+        let mut paths = vec![p.clone()];
+        if let Some(idx) = index {
+            let mut prefix = p.as_bytes().to_vec();
+            prefix.push(b'~');
+            let mut seen_disp = BTreeSet::new();
+            for entry in idx.entries() {
+                if entry.stage() > 0 && entry.path().starts_with(&prefix) {
+                    let disp = String::from_utf8_lossy(entry.path()).into_owned();
+                    if seen_disp.insert(disp.clone()) {
+                        paths.push(disp);
+                    }
+                }
+            }
+        }
+        if rest.contains("renamed both of them") && paths.len() == 3 {
+            paths.remove(0);
+        }
+        return (paths, "CONFLICT (distinct modes)");
     }
     if let Some(rest) = msg.strip_prefix("CONFLICT (submodule): Merge conflict in ") {
         return (vec![rest.to_string()], "CONFLICT (submodule)");
@@ -647,4 +743,101 @@ pub(crate) fn cmd_merge_recursive(
     } else {
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgit_index_worktree::{EntryFlags, IndexEntry, StatData};
+
+    #[test]
+    fn classify_directory_rename_and_distinct_modes_messages() {
+        let renamed_msg = "CONFLICT (file location): foo renamed to olddir/bar in B^0, inside a directory that was renamed in A^0, suggesting it should perhaps be moved to newdir/bar.";
+        assert_eq!(
+            classify_merge_tree_message_with_index(renamed_msg, None),
+            (
+                vec!["newdir/bar".to_string(), "olddir/bar".to_string()],
+                "CONFLICT (directory rename suggested)"
+            )
+        );
+
+        let added_msg = "CONFLICT (file location): olddir/newfile added in B^0 inside a directory that was renamed in A^0, suggesting it should perhaps be moved to newdir/newfile.";
+        assert_eq!(
+            classify_merge_tree_message_with_index(added_msg, None),
+            (
+                vec!["newdir/newfile".to_string(), "olddir/newfile".to_string()],
+                "CONFLICT (directory rename suggested)"
+            )
+        );
+
+        let mut idx = Index::new();
+        let dummy_oid = ObjectId::from_bytes([0u8; 20]);
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o120000,
+            dummy_oid,
+            2,
+            b"bar".to_vec(),
+            EntryFlags::default(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            dummy_oid,
+            3,
+            b"bar~B^0".to_vec(),
+            EntryFlags::default(),
+        ));
+        let distinct_one = "CONFLICT (distinct types): bar had different types on each side; renamed one of them so each can be recorded somewhere.";
+        assert_eq!(
+            classify_merge_tree_message_with_index(distinct_one, Some(&idx)),
+            (
+                vec!["bar".to_string(), "bar~B^0".to_string()],
+                "CONFLICT (distinct modes)"
+            )
+        );
+    }
+
+    #[test]
+    fn trivial_merge_incompatibility_and_completion_helper() {
+        let gopts = GlobalOpts::default();
+        assert_eq!(
+            cmd_merge_tree(&gopts, &["--git-completion-helper-all".to_string()]).unwrap(),
+            0
+        );
+
+        let err_wt = cmd_merge_tree(
+            &gopts,
+            &[
+                "--trivial-merge".to_string(),
+                "--write-tree".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err_wt.code, 129);
+
+        for opt in [
+            "--messages",
+            "--no-messages",
+            "--name-only",
+            "--allow-unrelated-histories",
+            "--stdin",
+        ] {
+            let err = cmd_merge_tree(
+                &gopts,
+                &[
+                    "--trivial-merge".to_string(),
+                    opt.to_string(),
+                    "a".to_string(),
+                    "b".to_string(),
+                    "c".to_string(),
+                ],
+            )
+            .unwrap_err();
+            assert_eq!(err.code, 128, "expected exit 128 for {}", opt);
+        }
+    }
 }

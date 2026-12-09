@@ -11,6 +11,9 @@
 //!   `.gitattributes` -> worktree `.gitattributes` -> `<common_dir>/info/attributes`) so
 //!   `binary` / `-merge` / `merge=union` / `merge=ours` / `conflict-marker-size` apply
 //!   consistently with `-Xours`/`-Xtheirs`.
+//! - Composable directory-rename detection & application seam (`plan_directory_renames` /
+//!   `apply_directory_rename_post_merge`) honoring `merge.directoryRenames` (`false` / `true` /
+//!   `conflict`) and serving as the plug-in seam for `cmd/merge_dir_rename.rs`.
 
 use crate::cli_util::{abbrev_oid, core_ignorecase, peel_to_commit, CliError};
 use crate::cmd::merge::{flatten_tree_leaves, read_commit, write_tree_from_leaves};
@@ -25,10 +28,12 @@ use rgit_merge_rebase::{
     BlobMergeAttrs, BlobMergeOptions, BlobMergeResult, ConflictKind, ConflictPath, ConflictStyle,
     MergeDriver, MergeFavor, MergeOptions, MergeResult, MergeStatus,
 };
-use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind};
+use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{AttributeStack, Config, IgnoreStack, MatchResult};
-use rgit_revwalk_diff::DiffAlgorithm;
+use rgit_revwalk_diff::{
+    detect_renames_with_odb, DiffAlgorithm, DiffFile, DiffOptions, DiffStatus, RenameOptions,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -471,11 +476,22 @@ pub fn merge_commits_cli(
         && !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs")
     {
         let virtual_base_tree = resolve_virtual_merge_base_upstream(repo, &bases, opts, 0)?;
+        let dir_plan = plan_directory_renames(
+            repo.odb(),
+            &virtual_base_tree,
+            &ours_tree,
+            &theirs_tree,
+            opts,
+        )?;
+        let (eff_ours_tree, eff_theirs_tree) = match &dir_plan {
+            Some(p) => (p.adjusted_ours_tree, p.adjusted_theirs_tree),
+            None => (ours_tree, theirs_tree),
+        };
         let mut result = merge_trees(
             repo.odb(),
             Some(&virtual_base_tree),
-            &ours_tree,
-            &theirs_tree,
+            &eff_ours_tree,
+            &eff_theirs_tree,
             &opts.to_merge_options(),
         )?;
         let raw_base_prefix = short_oid_7(&virtual_base_tree);
@@ -494,14 +510,64 @@ pub fn merge_commits_cli(
         post_process_merge_result(
             repo,
             Stage0Base::Tree(virtual_base_tree),
-            &ours_tree,
-            &theirs_tree,
+            &eff_ours_tree,
+            &eff_theirs_tree,
             MERGED_COMMON_ANCESTORS_LABEL,
             Some(&raw_base_prefix),
             opts,
             &mut result,
         )?;
+        if let Some(plan) = &dir_plan {
+            apply_directory_rename_post_merge(plan, opts, &mut result);
+        }
         return Ok(result);
+    }
+
+    // Single-LCA 3-way merge with directory-rename seam when enabled and applicable.
+    if bases.len() == 1
+        && bases[0] != ours_cid
+        && bases[0] != theirs_cid
+        && ours_cid != theirs_cid
+        && !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs")
+    {
+        let base_tree = *read_commit(repo.odb(), &bases[0])?.tree();
+        if let Some(dir_plan) =
+            plan_directory_renames(repo.odb(), &base_tree, &ours_tree, &theirs_tree, opts)?
+        {
+            let mut result = merge_trees(
+                repo.odb(),
+                Some(&base_tree),
+                &dir_plan.adjusted_ours_tree,
+                &dir_plan.adjusted_theirs_tree,
+                &opts.to_merge_options(),
+            )?;
+            let raw_base_prefix = short_oid_7(&base_tree);
+            let default_base_label = abbrev_oid(repo.odb(), repo.config(), &bases[0], None);
+            if opts.conflict_style != CliConflictStyle::Merge {
+                let target_base_label = opts
+                    .base_label_override
+                    .as_deref()
+                    .unwrap_or(&default_base_label);
+                rewrite_base_label_in_merge_result(
+                    repo.odb(),
+                    &mut result,
+                    &raw_base_prefix,
+                    target_base_label,
+                )?;
+            }
+            post_process_merge_result(
+                repo,
+                Stage0Base::Tree(base_tree),
+                &dir_plan.adjusted_ours_tree,
+                &dir_plan.adjusted_theirs_tree,
+                &default_base_label,
+                Some(&raw_base_prefix),
+                opts,
+                &mut result,
+            )?;
+            apply_directory_rename_post_merge(&dir_plan, opts, &mut result);
+            return Ok(result);
+        }
     }
 
     let mut result = merge_commits(repo.odb(), &ours_cid, &theirs_cid, &opts.to_merge_options())?;
@@ -543,8 +609,8 @@ pub fn merge_commits_cli(
 
 /// Merges two trees against an optional explicit base tree via `rgit_merge_rebase::merge_trees`,
 /// then applies CLI-layer post-processing for `zdiff3`, `"empty tree"` / custom base labels,
-/// exact whitespace strategies, layered worktree/info `.gitattributes`, and ignorecase/empty-file
-/// rename tie-breaking.
+/// exact whitespace strategies, layered worktree/info `.gitattributes`, directory renames, and
+/// ignorecase/empty-file rename tie-breaking.
 pub fn merge_trees_cli(
     repo: &Repo,
     base_tree: Option<&ObjectId>,
@@ -552,11 +618,20 @@ pub fn merge_trees_cli(
     theirs_tree: &ObjectId,
     opts: &CliMergeOpts,
 ) -> Result<MergeResult, CliError> {
+    let dir_plan = match base_tree {
+        Some(bt) => plan_directory_renames(repo.odb(), bt, ours_tree, theirs_tree, opts)?,
+        None => None,
+    };
+    let (eff_ours_tree, eff_theirs_tree) = match &dir_plan {
+        Some(p) => (p.adjusted_ours_tree, p.adjusted_theirs_tree),
+        None => (*ours_tree, *theirs_tree),
+    };
+
     let mut result = merge_trees(
         repo.odb(),
         base_tree,
-        ours_tree,
-        theirs_tree,
+        &eff_ours_tree,
+        &eff_theirs_tree,
         &opts.to_merge_options(),
     )?;
 
@@ -579,13 +654,17 @@ pub fn merge_trees_cli(
     post_process_merge_result(
         repo,
         stage0_base,
-        ours_tree,
-        theirs_tree,
+        &eff_ours_tree,
+        &eff_theirs_tree,
         &default_base_label,
         None,
         opts,
         &mut result,
     )?;
+
+    if let Some(plan) = &dir_plan {
+        apply_directory_rename_post_merge(plan, opts, &mut result);
+    }
 
     Ok(result)
 }
@@ -1588,6 +1667,10 @@ fn post_process_merge_result(
     if result.tree.is_none() {
         return Ok(());
     }
+
+    // Match upstream `merge-ort.c` sorted `old_path` ordering for 2-to-1 rename/delete pairs
+    // colliding at the same destination (e.g., `t4301` #13: `bar` before `foo` for `baz`).
+    sort_adjacent_rename_delete_messages(&mut result.messages);
 
     // Repair false exact/empty-file and ignorecase rename conflicts (e.g., `t6419` #2 where
     // `TestCase` vs `testcase` vs `foo` share the 0-byte empty blob or case-insensitive match).
@@ -2641,6 +2724,780 @@ fn collect_untracked_under_dir(
     }
 }
 
+// ===========================================================================
+// Composable directory-rename seam (`merge.directoryRenames`) & message ordering
+// ===========================================================================
+
+/// Which side of a 3-way merge introduced a file affected by a directory rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirRenameSide {
+    /// Our side (`HEAD` / side 1).
+    Ours,
+    /// Their side (`MERGE_HEAD` / side 2).
+    Theirs,
+}
+
+/// One path relocated by directory-rename detection before running the 3-way `ort` merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirRenameApplication {
+    /// Side on which `old_dest` was added or renamed into a directory renamed by the opposite side.
+    pub file_side: DirRenameSide,
+    /// Original path in the base tree if `old_dest` arrived via rename on `file_side`, else `None`.
+    pub orig_path: Option<Vec<u8>>,
+    /// Path on `file_side` prior to directory-rename relocation.
+    pub old_dest: Vec<u8>,
+    /// Target path after applying the opposite side's directory rename.
+    pub new_dest: Vec<u8>,
+    /// Base leaf `(mode, oid)` at `orig_path` when `orig_path` is `Some`.
+    pub base_leaf: Option<(FileMode, ObjectId)>,
+    /// Leaf `(mode, oid)` at `old_dest` in `file_side`'s tree.
+    pub file_side_leaf: (FileMode, ObjectId),
+    /// Leaf `(mode, oid)` at `orig_path` in the opposite side's tree, if present.
+    pub other_side_leaf: Option<(FileMode, ObjectId)>,
+}
+
+/// Pre-merge directory-rename plan adjusting one or both side trees for `rgit_merge_rebase::merge_trees`.
+///
+/// Serves as the composable plug-in seam for `cmd/merge_dir_rename.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirRenamePlan {
+    /// Ours tree with any relocated paths moved from `old_dest` to `new_dest`.
+    pub adjusted_ours_tree: ObjectId,
+    /// Theirs tree with any relocated paths moved from `old_dest` to `new_dest`.
+    pub adjusted_theirs_tree: ObjectId,
+    /// All applied relocations sorted lexicographically by `new_dest`.
+    pub applications: Vec<DirRenameApplication>,
+}
+
+/// Detects directory renames on `ours_tree` and `theirs_tree` relative to `base_tree` and
+/// returns a [`DirRenamePlan`] relocating files added or renamed into a renamed directory on the
+/// opposite side. Returns `Ok(None)` when disabled, inapplicable, or no paths are relocated.
+pub fn plan_directory_renames(
+    odb: &Odb,
+    base_tree: &ObjectId,
+    ours_tree: &ObjectId,
+    theirs_tree: &ObjectId,
+    opts: &CliMergeOpts,
+) -> Result<Option<DirRenamePlan>, CliError> {
+    if !opts.detect_renames
+        || opts.dir_rename_mode == DirRenameMode::False
+        || matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs")
+    {
+        return Ok(None);
+    }
+    if base_tree == ours_tree || base_tree == theirs_tree || ours_tree == theirs_tree {
+        return Ok(None);
+    }
+
+    let mut ours_del = Vec::new();
+    let mut ours_add = Vec::new();
+    diff_tree_leaves_changed(
+        odb,
+        Some(base_tree),
+        Some(ours_tree),
+        b"",
+        &mut ours_del,
+        &mut ours_add,
+    )?;
+
+    let mut theirs_del = Vec::new();
+    let mut theirs_add = Vec::new();
+    diff_tree_leaves_changed(
+        odb,
+        Some(base_tree),
+        Some(theirs_tree),
+        b"",
+        &mut theirs_del,
+        &mut theirs_add,
+    )?;
+
+    // Fast-skip guard: directory rename from side R affecting side O requires at least one
+    // deleted file inside a subdirectory on R, at least one added file on R, and at least one
+    // added file inside a subdirectory on O.
+    let ours_may_rename_dir = ours_del.iter().any(|(p, _, _)| p.contains(&b'/'))
+        && !ours_add.is_empty()
+        && theirs_add.iter().any(|(p, _, _)| p.contains(&b'/'));
+    let theirs_may_rename_dir = theirs_del.iter().any(|(p, _, _)| p.contains(&b'/'))
+        && !theirs_add.is_empty()
+        && ours_add.iter().any(|(p, _, _)| p.contains(&b'/'));
+
+    if !ours_may_rename_dir && !theirs_may_rename_dir {
+        return Ok(None);
+    }
+
+    let (ours_by_src, ours_by_dst) =
+        detect_side_renames(odb, &ours_del, &ours_add, opts.rename_threshold)?;
+    let (theirs_by_src, theirs_by_dst) =
+        detect_side_renames(odb, &theirs_del, &theirs_add, opts.rename_threshold)?;
+
+    let ours_dir_renames = if ours_may_rename_dir {
+        infer_dir_renames(odb, ours_tree, &ours_by_src)?
+    } else {
+        BTreeMap::new()
+    };
+    let theirs_dir_renames = if theirs_may_rename_dir {
+        infer_dir_renames(odb, theirs_tree, &theirs_by_src)?
+    } else {
+        BTreeMap::new()
+    };
+
+    if ours_dir_renames.is_empty() && theirs_dir_renames.is_empty() {
+        return Ok(None);
+    }
+
+    let theirs_candidates = collect_dir_rename_candidates(
+        odb,
+        base_tree,
+        ours_tree,
+        DirRenameSide::Theirs,
+        &ours_dir_renames,
+        &ours_by_src,
+        &theirs_add,
+        &theirs_by_dst,
+    )?;
+    let ours_candidates = collect_dir_rename_candidates(
+        odb,
+        base_tree,
+        theirs_tree,
+        DirRenameSide::Ours,
+        &theirs_dir_renames,
+        &theirs_by_src,
+        &ours_add,
+        &ours_by_dst,
+    )?;
+
+    if theirs_candidates.is_empty() && ours_candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let (adjusted_ours_tree, mut accepted_ours) =
+        apply_relocations_to_tree(odb, ours_tree, ours_candidates)?;
+    let (adjusted_theirs_tree, accepted_theirs) =
+        apply_relocations_to_tree(odb, theirs_tree, theirs_candidates)?;
+
+    accepted_ours.extend(accepted_theirs);
+    if accepted_ours.is_empty() {
+        return Ok(None);
+    }
+    accepted_ours.sort_by(|a, b| a.new_dest.cmp(&b.new_dest));
+
+    Ok(Some(DirRenamePlan {
+        adjusted_ours_tree,
+        adjusted_theirs_tree,
+        applications: accepted_ours,
+    }))
+}
+
+/// Applies post-merge diagnostics and conflict promotion for a [`DirRenamePlan`].
+///
+/// - Under [`DirRenameMode::True`], relocated paths remain clean (unless another conflict occurred).
+/// - Under [`DirRenameMode::Conflict`], emits `CONFLICT (file location): ...` in path-sorted order
+///   and promotes clean stage-0 relocated entries to unmerged conflict stages while keeping
+///   already-conflicted or displaced entries intact.
+pub fn apply_directory_rename_post_merge(
+    plan: &DirRenamePlan,
+    opts: &CliMergeOpts,
+    result: &mut MergeResult,
+) {
+    if opts.dir_rename_mode != DirRenameMode::Conflict || plan.applications.is_empty() {
+        return;
+    }
+
+    let mut emitted_conflict = false;
+    for app in &plan.applications {
+        let (file_side_label, dir_side_label) = match app.file_side {
+            DirRenameSide::Ours => (opts.ours_label.as_str(), opts.theirs_label.as_str()),
+            DirRenameSide::Theirs => (opts.theirs_label.as_str(), opts.ours_label.as_str()),
+        };
+        let old_dest_s = String::from_utf8_lossy(&app.old_dest);
+        let new_dest_s = String::from_utf8_lossy(&app.new_dest);
+        let msg = match &app.orig_path {
+            Some(orig) => {
+                let orig_s = String::from_utf8_lossy(orig);
+                format!(
+                    "CONFLICT (file location): {} renamed to {} in {}, inside a directory that was renamed in {}, suggesting it should perhaps be moved to {}.",
+                    orig_s, old_dest_s, file_side_label, dir_side_label, new_dest_s
+                )
+            }
+            None => format!(
+                "CONFLICT (file location): {} added in {} inside a directory that was renamed in {}, suggesting it should perhaps be moved to {}.",
+                old_dest_s, file_side_label, dir_side_label, new_dest_s
+            ),
+        };
+
+        insert_dir_rename_message(&mut result.messages, &new_dest_s, msg.clone());
+        emitted_conflict = true;
+
+        // If `new_dest` merged cleanly as stage 0, promote it to unmerged conflict stages.
+        // If it already has conflict stages (e.g., content conflict in `t4301` #7) or was
+        // displaced (e.g., D/F `newdir/bar~B^0` in `t4301` #15), leave its index stages intact.
+        if result.index.get(&app.new_dest, 0).is_some() {
+            result.index.remove(&app.new_dest, None);
+            if let Some((b_mode, b_oid)) = app.base_leaf {
+                result.index.insert(IndexEntry::new(
+                    StatData::default(),
+                    b_mode.to_octal(),
+                    b_oid,
+                    1,
+                    app.new_dest.clone(),
+                    EntryFlags::default(),
+                ));
+            }
+            let (ours_leaf, theirs_leaf) = match app.file_side {
+                DirRenameSide::Ours => (Some(app.file_side_leaf), app.other_side_leaf),
+                DirRenameSide::Theirs => (app.other_side_leaf, Some(app.file_side_leaf)),
+            };
+            if let Some((o_mode, o_oid)) = ours_leaf {
+                result.index.insert(IndexEntry::new(
+                    StatData::default(),
+                    o_mode.to_octal(),
+                    o_oid,
+                    2,
+                    app.new_dest.clone(),
+                    EntryFlags::default(),
+                ));
+            }
+            if let Some((t_mode, t_oid)) = theirs_leaf {
+                result.index.insert(IndexEntry::new(
+                    StatData::default(),
+                    t_mode.to_octal(),
+                    t_oid,
+                    3,
+                    app.new_dest.clone(),
+                    EntryFlags::default(),
+                ));
+            }
+
+            let already_recorded = result.conflicts.iter().any(|c| c.path == app.new_dest);
+            if !already_recorded {
+                result.conflicts.push(ConflictPath {
+                    path: app.new_dest.clone(),
+                    kind: ConflictKind::Content,
+                    base: app.base_leaf.map(|(_, id)| id),
+                    ours: ours_leaf.map(|(_, id)| id),
+                    theirs: theirs_leaf.map(|(_, id)| id),
+                    base_mode: app.base_leaf.map(|(m, _)| m.to_octal()),
+                    ours_mode: ours_leaf.map(|(m, _)| m.to_octal()),
+                    theirs_mode: theirs_leaf.map(|(m, _)| m.to_octal()),
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    if emitted_conflict {
+        result.status = MergeStatus::Conflicts;
+        if result.messages.last().map(|s| s.as_str()) != Some(AUTOMATIC_MERGE_FAILED_MSG) {
+            result.messages.push(AUTOMATIC_MERGE_FAILED_MSG.to_string());
+        }
+    }
+}
+
+/// Sorts consecutive `CONFLICT (rename/delete): <old> renamed to <dst> ...` runs targeting the
+/// same `<dst>` lexicographically by `<old>`, matching upstream `merge-ort.c` (`t4301` #13).
+pub(crate) fn sort_adjacent_rename_delete_messages(messages: &mut [String]) {
+    let mut i = 0;
+    while i < messages.len() {
+        let Some((dst_i, _)) = parse_rename_delete_dst_old(&messages[i]) else {
+            i += 1;
+            continue;
+        };
+        let dst_owned = dst_i.to_string();
+        let mut j = i + 1;
+        while j < messages.len() {
+            match parse_rename_delete_dst_old(&messages[j]) {
+                Some((dst_j, _)) if dst_j == dst_owned => j += 1,
+                _ => break,
+            }
+        }
+        if j - i > 1 {
+            messages[i..j].sort_by(|a, b| {
+                let oa = parse_rename_delete_dst_old(a).map(|(_, o)| o).unwrap_or("");
+                let ob = parse_rename_delete_dst_old(b).map(|(_, o)| o).unwrap_or("");
+                oa.cmp(ob)
+            });
+        }
+        i = j;
+    }
+}
+
+fn parse_rename_delete_dst_old(msg: &str) -> Option<(&str, &str)> {
+    let rest = msg.strip_prefix("CONFLICT (rename/delete): ")?;
+    let (old, after_old) = rest.split_once(" renamed to ")?;
+    let (before_del, _) = after_old.rsplit_once(", but deleted in ")?;
+    let (dst, _) = before_del.rsplit_once(" in ")?;
+    Some((dst, old))
+}
+
+fn insert_dir_rename_message(messages: &mut Vec<String>, new_dest: &str, msg: String) {
+    let limit = if messages.last().map(|s| s.as_str()) == Some(AUTOMATIC_MERGE_FAILED_MSG) {
+        messages.len() - 1
+    } else {
+        messages.len()
+    };
+    let mut pos = limit;
+    for (idx, existing) in messages[..limit].iter().enumerate() {
+        if let Some(p) = message_primary_path(existing) {
+            if p.as_bytes() >= new_dest.as_bytes() {
+                pos = idx;
+                break;
+            }
+        }
+    }
+    messages.insert(pos, msg);
+}
+
+fn message_primary_path(msg: &str) -> Option<&str> {
+    if let Some(rest) = msg.strip_prefix("Auto-merging ") {
+        return Some(rest);
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (content): Merge conflict in ") {
+        return Some(rest);
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (add/add): Merge conflict in ") {
+        return Some(rest);
+    }
+    if let Some((dst, _)) = parse_rename_delete_dst_old(msg) {
+        return Some(dst);
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (file/directory): directory in the way of ") {
+        return rest.split(" from ").next();
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (modify/delete): ") {
+        return rest.split(" deleted in ").next();
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (distinct types): ") {
+        return rest.split(" had different types on each side").next();
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (rename/rename): ") {
+        return rest.split(" renamed to ").next();
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (file location): ") {
+        return rest
+            .rsplit_once("suggesting it should perhaps be moved to ")
+            .and_then(|(_, s)| s.strip_suffix('.'));
+    }
+    if let Some(rest) = msg.strip_prefix("CONFLICT (submodule): Merge conflict in ") {
+        return Some(rest);
+    }
+    None
+}
+
+fn diff_tree_leaves_changed(
+    odb: &Odb,
+    old_tree: Option<&ObjectId>,
+    new_tree: Option<&ObjectId>,
+    prefix: &[u8],
+    deleted: &mut Vec<(Vec<u8>, FileMode, ObjectId)>,
+    added: &mut Vec<(Vec<u8>, FileMode, ObjectId)>,
+) -> Result<(), CliError> {
+    if old_tree == new_tree {
+        return Ok(());
+    }
+
+    let old_map = read_tree_entry_map(odb, old_tree)?;
+    let new_map = read_tree_entry_map(odb, new_tree)?;
+
+    let mut all_names: BTreeSet<&[u8]> = BTreeSet::new();
+    for k in old_map.keys() {
+        all_names.insert(k.as_slice());
+    }
+    for k in new_map.keys() {
+        all_names.insert(k.as_slice());
+    }
+
+    for name in all_names {
+        let mut path = Vec::with_capacity(prefix.len() + 1 + name.len());
+        if !prefix.is_empty() {
+            path.extend_from_slice(prefix);
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+
+        match (old_map.get(name), new_map.get(name)) {
+            (Some(&(FileMode::Tree, oid1)), Some(&(FileMode::Tree, oid2))) => {
+                if oid1 != oid2 {
+                    diff_tree_leaves_changed(
+                        odb,
+                        Some(&oid1),
+                        Some(&oid2),
+                        &path,
+                        deleted,
+                        added,
+                    )?;
+                }
+            }
+            (Some(&(FileMode::Tree, oid1)), None) => {
+                diff_tree_leaves_changed(odb, Some(&oid1), None, &path, deleted, added)?;
+            }
+            (None, Some(&(FileMode::Tree, oid2))) => {
+                diff_tree_leaves_changed(odb, None, Some(&oid2), &path, deleted, added)?;
+            }
+            (Some(&(FileMode::Tree, oid1)), Some(&(m2, oid2))) => {
+                diff_tree_leaves_changed(odb, Some(&oid1), None, &path, deleted, added)?;
+                added.push((path, m2, oid2));
+            }
+            (Some(&(m1, oid1)), Some(&(FileMode::Tree, oid2))) => {
+                deleted.push((path.clone(), m1, oid1));
+                diff_tree_leaves_changed(odb, None, Some(&oid2), &path, deleted, added)?;
+            }
+            (Some(&(m1, oid1)), None) => {
+                deleted.push((path, m1, oid1));
+            }
+            (None, Some(&(m2, oid2))) => {
+                added.push((path, m2, oid2));
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+fn read_tree_entry_map(
+    odb: &Odb,
+    tree_id: Option<&ObjectId>,
+) -> Result<BTreeMap<Vec<u8>, (FileMode, ObjectId)>, CliError> {
+    let mut map = BTreeMap::new();
+    let Some(tid) = tree_id else {
+        return Ok(map);
+    };
+    let Some(obj) = odb.read(tid)? else {
+        return Err(CliError::fatal(format!("missing tree object {}", tid)));
+    };
+    if obj.kind() != ObjectKind::Tree {
+        return Err(CliError::fatal(format!("object {} is not a tree", tid)));
+    }
+    let tree = Tree::parse(obj.data())?;
+    for entry in tree.entries() {
+        map.insert(entry.name().to_vec(), (entry.mode(), *entry.id()));
+    }
+    Ok(map)
+}
+
+fn tree_has_dir(odb: &Odb, tree_id: &ObjectId, dir: &[u8]) -> Result<bool, CliError> {
+    if dir.is_empty() {
+        return Ok(true);
+    }
+    let mut cur = *tree_id;
+    for comp in dir.split(|&b| b == b'/') {
+        let Some(obj) = odb.read(&cur)? else {
+            return Ok(false);
+        };
+        if obj.kind() != ObjectKind::Tree {
+            return Ok(false);
+        }
+        let tree = Tree::parse(obj.data())?;
+        let Some(ent) = tree
+            .entries()
+            .iter()
+            .find(|e| e.name() == comp && e.mode() == FileMode::Tree)
+        else {
+            return Ok(false);
+        };
+        cur = *ent.id();
+    }
+    Ok(true)
+}
+
+fn tree_lookup_leaf(
+    odb: &Odb,
+    tree_id: &ObjectId,
+    path: &[u8],
+) -> Result<Option<(FileMode, ObjectId)>, CliError> {
+    let comps: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    if comps.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = *tree_id;
+    for (idx, comp) in comps.iter().enumerate() {
+        let Some(obj) = odb.read(&cur)? else {
+            return Ok(None);
+        };
+        if obj.kind() != ObjectKind::Tree {
+            return Ok(None);
+        }
+        let tree = Tree::parse(obj.data())?;
+        let Some(ent) = tree.entries().iter().find(|e| e.name() == *comp) else {
+            return Ok(None);
+        };
+        if idx + 1 == comps.len() {
+            if ent.mode() == FileMode::Tree {
+                return Ok(None);
+            }
+            return Ok(Some((ent.mode(), *ent.id())));
+        }
+        if ent.mode() != FileMode::Tree {
+            return Ok(None);
+        }
+        cur = *ent.id();
+    }
+    Ok(None)
+}
+
+type RenameMaps = (HashMap<Vec<u8>, Vec<u8>>, HashMap<Vec<u8>, Vec<u8>>);
+
+fn detect_side_renames(
+    odb: &Odb,
+    deleted: &[(Vec<u8>, FileMode, ObjectId)],
+    added: &[(Vec<u8>, FileMode, ObjectId)],
+    threshold: u8,
+) -> Result<RenameMaps, CliError> {
+    if deleted.is_empty() || added.is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let mut files = Vec::with_capacity(deleted.len() + added.len());
+    for (path, mode, oid) in deleted {
+        files.push(DiffFile {
+            old_path: Some(path.clone()),
+            new_path: None,
+            old_mode: Some(mode.to_octal()),
+            new_mode: None,
+            old_id: Some(*oid),
+            new_id: None,
+            status: DiffStatus::Deleted,
+            similarity: None,
+            hunks: Vec::new(),
+            binary: false,
+        });
+    }
+    for (path, mode, oid) in added {
+        files.push(DiffFile {
+            old_path: None,
+            new_path: Some(path.clone()),
+            old_mode: None,
+            new_mode: Some(mode.to_octal()),
+            old_id: None,
+            new_id: Some(*oid),
+            status: DiffStatus::Added,
+            similarity: None,
+            hunks: Vec::new(),
+            binary: false,
+        });
+    }
+
+    let rename_opts = RenameOptions {
+        rename_threshold: threshold,
+        ..RenameOptions::default()
+    };
+    detect_renames_with_odb(
+        odb,
+        &mut files,
+        &[],
+        &rename_opts,
+        false,
+        &DiffOptions::default(),
+    )?;
+
+    let mut by_src = HashMap::new();
+    let mut by_dst = HashMap::new();
+    for f in files {
+        if f.status == DiffStatus::Renamed {
+            if let (Some(src), Some(dst)) = (f.old_path, f.new_path) {
+                by_src.insert(src.clone(), dst.clone());
+                by_dst.insert(dst, src);
+            }
+        }
+    }
+    Ok((by_src, by_dst))
+}
+
+fn parent_dir_bytes(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &path[..pos],
+        None => b"",
+    }
+}
+
+fn last_component_bytes(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &path[pos + 1..],
+        None => path,
+    }
+}
+
+fn infer_dir_renames(
+    odb: &Odb,
+    side_tree: &ObjectId,
+    renames_by_src: &HashMap<Vec<u8>, Vec<u8>>,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, CliError> {
+    let mut counts: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, usize>> = BTreeMap::new();
+    for (src, dst) in renames_by_src {
+        let mut s_dir = parent_dir_bytes(src);
+        let mut d_dir = parent_dir_bytes(dst);
+        loop {
+            if s_dir.is_empty() || s_dir == d_dir {
+                break;
+            }
+            *counts
+                .entry(s_dir.to_vec())
+                .or_default()
+                .entry(d_dir.to_vec())
+                .or_default() += 1;
+            if !d_dir.is_empty() && last_component_bytes(s_dir) == last_component_bytes(d_dir) {
+                s_dir = parent_dir_bytes(s_dir);
+                d_dir = parent_dir_bytes(d_dir);
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (src_dir, dst_counts) in counts {
+        if tree_has_dir(odb, side_tree, &src_dir)? {
+            continue;
+        }
+        let mut best: Option<(&Vec<u8>, usize)> = None;
+        let mut tied = false;
+        for (dst_dir, &cnt) in &dst_counts {
+            match best {
+                None => best = Some((dst_dir, cnt)),
+                Some((_, best_cnt)) if cnt > best_cnt => {
+                    best = Some((dst_dir, cnt));
+                    tied = false;
+                }
+                Some((_, best_cnt)) if cnt == best_cnt => {
+                    tied = true;
+                }
+                _ => {}
+            }
+        }
+        if !tied {
+            if let Some((best_dst, _)) = best {
+                out.insert(src_dir, best_dst.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_dir_rename_candidates(
+    odb: &Odb,
+    base_tree: &ObjectId,
+    dir_rename_side_tree: &ObjectId,
+    file_side: DirRenameSide,
+    dir_renames_on_other: &BTreeMap<Vec<u8>, Vec<u8>>,
+    other_renames_by_src: &HashMap<Vec<u8>, Vec<u8>>,
+    file_side_added: &[(Vec<u8>, FileMode, ObjectId)],
+    file_side_renames_by_dst: &HashMap<Vec<u8>, Vec<u8>>,
+) -> Result<Vec<DirRenameApplication>, CliError> {
+    if dir_renames_on_other.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut apps = Vec::new();
+    for (old_dest, mode, oid) in file_side_added {
+        let orig_path = file_side_renames_by_dst.get(old_dest).cloned();
+        if let Some(orig) = &orig_path {
+            // If `orig` was also renamed on the opposite side, that's a 1-to-2 rename conflict,
+            // not a directory rename relocation.
+            if other_renames_by_src.contains_key(orig) {
+                continue;
+            }
+        }
+
+        // Find the deepest ancestor directory matching `dir_renames_on_other`.
+        let mut cur = parent_dir_bytes(old_dest);
+        let mut matched: Option<(&[u8], &[u8])> = None;
+        while !cur.is_empty() {
+            if let Some(new_dir) = dir_renames_on_other.get(cur) {
+                matched = Some((cur, new_dir.as_slice()));
+                break;
+            }
+            cur = parent_dir_bytes(cur);
+        }
+        let Some((old_dir, new_dir)) = matched else {
+            continue;
+        };
+
+        let rel = &old_dest[old_dir.len() + 1..];
+        let mut new_dest = Vec::with_capacity(new_dir.len() + 1 + rel.len());
+        if !new_dir.is_empty() {
+            new_dest.extend_from_slice(new_dir);
+            new_dest.push(b'/');
+        }
+        new_dest.extend_from_slice(rel);
+        if new_dest == *old_dest {
+            continue;
+        }
+
+        let base_leaf = match &orig_path {
+            Some(orig) => tree_lookup_leaf(odb, base_tree, orig)?,
+            None => None,
+        };
+        let other_side_leaf = match &orig_path {
+            Some(orig) => tree_lookup_leaf(odb, dir_rename_side_tree, orig)?,
+            None => None,
+        };
+
+        apps.push(DirRenameApplication {
+            file_side,
+            orig_path,
+            old_dest: old_dest.clone(),
+            new_dest,
+            base_leaf,
+            file_side_leaf: (*mode, *oid),
+            other_side_leaf,
+        });
+    }
+    Ok(apps)
+}
+
+fn path_collides_in_leaves(
+    leaves: &BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
+    path: &[u8],
+) -> bool {
+    if leaves.contains_key(path) {
+        return true;
+    }
+    // Check if `path` would sit as a file where a directory already exists.
+    let mut dir_prefix = Vec::with_capacity(path.len() + 1);
+    dir_prefix.extend_from_slice(path);
+    dir_prefix.push(b'/');
+    if let Some((next_key, _)) = leaves.range(dir_prefix.clone()..).next() {
+        if next_key.starts_with(&dir_prefix) {
+            return true;
+        }
+    }
+    // Check if any ancestor prefix of `path` is already a leaf file.
+    let mut anc = parent_dir_bytes(path);
+    while !anc.is_empty() {
+        if leaves.contains_key(anc) {
+            return true;
+        }
+        anc = parent_dir_bytes(anc);
+    }
+    false
+}
+
+fn apply_relocations_to_tree(
+    odb: &Odb,
+    side_tree: &ObjectId,
+    candidates: Vec<DirRenameApplication>,
+) -> Result<(ObjectId, Vec<DirRenameApplication>), CliError> {
+    if candidates.is_empty() {
+        return Ok((*side_tree, Vec::new()));
+    }
+    let mut leaves = flatten_tree_leaves(odb, side_tree)?;
+    let mut accepted = Vec::new();
+    for app in candidates {
+        if !leaves.contains_key(&app.old_dest) {
+            continue;
+        }
+        if path_collides_in_leaves(&leaves, &app.new_dest) {
+            continue;
+        }
+        leaves.remove(&app.old_dest);
+        leaves.insert(app.new_dest.clone(), app.file_side_leaf);
+        accepted.push(app);
+    }
+    if accepted.is_empty() {
+        return Ok((*side_tree, accepted));
+    }
+    let new_tree = write_tree_from_leaves(odb, &leaves)?;
+    Ok((new_tree, accepted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3100,5 +3957,233 @@ mod tests {
         assert_eq!(names, vec!["foo".to_string(), "testcase".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_rename_modes_true_conflict_and_false() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_dir_rename_modes_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        let gopts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&gopts).unwrap();
+        let odb = repo.odb();
+
+        let mk_commit = |files: &[(&[u8], &[u8])], parents: &[ObjectId], ts: i64| -> ObjectId {
+            let mut leaves = BTreeMap::new();
+            for (p, body) in files {
+                let oid = odb.write(ObjectKind::Blob, body).unwrap();
+                leaves.insert(p.to_vec(), (FileMode::Regular, oid));
+            }
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                parents.to_vec(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                "msg\n".to_string(),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let bq1 = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        let bq2 = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n";
+        let w = b"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n";
+
+        let base = mk_commit(&[(b"bq", bq1), (b"foo/whatever", w)], &[], 1_000);
+        let side_a = mk_commit(&[(b"foo/bq", bq2), (b"foo/whatever", w)], &[base], 2_000);
+        let side_b = mk_commit(&[(b"bq", bq1), (b"bar/whatever", w)], &[base], 2_100);
+
+        // DirRenameMode::True -> clean relocation to bar/bq.
+        let opts_true = CliMergeOpts {
+            dir_rename_mode: DirRenameMode::True,
+            ours_label: "A^0".to_string(),
+            theirs_label: "B^0".to_string(),
+            ..CliMergeOpts::default()
+        };
+        let r_true = merge_commits_cli(&repo, &side_a, &side_b, &opts_true).unwrap();
+        assert_eq!(r_true.status, MergeStatus::Clean);
+        assert!(r_true.index.get(b"bar/bq", 0).is_some());
+        assert!(r_true.index.get(b"bar/whatever", 0).is_some());
+        assert!(r_true.index.get(b"foo/bq", 0).is_none());
+
+        // DirRenameMode::Conflict -> emits CONFLICT (file location) and marks bar/bq unmerged.
+        let opts_conflict = CliMergeOpts {
+            dir_rename_mode: DirRenameMode::Conflict,
+            ours_label: "A^0".to_string(),
+            theirs_label: "B^0".to_string(),
+            ..CliMergeOpts::default()
+        };
+        let r_conf = merge_commits_cli(&repo, &side_a, &side_b, &opts_conflict).unwrap();
+        assert_eq!(r_conf.status, MergeStatus::Conflicts);
+        assert!(r_conf.messages.iter().any(|m| {
+            m == "CONFLICT (file location): bq renamed to foo/bq in A^0, inside a directory that was renamed in B^0, suggesting it should perhaps be moved to bar/bq."
+        }));
+        assert!(r_conf.index.get(b"bar/bq", 0).is_none());
+        assert!(r_conf.index.get(b"bar/bq", 2).is_some());
+
+        // DirRenameMode::False -> keeps foo/bq in foo/ without relocation.
+        let opts_false = CliMergeOpts {
+            dir_rename_mode: DirRenameMode::False,
+            ours_label: "A^0".to_string(),
+            theirs_label: "B^0".to_string(),
+            ..CliMergeOpts::default()
+        };
+        let r_false = merge_commits_cli(&repo, &side_a, &side_b, &opts_false).unwrap();
+        assert_eq!(r_false.status, MergeStatus::Clean);
+        assert!(r_false.index.get(b"foo/bq", 0).is_some());
+        assert!(r_false.index.get(b"bar/bq", 0).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_rename_four_stacked_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_dir_rename_4stacked_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        let gopts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&gopts).unwrap();
+        let odb = repo.odb();
+
+        let mk_commit = |files: &[(&[u8], &[u8])], parents: &[ObjectId], ts: i64| -> ObjectId {
+            let mut leaves = BTreeMap::new();
+            for (p, body) in files {
+                let oid = odb.write(ObjectKind::Blob, body).unwrap();
+                leaves.insert(p.to_vec(), (FileMode::Regular, oid));
+            }
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                parents.to_vec(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                "msg\n".to_string(),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let base = mk_commit(
+            &[
+                (b"foo", b"1\n2\n3\n4\n5\n"),
+                (b"olddir/a", b"a\n"),
+                (b"olddir/b", b"b\n"),
+                (b"olddir/c", b"c\n"),
+            ],
+            &[],
+            1_000,
+        );
+        let side_a = mk_commit(
+            &[
+                (b"newdir/a", b"a\n"),
+                (b"newdir/b", b"b\n"),
+                (b"newdir/c", b"c\n"),
+                (b"newdir/bar/file", b""),
+            ],
+            &[base],
+            2_000,
+        );
+        let side_b = mk_commit(
+            &[
+                (b"olddir/a", b"a\n"),
+                (b"olddir/b", b"b\n"),
+                (b"olddir/c", b"c\n"),
+                (b"olddir/bar", b"1\n2\n3\n4\n5\n6\n"),
+            ],
+            &[base],
+            2_100,
+        );
+
+        let opts = CliMergeOpts {
+            dir_rename_mode: DirRenameMode::Conflict,
+            ours_label: "A^0".to_string(),
+            theirs_label: "B^0".to_string(),
+            ..CliMergeOpts::default()
+        };
+        let res = merge_commits_cli(&repo, &side_a, &side_b, &opts).unwrap();
+        assert_eq!(res.status, MergeStatus::Conflicts);
+        assert_eq!(
+            res.messages,
+            vec![
+                "CONFLICT (file location): foo renamed to olddir/bar in B^0, inside a directory that was renamed in A^0, suggesting it should perhaps be moved to newdir/bar.",
+                "CONFLICT (rename/delete): foo renamed to newdir/bar in B^0, but deleted in A^0.",
+                "CONFLICT (file/directory): directory in the way of newdir/bar from B^0; moving it to newdir/bar~B^0 instead.",
+                "CONFLICT (modify/delete): newdir/bar~B^0 deleted in A^0 and modified in B^0.  Version B^0 of newdir/bar~B^0 left in tree.",
+                AUTOMATIC_MERGE_FAILED_MSG,
+            ]
+        );
+        assert!(res.index.get(b"newdir/bar~B^0", 1).is_some());
+        assert!(res.index.get(b"newdir/bar~B^0", 3).is_some());
+        assert!(res.index.get(b"newdir/bar", 0).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sort_adjacent_rename_delete_messages_orders_by_old_path() {
+        let mut msgs = vec![
+            "CONFLICT (rename/delete): foo renamed to baz in A^0, but deleted in B^0.".to_string(),
+            "CONFLICT (rename/delete): bar renamed to baz in B^0, but deleted in A^0.".to_string(),
+            "Auto-merging baz".to_string(),
+            "CONFLICT (add/add): Merge conflict in baz".to_string(),
+        ];
+        sort_adjacent_rename_delete_messages(&mut msgs);
+        assert_eq!(
+            msgs[0],
+            "CONFLICT (rename/delete): bar renamed to baz in B^0, but deleted in A^0."
+        );
+        assert_eq!(
+            msgs[1],
+            "CONFLICT (rename/delete): foo renamed to baz in A^0, but deleted in B^0."
+        );
     }
 }
