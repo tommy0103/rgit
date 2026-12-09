@@ -2798,6 +2798,8 @@ mod tests {
             drop_orig_empty: false,
             ask_empty: false,
             explicit_interactive: false,
+            explicit_force_rebase: false,
+            onto_name: String::new(),
             strategy: None,
             strategy_options: Vec::new(),
             range_base: None,

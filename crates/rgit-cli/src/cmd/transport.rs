@@ -1493,7 +1493,11 @@ fn remote_add(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32
 
     if do_fetch {
         // Re-open repo config so newly added remote is visible to fetch.
-        let fresh = Repo::open(opts)?;
+        // Clear `-C` chdir entries since the process already changed directory when
+        // opening `repo` above (`t3406` #32).
+        let mut fresh_opts = opts.clone();
+        fresh_opts.chdirs.clear();
+        let fresh = Repo::open(&fresh_opts)?;
         let fopts = FetchOptions {
             protocol: protocol_from_config(fresh.config()),
             ..FetchOptions::default()

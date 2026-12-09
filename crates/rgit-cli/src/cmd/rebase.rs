@@ -32,10 +32,9 @@ use rgit_merge_rebase::sequencer::state::{
 use rgit_merge_rebase::{
     apply_merge_to_worktree, compute_commit_patch_id, format_todo, merge_blobs, merge_trees,
     rebase_abort, rebase_continue_with_callbacks, rebase_edit_todo, rebase_quit,
-    rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, reset, stash_apply,
+    rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, stash_apply,
     stash_drop, stash_push_with_options, stash_store, BlobMergeOptions, MergeOptions, MergeStatus,
-    RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason, ResetKind, ResetOptions,
-    StashPushOptions, TodoItem,
+    RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason, StashPushOptions, TodoItem,
 };
 use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tree};
 use rgit_odb_pack::Odb;
@@ -101,6 +100,7 @@ pub fn rebase_after_fetch(
         update_refs: config_update_refs,
     };
 
+    let onto_name = opts.onto.unwrap_or(*upstream).to_hex();
     let cli_ctx = RebaseRunContext {
         autostash,
         quiet: opts.quiet,
@@ -114,6 +114,8 @@ pub fn rebase_after_fetch(
         drop_orig_empty: false,
         ask_empty: false,
         explicit_interactive: opts.interactive,
+        explicit_force_rebase: false,
+        onto_name,
         strategy: opts.strategy.clone(),
         strategy_options: opts.strategy_options.clone(),
         range_base: None,
@@ -159,6 +161,8 @@ pub(crate) struct RebaseRunContext {
     pub(crate) drop_orig_empty: bool,
     pub(crate) ask_empty: bool,
     pub(crate) explicit_interactive: bool,
+    pub(crate) explicit_force_rebase: bool,
+    pub(crate) onto_name: String,
     pub(crate) strategy: Option<String>,
     pub(crate) strategy_options: Vec<String>,
     pub(crate) range_base: Option<ObjectId>,
@@ -377,17 +381,14 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("option `whitespace' requires a value"))?;
-                whitespace = Some(val.clone());
+                whitespace = Some(parse_rebase_whitespace(val)?);
                 i += 2;
             }
             "-C" => {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("option `C' requires a value"))?;
-                context_lines = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| CliError::usage(format!("invalid -C value '{}'", val)))?,
-                );
+                context_lines = Some(parse_context_lines(val)?);
                 i += 2;
             }
             "-f" | "--force-rebase" | "--no-ff" => {
@@ -481,15 +482,12 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 i += 1;
             }
             other if other.starts_with("--whitespace=") => {
-                whitespace = Some(other["--whitespace=".len()..].to_string());
+                whitespace = Some(parse_rebase_whitespace(&other["--whitespace=".len()..])?);
                 i += 1;
             }
             other if other.starts_with("-C") && other.len() > 2 => {
                 let val = &other[2..];
-                context_lines = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| CliError::usage(format!("invalid -C value '{}'", val)))?,
-                );
+                context_lines = Some(parse_context_lines(val)?);
                 i += 1;
             }
             other if other.starts_with("--exec=") => {
@@ -576,9 +574,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                             } else {
                                 rest.as_str()
                             };
-                            context_lines = Some(val_str.parse::<usize>().map_err(|_| {
-                                CliError::usage(format!("invalid -C value '{}'", val_str))
-                            })?);
+                            context_lines = Some(parse_context_lines(val_str)?);
                             break;
                         }
                         'S' => break,
@@ -993,6 +989,36 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         root
     };
 
+    // Determine user-facing `onto_name` label for `Fast-forwarded <head> to <onto_name>.`
+    // and `${GIT_REFLOG_ACTION:-rebase} (start): checkout <onto_name>` reflog entries (`t3406`).
+    let default_upstream_ref = if onto_arg.is_none() && upstream_spec.is_none() && !root {
+        resolve_default_upstream_with_ref(&repo).ok().map(|(_, r)| r)
+    } else {
+        None
+    };
+    let onto_name = if let Some(ref spec) = onto_arg {
+        expand_dash_rev(spec).to_string()
+    } else if keep_base {
+        final_onto_oid
+            .map(|o| o.to_hex())
+            .unwrap_or_else(|| "HEAD".to_string())
+    } else if let Some(ref spec) = upstream_spec {
+        expand_dash_rev(spec).to_string()
+    } else if let Some(ref up_ref) = default_upstream_ref {
+        up_ref
+            .strip_prefix("refs/heads/")
+            .or_else(|| up_ref.strip_prefix("refs/remotes/"))
+            .unwrap_or(up_ref)
+            .to_string()
+    } else if root {
+        "empty root".to_string()
+    } else {
+        final_onto_oid
+            .or(final_upstream_oid)
+            .map(|o| o.to_hex())
+            .unwrap_or_else(|| "HEAD".to_string())
+    };
+
     // Dispatch apply-backend (`--apply`, `--whitespace`, `-C`) to native `.git/rebase-apply/` engine.
     if has_apply_only_opt {
         let up = match final_upstream_oid {
@@ -1005,11 +1031,13 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             upstream: up,
             range_base,
             onto,
+            onto_name,
             force: force_rebase
                 || signoff
                 || whitespace.is_some()
                 || committer_date_is_author_date
                 || reset_author_date,
+            explicit_force_rebase: force_rebase,
             signoff,
             quiet,
             verbose,
@@ -1106,6 +1134,8 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         drop_orig_empty,
         ask_empty,
         explicit_interactive: interactive,
+        explicit_force_rebase: force_rebase,
+        onto_name,
         strategy,
         strategy_options,
         range_base: final_range_base_oid,
@@ -1113,6 +1143,56 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
 
     let code = execute_rebase_start_with_prestash(&mut repo, &rebase_opts, &cli_ctx, pre_stash)?;
     Ok(code)
+}
+
+fn parse_context_lines(val: &str) -> Result<usize, CliError> {
+    val.parse::<usize>()
+        .map_err(|_| CliError::usage("switch `C' expects a numerical value"))
+}
+
+fn parse_rebase_whitespace(val: &str) -> Result<String, CliError> {
+    match val {
+        "nowarn" | "warn" | "fix" | "error" | "error-all" | "strip" => Ok(val.to_string()),
+        other => Err(CliError::fatal(format!(
+            "Invalid whitespace option: '{}'",
+            other
+        ))),
+    }
+}
+
+fn rebase_reflog_action() -> String {
+    match std::env::var("GIT_REFLOG_ACTION") {
+        Ok(v) if !v.is_empty() => v,
+        _ => "rebase".to_string(),
+    }
+}
+
+fn format_up_to_date_msg(head_name: &str, forced: bool) -> String {
+    if let Some(short) = head_name.strip_prefix("refs/heads/") {
+        if forced {
+            format!("Current branch {} is up to date, rebase forced.", short)
+        } else {
+            format!("Current branch {} is up to date.", short)
+        }
+    } else if head_name.starts_with("refs/") {
+        if forced {
+            format!("Current branch {} is up to date, rebase forced.", head_name)
+        } else {
+            format!("Current branch {} is up to date.", head_name)
+        }
+    } else if forced {
+        "HEAD is up to date, rebase forced.".to_string()
+    } else {
+        "HEAD is up to date.".to_string()
+    }
+}
+
+fn format_fast_forward_head_label(head_name: &str) -> &str {
+    if head_name == "detached HEAD" {
+        "HEAD"
+    } else {
+        head_name.strip_prefix("refs/heads/").unwrap_or(head_name)
+    }
 }
 
 fn parse_rebase_empty(val: &str) -> Result<RebaseEmptyMode, CliError> {
@@ -1294,19 +1374,20 @@ fn checkout_rebase_branch(repo: &Repo, branch_spec: &str) -> Result<(), CliError
     )?;
     index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
 
+    let action = rebase_reflog_action();
     let head_ref = RefName::from_raw("HEAD");
     if let Some(ref target_ref) = attach_ref {
         repo.refs().set_symbolic(
             &head_ref,
             target_ref,
-            Some(&format!("rebase: checkout {}", branch_spec)),
+            Some(&format!("{}: checkout {}", action, branch_spec)),
         )?;
     } else {
         repo.refs().update_no_deref(
             &head_ref,
             &target_oid,
             old_oid.as_ref(),
-            Some(&format!("rebase: checkout {}", branch_spec)),
+            Some(&format!("{}: checkout {}", action, branch_spec)),
         )?;
     }
     Ok(())
@@ -1580,15 +1661,11 @@ fn execute_rebase_start_with_prestash(
     }
 
     // Fast-forward up-to-date check matching Git 2.39.5 `can_fast_forward()` (`t3432` #186, #188,
-    // #216, #218): when `onto` equals the unique merge-base of `(upstream, HEAD)`, any
+    // #216, #218; `t3406` #4): when `onto` equals the unique merge-base of `(upstream, HEAD)`, any
     // `--fork-point` restrict revision (`ctx.range_base`) also equals that merge-base, and `HEAD`
     // is a strictly linear descendant of `onto`, the branch is already up to date (noop with
-    // unchanged reflog).
-    if !rebase_opts.force
-        && !rebase_opts.interactive
-        && !rebase_opts.rebase_merges
-        && !rebase_opts.root
-    {
+    // unchanged reflog unless forced).
+    if !rebase_opts.interactive && !rebase_opts.rebase_merges && !rebase_opts.root {
         if let Some(orig_head) = orig_head_before {
             let eff_up = rebase_opts
                 .upstream
@@ -1604,22 +1681,37 @@ fn execute_rebase_start_with_prestash(
                         }
                         return Err(err);
                     }
-                    if let Some(st) = autostash_oid {
-                        restore_autostash_oid(repo, &st, ctx.quiet)?;
+                    let head = repo.refs().read_head()?;
+                    let head_name_str = head.refname().unwrap_or("detached HEAD");
+                    if !rebase_opts.force {
+                        if let Some(st) = autostash_oid {
+                            restore_autostash_oid(repo, &st, ctx.quiet)?;
+                        }
+                        if !ctx.quiet {
+                            println!("{}", format_up_to_date_msg(head_name_str, false));
+                        }
+                        return Ok(0);
+                    } else if ctx.explicit_force_rebase && !ctx.quiet {
+                        println!("{}", format_up_to_date_msg(head_name_str, true));
                     }
-                    if !ctx.quiet {
-                        let head = repo.refs().read_head()?;
-                        let label = match head.refname() {
-                            Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
-                            None => "HEAD".to_string(),
-                        };
-                        println!("Current branch {} is up to date.", label);
-                    }
-                    return Ok(0);
                 }
             }
         }
     }
+
+    let head_before_info = repo.refs().read_head()?;
+    let head_name_before = match head_before_info.refname() {
+        Some(r) => r.to_string(),
+        None => "detached HEAD".to_string(),
+    };
+    let effective_onto_for_stat = if rebase_opts.root {
+        rebase_opts.onto
+    } else {
+        rebase_opts
+            .onto
+            .or(rebase_opts.upstream)
+            .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id))
+    };
 
     let seq_editor = resolve_editor_value(repo.config(), true);
     let msg_editor = resolve_editor_value(repo.config(), false);
@@ -1629,11 +1721,7 @@ fn execute_rebase_start_with_prestash(
     let initial_onto_tree = if rebase_opts.root {
         empty_tree_id()
     } else {
-        let base_oid = rebase_opts
-            .onto
-            .or(rebase_opts.upstream)
-            .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id));
-        match base_oid {
+        match effective_onto_for_stat {
             Some(oid) => load_commit_obj(repo.odb(), &oid)
                 .map(|c| *c.tree())
                 .unwrap_or_else(|_| empty_tree_id()),
@@ -1658,6 +1746,7 @@ fn execute_rebase_start_with_prestash(
         Vec::new()
     };
 
+    let reflog_snap = capture_reflog_snapshot(repo, Some(&head_name_before));
     let mut index = repo.index()?;
     let run_res = {
         let odb = repo.odb();
@@ -1728,7 +1817,7 @@ fn execute_rebase_start_with_prestash(
         )
     };
 
-    let res = match run_res {
+    let mut res = match run_res {
         Ok(r) => r,
         Err(e) => {
             if let Some(st) = autostash_oid {
@@ -1737,6 +1826,18 @@ fn execute_rebase_start_with_prestash(
             return Err(map_sequencer_error(e, "rebase"));
         }
     };
+
+    // Normalize reflog entries appended by `rgit-merge-rebase` to match Git 2.39.5 (`t3406`).
+    let action = rebase_reflog_action();
+    normalize_rebase_reflogs(&reflog_snap, &action, ReflogNormalizeMode::Start { onto_name: &ctx.onto_name });
+
+    // Rewrite `Fast-forwarded <label> to <40-hex>.` with user-supplied `onto_name` and `"HEAD"` when detached.
+    let ff_head_label = format_fast_forward_head_label(&head_name_before);
+    for msg in &mut res.messages {
+        if msg.starts_with("Fast-forwarded ") && msg.ends_with('.') {
+            *msg = format!("Fast-forwarded {} to {}.", ff_head_label, ctx.onto_name);
+        }
+    }
 
     let gd = repo.paths().git_dir();
     if res.stopped {
@@ -1757,7 +1858,15 @@ fn execute_rebase_start_with_prestash(
             );
         }
         maybe_reformat_rebase_merge_conflicts(repo)?;
-        return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, false);
+        return finish_rebase_result(
+            repo,
+            &res,
+            orig_head_before,
+            effective_onto_for_stat,
+            ctx.quiet,
+            false,
+            false,
+        );
     }
 
     // Rebase completed immediately: apply post-completion date overrides if requested.
@@ -1792,7 +1901,15 @@ fn execute_rebase_start_with_prestash(
         restore_autostash_oid(repo, &st, ctx.quiet)?;
     }
 
-    finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, ctx.show_stat)
+    finish_rebase_result(
+        repo,
+        &res,
+        orig_head_before,
+        effective_onto_for_stat,
+        ctx.quiet,
+        ctx.verbose,
+        ctx.show_stat,
+    )
 }
 
 const RGIT_CLI_MERGE_REBASE_FILE: &str = "rgit-cli-merge-rebase";
@@ -1915,56 +2032,92 @@ fn execute_cli_merge_rebase_start(
         .or(upstream)
         .ok_or_else(|| CliError::fatal("cannot resolve rebase target"))?;
 
-    // Fast-path shortcuts when not forced, not `--root`, and not `--rebase-merges`.
-    if !rebase_opts.force && !rebase_opts.root && !rebase_opts.rebase_merges {
+    // Fast-path shortcuts when not `--root` and not `--rebase-merges`.
+    if !rebase_opts.root && !rebase_opts.rebase_merges {
         let same_merge_base = range_base.is_some_and(|rb| {
             can_fast_forward_noop(repo.odb(), &rb, &onto_oid, &orig_head).unwrap_or(false)
         });
         if same_merge_base {
-            if let Some(st) = autostash_oid {
-                restore_autostash_oid(repo, &st, ctx.quiet)?;
-            }
-            if !ctx.quiet {
-                let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
-                println!("Current branch {} is up to date.", label);
-            }
-            return Ok(0);
-        }
-        if let Some(rb_oid) = range_base {
-            if is_ancestor(repo.odb(), &orig_head, &rb_oid)?
-                && is_ancestor(repo.odb(), &orig_head, &onto_oid)?
-            {
-                let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
-                let onto_tree = *load_commit_obj(repo.odb(), &onto_oid)?.tree();
-                crate::cmd::checkout::check_untracked_overwrite_for_tree(
-                    repo,
-                    &index,
-                    &onto_tree,
-                    crate::cmd::checkout::UntrackedOverwriteOp::Merge,
-                )?;
-                checkout_tree_case_aware(
-                    repo,
-                    &mut index,
-                    Some(&orig_tree),
-                    &onto_tree,
-                    &CheckoutTreeOptions::default(),
-                )?;
-                index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
-                let head_ref = RefName::from_raw("HEAD");
-                repo.refs().update(
-                    &head_ref,
-                    &onto_oid,
-                    Some(&orig_head),
-                    Some("rebase (finish): fast-forward"),
-                )?;
+            if !rebase_opts.force {
                 if let Some(st) = autostash_oid {
                     restore_autostash_oid(repo, &st, ctx.quiet)?;
                 }
                 if !ctx.quiet {
-                    let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
-                    println!("Fast-forwarded {} to {}.", label, onto_oid.to_hex());
+                    println!("{}", format_up_to_date_msg(&head_name, false));
                 }
                 return Ok(0);
+            } else if ctx.explicit_force_rebase && !ctx.quiet {
+                println!("{}", format_up_to_date_msg(&head_name, true));
+            }
+        }
+        if !rebase_opts.force {
+            if let Some(rb_oid) = range_base {
+                if is_ancestor(repo.odb(), &orig_head, &rb_oid)?
+                    && is_ancestor(repo.odb(), &orig_head, &onto_oid)?
+                {
+                    let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
+                    let onto_tree = *load_commit_obj(repo.odb(), &onto_oid)?.tree();
+                    crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                        repo,
+                        &index,
+                        &onto_tree,
+                        crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+                    )?;
+                    checkout_tree_case_aware(
+                        repo,
+                        &mut index,
+                        Some(&orig_tree),
+                        &onto_tree,
+                        &CheckoutTreeOptions::default(),
+                    )?;
+                    index.write_and_update_mtime(
+                        repo.index_path(),
+                        &IndexWriteOptions::default(),
+                    )?;
+                    let action = rebase_reflog_action();
+                    let head_ref = RefName::from_raw("HEAD");
+                    repo.refs().update_no_deref(
+                        &head_ref,
+                        &onto_oid,
+                        Some(&orig_head),
+                        Some(&format!("{} (start): checkout {}", action, ctx.onto_name)),
+                    )?;
+                    if head_name.starts_with("refs/") {
+                        let branch_ref = RefName::from_raw(&head_name);
+                        repo.refs().update_no_deref(
+                            &branch_ref,
+                            &onto_oid,
+                            Some(&orig_head),
+                            Some(&format!(
+                                "{} (finish): {} onto {}",
+                                action,
+                                head_name,
+                                onto_oid.to_hex()
+                            )),
+                        )?;
+                        repo.refs().set_symbolic(
+                            &head_ref,
+                            &head_name,
+                            Some(&format!("{} (finish): returning to {}", action, head_name)),
+                        )?;
+                    }
+                    if let Some(st) = autostash_oid {
+                        restore_autostash_oid(repo, &st, ctx.quiet)?;
+                    }
+                    if !ctx.quiet {
+                        let label = format_fast_forward_head_label(&head_name);
+                        println!("Fast-forwarded {} to {}.", label, ctx.onto_name);
+                    }
+                    emit_rebase_diffstat(
+                        repo,
+                        Some(orig_head),
+                        Some(onto_oid),
+                        ctx.verbose,
+                        ctx.show_stat,
+                        ctx.quiet,
+                    )?;
+                    return Ok(0);
+                }
             }
         }
     }
@@ -2043,13 +2196,33 @@ fn execute_cli_merge_rebase_start(
             &CheckoutTreeOptions::default(),
         )?;
         index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+        let action = rebase_reflog_action();
         let head_ref = RefName::from_raw("HEAD");
-        repo.refs().update(
+        repo.refs().update_no_deref(
             &head_ref,
             &onto_oid,
             Some(&orig_head),
-            Some("rebase (finish): fast-forward"),
+            Some(&format!("{} (start): checkout {}", action, ctx.onto_name)),
         )?;
+        if head_name.starts_with("refs/") {
+            let branch_ref = RefName::from_raw(&head_name);
+            repo.refs().update_no_deref(
+                &branch_ref,
+                &onto_oid,
+                Some(&orig_head),
+                Some(&format!(
+                    "{} (finish): {} onto {}",
+                    action,
+                    head_name,
+                    onto_oid.to_hex()
+                )),
+            )?;
+            repo.refs().set_symbolic(
+                &head_ref,
+                &head_name,
+                Some(&format!("{} (finish): returning to {}", action, head_name)),
+            )?;
+        }
         if let Some(st) = autostash_oid {
             restore_autostash_oid(repo, &st, ctx.quiet)?;
         }
@@ -2060,7 +2233,15 @@ fn execute_cli_merge_rebase_start(
             stopped: false,
             messages: msgs,
         };
-        return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, ctx.show_stat);
+        return finish_rebase_result(
+            repo,
+            &res,
+            orig_head_before,
+            Some(onto_oid),
+            ctx.quiet,
+            ctx.verbose,
+            ctx.show_stat,
+        );
     }
 
     // Persist standard `.git/rebase-merge/` state and CLI merge-rebase strategy metadata.
@@ -2141,12 +2322,13 @@ fn execute_cli_merge_rebase_start(
         &CheckoutTreeOptions::default(),
     )?;
     index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+    let action = rebase_reflog_action();
     let head_ref = RefName::from_raw("HEAD");
     repo.refs().update_no_deref(
         &head_ref,
         &onto_oid,
         Some(&orig_head),
-        Some("rebase (start): checkout onto"),
+        Some(&format!("{} (start): checkout {}", action, ctx.onto_name)),
     )?;
 
     let mut res = run_cli_merge_rebase_loop(
@@ -2164,7 +2346,15 @@ fn execute_cli_merge_rebase_start(
     }
 
     if res.stopped {
-        return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, false);
+        return finish_rebase_result(
+            repo,
+            &res,
+            orig_head_before,
+            Some(onto_oid),
+            ctx.quiet,
+            false,
+            false,
+        );
     }
 
     if (ctx.committer_date_is_author_date || ctx.reset_author_date)
@@ -2187,7 +2377,15 @@ fn execute_cli_merge_rebase_start(
         restore_autostash_oid(repo, &st, ctx.quiet)?;
     }
 
-    finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, ctx.show_stat)
+    finish_rebase_result(
+        repo,
+        &res,
+        orig_head_before,
+        Some(onto_oid),
+        ctx.quiet,
+        ctx.verbose,
+        ctx.show_stat,
+    )
 }
 
 fn handle_cli_merge_rebase_continue_or_skip(
@@ -2303,12 +2501,13 @@ fn handle_cli_merge_rebase_continue_or_skip(
                     .odb()
                     .write(ObjectKind::Commit, &new_commit.serialize())?;
                 let subject = final_msg.lines().next().unwrap_or("").trim();
+                let action = rebase_reflog_action();
                 let head_ref = RefName::from_raw("HEAD");
                 repo.refs().update_no_deref(
                     &head_ref,
                     &new_oid,
                     Some(&head_oid),
-                    Some(&format!("rebase (continue): {}", subject)),
+                    Some(&format!("{} (continue): {}", action, subject)),
                 )?;
                 if let Some(orig) = stopped_sha {
                     let _ = RebaseMergeState::append_rewritten(&gd, &orig, &new_oid);
@@ -2316,19 +2515,18 @@ fn handle_cli_merge_rebase_continue_or_skip(
             }
         }
     } else if let Some(head_oid) = repo.refs().read_head()?.id() {
-        reset(
-            repo.paths(),
-            repo.odb(),
-            repo.refs(),
+        let head_tree = *load_commit_obj(repo.odb(), &head_oid)?.tree();
+        checkout_tree_case_aware(
+            repo,
             &mut index,
-            &ResetOptions {
-                kind: ResetKind::Hard,
-                target: Some(head_oid),
-                pathspec: None,
-                record_orig_head: false,
+            None,
+            &head_tree,
+            &CheckoutTreeOptions {
+                force: true,
+                ..CheckoutTreeOptions::default()
             },
-        )
-        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+        )?;
+        index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
     }
 
     clear_cli_rebase_step_state(&gd)?;
@@ -2605,12 +2803,13 @@ fn run_cli_merge_rebase_loop(
             .odb()
             .write(ObjectKind::Commit, &new_commit.serialize())?;
         let subject = final_msg.lines().next().unwrap_or("").trim();
+        let action = rebase_reflog_action();
         let head_ref = RefName::from_raw("HEAD");
         repo.refs().update_no_deref(
             &head_ref,
             &new_oid,
             Some(&head_oid),
-            Some(&format!("rebase (pick): {}", subject)),
+            Some(&format!("{} (pick): {}", action, subject)),
         )?;
         let _ = RebaseMergeState::append_rewritten(&gd, &commit_oid, &new_oid);
     }
@@ -2618,13 +2817,15 @@ fn run_cli_merge_rebase_loop(
     // All steps complete: update branch ref if originally on a branch, clean up `.git/rebase-merge/`.
     let final_head = repo.refs().read_head()?.id().unwrap_or(state.onto);
     if state.head_name.starts_with("refs/") {
+        let action = rebase_reflog_action();
         let branch_ref = RefName::from_raw(&state.head_name);
         repo.refs().update_no_deref(
             &branch_ref,
             &final_head,
             Some(&state.orig_head),
             Some(&format!(
-                "rebase (finish): {} onto {}",
+                "{} (finish): {} onto {}",
+                action,
                 state.head_name,
                 state.onto.to_hex()
             )),
@@ -2633,7 +2834,7 @@ fn run_cli_merge_rebase_loop(
         repo.refs().set_symbolic(
             &head_ref,
             &state.head_name,
-            Some(&format!("rebase (finish): returning to {}", state.head_name)),
+            Some(&format!("{} (finish): returning to {}", action, state.head_name)),
         )?;
     }
 
@@ -2734,22 +2935,14 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
         }
         RebaseControl::Quit => {
             let res = rebase_quit(repo.paths()).map_err(|e| map_sequencer_error(e, "rebase"))?;
-            finish_rebase_result(repo, &res, orig_head, false, false)
+            finish_rebase_result(repo, &res, orig_head, onto_oid, false, false, false)
         }
         RebaseControl::Abort => {
-            // Preserve unchanged branch reflog (`t3407.13`): aborting returns HEAD to the branch
-            // without modifying the branch ref's target OID, so the branch reflog must not gain
-            // a redundant entry.
+            // Preserve unchanged branch reflog (`t3407.13`, `t3406`): aborting returns HEAD to the
+            // branch without modifying the branch ref's target OID, so the branch reflog must not
+            // gain a redundant entry, and HEAD reflog receives a single `(abort): returning to ...`.
             let head_name = RebaseMergeState::read_head_name(&gd).ok().flatten();
-            let saved_branch_reflog = head_name.as_deref().and_then(|hn| {
-                if !hn.starts_with("refs/") {
-                    return None;
-                }
-                let log_path = repo.paths().common_dir().join("logs").join(hn);
-                let old_tip = repo.refs().resolve(hn).ok().flatten();
-                let bytes = fs::read(&log_path).ok();
-                Some((hn.to_string(), log_path, old_tip, bytes))
-            });
+            let reflog_snap = capture_reflog_snapshot(repo, head_name.as_deref());
 
             let mut index = repo.index()?;
             if let Some(oh) = orig_head {
@@ -2764,19 +2957,27 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             let res = rebase_abort(repo.paths(), repo.odb(), repo.refs(), &mut index)
                 .map_err(|e| map_sequencer_error(e, "rebase"))?;
 
-            if let Some((hn, log_path, old_tip, old_bytes)) = saved_branch_reflog {
-                let new_tip = repo.refs().resolve(&hn).ok().flatten();
-                if old_tip == new_tip {
-                    if let Some(bytes) = old_bytes {
-                        let _ = write_file_atomic(&log_path, &bytes);
-                    }
-                }
-            }
+            let action = rebase_reflog_action();
+            let abort_target = match head_name.as_deref() {
+                Some(hn) if hn.starts_with("refs/") => hn.to_string(),
+                _ => orig_head
+                    .or(res.head)
+                    .map(|o| o.to_hex())
+                    .unwrap_or_else(|| "HEAD".to_string()),
+            };
+            normalize_rebase_reflogs(
+                &reflog_snap,
+                &action,
+                ReflogNormalizeMode::Abort {
+                    target: &abort_target,
+                    repo,
+                },
+            );
 
             if let Some(st) = autostash_oid {
                 restore_autostash_oid(repo, &st, false)?;
             }
-            finish_rebase_result(repo, &res, orig_head, false, false)
+            finish_rebase_result(repo, &res, orig_head, onto_oid, false, false, false)
         }
         RebaseControl::Continue | RebaseControl::Skip => {
             if ctrl == RebaseControl::Continue {
@@ -2800,8 +3001,10 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
                         restore_autostash_oid(repo, &st, false)?;
                     }
                 }
-                return finish_rebase_result(repo, &res, orig_head, false, false);
+                return finish_rebase_result(repo, &res, orig_head, onto_oid, false, false, false);
             }
+            let head_name = RebaseMergeState::read_head_name(&gd).ok().flatten();
+            let reflog_snap = capture_reflog_snapshot(repo, head_name.as_deref());
             let (notes_pre_pairs, notes_remaining_orig) = if rebase_notes_rewrite_enabled(repo) {
                 let pre_pairs = read_rewritten_list_pairs(&rm_dir.join("rewritten-list"));
                 let rem = collect_remaining_todo_orig_commits(
@@ -2847,6 +3050,17 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             }
             .map_err(|e| map_sequencer_error(e, "rebase"))?;
 
+            let action = rebase_reflog_action();
+            normalize_rebase_reflogs(
+                &reflog_snap,
+                &action,
+                if ctrl == RebaseControl::Skip {
+                    ReflogNormalizeMode::Skip
+                } else {
+                    ReflogNormalizeMode::Continue
+                },
+            );
+
             if res.stopped {
                 maybe_reformat_rebase_merge_conflicts(repo)?;
             } else {
@@ -2872,7 +3086,7 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
                 }
             }
 
-            finish_rebase_result(repo, &res, orig_head, false, false)
+            finish_rebase_result(repo, &res, orig_head, onto_oid, false, false, false)
         }
     }
 }
@@ -3124,7 +3338,9 @@ struct RebaseApplyRunOpts {
     upstream: ObjectId,
     range_base: ObjectId,
     onto: ObjectId,
+    onto_name: String,
     force: bool,
+    explicit_force_rebase: bool,
     signoff: bool,
     quiet: bool,
     verbose: bool,
@@ -3205,48 +3421,79 @@ fn execute_rebase_apply_start(
         None => "detached HEAD".to_string(),
     };
 
-    // Fast paths when not forced.
-    if !cfg.force {
-        if can_fast_forward_noop(repo.odb(), &cfg.range_base, &cfg.onto, &orig_head)? {
+    // Fast paths and up-to-date messaging (`t3406` #3, #4, #5, #6, #13..#31; `t3432` #184).
+    let up_to_date = can_fast_forward_noop(repo.odb(), &cfg.range_base, &cfg.onto, &orig_head)?;
+    if up_to_date {
+        if !cfg.force {
             if let Some(st) = pre_stash {
                 restore_autostash_oid(repo, &st, cfg.quiet)?;
             }
             if !cfg.quiet {
-                let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
-                println!("Current branch {} is up to date.", label);
+                println!("{}", format_up_to_date_msg(&head_name, false));
             }
             return Ok(0);
+        } else if cfg.explicit_force_rebase && !cfg.quiet {
+            println!("{}", format_up_to_date_msg(&head_name, true));
         }
-        if is_ancestor(repo.odb(), &orig_head, &cfg.range_base)?
-            && is_ancestor(repo.odb(), &orig_head, &cfg.onto)?
-        {
-            let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
-            let onto_tree = *load_commit_obj(repo.odb(), &cfg.onto)?.tree();
-            let mut index = repo.index()?;
-            checkout_tree_case_aware(
-                repo,
-                &mut index,
-                Some(&orig_tree),
-                &onto_tree,
-                &CheckoutTreeOptions::default(),
-            )?;
-            index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
-            let head_ref = RefName::from_raw("HEAD");
-            repo.refs().update(
-                &head_ref,
+    }
+    if !cfg.force
+        && is_ancestor(repo.odb(), &orig_head, &cfg.range_base)?
+        && is_ancestor(repo.odb(), &orig_head, &cfg.onto)?
+    {
+        let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
+        let onto_tree = *load_commit_obj(repo.odb(), &cfg.onto)?.tree();
+        let mut index = repo.index()?;
+        checkout_tree_case_aware(
+            repo,
+            &mut index,
+            Some(&orig_tree),
+            &onto_tree,
+            &CheckoutTreeOptions::default(),
+        )?;
+        index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+        let action = rebase_reflog_action();
+        let head_ref = RefName::from_raw("HEAD");
+        repo.refs().update_no_deref(
+            &head_ref,
+            &cfg.onto,
+            Some(&orig_head),
+            Some(&format!("{} (start): checkout {}", action, cfg.onto_name)),
+        )?;
+        if head_name.starts_with("refs/") {
+            let branch_ref = RefName::from_raw(&head_name);
+            repo.refs().update_no_deref(
+                &branch_ref,
                 &cfg.onto,
                 Some(&orig_head),
-                Some("rebase (finish): fast-forward"),
+                Some(&format!(
+                    "{} (finish): {} onto {}",
+                    action,
+                    head_name,
+                    cfg.onto.to_hex()
+                )),
             )?;
-            if let Some(st) = pre_stash {
-                restore_autostash_oid(repo, &st, cfg.quiet)?;
-            }
-            if !cfg.quiet {
-                let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
-                println!("Fast-forwarded {} to {}.", label, cfg.onto.to_hex());
-            }
-            return Ok(0);
+            repo.refs().set_symbolic(
+                &head_ref,
+                &head_name,
+                Some(&format!("{} (finish): returning to {}", action, head_name)),
+            )?;
         }
+        if let Some(st) = pre_stash {
+            restore_autostash_oid(repo, &st, cfg.quiet)?;
+        }
+        if !cfg.quiet {
+            let label = format_fast_forward_head_label(&head_name);
+            println!("Fast-forwarded {} to {}.", label, cfg.onto_name);
+        }
+        emit_rebase_diffstat(
+            repo,
+            Some(orig_head),
+            Some(cfg.onto),
+            cfg.verbose,
+            cfg.show_stat,
+            cfg.quiet,
+        )?;
+        return Ok(0);
     }
 
     let autostash_oid = if let Some(st) = pre_stash {
@@ -3329,6 +3576,10 @@ fn execute_rebase_apply_start(
         .map_err(|e| CliError::fatal(e.to_string()))?;
     write_file_atomic(&apply_dir.join("quiet"), if cfg.quiet { b"t\n" } else { b"f\n" })
         .map_err(|e| CliError::fatal(e.to_string()))?;
+    if cfg.verbose {
+        write_file_atomic(&apply_dir.join("verbose"), b"t\n")
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
     write_file_atomic(&apply_dir.join("sign"), if cfg.signoff { b"t\n" } else { b"f\n" })
         .map_err(|e| CliError::fatal(e.to_string()))?;
     if let Some(ref ws) = cfg.whitespace {
@@ -3369,12 +3620,13 @@ fn execute_rebase_apply_start(
         &CheckoutTreeOptions::default(),
     )?;
     index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+    let action = rebase_reflog_action();
     let head_ref = RefName::from_raw("HEAD");
     repo.refs().update_no_deref(
         &head_ref,
         &cfg.onto,
         Some(&orig_head),
-        Some("rebase (start): checkout onto"),
+        Some(&format!("{} (start): checkout {}", action, cfg.onto_name)),
     )?;
 
     run_rebase_apply_loop(repo, cfg.show_stat)
@@ -3533,12 +3785,13 @@ fn run_rebase_apply_loop(repo: &mut Repo, show_stat: bool) -> Result<i32, CliErr
             reset_adate,
         )?;
         append_rewritten_list_entry(&apply_dir.join("rewritten-list"), &cid, &new_oid);
+        let action = rebase_reflog_action();
         let head_ref = RefName::from_raw("HEAD");
         repo.refs().update_no_deref(
             &head_ref,
             &new_oid,
             Some(&cur_head),
-            Some(&format!("rebase: {}", commit.subject())),
+            Some(&format!("{} (pick): {}", action, commit.subject())),
         )?;
         next += 1;
     }
@@ -3615,8 +3868,13 @@ fn finish_rebase_apply_session(repo: &mut Repo, show_stat: bool) -> Result<i32, 
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "detached HEAD".to_string());
     let orig_head = read_oid_file(&apply_dir.join("orig-head")).ok().flatten();
+    let onto_oid = read_oid_file(&apply_dir.join("onto")).ok().flatten();
     let autostash = read_oid_file(&apply_dir.join("autostash")).ok().flatten();
     let quiet = read_optional_string(&apply_dir.join("quiet"))
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.trim() == "t");
+    let verbose = read_optional_string(&apply_dir.join("verbose"))
         .ok()
         .flatten()
         .is_some_and(|s| s.trim() == "t");
@@ -3624,18 +3882,23 @@ fn finish_rebase_apply_session(repo: &mut Repo, show_stat: bool) -> Result<i32, 
 
     if let Some(fh) = final_head {
         if head_name.starts_with("refs/") {
+            let action = rebase_reflog_action();
+            let onto_hex = onto_oid.unwrap_or(fh).to_hex();
             let branch_ref = RefName::from_raw(&head_name);
             repo.refs().update_no_deref(
                 &branch_ref,
                 &fh,
                 orig_head.as_ref(),
-                Some("rebase (finish): returning to branch"),
+                Some(&format!(
+                    "{} (finish): {} onto {}",
+                    action, head_name, onto_hex
+                )),
             )?;
             let head_ref = RefName::from_raw("HEAD");
             repo.refs().set_symbolic(
                 &head_ref,
                 &head_name,
-                Some(&format!("rebase (finish): returning to {}", head_name)),
+                Some(&format!("{} (finish): returning to {}", action, head_name)),
             )?;
         }
     }
@@ -3654,27 +3917,7 @@ fn finish_rebase_apply_session(repo: &mut Repo, show_stat: bool) -> Result<i32, 
     if !quiet {
         eprintln!("Successfully rebased and updated {}.", head_name);
     }
-    if show_stat && !quiet {
-        if let (Some(oh), Some(nh)) = (orig_head, final_head) {
-            if oh != nh {
-                let ot = *load_commit_obj(repo.odb(), &oh)?.tree();
-                let nt = *load_commit_obj(repo.odb(), &nh)?.tree();
-                if ot != nt {
-                    let mut diff_opts = DiffCliOpts::default();
-                    diff_opts.stat = true;
-                    let mut stdout = io::stdout();
-                    let _ = render_tree_diff(
-                        repo,
-                        Some(&ot),
-                        Some(&nt),
-                        None,
-                        &diff_opts,
-                        &mut stdout,
-                    );
-                }
-            }
-        }
-    }
+    emit_rebase_diffstat(repo, orig_head, onto_oid, verbose, show_stat, quiet)?;
     Ok(0)
 }
 
@@ -3727,27 +3970,34 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
                     &target_tree,
                     crate::cmd::checkout::UntrackedOverwriteOp::Merge,
                 )?;
-                reset(
-                    repo.paths(),
-                    repo.odb(),
-                    repo.refs(),
+                checkout_tree_case_aware(
+                    repo,
                     &mut index,
-                    &ResetOptions {
-                        kind: ResetKind::Hard,
-                        target: Some(oh),
-                        pathspec: None,
-                        record_orig_head: false,
+                    None,
+                    &target_tree,
+                    &CheckoutTreeOptions {
+                        force: true,
+                        ..CheckoutTreeOptions::default()
                     },
-                )
-                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                )?;
+                index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
 
-                // Reattach symbolic HEAD without modifying the branch ref or its reflog (`t3407.6`).
+                let action = rebase_reflog_action();
+                let head_ref = RefName::from_raw("HEAD");
+                // Reattach symbolic HEAD without modifying the branch ref or its reflog (`t3407.6`, `t3406`).
                 if head_name.starts_with("refs/") {
-                    let head_ref = RefName::from_raw("HEAD");
                     repo.refs().set_symbolic(
                         &head_ref,
                         &head_name,
-                        Some(&format!("rebase (abort): returning to {}", head_name)),
+                        Some(&format!("{} (abort): returning to {}", action, head_name)),
+                    )?;
+                } else {
+                    let cur_head = repo.refs().read_head()?.id();
+                    repo.refs().update_no_deref(
+                        &head_ref,
+                        &oh,
+                        cur_head.as_ref(),
+                        Some(&format!("{} (abort): returning to {}", action, oh.to_hex())),
                     )?;
                 }
             }
@@ -3761,19 +4011,18 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
         RebaseControl::Skip => {
             let mut index = repo.index()?;
             if let Some(cur) = repo.refs().read_head()?.id() {
-                reset(
-                    repo.paths(),
-                    repo.odb(),
-                    repo.refs(),
+                let cur_tree = *load_commit_obj(repo.odb(), &cur)?.tree();
+                checkout_tree_case_aware(
+                    repo,
                     &mut index,
-                    &ResetOptions {
-                        kind: ResetKind::Hard,
-                        target: Some(cur),
-                        pathspec: None,
-                        record_orig_head: false,
+                    None,
+                    &cur_tree,
+                    &CheckoutTreeOptions {
+                        force: true,
+                        ..CheckoutTreeOptions::default()
                     },
-                )
-                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                )?;
+                index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
             }
             let cur_next = read_optional_string(&apply_dir.join("next"))
                 .ok()
@@ -3826,12 +4075,13 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
                         &orig_cid,
                         &new_oid,
                     );
+                    let action = rebase_reflog_action();
                     let head_ref = RefName::from_raw("HEAD");
                     repo.refs().update_no_deref(
                         &head_ref,
                         &new_oid,
                         Some(&cur_head),
-                        Some(&format!("rebase: {}", orig_commit.subject())),
+                        Some(&format!("{} (pick): {}", action, orig_commit.subject())),
                     )?;
                 }
             }
@@ -4178,9 +4428,14 @@ fn rewrite_rebased_dates(
     }
 
     if new_tip != tip {
+        let action = rebase_reflog_action();
         let head_ref = RefName::from_raw("HEAD");
-        repo.refs()
-            .update(&head_ref, &new_tip, Some(&tip), Some("rebase (finish)"))?;
+        repo.refs().update(
+            &head_ref,
+            &new_tip,
+            Some(&tip),
+            Some(&format!("{} (finish)", action)),
+        )?;
         for (old_oid, new_oid) in rewritten_pairs {
             crate::cmd::odb::copy_notes_on_rewrite(repo, "rebase", &old_oid, &new_oid)?;
         }
@@ -4442,7 +4697,9 @@ fn finish_rebase_result(
     repo: &Repo,
     res: &RebaseResult,
     orig_head: Option<ObjectId>,
+    onto_oid: Option<ObjectId>,
     quiet: bool,
+    verbose: bool,
     show_stat: bool,
 ) -> Result<i32, CliError> {
     if !quiet {
@@ -4450,6 +4707,7 @@ fn finish_rebase_result(
             if msg.starts_with("error:")
                 || msg.starts_with("fatal:")
                 || msg.starts_with("hint:")
+                || msg.starts_with("warning:")
                 || msg.starts_with("CONFLICT")
                 || msg.starts_with("Successfully rebased")
                 || msg.starts_with("Rebasing")
@@ -4504,34 +4762,450 @@ fn finish_rebase_result(
         return Ok(1);
     }
 
-    if show_stat && !quiet {
-        if let (Some(old_h), Some(new_h)) = (orig_head, res.head) {
-            if old_h != new_h {
-                let old_tree = *load_commit_obj(repo.odb(), &old_h)?.tree();
-                let new_tree = *load_commit_obj(repo.odb(), &new_h)?.tree();
-                if old_tree != new_tree {
-                    let mut diff_opts = DiffCliOpts::default();
-                    diff_opts.stat = true;
-                    let mut stdout = io::stdout();
-                    writeln!(
-                        stdout,
-                        "Changes from {} to {}:",
-                        old_h.to_hex(),
-                        new_h.to_hex()
-                    )?;
-                    let _ = render_tree_diff(
-                        repo,
-                        Some(&old_tree),
-                        Some(&new_tree),
-                        None,
-                        &diff_opts,
-                        &mut stdout,
-                    );
+    emit_rebase_diffstat(repo, orig_head, onto_oid, verbose, show_stat, quiet)?;
+    Ok(0)
+}
+
+/// Emits Git 2.39.5 `rebase --stat` / `-v --stat` output comparing
+/// `merge_base(orig_head, onto)` (or the empty tree for unrelated histories) to `onto`.
+fn emit_rebase_diffstat(
+    repo: &Repo,
+    orig_head: Option<ObjectId>,
+    onto_oid: Option<ObjectId>,
+    verbose: bool,
+    show_stat: bool,
+    quiet: bool,
+) -> Result<(), CliError> {
+    if !show_stat || quiet {
+        return Ok(());
+    }
+    let (Some(oh), Some(onto)) = (orig_head, onto_oid) else {
+        return Ok(());
+    };
+    let bases = merge_base_all(repo.odb(), &oh, &onto)?;
+    let orig_merge_base = bases.first().copied();
+    let (old_tree, new_tree) = match orig_merge_base {
+        Some(mb) => (
+            *load_commit_obj(repo.odb(), &mb)?.tree(),
+            *load_commit_obj(repo.odb(), &onto)?.tree(),
+        ),
+        None => (empty_tree_id(), *load_commit_obj(repo.odb(), &onto)?.tree()),
+    };
+    let mut stdout = io::stdout();
+    if verbose {
+        match orig_merge_base {
+            Some(mb) => writeln!(stdout, "Changes from {} to {}:", mb.to_hex(), onto.to_hex())?,
+            None => writeln!(stdout, "Changes to {}:", onto.to_hex())?,
+        }
+    }
+    if old_tree != new_tree {
+        let mut diff_opts = DiffCliOpts::default();
+        diff_opts.stat = true;
+        diff_opts.any_format_explicit = true;
+        let _ = render_tree_diff(
+            repo,
+            Some(&old_tree),
+            Some(&new_tree),
+            None,
+            &diff_opts,
+            &mut stdout,
+        );
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Git 2.39.5 Reflog Normalization around `rgit-merge-rebase` calls (`t3406`)
+// ===========================================================================
+
+struct ReflogSnapshot {
+    head_log_path: std::path::PathBuf,
+    head_len: usize,
+    branch_ref: Option<String>,
+    branch_log_path: Option<std::path::PathBuf>,
+    branch_len: usize,
+    branch_old_bytes: Option<Vec<u8>>,
+    branch_old_tip: Option<ObjectId>,
+}
+
+enum ReflogNormalizeMode<'a> {
+    Start { onto_name: &'a str },
+    Continue,
+    Skip,
+    Abort { target: &'a str, repo: &'a Repo },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawReflogLine {
+    old_hex: String,
+    new_hex: String,
+    ident: String,
+    msg: String,
+}
+
+impl RawReflogLine {
+    fn parse(line: &str) -> Option<Self> {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let (prefix, msg) = trimmed.split_once('\t')?;
+        let (old_hex, rest) = prefix.split_once(' ')?;
+        let (new_hex, ident) = rest.split_once(' ')?;
+        if old_hex.len() != 40 || new_hex.len() != 40 {
+            return None;
+        }
+        Some(Self {
+            old_hex: old_hex.to_string(),
+            new_hex: new_hex.to_string(),
+            ident: ident.to_string(),
+            msg: msg.to_string(),
+        })
+    }
+
+    fn format(&self) -> String {
+        format!(
+            "{} {} {}\t{}\n",
+            self.old_hex, self.new_hex, self.ident, self.msg
+        )
+    }
+}
+
+fn capture_reflog_snapshot(repo: &Repo, head_name: Option<&str>) -> ReflogSnapshot {
+    let head_log_path = repo.paths().git_dir().join("logs").join("HEAD");
+    let head_len = fs::metadata(&head_log_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+
+    let branch_ref = head_name
+        .filter(|hn| hn.starts_with("refs/"))
+        .map(str::to_string);
+    let branch_log_path = branch_ref
+        .as_deref()
+        .map(|hn| repo.paths().common_dir().join("logs").join(hn));
+    let branch_old_bytes = branch_log_path.as_deref().and_then(|p| fs::read(p).ok());
+    let branch_len = branch_old_bytes.as_ref().map_or(0, Vec::len);
+    let branch_old_tip = branch_ref
+        .as_deref()
+        .and_then(|hn| repo.refs().resolve(hn).ok().flatten());
+
+    ReflogSnapshot {
+        head_log_path,
+        head_len,
+        branch_ref,
+        branch_log_path,
+        branch_len,
+        branch_old_bytes,
+        branch_old_tip,
+    }
+}
+
+fn rewrite_rebase_action_prefix(msg: &str, action: &str) -> String {
+    if let Some(rest) = msg.strip_prefix("rebase (") {
+        format!("{} ({}", action, rest)
+    } else {
+        msg.to_string()
+    }
+}
+
+fn normalize_head_reflog_lines(
+    appended: &str,
+    action: &str,
+    mode: &ReflogNormalizeMode<'_>,
+) -> String {
+    let raw_lines: Vec<&str> = appended.lines().collect();
+    if raw_lines.is_empty() {
+        return String::new();
+    }
+
+    if let ReflogNormalizeMode::Abort { target, .. } = mode {
+        let parsed: Vec<RawReflogLine> = raw_lines
+            .iter()
+            .filter_map(|l| RawReflogLine::parse(l))
+            .collect();
+        if let (Some(first), Some(last)) = (parsed.first(), parsed.last()) {
+            let collapsed = RawReflogLine {
+                old_hex: first.old_hex.clone(),
+                new_hex: last.new_hex.clone(),
+                ident: last.ident.clone(),
+                msg: format!("{} (abort): returning to {}", action, target),
+            };
+            return collapsed.format();
+        }
+    }
+
+    let mut out = String::new();
+    let mut i = 0;
+    while i < raw_lines.len() {
+        let Some(mut cur) = RawReflogLine::parse(raw_lines[i]) else {
+            out.push_str(raw_lines[i]);
+            out.push('\n');
+            i += 1;
+            continue;
+        };
+
+        match mode {
+            ReflogNormalizeMode::Start { onto_name } => {
+                if cur.msg == "rebase (start)" {
+                    cur.msg = format!("{} (start): checkout {}", action, onto_name);
+                    out.push_str(&cur.format());
+                    if raw_lines
+                        .get(i + 1)
+                        .and_then(|l| RawReflogLine::parse(l))
+                        .is_some_and(|nxt| nxt.msg.starts_with("reset: moving to "))
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                } else if cur.msg.starts_with("rebase (start): ")
+                    || cur.msg.starts_with("rebase (reset): ")
+                {
+                    cur.msg = rewrite_rebase_action_prefix(&cur.msg, action);
+                    out.push_str(&cur.format());
+                    if raw_lines
+                        .get(i + 1)
+                        .and_then(|l| RawReflogLine::parse(l))
+                        .is_some_and(|nxt| nxt.msg.starts_with("reset: moving to "))
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                } else if i == 0 && cur.msg.starts_with("reset: moving to ") {
+                    // Fast-forward rebase via `perform_fast_forward`: first entry is checkout onto.
+                    cur.msg = format!("{} (start): checkout {}", action, onto_name);
+                    out.push_str(&cur.format());
+                    i += 1;
+                } else {
+                    cur.msg = rewrite_rebase_action_prefix(&cur.msg, action);
+                    out.push_str(&cur.format());
+                    i += 1;
                 }
+            }
+            ReflogNormalizeMode::Continue => {
+                if cur.msg.starts_with("rebase (reset): ") {
+                    cur.msg = rewrite_rebase_action_prefix(&cur.msg, action);
+                    out.push_str(&cur.format());
+                    if raw_lines
+                        .get(i + 1)
+                        .and_then(|l| RawReflogLine::parse(l))
+                        .is_some_and(|nxt| nxt.msg.starts_with("reset: moving to "))
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                } else {
+                    cur.msg = rewrite_rebase_action_prefix(&cur.msg, action);
+                    out.push_str(&cur.format());
+                    i += 1;
+                }
+            }
+            ReflogNormalizeMode::Skip => {
+                if cur.msg.starts_with("reset: moving to ") {
+                    i += 1;
+                    continue;
+                }
+                cur.msg = rewrite_rebase_action_prefix(&cur.msg, action);
+                out.push_str(&cur.format());
+                i += 1;
+            }
+            ReflogNormalizeMode::Abort { .. } => {
+                unreachable!()
+            }
+        }
+    }
+    out
+}
+
+fn normalize_branch_reflog_lines(appended: &str, action: &str) -> String {
+    let raw_lines: Vec<&str> = appended.lines().collect();
+    if raw_lines.is_empty() {
+        return String::new();
+    }
+
+    // Collapse fast-forward `reset: moving to ...` + `rebase (finish): ...` into a single
+    // branch reflog entry so `<branch>@{1}` points to pre-rebase tip (`t3406` #13/#18/#23/#28).
+    if raw_lines.len() == 2 {
+        if let (Some(l0), Some(l1)) = (
+            RawReflogLine::parse(raw_lines[0]),
+            RawReflogLine::parse(raw_lines[1]),
+        ) {
+            if l0.msg.starts_with("reset: moving to ") && l1.msg.starts_with("rebase (finish):") {
+                let collapsed = RawReflogLine {
+                    old_hex: l0.old_hex,
+                    new_hex: l1.new_hex,
+                    ident: l1.ident,
+                    msg: rewrite_rebase_action_prefix(&l1.msg, action),
+                };
+                return collapsed.format();
             }
         }
     }
 
-    Ok(0)
+    let mut out = String::new();
+    for line in raw_lines {
+        if let Some(mut cur) = RawReflogLine::parse(line) {
+            cur.msg = rewrite_rebase_action_prefix(&cur.msg, action);
+            out.push_str(&cur.format());
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn normalize_rebase_reflogs(
+    snap: &ReflogSnapshot,
+    action: &str,
+    mode: ReflogNormalizeMode<'_>,
+) {
+    // 1. Normalize newly appended HEAD reflog entries.
+    if let Ok(bytes) = fs::read(&snap.head_log_path) {
+        if bytes.len() > snap.head_len {
+            let prefix = &bytes[..snap.head_len];
+            let appended = String::from_utf8_lossy(&bytes[snap.head_len..]);
+            let normalized = normalize_head_reflog_lines(&appended, action, &mode);
+            let mut updated = Vec::with_capacity(prefix.len() + normalized.len());
+            updated.extend_from_slice(prefix);
+            updated.extend_from_slice(normalized.as_bytes());
+            let _ = write_file_atomic(&snap.head_log_path, &updated);
+        }
+    }
+
+    // 2. Normalize or restore branch reflog entries.
+    if let ReflogNormalizeMode::Abort { repo, .. } = mode {
+        if let (Some(ref hn), Some(ref log_path)) = (&snap.branch_ref, &snap.branch_log_path) {
+            let new_tip = repo.refs().resolve(hn).ok().flatten();
+            if snap.branch_old_tip == new_tip {
+                match &snap.branch_old_bytes {
+                    Some(old_bytes) => {
+                        let _ = write_file_atomic(log_path, old_bytes);
+                    }
+                    None => {
+                        let _ = remove_file_if_exists(log_path);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(ref log_path) = snap.branch_log_path {
+        if let Ok(bytes) = fs::read(log_path) {
+            if bytes.len() > snap.branch_len {
+                let prefix = &bytes[..snap.branch_len];
+                let appended = String::from_utf8_lossy(&bytes[snap.branch_len..]);
+                let normalized = normalize_branch_reflog_lines(&appended, action);
+                let mut updated = Vec::with_capacity(prefix.len() + normalized.len());
+                updated.extend_from_slice(prefix);
+                updated.extend_from_slice(normalized.as_bytes());
+                let _ = write_file_atomic(log_path, &updated);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OID_A: &str = "1111111111111111111111111111111111111111";
+    const OID_B: &str = "2222222222222222222222222222222222222222";
+    const OID_C: &str = "3333333333333333333333333333333333333333";
+    const IDENT: &str = "A U Thor <author@example.com> 1112911993 -0700";
+
+    #[test]
+    fn early_option_validation_rejects_bad_context_and_whitespace() {
+        let err_c = parse_context_lines("not-a-number").unwrap_err();
+        assert!(err_c.message.contains("numerical value"));
+        assert_eq!(parse_context_lines("3").unwrap(), 3);
+
+        let err_ws = parse_rebase_whitespace("bad").unwrap_err();
+        assert!(err_ws.message.contains("Invalid whitespace option"));
+        for valid in ["nowarn", "warn", "fix", "error", "error-all", "strip"] {
+            assert_eq!(parse_rebase_whitespace(valid).unwrap(), valid);
+        }
+    }
+
+    #[test]
+    fn up_to_date_and_fast_forward_messages_match_git() {
+        assert_eq!(
+            format_up_to_date_msg("refs/heads/topic", false),
+            "Current branch topic is up to date."
+        );
+        assert_eq!(
+            format_up_to_date_msg("refs/heads/topic", true),
+            "Current branch topic is up to date, rebase forced."
+        );
+        assert_eq!(
+            format_up_to_date_msg("detached HEAD", true),
+            "HEAD is up to date, rebase forced."
+        );
+        assert_eq!(format_fast_forward_head_label("detached HEAD"), "HEAD");
+        assert_eq!(format_fast_forward_head_label("refs/heads/topic"), "topic");
+    }
+
+    #[test]
+    fn reflog_normalization_handles_start_ff_skip_and_branch_collapse() {
+        let start_raw = format!(
+            "{OID_A} {OID_B} {IDENT}\trebase (start)\n\
+             {OID_B} {OID_B} {IDENT}\treset: moving to {OID_B}\n\
+             {OID_B} {OID_C} {IDENT}\trebase (pick): P\n"
+        );
+        let norm_start = normalize_head_reflog_lines(
+            &start_raw,
+            "my-action",
+            &ReflogNormalizeMode::Start { onto_name: "main" },
+        );
+        assert_eq!(
+            norm_start,
+            format!(
+                "{OID_A} {OID_B} {IDENT}\tmy-action (start): checkout main\n\
+                 {OID_B} {OID_C} {IDENT}\tmy-action (pick): P\n"
+            )
+        );
+
+        let ff_head_raw = format!(
+            "{OID_A} {OID_B} {IDENT}\treset: moving to {OID_B}\n\
+             {OID_B} {OID_B} {IDENT}\trebase (finish): returning to refs/heads/ff\n"
+        );
+        let norm_ff_head = normalize_head_reflog_lines(
+            &ff_head_raw,
+            "rebase",
+            &ReflogNormalizeMode::Start { onto_name: "main" },
+        );
+        assert_eq!(
+            norm_ff_head,
+            format!(
+                "{OID_A} {OID_B} {IDENT}\trebase (start): checkout main\n\
+                 {OID_B} {OID_B} {IDENT}\trebase (finish): returning to refs/heads/ff\n"
+            )
+        );
+
+        let ff_branch_raw = format!(
+            "{OID_A} {OID_B} {IDENT}\treset: moving to {OID_B}\n\
+             {OID_B} {OID_B} {IDENT}\trebase (finish): refs/heads/ff onto {OID_B}\n"
+        );
+        let norm_ff_branch = normalize_branch_reflog_lines(&ff_branch_raw, "my-action");
+        assert_eq!(
+            norm_ff_branch,
+            format!("{OID_A} {OID_B} {IDENT}\tmy-action (finish): refs/heads/ff onto {OID_B}\n")
+        );
+
+        let skip_raw = format!(
+            "{OID_B} {OID_B} {IDENT}\treset: moving to {OID_B}\n\
+             {OID_B} {OID_C} {IDENT}\trebase (pick): Q\n\
+             {OID_C} {OID_C} {IDENT}\trebase (finish): returning to refs/heads/conflicts\n"
+        );
+        let norm_skip =
+            normalize_head_reflog_lines(&skip_raw, "my-action", &ReflogNormalizeMode::Skip);
+        assert_eq!(
+            norm_skip,
+            format!(
+                "{OID_B} {OID_C} {IDENT}\tmy-action (pick): Q\n\
+                 {OID_C} {OID_C} {IDENT}\tmy-action (finish): returning to refs/heads/conflicts\n"
+            )
+        );
+    }
 }
 
