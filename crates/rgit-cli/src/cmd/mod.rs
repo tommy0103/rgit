@@ -45,6 +45,7 @@ pub mod reflog;
 pub mod refs;
 pub mod refs_packed;
 pub mod refs_tx;
+pub mod remote;
 pub mod reset;
 pub mod rev;
 pub mod rev_list;

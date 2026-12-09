@@ -2086,7 +2086,7 @@ fn count_pack_deltas(pack_path: &Path, idx_path: &Path) -> Result<usize, CliErro
 
 /// RAII guard emitting balanced `region_enter` / `region_leave` trace2 event lines with
 /// `"category":"progress"` whenever `GIT_TRACE2_EVENT` is configured.
-struct Trace2ProgressGuard {
+pub(crate) struct Trace2ProgressGuard {
     target: Option<Trace2Target>,
     label: &'static str,
 }
@@ -2097,7 +2097,7 @@ enum Trace2Target {
 }
 
 impl Trace2ProgressGuard {
-    fn enter(enabled: bool, label: &'static str) -> Self {
+    pub(crate) fn enter(enabled: bool, label: &'static str) -> Self {
         if !enabled {
             return Self {
                 target: None,

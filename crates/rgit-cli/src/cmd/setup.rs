@@ -4020,25 +4020,27 @@ fn run_config_write(
                 ));
             }
             validate_config_key_write(&positional[0])?;
-            if let Some(pat) = positional.get(1) {
+            let removed = if let Some(pat) = positional.get(1) {
                 validate_value_pattern(pat, fixed_value)?;
-                let removed = edit_file_with_value_pattern(
+                edit_file_with_value_pattern(
                     file_path,
                     &positional[0],
                     None,
                     pat,
                     fixed_value,
                     false,
-                )?;
-                Ok(if removed > 0 { 0 } else { 5 })
+                )?
             } else {
-                let removed = match try_fast_config_unset(file_path, &positional[0], false)? {
+                match try_fast_config_unset(file_path, &positional[0], false)? {
                     Some(n) => n,
                     None => Config::unset_in_file(file_path, &positional[0], false)
                         .map_err(map_config_write_err)?,
-                };
-                Ok(if removed > 0 { 0 } else { 5 })
+                }
+            };
+            if removed > 0 {
+                let _ = prune_empty_uncommented_section_after_unset(file_path, &positional[0]);
             }
+            Ok(if removed > 0 { 0 } else { 5 })
         }
         ConfigAction::UnsetAll => {
             if positional.is_empty() || positional.len() > 2 {
@@ -4047,25 +4049,27 @@ fn run_config_write(
                 ));
             }
             validate_config_key_write(&positional[0])?;
-            if let Some(pat) = positional.get(1) {
+            let removed = if let Some(pat) = positional.get(1) {
                 validate_value_pattern(pat, fixed_value)?;
-                let removed = edit_file_with_value_pattern(
+                edit_file_with_value_pattern(
                     file_path,
                     &positional[0],
                     None,
                     pat,
                     fixed_value,
                     true,
-                )?;
-                Ok(if removed > 0 { 0 } else { 5 })
+                )?
             } else {
-                let removed = match try_fast_config_unset(file_path, &positional[0], true)? {
+                match try_fast_config_unset(file_path, &positional[0], true)? {
                     Some(n) => n,
                     None => Config::unset_in_file(file_path, &positional[0], true)
                         .map_err(map_config_write_err)?,
-                };
-                Ok(if removed > 0 { 0 } else { 5 })
+                }
+            };
+            if removed > 0 {
+                let _ = prune_empty_uncommented_section_after_unset(file_path, &positional[0]);
             }
+            Ok(if removed > 0 { 0 } else { 5 })
         }
         ConfigAction::RenameSection => {
             if positional.len() != 2 {
@@ -4586,6 +4590,85 @@ fn try_fast_config_unset(
     out.push_str(&existing[cursor..]);
     write_file_atomic_locked(path, out.as_bytes())?;
     Ok(Some(matching.len()))
+}
+
+/// Removes now-empty uncommented section header(s) matching `key`'s section after
+/// `git config --unset` / `--unset-all`, matching upstream Git's section hygiene so
+/// subsequently re-adding the section appends at the end of the file (`t5512.25`).
+fn prune_empty_uncommented_section_after_unset(path: &Path, key: &str) -> Result<(), CliError> {
+    let Some((sec_raw, sub_raw, _)) = split_key(key) else {
+        return Ok(());
+    };
+    let sec_lower = sec_raw.to_ascii_lowercase();
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+
+    // Walk lines collecting section spans `(header_start, header_end, body_end, matches, uncommented_and_empty)`.
+    let lines: Vec<(usize, usize, &str)> = {
+        let mut v = Vec::new();
+        let mut off = 0usize;
+        for raw in existing.split_inclusive('\n') {
+            v.push((off, off + raw.len(), raw));
+            off += raw.len();
+        }
+        v
+    };
+
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (h_start, h_end, raw) = lines[i];
+        let trimmed = raw.trim_end_matches(['\r', '\n']).trim_start_matches([' ', '\t']);
+        if trimmed.starts_with('[') {
+            if let Some(close) = trimmed.rfind(']') {
+                let trailing = trimmed[close + 1..].trim();
+                let header_has_comment_or_inline = !trailing.is_empty();
+                let parsed = parse_section_header_simple(&trimmed[..=close]);
+                let mut j = i + 1;
+                let mut body_has_content = false;
+                while j < lines.len() {
+                    let next_trimmed = lines[j]
+                        .2
+                        .trim_end_matches(['\r', '\n'])
+                        .trim_start_matches([' ', '\t']);
+                    if next_trimmed.starts_with('[') {
+                        break;
+                    }
+                    if !next_trimmed.is_empty() {
+                        body_has_content = true;
+                    }
+                    j += 1;
+                }
+                if !header_has_comment_or_inline && !body_has_content {
+                    if let Some((sec, sub)) = parsed {
+                        if sec == sec_lower && sub.as_deref() == sub_raw {
+                            let span_end = if j > i + 1 { lines[j - 1].1 } else { h_end };
+                            remove_ranges.push((h_start, span_end));
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if remove_ranges.is_empty() {
+        return Ok(());
+    }
+
+    let mut out = String::with_capacity(existing.len());
+    let mut cursor = 0usize;
+    for (s, e) in remove_ranges {
+        out.push_str(&existing[cursor..s]);
+        cursor = e;
+    }
+    out.push_str(&existing[cursor..]);
+    write_file_atomic_locked(path, out.as_bytes())?;
+    Ok(())
 }
 
 fn parse_section_header_simple(line: &str) -> Option<(String, Option<String>)> {

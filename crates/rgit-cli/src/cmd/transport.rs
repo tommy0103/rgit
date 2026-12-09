@@ -28,7 +28,7 @@ use rgit_transport::{
     ReceivePackOptions, Remote, RemoteRef, Service, SidebandReader, SshChild,
     UploadArchiveOptions, UploadPackOptions, Url,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -57,8 +57,8 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
         "upload-archive" => cmd_upload_archive(opts, args),
         "archive" => cmd_archive(opts, args),
         "shell" => cmd_shell(opts, args),
-        "remote" => cmd_remote(opts, args),
-        "ls-remote" => cmd_ls_remote(opts, args),
+        "remote" => crate::cmd::remote::cmd_remote(opts, args),
+        "ls-remote" => crate::cmd::remote::cmd_ls_remote(opts, args),
         "clone" => cmd_clone(opts, args),
         "fetch" => cmd_fetch(opts, args),
         "fetch-pack" => cmd_fetch_pack(opts, args),
@@ -76,17 +76,331 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
 // Shared helpers
 // ============================================================================
 
-fn config_bool(config: &Config, key: &str, default: bool) -> bool {
+pub(crate) fn config_bool(config: &Config, key: &str, default: bool) -> bool {
     config
         .get_bool(key)
         .and_then(|r| r.ok())
         .unwrap_or(default)
 }
 
-fn protocol_from_config(config: &Config) -> Option<ProtocolVersion> {
+pub(crate) fn protocol_from_config(config: &Config) -> Option<ProtocolVersion> {
     config
         .get("protocol.version")
         .and_then(|v| ProtocolVersion::parse(v.trim()))
+}
+
+/// Resolves the effective client protocol version from `protocol.version` config or
+/// `GIT_TEST_PROTOCOL_VERSION` environment override.
+pub(crate) fn effective_client_protocol(config: &Config) -> Option<ProtocolVersion> {
+    if let Some(proto) = protocol_from_config(config) {
+        return Some(proto);
+    }
+    if let Ok(val) = env::var("GIT_TEST_PROTOCOL_VERSION") {
+        if let Some(proto) = ProtocolVersion::parse(val.trim()) {
+            return Some(proto);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Shared `hideRefs` & Legacy Remote Foundation (reused across remote/fetch/wire)
+// ============================================================================
+
+/// Matcher for `transfer.hiderefs` + `<section>.hiderefs` (`uploadpack` / `receive`),
+/// preserving encounter order across mixed sections and supporting `!` negation and
+/// directory/exact prefix matching.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HideRefsMatcher {
+    /// `(negated, pattern_without_trailing_slash)` in config encounter order.
+    rules: Vec<(bool, String)>,
+}
+
+impl HideRefsMatcher {
+    /// Builds a matcher for `section` (e.g. `"uploadpack"` or `"receive"`), combining
+    /// `transfer.hiderefs` and `<section>.hiderefs` entries in encounter order.
+    pub(crate) fn from_config(config: &Config, section: &str) -> Self {
+        let section_key = format!("{}.hiderefs", section.to_ascii_lowercase());
+        let mut rules = Vec::new();
+        for (_scope, key, val_opt) in config.entries() {
+            if key != "transfer.hiderefs" && key != &section_key {
+                continue;
+            }
+            let Some(raw) = val_opt.as_deref() else {
+                continue;
+            };
+            if raw.is_empty() {
+                rules.clear();
+                continue;
+            }
+            let (negated, rest) = if let Some(stripped) = raw.strip_prefix('!') {
+                (true, stripped)
+            } else {
+                (false, raw)
+            };
+            let rest = rest.strip_prefix('^').unwrap_or(rest);
+            let pattern = rest.trim_end_matches('/').to_string();
+            if !pattern.is_empty() {
+                rules.push((negated, pattern));
+            }
+        }
+        HideRefsMatcher { rules }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Evaluates whether `refname` is hidden by the configured rules (last matching rule wins).
+    pub(crate) fn is_hidden(&self, refname: &str) -> bool {
+        for (negated, pattern) in self.rules.iter().rev() {
+            if refname == pattern
+                || (refname.starts_with(pattern.as_str())
+                    && refname.as_bytes().get(pattern.len()) == Some(&b'/'))
+            {
+                return !*negated;
+            }
+        }
+        false
+    }
+}
+
+/// Origin directory of a legacy remote definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyRemoteKind {
+    /// `$GIT_DIR/remotes/<name>` (`URL:`, `Pull:`, `Push:` lines).
+    Remotes,
+    /// `$GIT_DIR/branches/<name>` (`<url>[#<branch>]`).
+    Branches,
+}
+
+/// Parsed legacy remote definition from `$GIT_DIR/remotes/<name>` or `$GIT_DIR/branches/<name>`.
+#[derive(Clone, Debug)]
+pub(crate) struct LegacyRemoteSpec {
+    pub(crate) name: String,
+    pub(crate) kind: LegacyRemoteKind,
+    pub(crate) path: PathBuf,
+    pub(crate) urls: Vec<String>,
+    pub(crate) fetch: Vec<String>,
+    pub(crate) push: Vec<String>,
+}
+
+impl LegacyRemoteSpec {
+    /// Loads a legacy remote named `name` from `$common_dir/remotes/<name>` (preferred)
+    /// or `$common_dir/branches/<name>`.
+    pub(crate) fn load(common_dir: &Path, name: &str) -> Result<Option<Self>, CliError> {
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.ends_with('/')
+            || name.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Ok(None);
+        }
+
+        let rem_path = common_dir.join("remotes").join(name);
+        if rem_path.is_file() {
+            let text = fs::read_to_string(&rem_path)?;
+            let mut urls = Vec::new();
+            let mut fetch = Vec::new();
+            let mut push = Vec::new();
+            for raw_line in text.lines() {
+                let line = raw_line.trim_end_matches('\r');
+                if let Some(rest) = line.strip_prefix("URL:") {
+                    let v = rest.trim();
+                    if !v.is_empty() {
+                        urls.push(v.to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("Pull:") {
+                    let v = rest.trim();
+                    if !v.is_empty() {
+                        fetch.push(v.to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("Push:") {
+                    let v = rest.trim();
+                    if !v.is_empty() {
+                        push.push(v.to_string());
+                    }
+                }
+            }
+            return Ok(Some(LegacyRemoteSpec {
+                name: name.to_string(),
+                kind: LegacyRemoteKind::Remotes,
+                path: rem_path,
+                urls,
+                fetch,
+                push,
+            }));
+        }
+
+        let br_path = common_dir.join("branches").join(name);
+        if br_path.is_file() {
+            let text = fs::read_to_string(&br_path)?;
+            let first = text.lines().next().unwrap_or("").trim();
+            if first.is_empty() {
+                return Ok(None);
+            }
+            let (url, fetch_spec, push_spec) = match first.split_once('#') {
+                Some((u, frag)) if !frag.is_empty() => (
+                    u.to_string(),
+                    format!("refs/heads/{}:refs/heads/{}", frag, name),
+                    format!("HEAD:refs/heads/{}", frag),
+                ),
+                Some((u, _)) => (
+                    u.to_string(),
+                    format!("HEAD:refs/heads/{}", name),
+                    "HEAD:refs/heads/master".to_string(),
+                ),
+                None => (
+                    first.to_string(),
+                    format!("HEAD:refs/heads/{}", name),
+                    "HEAD:refs/heads/master".to_string(),
+                ),
+            };
+            return Ok(Some(LegacyRemoteSpec {
+                name: name.to_string(),
+                kind: LegacyRemoteKind::Branches,
+                path: br_path,
+                urls: vec![url],
+                fetch: vec![fetch_spec],
+                push: vec![push_spec],
+            }));
+        }
+
+        Ok(None)
+    }
+
+    /// Lists all legacy remotes under `$common_dir/remotes` and `$common_dir/branches`,
+    /// preferring `remotes/` over `branches/` on name collision.
+    pub(crate) fn list_all(common_dir: &Path) -> Result<Vec<Self>, CliError> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for dir_name in ["remotes", "branches"] {
+            let root = common_dir.join(dir_name);
+            if root.is_dir() {
+                collect_legacy_remote_names(&root, "", &mut names)?;
+            }
+        }
+        let mut out = Vec::new();
+        for name in names {
+            if let Some(spec) = Self::load(common_dir, &name)? {
+                out.push(spec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Converts this legacy specification into a `rgit_transport::Remote`.
+    pub(crate) fn to_remote(&self) -> Remote {
+        Remote {
+            name: self.name.clone(),
+            url: self.urls.first().cloned(),
+            push_url: None,
+            fetch: self.fetch.clone(),
+            push: self.push.clone(),
+            mirror: false,
+            tag_opt: None,
+            prune: false,
+        }
+    }
+}
+
+fn collect_legacy_remote_names(
+    dir: &Path,
+    prefix: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), CliError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let rel = if prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{}/{}", prefix, name_str)
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            collect_legacy_remote_names(&path, &rel, out)?;
+        } else if path.is_file() {
+            out.insert(rel);
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether `name` is a configured remote in `config` (having at least one of `url`,
+/// `pushurl`, `fetch`, `push`, or `vcs` — matching Git's `remote_is_configured()`) or in
+/// legacy `$common_dir/{remotes,branches}/<name>`.
+pub(crate) fn is_remote_configured(
+    config: &Config,
+    common_dir: Option<&Path>,
+    name: &str,
+) -> bool {
+    let prefix = format!("remote.{}.", name);
+    for (_scope, key, _val) in config.entries() {
+        if let Some(var) = key.strip_prefix(&prefix) {
+            if !var.contains('.')
+                && matches!(var, "url" | "pushurl" | "fetch" | "push" | "vcs")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(gd) = common_dir {
+        if let Ok(Some(_)) = LegacyRemoteSpec::load(gd, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a configured remote by name from `config` (checking `is_remote_configured` so
+/// stray keys like `remote.<name>.prune` alone do not count) or legacy `$common_dir`.
+pub(crate) fn resolve_remote_spec(
+    config: &Config,
+    common_dir: Option<&Path>,
+    name: &str,
+) -> Result<Option<Remote>, CliError> {
+    if is_remote_configured(config, None, name) {
+        return Ok(Remote::from_config(config, name)?);
+    }
+    if let Some(gd) = common_dir {
+        if let Some(legacy) = LegacyRemoteSpec::load(gd, name)? {
+            return Ok(Some(legacy.to_remote()));
+        }
+    }
+    Ok(None)
+}
+
+/// Lists all configured remotes from `config` (ignoring sections with only non-configuring
+/// keys like `remote.<name>.prune`) merged with legacy `$common_dir/{remotes,branches}`.
+pub(crate) fn list_all_remotes(
+    config: &Config,
+    common_dir: Option<&Path>,
+) -> Result<Vec<Remote>, CliError> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for (_scope, key, _val) in config.entries() {
+        if let Some(rest) = key.strip_prefix("remote.") {
+            if let Some((sub, var)) = rest.rsplit_once('.') {
+                if !sub.is_empty() && matches!(var, "url" | "pushurl" | "fetch" | "push" | "vcs") {
+                    names.insert(sub.to_string());
+                }
+            }
+        }
+    }
+    if let Some(gd) = common_dir {
+        for legacy in LegacyRemoteSpec::list_all(gd)? {
+            names.insert(legacy.name);
+        }
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(rem) = resolve_remote_spec(config, common_dir, &name)? {
+            out.push(rem);
+        }
+    }
+    Ok(out)
 }
 
 fn env_protocol_version() -> Option<ProtocolVersion> {
@@ -199,7 +513,7 @@ pub fn resolve_local_repo_path(path: &Path, strict: bool) -> Result<PathBuf, Cli
     resolve_local_repo_with_worktree(path, strict).map(|(gd, _)| gd)
 }
 
-fn upload_pack_is_strict(upload_pack_cmd: Option<&str>) -> bool {
+pub(crate) fn upload_pack_is_strict(upload_pack_cmd: Option<&str>) -> bool {
     let Some(cmd) = upload_pack_cmd else {
         return false;
     };
@@ -210,7 +524,7 @@ fn upload_pack_is_strict(upload_pack_cmd: Option<&str>) -> bool {
     }
 }
 
-fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
+pub(crate) fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
@@ -305,7 +619,11 @@ fn current_branch_short(refs: &RefStore) -> Option<String> {
     }
 }
 
-fn default_fetch_remote_name(refs: &RefStore, config: &Config) -> Option<String> {
+pub(crate) fn default_fetch_remote_name(
+    refs: &RefStore,
+    config: &Config,
+    common_dir: Option<&Path>,
+) -> Option<String> {
     if let Some(br) = current_branch_short(refs) {
         if let Some(rem) = config.get(&format!("branch.{}.remote", br)) {
             if !rem.is_empty() {
@@ -313,13 +631,22 @@ fn default_fetch_remote_name(refs: &RefStore, config: &Config) -> Option<String>
             }
         }
     }
-    if Remote::from_config(config, "origin").ok().flatten().is_some() {
+    if let Ok(all) = list_all_remotes(config, common_dir) {
+        if all.len() == 1 {
+            return Some(all[0].name.clone());
+        }
+    }
+    if is_remote_configured(config, common_dir, "origin") {
         return Some("origin".to_string());
     }
     None
 }
 
-fn default_push_remote_name(refs: &RefStore, config: &Config) -> Option<String> {
+fn default_push_remote_name(
+    refs: &RefStore,
+    config: &Config,
+    common_dir: Option<&Path>,
+) -> Option<String> {
     if let Some(br) = current_branch_short(refs) {
         if let Some(rem) = config.get(&format!("branch.{}.pushremote", br)) {
             if !rem.is_empty() {
@@ -332,19 +659,13 @@ fn default_push_remote_name(refs: &RefStore, config: &Config) -> Option<String> 
             return Some(rem);
         }
     }
-    if let Some(rem) = default_fetch_remote_name(refs, config) {
+    if let Some(rem) = default_fetch_remote_name(refs, config, common_dir) {
         return Some(rem);
-    }
-    // If there is exactly one configured remote, Git defaults to it.
-    if let Ok(all) = Remote::list_all(config) {
-        if all.len() == 1 {
-            return Some(all[0].name.clone());
-        }
     }
     None
 }
 
-fn short_ref_display(refname: &str) -> &str {
+pub(crate) fn short_ref_display(refname: &str) -> &str {
     refname
         .strip_prefix("refs/heads/")
         .or_else(|| refname.strip_prefix("refs/tags/"))
@@ -356,7 +677,7 @@ fn abbrev7(oid: &ObjectId) -> String {
     oid.to_hex()[..7].to_string()
 }
 
-fn is_ancestor_in_odb(odb: &Odb, ancestor: ObjectId, descendant: ObjectId) -> bool {
+pub(crate) fn is_ancestor_in_odb(odb: &Odb, ancestor: ObjectId, descendant: ObjectId) -> bool {
     if ancestor == descendant {
         return true;
     }
@@ -387,7 +708,7 @@ fn is_ancestor_in_odb(odb: &Odb, ancestor: ObjectId, descendant: ObjectId) -> bo
 }
 
 /// Checks if a refname matches a `git ls-remote` pattern (exact, `/` tail segment, or `*` glob).
-fn matches_ls_remote_pattern(refname: &str, pattern: &str) -> bool {
+pub(crate) fn matches_ls_remote_pattern(refname: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
@@ -442,7 +763,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Natural version comparison (`version:refname` / `v:refname`).
-fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let (mut i, mut j) = (0usize, 0usize);
@@ -1228,1418 +1549,6 @@ fn fetch_remote_archive(
             "Operation not supported by protocol (archive --remote over HTTP)",
         )),
     }
-}
-
-// ============================================================================
-// Placeholder client commands (filled in next edits)
-// ============================================================================
-
-// ============================================================================
-// 2. `remote` subcommand
-// ============================================================================
-
-fn cmd_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut repo = Repo::open(opts)?;
-
-    let mut verbose = false;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "-v" | "--verbose" => {
-                verbose = true;
-                idx += 1;
-            }
-            _ => break,
-        }
-    }
-
-    if idx >= args.len() {
-        return remote_list(&repo, verbose);
-    }
-
-    let sub = args[idx].as_str();
-    let rest = &args[idx + 1..];
-    match sub {
-        "add" => remote_add(&mut repo, opts, rest),
-        "rename" => remote_rename(&mut repo, rest),
-        "remove" | "rm" => remote_remove(&mut repo, rest),
-        "set-head" => remote_set_head(&repo, rest),
-        "set-branches" => remote_set_branches(&repo, rest),
-        "get-url" => remote_get_url(&repo, rest),
-        "set-url" => remote_set_url(&repo, rest),
-        "show" => remote_show(&repo, rest),
-        "prune" => remote_prune(&repo, rest),
-        "update" => remote_update(&mut repo, opts, rest),
-        other if other.starts_with('-') => Err(CliError::usage(format!(
-            "unknown option '{}' for remote",
-            other
-        ))),
-        other => Err(CliError::usage(format!(
-            "unknown subcommand: `{}`",
-            other
-        ))),
-    }
-}
-
-fn remote_fetch_urls(config: &Config, name: &str) -> Vec<String> {
-    let raw = config.get_all(&format!("remote.{}.url", name));
-    raw.into_iter()
-        .map(|u| rewrite_url_with_config(&u, config, false))
-        .collect()
-}
-
-fn remote_push_urls(config: &Config, name: &str) -> Vec<String> {
-    let push_raw = config.get_all(&format!("remote.{}.pushurl", name));
-    if !push_raw.is_empty() {
-        return push_raw
-            .into_iter()
-            .map(|u| rewrite_url_with_config(&u, config, false))
-            .collect();
-    }
-    let fetch_raw = config.get_all(&format!("remote.{}.url", name));
-    fetch_raw
-        .into_iter()
-        .map(|u| rewrite_url_with_config(&u, config, true))
-        .collect()
-}
-
-fn remote_list(repo: &Repo, verbose: bool) -> Result<i32, CliError> {
-    let remotes = Remote::list_all(repo.config())?;
-    for rem in remotes {
-        if !verbose {
-            println!("{}", rem.name);
-        } else {
-            let fetch_urls = remote_fetch_urls(repo.config(), &rem.name);
-            let push_urls = remote_push_urls(repo.config(), &rem.name);
-            if fetch_urls.is_empty() && push_urls.is_empty() {
-                println!("{}", rem.name);
-            } else {
-                for u in &fetch_urls {
-                    println!("{}\t{} (fetch)", rem.name, u);
-                }
-                for u in &push_urls {
-                    println!("{}\t{} (push)", rem.name, u);
-                }
-            }
-        }
-    }
-    Ok(0)
-}
-
-fn remote_add(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut tracks: Vec<String> = Vec::new();
-    let mut master: Option<String> = None;
-    let mut do_fetch = false;
-    let mut tag_opt: Option<&'static str> = None;
-    let mut mirror_mode: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if !end_opts {
-            match arg {
-                "--" => {
-                    end_opts = true;
-                    i += 1;
-                    continue;
-                }
-                "-f" | "--fetch" => {
-                    do_fetch = true;
-                    i += 1;
-                    continue;
-                }
-                "--tags" => {
-                    tag_opt = Some("--tags");
-                    i += 1;
-                    continue;
-                }
-                "--no-tags" => {
-                    tag_opt = Some("--no-tags");
-                    i += 1;
-                    continue;
-                }
-                "-t" | "--track" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or_else(|| CliError::usage("option '-t' requires a value"))?;
-                    tracks.push(v.clone());
-                    i += 1;
-                    continue;
-                }
-                "-m" | "--master" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or_else(|| CliError::usage("option '-m' requires a value"))?;
-                    master = Some(v.clone());
-                    i += 1;
-                    continue;
-                }
-                "--mirror" => {
-                    mirror_mode = Some("both".to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("-t") && other.len() > 2 => {
-                    tracks.push(other[2..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("--track=") => {
-                    tracks.push(other["--track=".len()..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("-m") && other.len() > 2 => {
-                    master = Some(other[2..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("--master=") => {
-                    master = Some(other["--master=".len()..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("--mirror=") => {
-                    let val = &other["--mirror=".len()..];
-                    if val != "fetch" && val != "push" {
-                        return Err(CliError::fatal(format!(
-                            "unknown mirror argument: {}",
-                            val
-                        )));
-                    }
-                    mirror_mode = Some(val.to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote add",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.to_string());
-        i += 1;
-    }
-
-    if positional.len() != 2 {
-        return Err(CliError::usage(
-            "usage: git remote add [<options>] <name> <url>",
-        ));
-    }
-    let name = &positional[0];
-    let url = &positional[1];
-
-    if mirror_mode.is_some() && !tracks.is_empty() {
-        return Err(CliError::fatal(
-            "specifying a track branch makes no sense with --mirror",
-        ));
-    }
-    if mirror_mode.is_some() && master.is_some() {
-        return Err(CliError::fatal(
-            "specifying a master branch makes no sense with --mirror",
-        ));
-    }
-
-    if Remote::from_config(repo.config(), name)?.is_some() {
-        return Err(CliError::new(
-            3,
-            format!("error: remote {} already exists.", name),
-        ));
-    }
-
-    let cfg_path = repo.paths().config_path();
-    crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.url", name), url, false)?;
-
-    match mirror_mode.as_deref() {
-        Some("both") => {
-            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
-            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
-        }
-        Some("fetch") => {
-            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &format!("remote.{}.fetch", name), "+refs/*:refs/*")?;
-        }
-        Some("push") => {
-            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.mirror", name), "true", true)?;
-        }
-        _ => {
-            if tracks.is_empty() {
-                crate::cmd::setup::add_config_in_file_fast(
-                    &cfg_path,
-                    &format!("remote.{}.fetch", name),
-                    &format!("+refs/heads/*:refs/remotes/{}/*", name),
-                )?;
-            } else {
-                for br in &tracks {
-                    crate::cmd::setup::add_config_in_file_fast(
-                        &cfg_path,
-                        &format!("remote.{}.fetch", name),
-                        &format!("+refs/heads/{}:refs/remotes/{}/{}", br, name, br),
-                    )?;
-                }
-            }
-        }
-    }
-
-    if let Some(topt) = tag_opt {
-        crate::cmd::setup::set_config_in_file_fast(&cfg_path, &format!("remote.{}.tagopt", name), topt, true)?;
-    }
-
-    if do_fetch {
-        // Re-open repo config so newly added remote is visible to fetch.
-        // Clear `-C` chdir entries since the process already changed directory when
-        // opening `repo` above (`t3406` #32).
-        let mut fresh_opts = opts.clone();
-        fresh_opts.chdirs.clear();
-        let fresh = Repo::open(&fresh_opts)?;
-        let fopts = FetchOptions {
-            protocol: protocol_from_config(fresh.config()),
-            ..FetchOptions::default()
-        };
-        let _ = fetch(
-            fresh.paths(),
-            fresh.odb(),
-            fresh.refs(),
-            fresh.config(),
-            name,
-            &fopts,
-        )?;
-    }
-
-    if let Some(m) = master {
-        let head_ref = RefName::new(&format!("refs/remotes/{}/HEAD", name))?;
-        let target = format!("refs/remotes/{}/{}", name, m);
-        repo.refs().set_symbolic(&head_ref, &target, None)?;
-    }
-
-    Ok(0)
-}
-
-fn remote_rename(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "--progress" | "--no-progress" => continue,
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote rename",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.clone());
-    }
-
-    if positional.len() != 2 {
-        return Err(CliError::usage("usage: git remote rename <old> <new>"));
-    }
-    let old_name = &positional[0];
-    let new_name = &positional[1];
-
-    let Some(old_remote) = Remote::from_config(repo.config(), old_name)? else {
-        return Err(CliError::new(
-            2,
-            format!("error: No such remote: '{}'", old_name),
-        ));
-    };
-    if old_name == new_name {
-        return Ok(0);
-    }
-    if Remote::from_config(repo.config(), new_name)?.is_some() {
-        return Err(CliError::new(
-            3,
-            format!("error: remote {} already exists.", new_name),
-        ));
-    }
-
-    let cfg_path = repo.paths().config_path();
-    let old_sec = format!("remote.{}", old_name);
-    let new_sec = format!("remote.{}", new_name);
-    Config::rename_section_in_file(&cfg_path, &old_sec, &new_sec)?;
-
-    // Rewrite default tracking refspecs pointing to `refs/remotes/<old>/`.
-    let old_prefix = format!("refs/remotes/{}/", old_name);
-    let new_prefix = format!("refs/remotes/{}/", new_name);
-    let updated_fetches: Vec<String> = old_remote
-        .fetch
-        .iter()
-        .map(|spec| {
-            if let Some((lhs, rhs)) = spec.split_once(':') {
-                if let Some(tail) = rhs.strip_prefix(&old_prefix) {
-                    return format!("{}:{}{}", lhs, new_prefix, tail);
-                }
-            }
-            spec.clone()
-        })
-        .collect();
-    if updated_fetches != old_remote.fetch {
-        let key = format!("remote.{}.fetch", new_name);
-        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
-        for f in &updated_fetches {
-            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, f)?;
-        }
-    }
-
-    // Rewrite `branch.<br>.remote` and `branch.<br>.pushRemote`.
-    for br in repo.config().subsections("branch") {
-        let rkey = format!("branch.{}.remote", br);
-        if repo.config().get(&rkey).as_deref() == Some(old_name.as_str()) {
-            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &rkey, new_name, true)?;
-        }
-        let pkey = format!("branch.{}.pushremote", br);
-        if repo.config().get(&pkey).as_deref() == Some(old_name.as_str()) {
-            crate::cmd::setup::set_config_in_file_fast(&cfg_path, &pkey, new_name, true)?;
-        }
-    }
-
-    // Rename remote-tracking refs under `refs/remotes/<old>/`.
-    let tracking_refs = repo.refs().list(&old_prefix)?;
-    let log_msg = format!("remote: renamed {} to {}", old_prefix, new_prefix);
-    let mut to_delete = Vec::new();
-    for entry in tracking_refs {
-        let old_ref = entry.name().as_str();
-        let Some(suffix) = old_ref.strip_prefix(&old_prefix) else {
-            continue;
-        };
-        let new_ref_str = format!("{}{}", new_prefix, suffix);
-        let new_ref = RefName::new(&new_ref_str)?;
-        match entry.value() {
-            RefValue::Direct(oid) => {
-                repo.refs()
-                    .update_no_deref(&new_ref, oid, None, Some(&log_msg))?;
-            }
-            RefValue::Symbolic(target) => {
-                let new_target = match target.strip_prefix(&old_prefix) {
-                    Some(t) => format!("{}{}", new_prefix, t),
-                    None => target.clone(),
-                };
-                repo.refs()
-                    .set_symbolic(&new_ref, &new_target, Some(&log_msg))?;
-            }
-        }
-        to_delete.push(entry.name().clone());
-    }
-    for old_r in to_delete {
-        let _ = repo.refs().delete(&old_r, None);
-    }
-
-    Ok(0)
-}
-
-fn remote_remove(repo: &mut Repo, args: &[String]) -> Result<i32, CliError> {
-    if args.len() != 1 {
-        return Err(CliError::usage("usage: git remote remove <name>"));
-    }
-    let name = &args[0];
-    if Remote::from_config(repo.config(), name)?.is_none() {
-        return Err(CliError::new(
-            2,
-            format!("error: No such remote: '{}'", name),
-        ));
-    }
-
-    let cfg_path = repo.paths().config_path();
-    Config::remove_section_in_file(&cfg_path, &format!("remote.{}", name))?;
-
-    for br in repo.config().subsections("branch") {
-        let rkey = format!("branch.{}.remote", br);
-        if repo.config().get(&rkey).as_deref() == Some(name.as_str()) {
-            let _ = crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &rkey, true);
-            let _ = crate::cmd::setup::unset_config_in_file_fast(
-                &cfg_path,
-                &format!("branch.{}.merge", br),
-                true,
-            );
-        }
-        let pkey = format!("branch.{}.pushremote", br);
-        if repo.config().get(&pkey).as_deref() == Some(name.as_str()) {
-            let _ = crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &pkey, true);
-        }
-    }
-
-    let prefix = format!("refs/remotes/{}/", name);
-    let tracking = repo.refs().list(&prefix)?;
-    for entry in tracking {
-        let _ = repo.refs().delete(entry.name(), None);
-    }
-
-    Ok(0)
-}
-
-fn remote_set_head(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut opt_auto = false;
-    let mut opt_delete = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "-a" | "--auto" => {
-                    opt_auto = true;
-                    continue;
-                }
-                "-d" | "--delete" => {
-                    opt_delete = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote set-head",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.clone());
-    }
-
-    if opt_auto && opt_delete {
-        return Err(CliError::usage(
-            "cannot specify both --auto and --delete",
-        ));
-    }
-    let Some(name) = positional.first() else {
-        return Err(CliError::usage(
-            "usage: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)",
-        ));
-    };
-    let Some(rem) = Remote::from_config(repo.config(), name)? else {
-        return Err(CliError::new(
-            2,
-            format!("error: No such remote: '{}'", name),
-        ));
-    };
-
-    let head_ref_name = format!("refs/remotes/{}/HEAD", name);
-    let head_ref = RefName::new(&head_ref_name)?;
-
-    if opt_delete {
-        if positional.len() != 1 {
-            return Err(CliError::usage("usage: git remote set-head <name> -d"));
-        }
-        if repo.refs().read(&head_ref_name)?.is_some() {
-            repo.refs().delete(&head_ref, None)?;
-        }
-        return Ok(0);
-    }
-
-    if opt_auto {
-        if positional.len() != 1 {
-            return Err(CliError::usage("usage: git remote set-head <name> -a"));
-        }
-        let url = rem
-            .effective_fetch_url(repo.config())
-            .ok_or_else(|| CliError::fatal(format!("remote '{}' has no URL", name)))?;
-        let fopts = FetchOptions {
-            protocol: protocol_from_config(repo.config()),
-            ..FetchOptions::default()
-        };
-        let remote_refs = ls_remote(&url, &fopts)?;
-        let branch = resolve_head_branch_from_remote_refs(&remote_refs).ok_or_else(|| {
-            CliError::fatal(format!("Cannot determine remote HEAD for '{}'", name))
-        })?;
-        let target = format!("refs/remotes/{}/{}", name, branch);
-        repo.refs().set_symbolic(&head_ref, &target, None)?;
-        println!("{}/HEAD set to {}", name, branch);
-        return Ok(0);
-    }
-
-    if positional.len() != 2 {
-        return Err(CliError::usage(
-            "usage: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)",
-        ));
-    }
-    let branch = &positional[1];
-    let target = format!("refs/remotes/{}/{}", name, branch);
-    if repo.refs().resolve(&target)?.is_none() {
-        return Err(CliError::fatal(format!(
-            "Not a valid ref: {}",
-            target
-        )));
-    }
-    repo.refs().set_symbolic(&head_ref, &target, None)?;
-    Ok(0)
-}
-
-fn resolve_head_branch_from_remote_refs(remote_refs: &[RemoteRef]) -> Option<String> {
-    if let Some(head) = remote_refs.iter().find(|r| r.name == "HEAD") {
-        if let Some(ref sym) = head.symref_target {
-            if let Some(br) = sym.strip_prefix("refs/heads/") {
-                return Some(br.to_string());
-            }
-        }
-        if !head.id.is_null() {
-            if let Some(matched) = remote_refs
-                .iter()
-                .find(|r| r.name.starts_with("refs/heads/") && r.id == head.id)
-            {
-                return matched.name.strip_prefix("refs/heads/").map(str::to_string);
-            }
-        }
-    }
-    None
-}
-
-fn remote_set_branches(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut add_mode = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "--add" => {
-                    add_mode = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote set-branches",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.clone());
-    }
-
-    if positional.len() < 2 {
-        return Err(CliError::usage(
-            "usage: git remote set-branches [--add] <name> <branch>...",
-        ));
-    }
-    let name = &positional[0];
-    if Remote::from_config(repo.config(), name)?.is_none() {
-        return Err(CliError::new(
-            2,
-            format!("error: No such remote: '{}'", name),
-        ));
-    }
-
-    let cfg_path = repo.paths().config_path();
-    let key = format!("remote.{}.fetch", name);
-    if !add_mode {
-        let _ = crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
-    }
-    for br in &positional[1..] {
-        let spec = format!("+refs/heads/{}:refs/remotes/{}/{}", br, name, br);
-        crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &spec)?;
-    }
-
-    Ok(0)
-}
-
-fn remote_get_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut push_mode = false;
-    let mut all_mode = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "--push" => {
-                    push_mode = true;
-                    continue;
-                }
-                "--all" => {
-                    all_mode = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote get-url",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.clone());
-    }
-
-    if positional.len() != 1 {
-        return Err(CliError::usage(
-            "usage: git remote get-url [--push] [--all] <name>",
-        ));
-    }
-    let name = &positional[0];
-    if Remote::from_config(repo.config(), name)?.is_none() {
-        return Err(CliError::new(
-            2,
-            format!("error: No such remote '{}'", name),
-        ));
-    }
-
-    let urls = if push_mode {
-        remote_push_urls(repo.config(), name)
-    } else {
-        remote_fetch_urls(repo.config(), name)
-    };
-    if urls.is_empty() {
-        return Err(CliError::fatal(format!(
-            "no URL configured for remote '{}'",
-            name
-        )));
-    }
-    if all_mode {
-        for u in urls {
-            println!("{}", u);
-        }
-    } else {
-        println!("{}", urls[0]);
-    }
-    Ok(0)
-}
-
-fn remote_set_url(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut push_mode = false;
-    let mut add_mode = false;
-    let mut delete_mode = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "--push" => {
-                    push_mode = true;
-                    continue;
-                }
-                "--add" => {
-                    add_mode = true;
-                    continue;
-                }
-                "--delete" => {
-                    delete_mode = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote set-url",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.clone());
-    }
-
-    if add_mode && delete_mode {
-        return Err(CliError::usage(
-            "--add --delete doesn't make sense",
-        ));
-    }
-
-    if positional.len() < 2 || positional.len() > 3 {
-        return Err(CliError::usage(
-            "usage: git remote set-url [--push] <name> <newurl> [<oldurl>]",
-        ));
-    }
-
-    let name = &positional[0];
-    if Remote::from_config(repo.config(), name)?.is_none() {
-        return Err(CliError::new(
-            2,
-            format!("error: No such remote '{}'", name),
-        ));
-    }
-
-    let cfg_path = repo.paths().config_path();
-    let key = if push_mode {
-        format!("remote.{}.pushurl", name)
-    } else {
-        format!("remote.{}.url", name)
-    };
-
-    if add_mode {
-        if positional.len() != 2 {
-            return Err(CliError::usage(
-                "usage: git remote set-url --add [--push] <name> <newurl>",
-            ));
-        }
-        crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &positional[1])?;
-        return Ok(0);
-    }
-
-    let existing = repo.config().get_all(&key);
-
-    if delete_mode {
-        if positional.len() != 2 {
-            return Err(CliError::usage(
-                "usage: git remote set-url --delete [--push] <name> <url>",
-            ));
-        }
-        let pat = &positional[1];
-        let remaining: Vec<String> = existing
-            .iter()
-            .filter(|u| !simple_url_matches(u, pat))
-            .cloned()
-            .collect();
-        if remaining.len() == existing.len() {
-            return Err(CliError::fatal(format!(
-                "No such URL found: {}",
-                pat
-            )));
-        }
-        if !push_mode && remaining.is_empty() {
-            return Err(CliError::fatal(
-                "Will not delete all non-push URLs",
-            ));
-        }
-        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
-        for u in remaining {
-            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &u)?;
-        }
-        return Ok(0);
-    }
-
-    let new_url = &positional[1];
-    if let Some(old_pat) = positional.get(2) {
-        let mut matched = false;
-        let updated: Vec<String> = existing
-            .iter()
-            .map(|u| {
-                if simple_url_matches(u, old_pat) {
-                    matched = true;
-                    new_url.clone()
-                } else {
-                    u.clone()
-                }
-            })
-            .collect();
-        if !matched {
-            return Err(CliError::fatal(format!(
-                "No such URL found: {}",
-                old_pat
-            )));
-        }
-        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
-        for u in updated {
-            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &u)?;
-        }
-    } else if existing.len() <= 1 {
-        crate::cmd::setup::set_config_in_file_fast(&cfg_path, &key, new_url, true)?;
-    } else {
-        // Replace first URL, preserve remaining.
-        let mut updated = existing;
-        updated[0] = new_url.clone();
-        crate::cmd::setup::unset_config_in_file_fast(&cfg_path, &key, true)?;
-        for u in updated {
-            crate::cmd::setup::add_config_in_file_fast(&cfg_path, &key, &u)?;
-        }
-    }
-
-    Ok(0)
-}
-
-/// Matches an existing URL against an `<oldurl>` pattern (exact match, substring, or basic regex anchors `^`/`$`).
-fn simple_url_matches(url: &str, pat: &str) -> bool {
-    if url == pat {
-        return true;
-    }
-    let anchored_start = pat.starts_with('^');
-    let anchored_end = pat.ends_with('$');
-    let core = pat
-        .strip_prefix('^')
-        .unwrap_or(pat)
-        .strip_suffix('$')
-        .unwrap_or(pat.strip_prefix('^').unwrap_or(pat));
-    match (anchored_start, anchored_end) {
-        (true, true) => url == core,
-        (true, false) => url.starts_with(core),
-        (false, true) => url.ends_with(core),
-        (false, false) => url.contains(core),
-    }
-}
-
-fn remote_show(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut no_query = false;
-    let mut names: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "-n" => {
-                    no_query = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote show",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        names.push(arg.clone());
-    }
-
-    if names.is_empty() {
-        return remote_list(repo, false);
-    }
-
-    for name in &names {
-        let Some(rem) = Remote::from_config(repo.config(), name)? else {
-            return Err(CliError::fatal(format!(
-                "'{}' does not appear to be a git repository",
-                name
-            )));
-        };
-        let fetch_url = rem
-            .effective_fetch_url(repo.config())
-            .unwrap_or_else(|| "(no URL)".to_string());
-        let push_url = rem
-            .effective_push_url(repo.config())
-            .unwrap_or_else(|| fetch_url.clone());
-
-        println!("* remote {}", name);
-        println!("  Fetch URL: {}", fetch_url);
-        println!("  Push  URL: {}", push_url);
-
-        if no_query {
-            println!("  HEAD branch: (not queried)");
-            let specs = rem.fetch_specs()?;
-            let tracking = repo.refs().list(&format!("refs/remotes/{}/", name))?;
-            if !tracking.is_empty() {
-                println!("  Remote branches: (status not queried)");
-                for entry in tracking {
-                    if matches!(entry.value(), RefValue::Symbolic(_)) {
-                        continue;
-                    }
-                    let short = entry
-                        .name()
-                        .as_str()
-                        .strip_prefix(&format!("refs/remotes/{}/", name))
-                        .unwrap_or(entry.name().as_str());
-                    let _ = &specs;
-                    println!("    {}", short);
-                }
-            }
-        } else {
-            let fopts = FetchOptions {
-                protocol: protocol_from_config(repo.config()),
-                ..FetchOptions::default()
-            };
-            let remote_refs = ls_remote(&fetch_url, &fopts)?;
-            let head_br = resolve_head_branch_from_remote_refs(&remote_refs)
-                .unwrap_or_else(|| "(unknown)".to_string());
-            println!("  HEAD branch: {}", head_br);
-
-            let specs = rem.fetch_specs()?;
-            let remote_heads: BTreeSet<String> = remote_refs
-                .iter()
-                .filter_map(|r| r.name.strip_prefix("refs/heads/").map(str::to_string))
-                .collect();
-
-            let mut statuses: BTreeMap<String, &'static str> = BTreeMap::new();
-            for br in &remote_heads {
-                let full = format!("refs/heads/{}", br);
-                if let Some((dst, _)) = map_ref_with_specs(&specs, &full) {
-                    if repo.refs().resolve(&dst)?.is_some() {
-                        statuses.insert(br.clone(), "tracked");
-                    } else {
-                        statuses.insert(br.clone(), "new (next fetch will store in remotes/origin)");
-                    }
-                } else {
-                    statuses.insert(br.clone(), "new (untracked)");
-                }
-            }
-
-            let local_prefix = format!("refs/remotes/{}/", name);
-            for entry in repo.refs().list(&local_prefix)? {
-                if matches!(entry.value(), RefValue::Symbolic(_)) {
-                    continue;
-                }
-                if let Some(br) = entry.name().as_str().strip_prefix(&local_prefix) {
-                    if !remote_heads.contains(br) {
-                        statuses.insert(br.to_string(), "stale (use 'git remote prune' to remove)");
-                    }
-                }
-            }
-
-            if !statuses.is_empty() {
-                println!("  Remote branches:");
-                for (br, st) in statuses {
-                    println!("    {:<30} {}", br, st);
-                }
-            }
-        }
-
-        // Local branches configured for `git pull`.
-        let mut pull_branches = Vec::new();
-        for br in repo.config().subsections("branch") {
-            if repo
-                .config()
-                .get(&format!("branch.{}.remote", br))
-                .as_deref()
-                == Some(name.as_str())
-            {
-                if let Some(merge_ref) = repo.config().get(&format!("branch.{}.merge", br)) {
-                    let target = short_ref_display(&merge_ref).to_string();
-                    pull_branches.push((br, target));
-                }
-            }
-        }
-        if !pull_branches.is_empty() {
-            println!("  Local branches configured for 'git pull':");
-            for (br, target) in pull_branches {
-                println!("    {} merges with remote {}", br, target);
-            }
-        }
-    }
-
-    Ok(0)
-}
-
-fn remote_prune(repo: &Repo, args: &[String]) -> Result<i32, CliError> {
-    let mut dry_run = false;
-    let mut names: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "-n" | "--dry-run" => {
-                    dry_run = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote prune",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        names.push(arg.clone());
-    }
-
-    if names.is_empty() {
-        return Err(CliError::usage(
-            "usage: git remote prune [--dry-run] <name>...",
-        ));
-    }
-
-    for name in &names {
-        let Some(rem) = Remote::from_config(repo.config(), name)? else {
-            return Err(CliError::fatal(format!(
-                "'{}' does not appear to be a git repository",
-                name
-            )));
-        };
-        let url = rem
-            .effective_fetch_url(repo.config())
-            .ok_or_else(|| CliError::fatal(format!("remote '{}' has no URL", name)))?;
-        let fopts = FetchOptions {
-            protocol: protocol_from_config(repo.config()),
-            ..FetchOptions::default()
-        };
-        let remote_refs = ls_remote(&url, &fopts)?;
-        let remote_set: HashSet<&str> = remote_refs
-            .iter()
-            .filter(|r| !r.id.is_null())
-            .map(|r| r.name.as_str())
-            .collect();
-
-        let specs = rem.fetch_specs()?;
-        let local_refs = repo.refs().list("refs/")?;
-        let mut pruned: Vec<RefName> = Vec::new();
-
-        for entry in local_refs {
-            if matches!(entry.value(), RefValue::Symbolic(_)) {
-                continue;
-            }
-            let local_name = entry.name().as_str();
-            for spec in &specs {
-                if spec.negative || spec.is_delete() || spec.dst.is_empty() {
-                    continue;
-                }
-                if let Some(src) = spec.map_reverse(local_name) {
-                    if !remote_set.contains(src.as_str()) {
-                        pruned.push(entry.name().clone());
-                    }
-                    break;
-                }
-            }
-        }
-
-        if !pruned.is_empty() {
-            println!("Pruning {}", name);
-            println!("URL: {}", url);
-            for r in &pruned {
-                let short = short_ref_display(r.as_str());
-                if dry_run {
-                    println!(" * [would prune] {}", short);
-                } else {
-                    repo.refs().delete(r, None)?;
-                    println!(" * [pruned] {}", short);
-                }
-            }
-        }
-    }
-
-    Ok(0)
-}
-
-fn remote_update(repo: &mut Repo, opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut prune = false;
-    let mut targets: Vec<String> = Vec::new();
-    let mut end_opts = false;
-
-    for arg in args {
-        if !end_opts {
-            match arg.as_str() {
-                "--" => {
-                    end_opts = true;
-                    continue;
-                }
-                "-p" | "--prune" => {
-                    prune = true;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for remote update",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        targets.push(arg.clone());
-    }
-
-    let mut remotes_to_fetch: Vec<String> = Vec::new();
-    if targets.is_empty() {
-        let default_vals = repo.config().get_all("remotes.default");
-        if !default_vals.is_empty() {
-            for val in default_vals {
-                for item in val.split_whitespace() {
-                    remotes_to_fetch.push(item.to_string());
-                }
-            }
-        } else {
-            for rem in Remote::list_all(repo.config())? {
-                let skip = config_bool(
-                    repo.config(),
-                    &format!("remote.{}.skipdefaultupdate", rem.name),
-                    false,
-                );
-                if !skip {
-                    remotes_to_fetch.push(rem.name);
-                }
-            }
-        }
-    } else {
-        for t in targets {
-            let grp_vals = repo.config().get_all(&format!("remotes.{}", t));
-            if !grp_vals.is_empty() {
-                for val in grp_vals {
-                    for item in val.split_whitespace() {
-                        remotes_to_fetch.push(item.to_string());
-                    }
-                }
-            } else {
-                remotes_to_fetch.push(t);
-            }
-        }
-    }
-
-    for rname in remotes_to_fetch {
-        println!("Fetching {}", rname);
-        let mut fargs = Vec::new();
-        if prune {
-            fargs.push("--prune".to_string());
-        }
-        fargs.push(rname);
-        cmd_fetch(opts, &fargs)?;
-    }
-
-    Ok(0)
-}
-
-// ============================================================================
-// 3. `ls-remote` subcommand
-// ============================================================================
-
-fn cmd_ls_remote(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
-    let mut heads_only = false;
-    let mut tags_only = false;
-    let mut refs_only = false;
-    let mut show_symref = false;
-    let mut get_url_only = false;
-    let mut exit_code_mode = false;
-    let mut sort_key: Option<String> = None;
-    let mut upload_pack_exec: Option<String> = None;
-    let mut _quiet = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if !end_opts {
-            match arg {
-                "--" => {
-                    end_opts = true;
-                    i += 1;
-                    continue;
-                }
-                "-h" | "--heads" => {
-                    heads_only = true;
-                    i += 1;
-                    continue;
-                }
-                "-t" | "--tags" => {
-                    tags_only = true;
-                    i += 1;
-                    continue;
-                }
-                "--refs" => {
-                    refs_only = true;
-                    i += 1;
-                    continue;
-                }
-                "--symref" => {
-                    show_symref = true;
-                    i += 1;
-                    continue;
-                }
-                "--get-url" => {
-                    get_url_only = true;
-                    i += 1;
-                    continue;
-                }
-                "--exit-code" => {
-                    exit_code_mode = true;
-                    i += 1;
-                    continue;
-                }
-                "-q" | "--quiet" => {
-                    _quiet = true;
-                    i += 1;
-                    continue;
-                }
-                "--sort" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or_else(|| CliError::usage("option '--sort' requires a value"))?;
-                    sort_key = Some(v.clone());
-                    i += 1;
-                    continue;
-                }
-                "--upload-pack" | "--exec" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or_else(|| CliError::usage("option '--upload-pack' requires a value"))?;
-                    upload_pack_exec = Some(v.clone());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("--sort=") => {
-                    sort_key = Some(other["--sort=".len()..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("--upload-pack=") => {
-                    upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with("--exec=") => {
-                    upload_pack_exec = Some(other["--exec=".len()..].to_string());
-                    i += 1;
-                    continue;
-                }
-                other if other.starts_with('-') => {
-                    return Err(CliError::usage(format!(
-                        "unknown option '{}' for ls-remote",
-                        other
-                    )));
-                }
-                _ => {}
-            }
-        }
-        positional.push(arg.to_string());
-        i += 1;
-    }
-
-    let maybe_repo = Repo::discover_optional(opts)?;
-    let config = match &maybe_repo {
-        Some(r) => r.config().clone(),
-        None => Repo::open_with_config_only(opts)?,
-    };
-
-    let (remote_arg, patterns): (String, Vec<String>) = if let Some(first) = positional.first() {
-        (first.clone(), positional[1..].to_vec())
-    } else if let Some(ref r) = maybe_repo {
-        let default_rem = default_fetch_remote_name(r.refs(), r.config()).ok_or_else(|| {
-            CliError::fatal(
-                "No remote configured to list refs from.",
-            )
-        })?;
-        (default_rem, Vec::new())
-    } else {
-        return Err(CliError::fatal(
-            "No remote configured to list refs from.",
-        ));
-    };
-
-    let resolved_url = if let Some(rem) = Remote::from_config(&config, &remote_arg)? {
-        rem.effective_fetch_url(&config)
-            .unwrap_or_else(|| remote_arg.clone())
-    } else {
-        rewrite_url_with_config(&remote_arg, &config, false)
-    };
-
-    if get_url_only {
-        println!("{}", resolved_url);
-        return Ok(0);
-    }
-
-    let strict_upload_pack = upload_pack_is_strict(upload_pack_exec.as_deref());
-    let parsed = match parse_url(&resolved_url)? {
-        Url::Local { path } => {
-            let gd = resolve_local_repo_path(Path::new(&path), strict_upload_pack)?;
-            let abs = absolutize_path(&gd)?;
-            Url::Local {
-                path: abs.to_string_lossy().into_owned(),
-            }
-        }
-        Url::File { path } => {
-            let gd = resolve_local_repo_path(Path::new(&path), strict_upload_pack)?;
-            let abs = absolutize_path(&gd)?;
-            Url::File {
-                path: abs.to_string_lossy().into_owned(),
-            }
-        }
-        other => other,
-    };
-    let proto = protocol_from_config(&config);
-    let mut transport = connect_for_service(&parsed, Service::UploadPack, proto)?;
-    let mut refs = transport.refs()?;
-
-    // Filter by `--heads`, `--tags`, `--refs`.
-    refs.retain(|r| {
-        if heads_only || tags_only {
-            let is_head = r.name.starts_with("refs/heads/");
-            let is_tag = r.name.starts_with("refs/tags/");
-            (heads_only && is_head) || (tags_only && is_tag)
-        } else if refs_only {
-            r.name.starts_with("refs/")
-        } else {
-            true
-        }
-    });
-
-    // Filter by patterns.
-    if !patterns.is_empty() {
-        refs.retain(|r| {
-            patterns
-                .iter()
-                .any(|p| matches_ls_remote_pattern(&r.name, p))
-        });
-    }
-
-    // Sort refs according to `--sort=<key>` (or default refname order with HEAD first).
-    if let Some(ref key) = sort_key {
-        let (desc, field) = match key.strip_prefix('-') {
-            Some(f) => (true, f),
-            None => (false, key.as_str()),
-        };
-        refs.sort_by(|a, b| {
-            let ord = match field {
-                "refname" => a.name.cmp(&b.name),
-                "version:refname" | "v:refname" => version_cmp(&a.name, &b.name),
-                "objectname" => a.id.to_hex().cmp(&b.id.to_hex()),
-                _ => a.name.cmp(&b.name),
-            };
-            if desc { ord.reverse() } else { ord }
-        });
-    } else {
-        refs.sort_by(|a, b| {
-            let a_head = a.name == "HEAD";
-            let b_head = b.name == "HEAD";
-            match (a_head, b_head) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => a.name.cmp(&b.name),
-            }
-        });
-    }
-
-    let mut emitted = 0usize;
-    for r in &refs {
-        if show_symref {
-            if let Some(ref target) = r.symref_target {
-                println!("ref: {}\t{}", target, r.name);
-                emitted += 1;
-            }
-        }
-        if !r.id.is_null() {
-            println!("{}\t{}", r.id.to_hex(), r.name);
-            emitted += 1;
-            if !refs_only {
-                if let Some(peeled) = r.peeled {
-                    println!("{}\t{}^{{}}", peeled.to_hex(), r.name);
-                    emitted += 1;
-                }
-            }
-        }
-    }
-
-    if exit_code_mode && emitted == 0 {
-        return Ok(2);
-    }
-    Ok(0)
 }
 
 // ============================================================================
@@ -3449,6 +2358,22 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             if alt_path.exists() {
                 fs::remove_file(&alt_path)?;
             }
+        }
+
+        // Handle `--filter=<spec>`: record promisor + partialCloneFilter config on origin.
+        if let Some(ref filter) = filter_spec {
+            crate::cmd::setup::set_config_in_file_fast(
+                &paths.config_path(),
+                &format!("remote.{}.promisor", origin_name),
+                "true",
+                true,
+            )?;
+            crate::cmd::setup::set_config_in_file_fast(
+                &paths.config_path(),
+                &format!("remote.{}.partialclonefilter", origin_name),
+                filter,
+                true,
+            )?;
         }
 
         // Verify transport-cloned object connectivity (catches misnamed/missing objects sent
@@ -4427,7 +3352,7 @@ fn run_single_fetch(
     Ok(())
 }
 
-fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
 
     let mut fetch_all = false;
@@ -4705,7 +3630,12 @@ fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     {
         (first.clone(), positional[1..].to_vec())
     } else {
-        let def = default_fetch_remote_name(repo.refs(), repo.config()).ok_or_else(|| {
+        let def = default_fetch_remote_name(
+            repo.refs(),
+            repo.config(),
+            Some(repo.paths().common_dir()),
+        )
+        .ok_or_else(|| {
             CliError::fatal("No remote repository specified. Please, specify either a URL or a remote name from which new revisions should be fetched.")
         })?;
         (def, Vec::new())
@@ -5038,6 +3968,120 @@ fn qualify_push_ref_for_lease(name: &str) -> String {
     }
 }
 
+/// Enforces Git's unqualified `<dst>` refspec DWIM check & advice (`t5505` #110–#111):
+/// when pushing `<src>:<dst>` with an unqualified `<dst>` that does not unambiguously
+/// match an existing remote ref, `<src>` must be a ref under `refs/heads/` or
+/// `refs/tags/`; otherwise fail with Git's `error: The destination you ...` diagnostic
+/// and conditional `advice.pushUnqualifiedRefName` hint.
+fn validate_unqualified_push_dsts(
+    repo: &Repo,
+    refspecs: &[String],
+    remote_refs: &HashMap<String, ObjectId>,
+) -> Result<(), CliError> {
+    let show_advice = config_bool(repo.config(), "advice.pushunqualifiedrefname", true);
+    for raw in refspecs {
+        let Ok(spec) = parse_refspec(raw) else {
+            continue;
+        };
+        if spec.negative || spec.is_delete() || spec.wildcard || spec.dst.is_empty() {
+            continue;
+        }
+        if spec.dst.starts_with("refs/") || spec.dst == "HEAD" {
+            continue;
+        }
+        let head_cand = format!("refs/heads/{}", spec.dst);
+        let tag_cand = format!("refs/tags/{}", spec.dst);
+        let has_head = remote_refs.contains_key(&head_cand);
+        let has_tag = remote_refs.contains_key(&tag_cand);
+        if has_head ^ has_tag {
+            continue;
+        }
+
+        // Check if `<src>` unambiguously resolves to a local ref under `refs/heads/` or `refs/tags/`.
+        let src_is_branch_or_tag = if spec.src == "HEAD" {
+            matches!(
+                repo.refs().read_head()?,
+                Head::Attached { refname, .. } if refname.starts_with("refs/heads/")
+            )
+        } else if spec.src.starts_with("refs/heads/") || spec.src.starts_with("refs/tags/") {
+            repo.refs().resolve(&spec.src)?.is_some()
+        } else if spec.src.starts_with("refs/") {
+            false
+        } else {
+            let local_head = repo
+                .refs()
+                .resolve(&format!("refs/heads/{}", spec.src))?
+                .is_some();
+            let local_tag = repo
+                .refs()
+                .resolve(&format!("refs/tags/{}", spec.src))?
+                .is_some();
+            local_head || local_tag
+        };
+
+        if src_is_branch_or_tag {
+            continue;
+        }
+
+        // Resolve `<src>` object kind (if resolvable) for tailored hint text.
+        let src_oid = repo
+            .refs()
+            .resolve(&spec.src)?
+            .or_else(|| resolve_rev(repo, &spec.src).ok());
+        let Some(oid) = src_oid else {
+            // Let downstream `push()` emit `src refspec '...' does not match any`.
+            continue;
+        };
+
+        let mut msg = format!(
+            "error: The destination you provided is not a full refname (i.e.,\n\
+             starting with \"refs/\"). We tried to guess what you meant by:\n\
+             \n\
+             - Looking for a ref that matches '{}' on the remote side.\n\
+             - Checking if the <src> being pushed ('{}')\n\
+               is a ref in \"refs/{{heads,tags}}/\". If so we add a corresponding\n\
+               refs/{{heads,tags}}/ prefix on the remote side.\n\
+             \n\
+             Neither worked, so we gave up. You must fully qualify the ref.",
+            spec.dst, spec.src
+        );
+
+        if show_advice {
+            if let Ok(Some(obj)) = repo.odb().read(&oid) {
+                let hint = match obj.kind() {
+                    ObjectKind::Commit => format!(
+                        "\nhint: The <src> part of the refspec is a commit object.\n\
+                         hint: Did you mean to create a new branch by pushing to\n\
+                         hint: '{}:refs/heads/{}'?",
+                        spec.src, spec.dst
+                    ),
+                    ObjectKind::Tag => format!(
+                        "\nhint: The <src> part of the refspec is a tag object.\n\
+                         hint: Did you mean to create a new tag by pushing to\n\
+                         hint: '{}:refs/tags/{}'?",
+                        spec.src, spec.dst
+                    ),
+                    ObjectKind::Tree => format!(
+                        "\nhint: The <src> part of the refspec is a tree object.\n\
+                         hint: Did you mean to tag a new tree by pushing to\n\
+                         hint: '{}:refs/tags/{}'?",
+                        spec.src, spec.dst
+                    ),
+                    ObjectKind::Blob => format!(
+                        "\nhint: The <src> part of the refspec is a blob object.\n\
+                         hint: Did you mean to tag a new blob by pushing to\n\
+                         hint: '{}:refs/tags/{}'?",
+                        spec.src, spec.dst
+                    ),
+                };
+                msg.push_str(&hint);
+            }
+        }
+        return Err(CliError::new(1, msg));
+    }
+    Ok(())
+}
+
 fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let repo = Repo::open(opts)?;
 
@@ -5271,7 +4315,12 @@ fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     } else if let Some(r) = repo_opt {
         (r, Vec::new())
     } else {
-        let def = default_push_remote_name(repo.refs(), repo.config()).ok_or_else(|| {
+        let def = default_push_remote_name(
+            repo.refs(),
+            repo.config(),
+            Some(repo.paths().common_dir()),
+        )
+        .ok_or_else(|| {
             CliError::fatal("No configured push destination.")
         })?;
         (def, Vec::new())
@@ -5469,7 +4518,11 @@ fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 let is_triangular = match br_remote.as_deref() {
                     Some(br_rem) => br_rem != remote_name.as_str(),
                     None => {
-                        let fetch_def = default_fetch_remote_name(repo.refs(), repo.config());
+                        let fetch_def = default_fetch_remote_name(
+                            repo.refs(),
+                            repo.config(),
+                            Some(repo.paths().common_dir()),
+                        );
                         fetch_def.as_deref().is_some_and(|f| f != remote_name.as_str())
                     }
                 };
@@ -5671,6 +4724,10 @@ fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                 }
             }
         }
+    }
+
+    if !delete && !mirror {
+        validate_unqualified_push_dsts(&repo, &refspecs, &before_remote_map)?;
     }
 
     let popts = PushOptions {

@@ -24,7 +24,7 @@ use crate::repo::Repo;
 use rgit_hash_zlib::InflateStream;
 use rgit_object::{Commit, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::Odb;
-use rgit_refs_config::Head;
+use rgit_refs_config::{Head, RefValue};
 use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{
     grep_bytes, merge_base_all, peel, peel_to_non_tag, GrepOptions, IndexView, RevSpec,
@@ -1010,6 +1010,29 @@ fn resolve_ref_dwim_oid(repo: &Repo, name: &str) -> Result<Option<ObjectId>, Cli
     Ok(None)
 }
 
+fn find_dangling_dwim_symref(repo: &Repo, name: &str) -> Option<String> {
+    if name == "FETCH_HEAD" || name.contains("@{") || name == "@" {
+        return None;
+    }
+    let refs = repo.refs();
+    let candidates = [
+        name.to_string(),
+        format!("refs/{}", name),
+        format!("refs/tags/{}", name),
+        format!("refs/heads/{}", name),
+        format!("refs/remotes/{}", name),
+        format!("refs/remotes/{}/HEAD", name),
+    ];
+    for cand in candidates {
+        if matches!(refs.read(&cand), Ok(Some(RefValue::Symbolic(_))))
+            && matches!(refs.resolve(&cand), Ok(None))
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn resolve_base_with_hint(
     repo: &Repo,
     base: &str,
@@ -1105,6 +1128,11 @@ fn resolve_base_with_hint(
             {
                 Err(RevResolveErr::Fatal(e))
             } else {
+                if emit_diag {
+                    if let Some(dangling) = find_dangling_dwim_symref(repo, base) {
+                        eprintln!("warning: ignoring dangling symref {}", dangling);
+                    }
+                }
                 Err(RevResolveErr::NotFound(e))
             }
         }
