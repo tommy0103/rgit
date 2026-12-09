@@ -6,12 +6,15 @@ use crate::cmd::merge::{empty_tree_oid, flatten_tree_leaves};
 use crate::cmd::merge_ort::{
     apply_merge_to_worktree_cli, merge_commits_cli, merge_trees_cli, parse_cli_merge_opts,
 };
-use crate::cmd::merge_rename::normalize_merge_recursive_rename_delete;
+use crate::cmd::merge_rename::{
+    normalize_merge_recursive_df_conflicts, normalize_merge_recursive_rename_delete,
+    normalize_merge_recursive_rename_rename_2to1,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::Index;
 use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, MergeFavor, MergeStatus};
-use rgit_object::ObjectId;
+use rgit_object::{Commit, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_revwalk_diff::{diff_blobs, DiffOptions, LineKind};
 use std::cmp::Ordering;
@@ -702,26 +705,72 @@ pub(crate) fn cmd_merge_recursive(
         cli_opts.favor = default_favor;
     }
 
+    let verbosity = resolve_merge_verbosity(repo.config());
     let h_tree = peel_to_tree(repo.odb(), &head_oid)?;
     let r_tree = peel_to_tree(repo.odb(), &remote_oid)?;
 
-    let mut result = if bases.is_empty() {
-        merge_trees_cli(&repo, None, &h_tree, &r_tree, &cli_opts)?
-    } else if bases.len() == 1 {
-        let b_oid = resolve_rev(&repo, &bases[0])?;
+    // Resolve all explicit base specs up front so verbosity>=4 can report every base name
+    // (trees as `virtual <oid>`, commits as `<short> <subject>`), matching `merge-recursive.c`.
+    let mut resolved_bases: Vec<(ObjectId, ObjectKind, ObjectId)> = Vec::with_capacity(bases.len());
+    for b_spec in &bases {
+        let b_oid = resolve_rev(&repo, b_spec)?;
+        let kind = repo
+            .odb()
+            .read(&b_oid)?
+            .map(|obj| obj.kind())
+            .unwrap_or(ObjectKind::Tree);
         let b_tree = peel_to_tree(repo.odb(), &b_oid)?;
-        merge_trees_cli(&repo, Some(&b_tree), &h_tree, &r_tree, &cli_opts)?
+        resolved_bases.push((b_oid, kind, b_tree));
+    }
+
+    if verbosity >= 4 {
+        println!(
+            "found {} common ancestor{}:",
+            resolved_bases.len(),
+            if resolved_bases.len() == 1 { "" } else { "s" }
+        );
+        for (oid, kind, _) in resolved_bases.iter().rev() {
+            if *kind == ObjectKind::Commit {
+                let subj = repo
+                    .odb()
+                    .read(oid)?
+                    .and_then(|o| Commit::parse(o.data()).ok())
+                    .map(|c| {
+                        c.message()
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let hex = oid.to_hex();
+                println!("{} {}", &hex[..7], subj);
+            } else {
+                println!("virtual {}", oid.to_hex());
+            }
+        }
+    }
+
+    let mut result = if resolved_bases.is_empty() {
+        merge_trees_cli(&repo, None, &h_tree, &r_tree, &cli_opts)?
+    } else if resolved_bases.len() == 1 {
+        merge_trees_cli(&repo, Some(&resolved_bases[0].2), &h_tree, &r_tree, &cli_opts)?
     } else {
-        // Fold multiple explicit bases into a virtual base tree.
-        let mut base_tree = peel_to_tree(repo.odb(), &resolve_rev(&repo, &bases[0])?)?;
-        for b_spec in &bases[1..] {
-            let next_tree = peel_to_tree(repo.odb(), &resolve_rev(&repo, b_spec)?)?;
+        // Fold multiple explicit bases in reverse order into a virtual base tree, using
+        // upstream `merge-recursive.c`'s temporary branch labels and +2 inner marker width.
+        let mut iter = resolved_bases.iter().rev();
+        let mut base_tree = iter.next().expect("non-empty").2;
+        let mut inner_opts = cli_opts.to_merge_options();
+        inner_opts.ours_label = "Temporary merge branch 1".to_string();
+        inner_opts.theirs_label = "Temporary merge branch 2".to_string();
+        inner_opts.marker_size = inner_opts.marker_size.saturating_add(2);
+        for &(_, _, next_tree) in iter {
             let folded = merge_trees(
                 repo.odb(),
                 Some(&empty_tree_oid()),
                 &base_tree,
                 &next_tree,
-                &cli_opts.to_merge_options(),
+                &inner_opts,
             )?;
             base_tree = folded.tree.unwrap_or(base_tree);
         }
@@ -729,9 +778,14 @@ pub(crate) fn cmd_merge_recursive(
         merge_trees_cli(&repo, Some(&base_tree), &h_tree, &r_tree, &cli_opts)?
     };
 
-    // Match upstream `git merge-recursive` staging for `rename/delete` conflicts (stage 2 or 3
-    // only, omitting stage 1, required by `t6434`).
+    // Match upstream `git merge-recursive` staging and diagnostics (`t6430`, `t6434`):
+    // 1. `rename/delete` conflicts omit stage 1 and keep only stage 2 or 3.
+    // 2. `file/directory` conflicts keep displaced `<orig>~<branch>` in the worktree (`result.tree`)
+    //    but record unmerged index stages under `<orig>`.
+    // 3. Dual `rename/delete` collisions targeting the same path emit `CONFLICT (rename/rename)`.
     normalize_merge_recursive_rename_delete(&mut result);
+    normalize_merge_recursive_df_conflicts(&mut result);
+    normalize_merge_recursive_rename_rename_2to1(&mut result, head_spec, remote_spec);
 
     for m in &result.messages {
         println!("{}", m);
@@ -746,6 +800,18 @@ pub(crate) fn cmd_merge_recursive(
     } else {
         0
     })
+}
+
+fn resolve_merge_verbosity(config: &rgit_refs_config::Config) -> i64 {
+    if let Ok(env_val) = std::env::var("GIT_MERGE_VERBOSITY") {
+        if let Ok(v) = env_val.trim().parse::<i64>() {
+            return v;
+        }
+    }
+    if let Some(Ok(v)) = config.get_int("merge.verbosity") {
+        return v;
+    }
+    2
 }
 
 #[cfg(test)]

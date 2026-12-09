@@ -881,7 +881,8 @@ pub fn merge_trees_cli(
 pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Result<(), CliError> {
     let ignorecase = core_ignorecase(repo.config());
     let work_tree = repo.paths().work_tree().map(|p| p.to_path_buf());
-    let index_path = repo.paths().index_path();
+    let index_path = repo.index_path().to_path_buf();
+    let uses_default_index = index_path == repo.paths().index_path();
 
     let old_index: Option<Index> = if work_tree.is_some() && result.tree.is_some() {
         Some(if index_path.exists() {
@@ -938,7 +939,21 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
         }
     }
 
-    apply_merge_to_worktree(repo.paths(), repo.odb(), result)?;
+    if uses_default_index {
+        apply_merge_to_worktree(repo.paths(), repo.odb(), result)?;
+    } else if let Some(ref wt) = work_tree {
+        apply_merge_to_worktree_custom_index(
+            wt,
+            &index_path,
+            repo.odb(),
+            old_index.as_ref(),
+            result,
+        )?;
+    } else {
+        result
+            .index
+            .write_and_update_mtime(&index_path, &IndexWriteOptions::default())?;
+    }
 
     for (fs_path, mtime) in preserved_unmerged_mtimes {
         if let Ok(meta) = fs::symlink_metadata(&fs_path) {
@@ -992,6 +1007,138 @@ pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Res
             .write_and_update_mtime(&index_path, &IndexWriteOptions::default())?;
     }
 
+    Ok(())
+}
+
+/// Materializes `result` onto `work_tree` and atomically writes `result.index` to a custom
+/// `GIT_INDEX_FILE` path without reading or mutating `<git_dir>/index`.
+fn apply_merge_to_worktree_custom_index(
+    work_tree: &Path,
+    index_path: &Path,
+    odb: &Odb,
+    old_index: Option<&Index>,
+    result: &mut MergeResult,
+) -> Result<(), CliError> {
+    let tree_id = result.tree.ok_or_else(|| {
+        CliError::fatal("cannot apply merge result without a tree")
+    })?;
+    let target_leaves = flatten_tree_leaves(odb, &tree_id)?;
+
+    let empty_idx = Index::new();
+    let old_idx = old_index.unwrap_or(&empty_idx);
+    let mut old_stage0: BTreeMap<&[u8], &IndexEntry> = BTreeMap::new();
+    let mut old_tracked_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in old_idx.entries() {
+        old_tracked_paths.insert(entry.path().to_vec());
+        if entry.stage() == 0 {
+            old_stage0.insert(entry.path(), entry);
+        }
+    }
+
+    // Step 1: Remove previously tracked paths absent from `target_leaves`, deepest first.
+    let mut to_remove: Vec<Vec<u8>> = old_tracked_paths
+        .into_iter()
+        .filter(|p| !target_leaves.contains_key(p))
+        .collect();
+    to_remove.sort_by(|a, b| {
+        let da = a.iter().filter(|&&c| c == b'/').count();
+        let db = b.iter().filter(|&&c| c == b'/').count();
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+
+    for rel in &to_remove {
+        let fs_path = work_tree.join(Path::new(OsStr::from_bytes(rel)));
+        match fs::symlink_metadata(&fs_path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir(&fs_path);
+                } else {
+                    fs::remove_file(&fs_path)?;
+                }
+                let mut cur = fs_path.parent();
+                while let Some(dir) = cur {
+                    if dir == work_tree || !dir.starts_with(work_tree) {
+                        break;
+                    }
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::NotADirectory => {}
+            Err(e) => return Err(CliError::from(e)),
+        }
+    }
+
+    // Step 2: Materialize changed/new entries in `target_leaves` and collect `StatData` for
+    // stage-0 entries; untouched stage-0 paths are preserved on disk (including missing files
+    // in an empty `GIT_WORK_TREE`, matching `t6430` #28/#29).
+    let mut updated_stats: BTreeMap<Vec<u8>, StatData> = BTreeMap::new();
+    for (rel, &(mode, oid)) in &target_leaves {
+        let fs_path = work_tree.join(Path::new(OsStr::from_bytes(rel)));
+        let is_stage0_match = result
+            .index
+            .get(rel, 0)
+            .is_some_and(|e| *e.id() == oid && e.mode() == mode.to_octal());
+
+        if is_stage0_match {
+            if let Some(&old_entry) = old_stage0.get(rel.as_slice()) {
+                if *old_entry.id() == oid && old_entry.mode() == mode.to_octal() {
+                    let old_stat = old_entry.stat();
+                    let retained_stat = if old_stat.is_zero() {
+                        StatData::default()
+                    } else {
+                        match fs::symlink_metadata(&fs_path) {
+                            Ok(meta) => {
+                                let cur_stat = StatData::from_metadata(&meta);
+                                if old_stat.matches(&cur_stat) && old_idx.is_entry_racy(old_entry) {
+                                    StatData::default()
+                                } else {
+                                    *old_stat
+                                }
+                            }
+                            Err(_) => *old_stat,
+                        }
+                    };
+                    updated_stats.insert(rel.clone(), retained_stat);
+                    continue;
+                }
+            }
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+            if meta.is_dir() && mode != FileMode::Gitlink {
+                let _ = fs::remove_dir(&fs_path);
+            } else if !meta.is_dir() && mode == FileMode::Gitlink {
+                fs::remove_file(&fs_path)?;
+            } else if !meta.is_dir() {
+                let _ = fs::remove_file(&fs_path);
+            }
+        }
+        materialize_leaf_cli(odb, &fs_path, mode, &oid)?;
+
+        if is_stage0_match {
+            if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                updated_stats.insert(rel.clone(), StatData::from_metadata(&meta));
+            }
+        }
+    }
+
+    // Step 3: Populate stage-0 `StatData` and write the custom index atomically.
+    for entry in result.index.entries_mut() {
+        if entry.stage() == 0 {
+            if let Some(stat) = updated_stats.get(entry.path()) {
+                entry.set_stat(*stat);
+            }
+        }
+    }
+
+    result
+        .index
+        .write_and_update_mtime(index_path, &IndexWriteOptions::default())?;
     Ok(())
 }
 
@@ -5312,6 +5459,91 @@ mod tests {
             assert!(res.index.get(b"sub/foo.txt", 2).is_some());
             assert!(res.index.get(b"sub/foo.txt", 3).is_some());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_file_with_union_attribute_fails_with_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_merge_ort_bin_union_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/bin-side\n").unwrap();
+        fs::write(gd.join("config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
+
+        let gopts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&gopts).unwrap();
+        let odb = repo.odb();
+
+        let mk_commit = |files: &[(&[u8], &[u8])], parents: &[ObjectId], ts: i64| -> ObjectId {
+            let mut leaves = BTreeMap::new();
+            for &(path, data) in files {
+                let blob = odb.write(ObjectKind::Blob, data).unwrap();
+                leaves.insert(path.to_vec(), (FileMode::Regular, blob));
+            }
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                parents.to_vec(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                "commit\n".to_string(),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let base = mk_commit(
+            &[
+                (b".gitattributes", b"bin.txt merge=union\n"),
+                (b"bin.txt", b"base\0"),
+            ],
+            &[],
+            1_000,
+        );
+        let bin_main = mk_commit(
+            &[
+                (b".gitattributes", b"bin.txt merge=union\n"),
+                (b"bin.txt", b"one\0"),
+            ],
+            &[base],
+            2_000,
+        );
+        let bin_side = mk_commit(
+            &[
+                (b".gitattributes", b"bin.txt merge=union\n"),
+                (b"bin.txt", b"two\0"),
+            ],
+            &[base],
+            2_100,
+        );
+
+        let opts =
+            parse_cli_merge_opts(repo.config(), "ort", &[], false, "HEAD", "bin-main").unwrap();
+        let res = merge_commits_cli(&repo, &bin_side, &bin_main, &opts).unwrap();
+        assert_eq!(res.status, MergeStatus::Conflicts);
+        assert!(res.messages.iter().any(|m| {
+            m == "warning: Cannot merge binary files: bin.txt (HEAD vs. bin-main)"
+        }));
 
         let _ = fs::remove_dir_all(&dir);
     }

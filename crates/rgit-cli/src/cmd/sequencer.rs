@@ -34,7 +34,7 @@ use rgit_merge_rebase::{
     ResetKind, ResetOptions, RevertOptions, SequencerResult, SequencerStatus, StashPushOptions,
     TodoItem,
 };
-use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Timestamp, Tree};
+use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Signature, Timestamp, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, IgnoreStack, RefName};
 use rgit_revwalk_diff::{
@@ -45,8 +45,11 @@ use rgit_revwalk_diff::{
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -1016,14 +1019,16 @@ fn cmd_cherry_pick_or_revert(
             strategy: strategy.clone(),
             strategy_options: strategy_options.clone(),
         };
-        let mut res = cherry_pick(
-            repo.paths(),
-            repo.odb(),
-            repo.refs(),
-            &mut index,
-            &commits,
-            &cp_opts,
-        )
+        let mut res = run_sequencer_with_clean_symlink_retry(&repo, &mut index, |idx| {
+            cherry_pick(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                idx,
+                &commits,
+                &cp_opts,
+            )
+        })
         .map_err(|e| map_sequencer_error_with_dir(e, cmd_name, Some(&gd)))?;
 
         while res.status == SequencerStatus::Empty {
@@ -1053,14 +1058,16 @@ fn cmd_cherry_pick_or_revert(
             strategy: strategy.clone(),
             strategy_options: strategy_options.clone(),
         };
-        let res = match revert(
-            repo.paths(),
-            repo.odb(),
-            repo.refs(),
-            &mut index,
-            &commits,
-            &rv_opts,
-        ) {
+        let res = match run_sequencer_with_clean_symlink_retry(&repo, &mut index, |idx| {
+            revert(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                idx,
+                &commits,
+                &rv_opts,
+            )
+        }) {
             Ok(r) => r,
             Err(e) => {
                 persist_sequencer_state_on_fatal(
@@ -1110,14 +1117,16 @@ fn cmd_cherry_pick_or_revert(
         strategy: strategy.clone(),
         strategy_options: strategy_options.clone(),
     };
-    let res = match cherry_pick(
-        repo.paths(),
-        repo.odb(),
-        repo.refs(),
-        &mut index,
-        &commits,
-        &cp_opts,
-    ) {
+    let res = match run_sequencer_with_clean_symlink_retry(&repo, &mut index, |idx| {
+        cherry_pick(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            idx,
+            &commits,
+            &cp_opts,
+        )
+    }) {
         Ok(r) => r,
         Err(e) => {
             persist_sequencer_state_on_fatal(
@@ -1147,6 +1156,118 @@ fn cmd_cherry_pick_or_revert(
     }
 
     finish_sequencer_result(&repo, &res, cmd_name, no_commit, strategy.as_deref())
+}
+
+/// Runs a sequencer operation (`cherry_pick` / `revert`) and recovers from false untracked
+/// working-tree obstruction errors caused when a clean tracked symlink (e.g. `foo -> .`) is
+/// replaced by a real directory (`foo/bar`) in the picked commit (`t6430` #25).
+///
+/// Only unlinks symlinks that are stage-0 tracked symlinks whose on-disk target matches the
+/// indexed blob byte-for-byte, and always restores them if the retry fails or if the symlink
+/// remains tracked at stage 0 in the resulting index.
+fn run_sequencer_with_clean_symlink_retry<F>(
+    repo: &Repo,
+    index: &mut Index,
+    mut op: F,
+) -> Result<SequencerResult, rgit_merge_rebase::Error>
+where
+    F: FnMut(&mut Index) -> Result<SequencerResult, rgit_merge_rebase::Error>,
+{
+    let first = op(index);
+    let Err(rgit_merge_rebase::Error::Refused(ref msg)) = first else {
+        return first;
+    };
+    const MARKER: &str = "The following untracked working tree files would be overwritten by merge:\n";
+    let Some(after) = msg.split_once(MARKER).map(|(_, tail)| tail) else {
+        return first;
+    };
+    let Some(wt) = repo.paths().work_tree() else {
+        return first;
+    };
+
+    let mut obstructed_paths: Vec<Vec<u8>> = Vec::new();
+    for line in after.lines() {
+        if let Some(p) = line.strip_prefix('\t') {
+            obstructed_paths.push(p.as_bytes().to_vec());
+        } else {
+            break;
+        }
+    }
+    if obstructed_paths.is_empty() {
+        return first;
+    }
+
+    // Collect every clean tracked symlink ancestor of any reported obstructed path.
+    let mut seen_anc: HashSet<Vec<u8>> = HashSet::new();
+    let mut saved_symlinks: Vec<(Vec<u8>, PathBuf, OsString)> = Vec::new();
+    for rel in &obstructed_paths {
+        for (idx_pos, &b) in rel.iter().enumerate() {
+            if b != b'/' {
+                continue;
+            }
+            let prefix = &rel[..idx_pos];
+            if !seen_anc.insert(prefix.to_vec()) {
+                continue;
+            }
+            let Some(entry) = index.get(prefix, 0) else {
+                continue;
+            };
+            if entry.mode() != FileMode::Symlink.to_octal() {
+                continue;
+            }
+            let fs_path = wt.join(Path::new(OsStr::from_bytes(prefix)));
+            let Ok(meta) = fs::symlink_metadata(&fs_path) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(target) = fs::read_link(&fs_path) else {
+                continue;
+            };
+            let Ok(Some(obj)) = repo.odb().read(entry.id()) else {
+                continue;
+            };
+            if obj.kind() == ObjectKind::Blob && target.as_os_str().as_bytes() == obj.data() {
+                saved_symlinks.push((prefix.to_vec(), fs_path, target.into_os_string()));
+            }
+        }
+    }
+
+    if saved_symlinks.is_empty() {
+        return first;
+    }
+
+    // Temporarily unlink the clean tracked symlink(s) so `symlink_metadata` on child paths does
+    // not follow them into another directory.
+    let mut unlinked: Vec<(Vec<u8>, PathBuf, OsString)> = Vec::new();
+    for (rel, fs_path, target) in saved_symlinks {
+        if fs::remove_file(&fs_path).is_ok() {
+            unlinked.push((rel, fs_path, target));
+        }
+    }
+    if unlinked.is_empty() {
+        return first;
+    }
+
+    let retry = op(index);
+    match &retry {
+        Err(_) => {
+            for (_, fs_path, target) in &unlinked {
+                if fs::symlink_metadata(fs_path).is_err() {
+                    let _ = symlink(target, fs_path);
+                }
+            }
+        }
+        Ok(_) => {
+            for (rel, fs_path, target) in &unlinked {
+                if index.get(rel, 0).is_some() && fs::symlink_metadata(fs_path).is_err() {
+                    let _ = symlink(target, fs_path);
+                }
+            }
+        }
+    }
+    retry
 }
 
 fn parse_mainline(val: &str) -> Result<usize, CliError> {

@@ -837,6 +837,163 @@ pub fn normalize_merge_recursive_rename_delete(result: &mut MergeResult) {
     }
 }
 
+/// Normalizes `file/directory` displaced index entries for `git merge-recursive`
+/// (`cmd/merge_tree.rs`) to match upstream Git 2.39.5 `merge-recursive.c`: while the working
+/// tree keeps the displaced file `<orig>~<branch>` (via `result.tree`) so it does not collide
+/// with directory `<orig>/` on disk, the index records the unmerged stages (1/2/3) under the
+/// original path `<orig>` alongside `<orig>/<child>` (`t6430` #18/#20/#22/#24).
+pub fn normalize_merge_recursive_df_conflicts(result: &mut MergeResult) {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for cp in &result.conflicts {
+        if cp.kind != ConflictKind::DirectoryFile {
+            continue;
+        }
+        let Some(rest) = cp
+            .message
+            .strip_prefix("CONFLICT (file/directory): directory in the way of ")
+        else {
+            continue;
+        };
+        let Some((before_moving, disp_part)) = rest.rsplit_once("; moving it to ") else {
+            continue;
+        };
+        let Some(disp_str) = disp_part.strip_suffix(" instead.") else {
+            continue;
+        };
+        if disp_str.as_bytes() != cp.path.as_slice() {
+            continue;
+        }
+        let Some((orig_str, _branch)) = before_moving.rsplit_once(" from ") else {
+            continue;
+        };
+        let orig_bytes = orig_str.as_bytes();
+        if disp_str.as_bytes().starts_with(orig_bytes)
+            && disp_str.as_bytes().get(orig_bytes.len()) == Some(&b'~')
+        {
+            pairs.push((orig_bytes.to_vec(), cp.path.clone()));
+        }
+    }
+
+    for (orig_path, disp_path) in pairs {
+        if result.index.get(&orig_path, 0).is_some() {
+            continue;
+        }
+        let mut moved = Vec::new();
+        for stage in 1..=3u8 {
+            if let Some(e) = result.index.get(&disp_path, stage).cloned() {
+                moved.push(e);
+            }
+        }
+        if moved.is_empty() {
+            continue;
+        }
+        for stage in 1..=3u8 {
+            result.index.remove(&disp_path, Some(stage));
+        }
+        for e in moved {
+            result.index.insert(IndexEntry::new(
+                StatData::default(),
+                e.mode(),
+                *e.id(),
+                e.stage(),
+                orig_path.clone(),
+                *e.flags(),
+            ));
+        }
+    }
+}
+
+/// Parses a `CONFLICT (rename/delete): <src> renamed to <dst> in <side>, but deleted in <other>.`
+/// diagnostic into `(src, dst, side, other)`.
+fn parse_rename_delete_msg(msg: &str) -> Option<(&str, &str, &str, &str)> {
+    let rest = msg.strip_prefix("CONFLICT (rename/delete): ")?;
+    let (lhs, other_part) = rest.rsplit_once(", but deleted in ")?;
+    let other = other_part.strip_suffix('.')?;
+    let (paths_part, side) = lhs.rsplit_once(" in ")?;
+    let (src, dst) = paths_part.rsplit_once(" renamed to ")?;
+    Some((src, dst, side, other))
+}
+
+/// Collapses two-sided `rename/delete` collisions targeting the same destination path
+/// (`ours` renamed `src_o -> dst` while `theirs` deleted `src_o`, and `theirs` renamed
+/// `src_t -> dst` while `ours` deleted `src_t`) into upstream `merge-recursive`'s
+/// `CONFLICT (rename/rename)` (2-to-1) diagnostic (`t6430` #36).
+pub fn normalize_merge_recursive_rename_rename_2to1(
+    result: &mut MergeResult,
+    ours_label: &str,
+    theirs_label: &str,
+) {
+    // Map destination -> (ours_src, theirs_src) across rename/delete messages.
+    let mut by_dest: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    for msg in &result.messages {
+        if let Some((src, dst, side, _other)) = parse_rename_delete_msg(msg) {
+            let entry = by_dest.entry(dst.to_string()).or_default();
+            if side == ours_label && entry.0.is_none() {
+                entry.0 = Some(src.to_string());
+            } else if side == theirs_label && entry.1.is_none() {
+                entry.1 = Some(src.to_string());
+            }
+        }
+    }
+
+    let colliding: BTreeMap<String, (String, String)> = by_dest
+        .into_iter()
+        .filter_map(|(dst, (o, t))| match (o, t) {
+            (Some(so), Some(st)) => Some((dst, (so, st))),
+            _ => None,
+        })
+        .collect();
+
+    if colliding.is_empty() {
+        return;
+    }
+
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    let mut new_messages: Vec<String> = Vec::with_capacity(result.messages.len());
+    for msg in &result.messages {
+        if let Some((_src, dst, _side, _other)) = parse_rename_delete_msg(msg) {
+            if let Some((src_o, src_t)) = colliding.get(dst) {
+                if emitted.insert(dst.to_string()) {
+                    new_messages.push(format!(
+                        "CONFLICT (rename/rename): Rename {}->{} in {}. Rename {}->{} in {}",
+                        src_o, dst, ours_label, src_t, dst, theirs_label
+                    ));
+                }
+                continue;
+            }
+        }
+        if let Some(dst) = msg.strip_prefix("CONFLICT (add/add): Merge conflict in ") {
+            if colliding.contains_key(dst) {
+                continue;
+            }
+        }
+        new_messages.push(msg.clone());
+    }
+    result.messages = new_messages;
+
+    // Update `result.conflicts` to record `RenameRename` for each colliding destination.
+    for (dst, (src_o, src_t)) in &colliding {
+        let dst_bytes = dst.as_bytes();
+        let ours_entry = result.index.get(dst_bytes, 2).cloned();
+        let theirs_entry = result.index.get(dst_bytes, 3).cloned();
+        result.conflicts.retain(|c| {
+            !(c.path.as_slice() == dst_bytes
+                && matches!(c.kind, ConflictKind::RenameDelete | ConflictKind::AddAdd))
+        });
+        if let (Some(oe), Some(te)) = (ours_entry, theirs_entry) {
+            result.conflicts.push(ConflictPath::rename_rename_2to1(
+                src_o.as_bytes(),
+                src_t.as_bytes(),
+                dst_bytes.to_vec(),
+                (*oe.id(), oe.mode()),
+                (*te.id(), te.mode()),
+                ours_label,
+                theirs_label,
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,5 +1206,124 @@ mod tests {
         assert!(res.index.get(b"0-new", 2).is_some());
         assert!(res.index.get(b"md", 1).is_some());
         assert!(res.index.get(b"md", 2).is_some());
+    }
+
+    #[test]
+    fn normalize_merge_recursive_df_conflicts_moves_displaced_stages_to_original_path() {
+        let oid0 = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let oid1 = ObjectId::from_hex("2222222222222222222222222222222222222222").unwrap();
+        let oid4 = ObjectId::from_hex("3333333333333333333333333333333333333333").unwrap();
+        let mut idx = Index::new();
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            oid4,
+            0,
+            b"a/c".to_vec(),
+            EntryFlags::default(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            oid0,
+            1,
+            b"a~HEAD".to_vec(),
+            EntryFlags::default(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            oid1,
+            2,
+            b"a~HEAD".to_vec(),
+            EntryFlags::default(),
+        ));
+
+        let mut res = MergeResult {
+            status: MergeStatus::Conflicts,
+            tree: None,
+            index: idx,
+            conflicts: vec![ConflictPath::file_directory(
+                b"a",
+                b"a~HEAD".to_vec(),
+                Some((oid0, 0o100644)),
+                Some((oid1, 0o100644)),
+                None,
+                "HEAD",
+            )],
+            messages: Vec::new(),
+        };
+
+        normalize_merge_recursive_df_conflicts(&mut res);
+        assert!(res.index.get(b"a~HEAD", 1).is_none());
+        assert!(res.index.get(b"a~HEAD", 2).is_none());
+        assert_eq!(res.index.get(b"a", 1).map(|e| *e.id()), Some(oid0));
+        assert_eq!(res.index.get(b"a", 2).map(|e| *e.id()), Some(oid1));
+        assert_eq!(res.index.get(b"a/c", 0).map(|e| *e.id()), Some(oid4));
+    }
+
+    #[test]
+    fn normalize_merge_recursive_rename_rename_2to1_collapses_dual_rename_delete() {
+        let oid1 = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let oid2 = ObjectId::from_hex("2222222222222222222222222222222222222222").unwrap();
+        let mut idx = Index::new();
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            oid1,
+            2,
+            b"a".to_vec(),
+            EntryFlags::default(),
+        ));
+        idx.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            oid2,
+            3,
+            b"a".to_vec(),
+            EntryFlags::default(),
+        ));
+
+        let mut res = MergeResult {
+            status: MergeStatus::Conflicts,
+            tree: None,
+            index: idx,
+            conflicts: vec![
+                ConflictPath::rename_delete(
+                    b"e",
+                    b"a".to_vec(),
+                    (oid1, 0o100644),
+                    Some((oid1, 0o100644)),
+                    None,
+                    "c1",
+                    "c3",
+                ),
+                ConflictPath::rename_delete(
+                    b"a~tmp",
+                    b"a".to_vec(),
+                    (oid2, 0o100644),
+                    None,
+                    Some((oid2, 0o100644)),
+                    "c3",
+                    "c1",
+                ),
+                ConflictPath::add_add(b"a".to_vec(), (oid1, 0o100644), (oid2, 0o100644)),
+            ],
+            messages: vec![
+                "CONFLICT (rename/delete): a~tmp renamed to a in c3, but deleted in c1.".to_string(),
+                "CONFLICT (rename/delete): e renamed to a in c1, but deleted in c3.".to_string(),
+                "Auto-merging a".to_string(),
+                "CONFLICT (add/add): Merge conflict in a".to_string(),
+            ],
+        };
+
+        normalize_merge_recursive_rename_rename_2to1(&mut res, "c1", "c3");
+        assert!(res
+            .messages
+            .iter()
+            .any(|m| m == "CONFLICT (rename/rename): Rename e->a in c1. Rename a~tmp->a in c3"));
+        assert!(!res.messages.iter().any(|m| m.contains("rename/delete")));
+        assert!(!res.messages.iter().any(|m| m.contains("add/add")));
+        assert!(res.conflicts.iter().any(|c| c.kind == ConflictKind::RenameRename));
     }
 }

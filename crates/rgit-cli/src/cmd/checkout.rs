@@ -23,7 +23,10 @@ use rgit_index_worktree::{
     restore_paths, update_head, CheckoutTreeOptions, ConflictSide, EntryFlags, HeadTarget, Index,
     IndexEntry, RestoreOptions, StatData, WorktreeOps,
 };
-use rgit_merge_rebase::{merge_blobs, merge_trees, BlobMergeOptions, ConflictStyle, MergeOptions};
+use rgit_merge_rebase::{
+    merge_blobs, merge_trees, resolve_blob_merge_attrs, BlobMergeOptions, ConflictStyle,
+    MergeOptions,
+};
 use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, IgnoreStack, MatchResult, Pathspec, RefName, RefValue};
@@ -2269,6 +2272,9 @@ fn recreate_conflicts_from_index(
             }
         }
         let mut m_opts = BlobMergeOptions::default();
+        if let Some(ref stack) = attrs {
+            m_opts = m_opts.with_attrs(resolve_blob_merge_attrs(stack, &rel));
+        }
         m_opts.style = conflict_style;
         m_opts.ours_label = "ours".to_string();
         m_opts.base_label = "base".to_string();
@@ -2600,6 +2606,13 @@ fn perform_branch_switch(
         validate_explicit_track(&start_kind, start_label, track)?;
         let target_tree = peel_to_tree(repo.odb(), &start_oid)?;
 
+        // Creating a new branch at HEAD without an explicit start-point (`git checkout -b <br>`)
+        // does not switch trees, so upstream Git allows it even when the index has unmerged entries.
+        let same_head_no_tree_switch = sp_resolved.is_none()
+            && !force
+            && !merge_local
+            && effective_old_tree_id.as_ref() == Some(&target_tree)
+            && index.has_conflicts();
         if merge_local && !force {
             checkout_tree_with_merge(
                 repo,
@@ -2610,7 +2623,7 @@ fn perform_branch_switch(
                 &new_branch,
                 conflict_style,
             )?;
-        } else {
+        } else if !same_head_no_tree_switch {
             safe_or_forced_checkout_tree(
                 repo,
                 &mut index,
@@ -5068,6 +5081,47 @@ mod tests {
             err_merge_op.message,
             "Updating 'd1' would lose untracked files in it"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_m_honors_conflict_marker_size_attribute() {
+        let (root, _) = make_test_repo("checkout_m_marker_size");
+        let opts = opts_for(&root);
+
+        fs::write(root.join("text"), b"Initial\n").unwrap();
+        assert_eq!(crate::cmd::worktree::run(&opts, "add", &v(&["text"])).unwrap(), 0);
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-m", "init"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-b", "side"])).unwrap(), 0);
+        fs::write(root.join("text"), b"Initial\nSide\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-am", "side"])).unwrap(),
+            0
+        );
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "main"])).unwrap(), 0);
+        fs::write(root.join("text"), b"Initial\nMain\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "commit", &v(&["-q", "-am", "main"])).unwrap(),
+            0
+        );
+        // Merge conflicts on `text`, leaving stages 1/2/3 in the index.
+        assert_eq!(
+            crate::cmd::merge::run(&opts, "merge", &v(&["side"])).unwrap(),
+            1
+        );
+        fs::write(root.join(".gitattributes"), b"text conflict-marker-size=32\n").unwrap();
+        assert_eq!(cmd_checkout(&opts, &v(&["-m", "text"])).unwrap(), 0);
+        let content = fs::read_to_string(root.join("text")).unwrap();
+        assert!(content.contains(&"<".repeat(32)));
+        assert!(content.contains(&"=".repeat(32)));
+        assert!(content.contains(&">".repeat(32)));
+
+        // Creating a new branch at HEAD without start-point succeeds even with unmerged index.
+        assert_eq!(cmd_checkout(&opts, &v(&["-q", "-b", "new-unmerged"])).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }
