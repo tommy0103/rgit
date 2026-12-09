@@ -432,17 +432,15 @@ pub(crate) fn append_signoff_bytes(
         return out;
     }
 
-    // Check if the trailer block (or message) already ends with / contains the exact SOB line.
+    // Check if the trailer block already ends with the exact SOB line (matches Git 2.39.5
+    // `sequencer.c` `append_signoff` / `t3511` #8, #10, #11).
     if let Some(tb_start) = find_trailer_block_start(&lines, cfg) {
         let mut end = lines.len();
         while end > 0 && lines[end - 1].iter().all(|b| b.is_ascii_whitespace()) {
             end -= 1;
         }
-        // Check if exact signoff is already present in the trailer block.
-        if lines[tb_start..end]
-            .iter()
-            .any(|l| l.trim_ascii() == sob_line.as_bytes())
-        {
+        // Only suppress duplicate when the trailing line matches `sob_line`.
+        if end > tb_start && lines[end - 1].trim_ascii() == sob_line.as_bytes() {
             return msg.to_vec();
         }
         // Append directly to the trailer block (no blank line before SOB).

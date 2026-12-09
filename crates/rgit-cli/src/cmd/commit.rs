@@ -35,7 +35,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CleanupMode {
+pub(crate) enum CleanupMode {
     Default,
     Strip,
     Whitespace,
@@ -1268,7 +1268,7 @@ fn is_committer_automatic(config: &Config) -> bool {
     !explicit_name || !explicit_email
 }
 
-fn resolve_comment_char(
+pub(crate) fn resolve_comment_char(
     config: &Config,
     msg_bytes: &[u8],
     need_selection: bool,
@@ -1880,7 +1880,10 @@ fn assemble_commit_message(
     })
 }
 
-fn resolve_cleanup_mode(config: &Config, explicit: Option<&str>) -> Result<CleanupMode, CliError> {
+pub(crate) fn resolve_cleanup_mode(
+    config: &Config,
+    explicit: Option<&str>,
+) -> Result<CleanupMode, CliError> {
     let raw = explicit
         .map(str::to_string)
         .or_else(|| config.get("commit.cleanup"))
@@ -1895,7 +1898,7 @@ fn resolve_cleanup_mode(config: &Config, explicit: Option<&str>) -> Result<Clean
     }
 }
 
-fn clean_commit_message_bytes(
+pub(crate) fn clean_commit_message_bytes(
     raw: &[u8],
     effective: CleanupMode,
     comment_char: u8,

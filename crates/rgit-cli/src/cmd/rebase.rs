@@ -1,0 +1,3888 @@
+//! `rebase` CLI subcommand (merge + apply backends) and the `rebase_after_fetch`
+//! composition hook for `pull --rebase`.
+
+use crate::cli_util::{abbrev_oid, peel_to_commit, resolve_rev, CliError, IdentResolver};
+use crate::cmd::diff::{render_tree_diff, DiffCliOpts};
+use crate::cmd::merge_ort::{
+    apply_merge_to_worktree_cli, merge_trees_cli, parse_cli_merge_opts,
+};
+use crate::cmd::merge_rename::MergeRenameConfig;
+use crate::cmd::sequencer::{
+    append_signoff_line, apply_pure_rust_editor, config_bool, empty_tree_id, expand_dash_rev,
+    find_range_dots, is_rebase_in_progress, load_commit_obj, map_sequencer_error,
+    resolve_editor_value,
+};
+use crate::global::GlobalOpts;
+use crate::repo::Repo;
+use rgit_index_worktree::{
+    checkout_tree, status, CheckoutTreeOptions, EntryFlags, Index, IndexEntry, IndexWriteOptions,
+    StatData, StatusOptions, StatusState,
+};
+use rgit_merge_rebase::sequencer::state::{
+    clear_operation_pseudorefs, format_conflict_merge_msg, read_merge_msg, read_oid_file,
+    read_optional_string, remove_dir_if_exists, remove_file_if_exists, remove_pseudoref,
+    strip_merge_msg_comments, write_auto_merge, write_file_atomic, write_merge_msg,
+    write_oid_file, write_orig_head, write_pseudoref, AuthorScript, RebaseApplyState,
+    RebaseMergeState,
+};
+use rgit_merge_rebase::{
+    apply_merge_to_worktree, compute_commit_patch_id, format_todo, merge_blobs, merge_trees,
+    rebase_abort, rebase_continue_with_callbacks, rebase_edit_todo, rebase_quit,
+    rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, reset, stash_apply,
+    stash_drop, stash_push_with_options, stash_store, BlobMergeOptions, MergeOptions, MergeStatus,
+    RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason, ResetKind, ResetOptions,
+    StashPushOptions, TodoItem,
+};
+use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tree};
+use rgit_odb_pack::Odb;
+use rgit_refs_config::{Config, Head, IgnoreStack, RefName};
+use rgit_revwalk_diff::{
+    diff_trees, fork_point, format_unified, is_ancestor, merge_base_all, DiffOptions,
+    Order, RevWalk,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+/// Options passed from `cmd::transport`'s `pull --rebase` into [`rebase_after_fetch`].
+#[derive(Clone, Debug, Default)]
+pub struct PullRebaseOpts {
+    /// Preserve/recreate merge topology (`--rebase=merges`).
+    pub rebase_merges: bool,
+    /// Interactive rebase (`--rebase=interactive`).
+    pub interactive: bool,
+    /// Automatically stash/unstash dirty worktree (`--autostash`).
+    pub autostash: bool,
+    /// Optional explicit `--onto` target.
+    pub onto: Option<ObjectId>,
+    /// Quiet output (`-q`).
+    pub quiet: bool,
+    /// Verbose output (`-v`).
+    pub verbose: bool,
+    /// Optional explicit merge strategy (`-s`).
+    pub strategy: Option<String>,
+    /// Optional merge strategy options (`-X`).
+    pub strategy_options: Vec<String>,
+}
+
+/// Rebases the current branch onto `upstream` after a fetch (called by `git pull --rebase`).
+pub fn rebase_after_fetch(
+    repo: &mut Repo,
+    upstream: &ObjectId,
+    opts: &PullRebaseOpts,
+) -> Result<i32, CliError> {
+    let config_autostash = config_bool(repo.config(), "rebase.autostash", false);
+    let autostash = opts.autostash || config_autostash;
+    let config_autosquash = config_bool(repo.config(), "rebase.autosquash", false);
+    let config_update_refs = config_bool(repo.config(), "rebase.updaterefs", false);
+    let config_stat = config_bool(repo.config(), "rebase.stat", false);
+
+    let rebase_opts = RebaseOptions {
+        interactive: opts.interactive,
+        autosquash: opts.interactive && config_autosquash,
+        onto: opts.onto,
+        upstream: Some(*upstream),
+        root: false,
+        rebase_merges: opts.rebase_merges,
+        force: false,
+        fork_point: false,
+        whitespace: None,
+        signoff: false,
+        keep_empty: false,
+        update_refs: config_update_refs,
+    };
+
+    let cli_ctx = RebaseRunContext {
+        autostash,
+        quiet: opts.quiet,
+        verbose: opts.verbose,
+        show_stat: !opts.quiet && (opts.verbose || config_stat),
+        committer_date_is_author_date: false,
+        reset_author_date: false,
+        exec_cmds: Vec::new(),
+        empty_mode: RebaseEmptyMode::Default,
+        reapply_cherry_picks: false,
+        drop_orig_empty: false,
+        ask_empty: false,
+        explicit_interactive: opts.interactive,
+        strategy: opts.strategy.clone(),
+        strategy_options: opts.strategy_options.clone(),
+    };
+
+    execute_rebase_start(repo, &rebase_opts, &cli_ctx)
+}
+
+// ===========================================================================
+// `rebase`
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebaseControl {
+    Continue,
+    Abort,
+    Skip,
+    Quit,
+    EditTodo,
+    ShowCurrentPatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) enum RebaseEmptyMode {
+    Default,
+    Drop,
+    Keep,
+    Ask,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RebaseRunContext {
+    pub(crate) autostash: bool,
+    pub(crate) quiet: bool,
+    pub(crate) verbose: bool,
+    pub(crate) show_stat: bool,
+    pub(crate) committer_date_is_author_date: bool,
+    pub(crate) reset_author_date: bool,
+    pub(crate) exec_cmds: Vec<String>,
+    pub(crate) empty_mode: RebaseEmptyMode,
+    pub(crate) reapply_cherry_picks: bool,
+    pub(crate) drop_orig_empty: bool,
+    pub(crate) ask_empty: bool,
+    pub(crate) explicit_interactive: bool,
+    pub(crate) strategy: Option<String>,
+    pub(crate) strategy_options: Vec<String>,
+}
+
+pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let mut control: Option<RebaseControl> = None;
+    let mut onto_arg: Option<String> = None;
+    let mut interactive = false;
+    let mut autosquash: Option<bool> = None;
+    let mut autostash: Option<bool> = None;
+    let mut root = false;
+    let mut fork_point_opt: Option<bool> = None;
+    let mut keep_base = false;
+    let mut empty_mode = RebaseEmptyMode::Default;
+    let mut keep_empty: Option<bool> = None;
+    let mut allow_empty_message = false;
+    let mut reapply_cherry_picks: Option<bool> = None;
+    let mut use_merge = false;
+    let mut use_apply = false;
+    let mut strategy: Option<String> = None;
+    let mut strategy_options: Vec<String> = Vec::new();
+    let mut signoff = false;
+    let mut committer_date_is_author_date = false;
+    let mut reset_author_date = false;
+    let mut rebase_merges = false;
+    let mut update_refs: Option<bool> = None;
+    let mut whitespace: Option<String> = None;
+    let mut context_lines: Option<usize> = None;
+    let mut force_rebase = false;
+    let mut quiet = false;
+    let mut verbose = false;
+    let mut show_stat: Option<bool> = None;
+    let mut exec_cmds: Vec<String> = Vec::new();
+    let mut _reschedule_failed_exec: Option<bool> = None;
+    let mut _rerere_autoupdate: Option<bool> = None;
+    let mut _ignore_whitespace = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut saw_double_dash = false;
+
+    let set_ctrl = |slot: &mut Option<RebaseControl>, next: RebaseControl| -> Result<(), CliError> {
+        if slot.is_some() {
+            return Err(CliError::usage(
+                "fatal: cannot combine rebase control options",
+            ));
+        }
+        *slot = Some(next);
+        Ok(())
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if saw_double_dash {
+            positionals.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            saw_double_dash = true;
+            i += 1;
+            continue;
+        }
+        match a.as_str() {
+            "--continue" => {
+                set_ctrl(&mut control, RebaseControl::Continue)?;
+                i += 1;
+            }
+            "--abort" => {
+                set_ctrl(&mut control, RebaseControl::Abort)?;
+                i += 1;
+            }
+            "--skip" => {
+                set_ctrl(&mut control, RebaseControl::Skip)?;
+                i += 1;
+            }
+            "--quit" => {
+                set_ctrl(&mut control, RebaseControl::Quit)?;
+                i += 1;
+            }
+            "--edit-todo" => {
+                set_ctrl(&mut control, RebaseControl::EditTodo)?;
+                i += 1;
+            }
+            "--show-current-patch" => {
+                set_ctrl(&mut control, RebaseControl::ShowCurrentPatch)?;
+                i += 1;
+            }
+            "--onto" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `onto' requires a value"))?;
+                onto_arg = Some(val.clone());
+                i += 2;
+            }
+            "-i" | "--interactive" => {
+                interactive = true;
+                i += 1;
+            }
+            "--autosquash" => {
+                autosquash = Some(true);
+                i += 1;
+            }
+            "--no-autosquash" => {
+                autosquash = Some(false);
+                i += 1;
+            }
+            "--autostash" => {
+                autostash = Some(true);
+                i += 1;
+            }
+            "--no-autostash" => {
+                autostash = Some(false);
+                i += 1;
+            }
+            "--root" => {
+                root = true;
+                i += 1;
+            }
+            "--fork-point" => {
+                fork_point_opt = Some(true);
+                i += 1;
+            }
+            "--no-fork-point" => {
+                fork_point_opt = Some(false);
+                i += 1;
+            }
+            "--keep-base" => {
+                keep_base = true;
+                i += 1;
+            }
+            "--empty" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `empty' requires a value"))?;
+                empty_mode = parse_rebase_empty(val)?;
+                i += 2;
+            }
+            "-k" | "--keep-empty" => {
+                keep_empty = Some(true);
+                i += 1;
+            }
+            "--no-keep-empty" => {
+                keep_empty = Some(false);
+                i += 1;
+            }
+            "--allow-empty-message" => {
+                allow_empty_message = true;
+                i += 1;
+            }
+            "--reapply-cherry-picks" => {
+                reapply_cherry_picks = Some(true);
+                i += 1;
+            }
+            "--no-reapply-cherry-picks" => {
+                reapply_cherry_picks = Some(false);
+                i += 1;
+            }
+            "-m" | "--merge" => {
+                use_merge = true;
+                i += 1;
+            }
+            "--apply" => {
+                use_apply = true;
+                i += 1;
+            }
+            "-s" | "--strategy" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `strategy' requires a value"))?;
+                strategy = Some(val.clone());
+                use_merge = true;
+                i += 2;
+            }
+            "-X" | "--strategy-option" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `strategy-option' requires a value"))?;
+                strategy_options.push(val.clone());
+                use_merge = true;
+                i += 2;
+            }
+            "--signoff" => {
+                signoff = true;
+                i += 1;
+            }
+            "--no-signoff" => {
+                signoff = false;
+                i += 1;
+            }
+            "--committer-date-is-author-date" => {
+                committer_date_is_author_date = true;
+                i += 1;
+            }
+            "--ignore-date" | "--reset-author-date" => {
+                reset_author_date = true;
+                i += 1;
+            }
+            "-r" | "--rebase-merges" => {
+                rebase_merges = true;
+                i += 1;
+            }
+            "--no-rebase-merges" => {
+                rebase_merges = false;
+                i += 1;
+            }
+            "--update-refs" => {
+                update_refs = Some(true);
+                i += 1;
+            }
+            "--no-update-refs" => {
+                update_refs = Some(false);
+                i += 1;
+            }
+            "--whitespace" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `whitespace' requires a value"))?;
+                whitespace = Some(val.clone());
+                i += 2;
+            }
+            "-C" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `C' requires a value"))?;
+                context_lines = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| CliError::usage(format!("invalid -C value '{}'", val)))?,
+                );
+                i += 2;
+            }
+            "-f" | "--force-rebase" | "--no-ff" => {
+                force_rebase = true;
+                i += 1;
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+                verbose = false;
+                show_stat = Some(false);
+                i += 1;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
+                quiet = false;
+                show_stat = Some(true);
+                i += 1;
+            }
+            "--stat" => {
+                show_stat = Some(true);
+                i += 1;
+            }
+            "-n" | "--no-stat" => {
+                show_stat = Some(false);
+                i += 1;
+            }
+            "-x" | "--exec" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("option `exec' requires a value"))?;
+                exec_cmds.push(val.clone());
+                i += 2;
+            }
+            "--reschedule-failed-exec" => {
+                _reschedule_failed_exec = Some(true);
+                i += 1;
+            }
+            "--no-reschedule-failed-exec" => {
+                _reschedule_failed_exec = Some(false);
+                i += 1;
+            }
+            "--rerere-autoupdate" => {
+                _rerere_autoupdate = Some(true);
+                i += 1;
+            }
+            "--no-rerere-autoupdate" => {
+                _rerere_autoupdate = Some(false);
+                i += 1;
+            }
+            "--ignore-whitespace" => {
+                _ignore_whitespace = true;
+                i += 1;
+            }
+            "-S" | "--gpg-sign" | "--no-gpg-sign" | "--verify" | "--no-verify" => {
+                i += 1;
+            }
+            other if other.starts_with("--onto=") => {
+                onto_arg = Some(other["--onto=".len()..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("--empty=") => {
+                empty_mode = parse_rebase_empty(&other["--empty=".len()..])?;
+                i += 1;
+            }
+            other if other.starts_with("--strategy=") => {
+                strategy = Some(other["--strategy=".len()..].to_string());
+                use_merge = true;
+                i += 1;
+            }
+            other if other.starts_with("--strategy-option=") => {
+                strategy_options.push(other["--strategy-option=".len()..].to_string());
+                use_merge = true;
+                i += 1;
+            }
+            other if other.starts_with("-X") && other.len() > 2 => {
+                strategy_options.push(other[2..].to_string());
+                use_merge = true;
+                i += 1;
+            }
+            other if other.starts_with("--rebase-merges=") => {
+                let mode = &other["--rebase-merges=".len()..];
+                match mode {
+                    "rebase-cousins" | "no-rebase-cousins" | "" => rebase_merges = true,
+                    bad => {
+                        return Err(CliError::fatal(format!(
+                            "Unknown rebase-merges mode: {}",
+                            bad
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            other if other.starts_with("--whitespace=") => {
+                whitespace = Some(other["--whitespace=".len()..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-C") && other.len() > 2 => {
+                let val = &other[2..];
+                context_lines = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| CliError::usage(format!("invalid -C value '{}'", val)))?,
+                );
+                i += 1;
+            }
+            other if other.starts_with("--exec=") => {
+                exec_cmds.push(other["--exec=".len()..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-x") && other.len() > 2 => {
+                exec_cmds.push(other[2..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("--gpg-sign=") || other.starts_with("-S") => {
+                i += 1;
+            }
+            other if other.starts_with('-') && other.len() > 1 && !other.starts_with("--") => {
+                let chars: Vec<char> = other[1..].chars().collect();
+                let mut ci = 0;
+                while ci < chars.len() {
+                    match chars[ci] {
+                        'i' => interactive = true,
+                        'm' => use_merge = true,
+                        'r' => rebase_merges = true,
+                        'f' => force_rebase = true,
+                        'q' => {
+                            quiet = true;
+                            verbose = false;
+                            show_stat = Some(false);
+                        }
+                        'v' => {
+                            verbose = true;
+                            quiet = false;
+                            show_stat = Some(true);
+                        }
+                        'n' => show_stat = Some(false),
+                        'k' => keep_empty = Some(true),
+                        's' => {
+                            let rest: String = chars[ci + 1..].iter().collect();
+                            if rest.is_empty() {
+                                let val = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("option `strategy' requires a value")
+                                })?;
+                                strategy = Some(val.clone());
+                                i += 1;
+                            } else {
+                                strategy = Some(rest);
+                            }
+                            use_merge = true;
+                            break;
+                        }
+                        'X' => {
+                            let rest: String = chars[ci + 1..].iter().collect();
+                            if rest.is_empty() {
+                                let val = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("option `strategy-option' requires a value")
+                                })?;
+                                strategy_options.push(val.clone());
+                                i += 1;
+                            } else {
+                                strategy_options.push(rest);
+                            }
+                            use_merge = true;
+                            break;
+                        }
+                        'x' => {
+                            let rest: String = chars[ci + 1..].iter().collect();
+                            if rest.is_empty() {
+                                let val = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("option `exec' requires a value")
+                                })?;
+                                exec_cmds.push(val.clone());
+                                i += 1;
+                            } else {
+                                exec_cmds.push(rest);
+                            }
+                            break;
+                        }
+                        'C' => {
+                            let rest: String = chars[ci + 1..].iter().collect();
+                            let val_str = if rest.is_empty() {
+                                let val = args.get(i + 1).ok_or_else(|| {
+                                    CliError::usage("option `C' requires a value")
+                                })?;
+                                i += 1;
+                                val.as_str()
+                            } else {
+                                rest.as_str()
+                            };
+                            context_lines = Some(val_str.parse::<usize>().map_err(|_| {
+                                CliError::usage(format!("invalid -C value '{}'", val_str))
+                            })?);
+                            break;
+                        }
+                        'S' => break,
+                        unknown => {
+                            return Err(CliError::usage(format!("unknown switch `{}`", unknown)));
+                        }
+                    }
+                    ci += 1;
+                }
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(CliError::usage(format!("unknown option `{}`", other)));
+            }
+            _ => {
+                positionals.push(a.clone());
+                i += 1;
+            }
+        }
+    }
+
+    let mut repo = Repo::open(opts)?;
+    let gd = repo.paths().git_dir().to_path_buf();
+
+    // Handle rebase control sub-actions first.
+    if let Some(ctrl) = control {
+        let has_other_opts = onto_arg.is_some()
+            || interactive
+            || autosquash.is_some()
+            || autostash.is_some()
+            || root
+            || fork_point_opt.is_some()
+            || keep_base
+            || empty_mode != RebaseEmptyMode::Default
+            || keep_empty.is_some()
+            || allow_empty_message
+            || reapply_cherry_picks.is_some()
+            || use_merge
+            || use_apply
+            || strategy.is_some()
+            || !strategy_options.is_empty()
+            || signoff
+            || committer_date_is_author_date
+            || reset_author_date
+            || rebase_merges
+            || update_refs.is_some()
+            || whitespace.is_some()
+            || context_lines.is_some()
+            || force_rebase
+            || quiet
+            || verbose
+            || show_stat.is_some()
+            || _reschedule_failed_exec.is_some()
+            || _rerere_autoupdate.is_some()
+            || _ignore_whitespace
+            || !exec_cmds.is_empty()
+            || !positionals.is_empty();
+        if has_other_opts {
+            return Err(CliError::usage(
+                "fatal: cannot combine rebase control option with other options or arguments",
+            ));
+        }
+
+        if !is_rebase_in_progress(&gd) {
+            return Err(CliError::fatal("No rebase in progress?"));
+        }
+
+        return handle_rebase_control(&mut repo, ctrl);
+    }
+
+    // Validate incompatible option combinations (Git 2.39.5 `t3422`, `t3431`).
+    if keep_base && onto_arg.is_some() {
+        return Err(CliError::fatal(
+            "cannot combine '--keep-base' with '--onto'",
+        ));
+    }
+    if keep_base && root {
+        return Err(CliError::fatal(
+            "cannot combine '--keep-base' with '--root'",
+        ));
+    }
+    if fork_point_opt == Some(true) && root {
+        return Err(CliError::fatal(
+            "--fork-point and --root cannot be used together",
+        ));
+    }
+    if use_apply && use_merge {
+        return Err(CliError::fatal(
+            "cannot combine '--apply' with '--merge'",
+        ));
+    }
+    let has_apply_only_opt = use_apply || whitespace.is_some() || context_lines.is_some();
+    if has_apply_only_opt {
+        let bad = if use_merge {
+            Some("--merge")
+        } else if interactive {
+            Some("--interactive")
+        } else if !exec_cmds.is_empty() {
+            Some("--exec")
+        } else if rebase_merges {
+            Some("--rebase-merges")
+        } else if autosquash.is_some() {
+            Some("--autosquash")
+        } else if update_refs.is_some() {
+            Some("--update-refs")
+        } else if empty_mode != RebaseEmptyMode::Default {
+            Some("--empty")
+        } else if keep_empty.is_some() {
+            Some("--keep-empty")
+        } else if reapply_cherry_picks.is_some() {
+            Some("--reapply-cherry-picks")
+        } else if root {
+            Some("--root")
+        } else if strategy.is_some() {
+            Some("--strategy")
+        } else if !strategy_options.is_empty() {
+            Some("--strategy-option")
+        } else if allow_empty_message {
+            Some("--allow-empty-message")
+        } else {
+            None
+        };
+        if let Some(opt_name) = bad {
+            return Err(CliError::fatal(format!(
+                "cannot combine apply options with merge options ({})",
+                opt_name
+            )));
+        }
+    }
+    if autosquash == Some(true) && !interactive {
+        return Err(CliError::fatal(
+            "--autosquash requires the interactive mode",
+        ));
+    }
+
+    if is_rebase_in_progress(&gd) {
+        return Err(CliError::fatal(
+            "It seems that there is already a rebase-merge directory, and\n\
+             I wonder if you are in the middle of another rebase.  If that is the\n\
+             case, please try\n\
+             \tgit rebase (--continue | --abort | --skip)\n\
+             If that is not the case, please\n\
+             \trm -fr \".git/rebase-merge\"\n\
+             and run me again.  I am stopping in case you still have something\n\
+             valuable there.",
+        ));
+    }
+
+    // Parse positional arguments:
+    // - Without `--root`: `[<upstream> [<branch>]]`
+    // - With `--root`: `[<branch>]`
+    let (upstream_spec, branch_spec) = if root {
+        match positionals.len() {
+            0 => (None, None),
+            1 => (None, Some(positionals[0].clone())),
+            _ => {
+                return Err(CliError::usage(
+                    "usage: git rebase --root [--onto <newbase>] [<branch>]",
+                ));
+            }
+        }
+    } else {
+        match positionals.len() {
+            0 => (None, None),
+            1 => (Some(positionals[0].clone()), None),
+            2 => (Some(positionals[0].clone()), Some(positionals[1].clone())),
+            _ => {
+                return Err(CliError::usage(
+                    "usage: git rebase [-i] [options] [--onto <newbase>] [<upstream> [<branch>]]",
+                ));
+            }
+        }
+    };
+
+    // Resolve config defaults.
+    let eff_autostash =
+        autostash.unwrap_or_else(|| config_bool(repo.config(), "rebase.autostash", false));
+    let eff_autosquash = autosquash.unwrap_or_else(|| {
+        interactive && config_bool(repo.config(), "rebase.autosquash", false)
+    });
+    let eff_update_refs =
+        update_refs.unwrap_or_else(|| config_bool(repo.config(), "rebase.updaterefs", false));
+    let eff_show_stat = show_stat
+        .unwrap_or_else(|| !quiet && config_bool(repo.config(), "rebase.stat", false));
+    let eff_empty_mode = match empty_mode {
+        RebaseEmptyMode::Default => {
+            if interactive {
+                RebaseEmptyMode::Ask
+            } else {
+                RebaseEmptyMode::Drop
+            }
+        }
+        other => other,
+    };
+    let drop_orig_empty = keep_empty == Some(false);
+    let ask_empty = eff_empty_mode == RebaseEmptyMode::Ask;
+    let keep_became_empty = eff_empty_mode == RebaseEmptyMode::Keep;
+    let eff_reapply = match reapply_cherry_picks {
+        Some(v) => v,
+        None => keep_base,
+    };
+
+    // Resolve `<upstream>` and `--onto` BEFORE switching to `<branch>` (so `HEAD` and `-`
+    // evaluate against the pre-switch state, matching Git 2.39.5 `t3416` & `t3400`).
+    let pre_upstream_oid = match upstream_spec {
+        Some(ref spec) => Some(resolve_rebase_target(&repo, expand_dash_rev(spec))?),
+        None => None,
+    };
+    let pre_onto_oid = match onto_arg {
+        Some(ref spec) => Some(resolve_rebase_target(&repo, expand_dash_rev(spec))?),
+        None => None,
+    };
+
+    // Default `--fork-point` matches Git 2.39.5 (`t3431`):
+    // respects `rebase.forkpoint` (default true) when no explicit `<upstream>` and not `--root`/`--keep-base`
+    // (even when `--onto` is supplied!).
+    let config_fork_point = config_bool(repo.config(), "rebase.forkpoint", true);
+    let eff_fork_point = match fork_point_opt {
+        Some(v) => v,
+        None => upstream_spec.is_none() && !root && !keep_base && config_fork_point,
+    };
+
+    // If `--fork-point` is active with an explicit upstream short refname, reject ambiguity (`t3431.20`).
+    if eff_fork_point {
+        if let Some(ref spec) = upstream_spec {
+            check_ambiguous_fork_point_ref(&repo, expand_dash_rev(spec))?;
+        }
+    }
+
+    // If `--autostash` is enabled and we need to switch to `<branch>`, stash BEFORE checkout!
+    let mut pre_stash: Option<ObjectId> = None;
+    if eff_autostash && branch_spec.is_some() {
+        pre_stash = maybe_create_autostash(&repo, quiet)?;
+    }
+
+    // Switch to `<branch>` if specified.
+    if let Some(ref br) = branch_spec {
+        if let Err(e) = checkout_rebase_branch(&repo, expand_dash_rev(br)) {
+            if let Some(st) = pre_stash {
+                let _ = restore_autostash_oid(&repo, &st, quiet);
+            }
+            return Err(e);
+        }
+    }
+
+    let head_info = repo.refs().read_head()?;
+    let head_id = head_info
+        .id()
+        .ok_or_else(|| CliError::fatal("cannot rebase: unborn HEAD"))?;
+
+    // Handle `--root` linear no-op fast path (Git 2.39.5 `t3421.59..61`):
+    // when `--root` has no `--onto`, no `-f`/`--signoff`/`--exec`/date-overrides/`--no-keep-empty`
+    // and HEAD's history is strictly linear to a single root commit, it is already up to date.
+    if root
+        && pre_onto_oid.is_none()
+        && !force_rebase
+        && !signoff
+        && !committer_date_is_author_date
+        && !reset_author_date
+        && exec_cmds.is_empty()
+        && !drop_orig_empty
+        && !interactive
+        && is_strictly_linear_to_root(repo.odb(), &head_id)?
+    {
+        if let Some(st) = pre_stash {
+            restore_autostash_oid(&repo, &st, quiet)?;
+        }
+        if !quiet {
+            let label = match head_info.refname() {
+                Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
+                None => "HEAD".to_string(),
+            };
+            println!("Current branch {} is up to date.", label);
+        }
+        return Ok(0);
+    }
+
+    // Compute final `(upstream_oid, onto_oid)` incorporating `--keep-base`, `--reapply-cherry-picks`,
+    // and `--fork-point` reflog analysis.
+    let mut final_upstream_oid = pre_upstream_oid;
+    let mut final_onto_oid = pre_onto_oid;
+
+    if keep_base {
+        let up_oid = match final_upstream_oid {
+            Some(id) => id,
+            None => resolve_default_upstream_with_ref(&repo)?.0,
+        };
+        let bases = merge_base_all(repo.odb(), &up_oid, &head_id)?;
+        if bases.len() != 1 {
+            if let Some(st) = pre_stash {
+                let _ = restore_autostash_oid(&repo, &st, quiet);
+            }
+            return Err(CliError::fatal(
+                "need exactly one merge base with branch",
+            ));
+        }
+        let mb = bases[0];
+        final_onto_oid = Some(mb);
+        if eff_fork_point {
+            let up_ref = match &upstream_spec {
+                Some(spec) => resolve_refname_for_fork_point(&repo, expand_dash_rev(spec)),
+                None => resolve_default_upstream_with_ref(&repo).ok().map(|(_, r)| r),
+            };
+            let mut reflog_oids = vec![up_oid];
+            if let Some(ref rname) = up_ref {
+                if let Ok(entries) = repo.refs().reflog(rname) {
+                    for ent in entries.iter().rev() {
+                        if *ent.new_id() != ObjectId::null() && !reflog_oids.contains(ent.new_id()) {
+                            reflog_oids.push(*ent.new_id());
+                        }
+                        if *ent.old() != ObjectId::null() && !reflog_oids.contains(ent.old()) {
+                            reflog_oids.push(*ent.old());
+                        }
+                    }
+                }
+            }
+            let fp = fork_point(repo.odb(), &reflog_oids, &head_id)?;
+            final_upstream_oid = Some(fp.unwrap_or(if eff_reapply { mb } else { up_oid }));
+        } else if eff_reapply {
+            // Setting upstream == merge-base prevents skipping patch-id-equivalent commits.
+            final_upstream_oid = Some(mb);
+        } else {
+            final_upstream_oid = Some(up_oid);
+        }
+    } else if eff_fork_point && !root {
+        let (up_oid, up_ref) = match (&upstream_spec, final_upstream_oid) {
+            (Some(spec), Some(oid)) => (oid, resolve_refname_for_fork_point(&repo, expand_dash_rev(spec))),
+            _ => {
+                let (oid, refname) = resolve_default_upstream_with_ref(&repo)?;
+                (oid, Some(refname))
+            }
+        };
+        let mut reflog_oids = Vec::new();
+        reflog_oids.push(up_oid);
+        if let Some(ref rname) = up_ref {
+            if let Ok(entries) = repo.refs().reflog(rname) {
+                for ent in entries.iter().rev() {
+                    if *ent.new_id() != ObjectId::null() && !reflog_oids.contains(ent.new_id()) {
+                        reflog_oids.push(*ent.new_id());
+                    }
+                    if *ent.old() != ObjectId::null() && !reflog_oids.contains(ent.old()) {
+                        reflog_oids.push(*ent.old());
+                    }
+                }
+            }
+        }
+        let fp = fork_point(repo.odb(), &reflog_oids, &head_id)?;
+        let eff_onto = final_onto_oid.unwrap_or(up_oid);
+        final_onto_oid = Some(eff_onto);
+        final_upstream_oid = Some(fp.unwrap_or(up_oid));
+    } else if !root && eff_reapply {
+        let up = match final_upstream_oid {
+            Some(id) => id,
+            None => resolve_default_upstream_with_ref(&repo)?.0,
+        };
+        let eff_onto = final_onto_oid.unwrap_or(up);
+        let bases = merge_base_all(repo.odb(), &up, &head_id)?;
+        if bases.len() == 1 {
+            final_onto_oid = Some(eff_onto);
+            final_upstream_oid = Some(bases[0]);
+        }
+    }
+
+    // Dispatch apply-backend (`--apply`, `--whitespace`, `-C`) to native `.git/rebase-apply/` engine.
+    if has_apply_only_opt {
+        let up = match final_upstream_oid {
+            Some(id) => id,
+            None => resolve_default_upstream_with_ref(&repo)?.0,
+        };
+        let onto = final_onto_oid.unwrap_or(up);
+        let apply_cfg = RebaseApplyRunOpts {
+            upstream: up,
+            onto,
+            force: force_rebase
+                || signoff
+                || whitespace.is_some()
+                || committer_date_is_author_date
+                || reset_author_date,
+            signoff,
+            quiet,
+            verbose,
+            show_stat: eff_show_stat,
+            whitespace,
+            committer_date_is_author_date,
+            reset_author_date,
+            autostash: eff_autostash && pre_stash.is_none(),
+            reapply_cherry_picks: eff_reapply,
+        };
+        return execute_rebase_apply_start(&mut repo, &apply_cfg, pre_stash);
+    }
+
+    // Interactive linear no-op fast-forward when `upstream == onto` and HEAD is a strictly
+    // linear descendant with no forcing/rewriting flags (`t3416.16`, `t3421.8`).
+    if interactive
+        && !root
+        && !force_rebase
+        && !signoff
+        && !committer_date_is_author_date
+        && !reset_author_date
+        && exec_cmds.is_empty()
+        && !drop_orig_empty
+        && !rebase_merges
+        && !eff_autosquash
+    {
+        if let (Some(u), Some(o)) = (final_upstream_oid, final_onto_oid) {
+            if u == o && is_linear_descendant_of(repo.odb(), &o, &head_id)? {
+                let seq_ed = resolve_editor_value(repo.config(), true);
+                apply_pure_rust_editor(seq_ed.as_deref(), "")?;
+                if let Some(st) = pre_stash {
+                    restore_autostash_oid(&repo, &st, quiet)?;
+                }
+                if !quiet {
+                    let head_label = match head_info.refname() {
+                        Some(r) => r.to_string(),
+                        None => "detached HEAD".to_string(),
+                    };
+                    eprintln!("Successfully rebased and updated {}.", head_label);
+                }
+                return Ok(0);
+            }
+        }
+    }
+
+    let need_todo_preprocess = !exec_cmds.is_empty() || drop_orig_empty || ask_empty;
+    let rebase_opts = RebaseOptions {
+        interactive: interactive || need_todo_preprocess,
+        autosquash: eff_autosquash,
+        onto: final_onto_oid,
+        upstream: final_upstream_oid,
+        root,
+        rebase_merges,
+        force: force_rebase
+            || signoff
+            || committer_date_is_author_date
+            || reset_author_date
+            || reapply_cherry_picks == Some(true),
+        fork_point: false,
+        whitespace,
+        signoff,
+        keep_empty: keep_became_empty,
+        update_refs: eff_update_refs,
+    };
+
+    let cli_ctx = RebaseRunContext {
+        autostash: eff_autostash && pre_stash.is_none(),
+        quiet,
+        verbose,
+        show_stat: eff_show_stat,
+        committer_date_is_author_date,
+        reset_author_date,
+        exec_cmds,
+        empty_mode: eff_empty_mode,
+        reapply_cherry_picks: eff_reapply,
+        drop_orig_empty,
+        ask_empty,
+        explicit_interactive: interactive,
+        strategy,
+        strategy_options,
+    };
+
+    let code = execute_rebase_start_with_prestash(&mut repo, &rebase_opts, &cli_ctx, pre_stash)?;
+    Ok(code)
+}
+
+fn parse_rebase_empty(val: &str) -> Result<RebaseEmptyMode, CliError> {
+    match val {
+        "drop" => Ok(RebaseEmptyMode::Drop),
+        "keep" => Ok(RebaseEmptyMode::Keep),
+        "ask" => Ok(RebaseEmptyMode::Ask),
+        other => Err(CliError::fatal(format!(
+            "unrecognized --empty value '{}'",
+            other
+        ))),
+    }
+}
+
+/// Resolves a rebase target (`--onto` or `<upstream>`), handling `A...B` (symmetric merge base).
+fn resolve_rebase_target(repo: &Repo, spec: &str) -> Result<ObjectId, CliError> {
+    if let Some((lhs, rhs, true)) = find_range_dots(spec) {
+        let l_spec = if lhs.is_empty() { "HEAD" } else { lhs };
+        let r_spec = if rhs.is_empty() { "HEAD" } else { rhs };
+        let l_cid = peel_to_commit(repo.odb(), &resolve_rev(repo, l_spec)?)?;
+        let r_cid = peel_to_commit(repo.odb(), &resolve_rev(repo, r_spec)?)?;
+        let bases = merge_base_all(repo.odb(), &l_cid, &r_cid)?;
+        return match bases.len() {
+            1 => Ok(bases[0]),
+            _ => Err(CliError::fatal(format!(
+                "{}: need exactly one merge base",
+                spec
+            ))),
+        };
+    }
+    let oid = resolve_rev(repo, spec)?;
+    peel_to_commit(repo.odb(), &oid)
+}
+
+fn resolve_default_upstream_with_ref(repo: &Repo) -> Result<(ObjectId, String), CliError> {
+    let head = repo.refs().read_head()?;
+    let branch_ref = head.refname().ok_or_else(|| {
+        CliError::fatal("There is no tracking information for the current branch.")
+    })?;
+    let short_branch = branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref);
+    let remote = repo.config().get(&format!("branch.{}.remote", short_branch));
+    let merge_ref = repo.config().get(&format!("branch.{}.merge", short_branch));
+    let (Some(r), Some(m)) = (remote, merge_ref) else {
+        return Err(CliError::fatal(
+            "There is no tracking information for the current branch.",
+        ));
+    };
+    let target = if r == "." {
+        m
+    } else {
+        let short_m = m.strip_prefix("refs/heads/").unwrap_or(&m);
+        format!("refs/remotes/{}/{}", r, short_m)
+    };
+    let oid = repo.refs().resolve(&target)?.ok_or_else(|| {
+        CliError::fatal(format!("cannot resolve upstream ref '{}'", target))
+    })?;
+    Ok((peel_to_commit(repo.odb(), &oid)?, target))
+}
+
+fn check_ambiguous_fork_point_ref(repo: &Repo, spec: &str) -> Result<(), CliError> {
+    if spec.starts_with("refs/") || spec.contains('^') || spec.contains('~') || spec.contains(':') || spec.contains("@{") {
+        return Ok(());
+    }
+    let candidates = [
+        format!("refs/{}", spec),
+        format!("refs/tags/{}", spec),
+        format!("refs/heads/{}", spec),
+        format!("refs/remotes/{}", spec),
+        format!("refs/remotes/{}/HEAD", spec),
+    ];
+    let mut found = 0usize;
+    for cand in &candidates {
+        if repo.refs().resolve(cand)?.is_some() {
+            found += 1;
+        }
+    }
+    if found > 1 {
+        return Err(CliError::fatal(format!("refname '{}' is ambiguous", spec)));
+    }
+    Ok(())
+}
+
+fn resolve_refname_for_fork_point(repo: &Repo, spec: &str) -> Option<String> {
+    if spec.starts_with("refs/") {
+        return Some(spec.to_string());
+    }
+    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/"] {
+        let full = format!("{}{}", prefix, spec);
+        if repo.refs().resolve(&full).ok().flatten().is_some() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn is_strictly_linear_to_root(odb: &Odb, head: &ObjectId) -> Result<bool, CliError> {
+    let mut cur = *head;
+    loop {
+        let c = load_commit_obj(odb, &cur)?;
+        match c.parents().len() {
+            0 => return Ok(true),
+            1 => cur = c.parents()[0],
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn check_branch_checked_out_elsewhere(repo: &Repo, target_ref: &str) -> Result<(), CliError> {
+    let gd = repo.paths().git_dir();
+    let common = repo.paths().common_dir();
+    let check_head_file = |head_path: &Path, dir_label: &Path| -> Result<(), CliError> {
+        if let Ok(text) = fs::read_to_string(head_path) {
+            let trimmed = text.trim();
+            if let Some(sym) = trimmed.strip_prefix("ref: ") {
+                if sym.trim() == target_ref {
+                    return Err(CliError::fatal(format!(
+                        "'{}' is already checked out at '{}'",
+                        target_ref.strip_prefix("refs/heads/").unwrap_or(target_ref),
+                        dir_label.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // If we are inside a linked worktree, check the main worktree's HEAD.
+    if gd != common {
+        check_head_file(&common.join("HEAD"), common)?;
+    }
+    // Check all linked worktrees under `<common>/worktrees/*`.
+    let wt_dir = common.join("worktrees");
+    if let Ok(entries) = fs::read_dir(&wt_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == gd {
+                continue;
+            }
+            if path.is_dir() {
+                check_head_file(&path.join("HEAD"), &path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checkout_rebase_branch(repo: &Repo, branch_spec: &str) -> Result<(), CliError> {
+    let head = repo.refs().read_head()?;
+    let old_oid = head.id();
+    let old_tree = match old_oid {
+        Some(id) => Some(*load_commit_obj(repo.odb(), &id)?.tree()),
+        None => None,
+    };
+
+    let local_ref = format!("refs/heads/{}", branch_spec);
+    let (target_oid, attach_ref) = if let Some(oid) = repo.refs().resolve(&local_ref)? {
+        (peel_to_commit(repo.odb(), &oid)?, Some(local_ref))
+    } else {
+        let oid = resolve_rev(repo, branch_spec)?;
+        (peel_to_commit(repo.odb(), &oid)?, None)
+    };
+
+    // Already on that exact branch/commit?
+    if let Some(ref target_ref) = attach_ref {
+        if head.refname() == Some(target_ref.as_str()) {
+            return Ok(());
+        }
+        check_branch_checked_out_elsewhere(repo, target_ref)?;
+    }
+
+    let target_tree = *load_commit_obj(repo.odb(), &target_oid)?.tree();
+    let mut index = repo.index()?;
+    checkout_tree(
+        repo.paths(),
+        repo.odb(),
+        &mut index,
+        old_tree.as_ref(),
+        &target_tree,
+        &CheckoutTreeOptions::default(),
+    )?;
+    index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+
+    let head_ref = RefName::from_raw("HEAD");
+    if let Some(ref target_ref) = attach_ref {
+        repo.refs().set_symbolic(
+            &head_ref,
+            target_ref,
+            Some(&format!("rebase: checkout {}", branch_spec)),
+        )?;
+    } else {
+        repo.refs().update_no_deref(
+            &head_ref,
+            &target_oid,
+            old_oid.as_ref(),
+            Some(&format!("rebase: checkout {}", branch_spec)),
+        )?;
+    }
+    Ok(())
+}
+
+fn maybe_create_autostash(repo: &Repo, quiet: bool) -> Result<Option<ObjectId>, CliError> {
+    let mut index = repo.index()?;
+    let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+    let st = status(
+        repo.paths(),
+        repo.odb(),
+        repo.refs(),
+        &mut index,
+        &ignore,
+        &StatusOptions {
+            untracked: Some(0),
+            ..StatusOptions::default()
+        },
+    )?;
+    if st.is_clean() {
+        return Ok(None);
+    }
+
+    let stash_opts = StashPushOptions {
+        message: Some("autostash".to_string()),
+        ..StashPushOptions::default()
+    };
+    let Some(stash_oid) = stash_push_with_options(
+        repo.paths(),
+        repo.odb(),
+        repo.refs(),
+        &mut index,
+        &stash_opts,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    // Remove the temporary entry from `refs/stash` so `git stash list` stays clean during rebase.
+    let _ = stash_drop(repo.paths(), repo.refs(), Some(0));
+    if !quiet {
+        let short = abbrev_oid(repo.odb(), repo.config(), &stash_oid, None);
+        println!("Created autostash: {}", short);
+    }
+    Ok(Some(stash_oid))
+}
+
+fn restore_autostash_oid(repo: &Repo, stash_oid: &ObjectId, quiet: bool) -> Result<(), CliError> {
+    // Push onto `refs/stash` temporarily, apply via `stash_apply`, and drop if clean.
+    let ident = IdentResolver::new(repo.config()).resolve_committer(None).ok();
+    stash_store(
+        repo.paths(),
+        repo.refs(),
+        stash_oid,
+        Some("autostash"),
+        ident.as_ref(),
+    )?;
+    let mut index = repo.index()?;
+    match stash_apply(repo.paths(), repo.odb(), repo.refs(), &mut index, Some(0), false) {
+        Ok(()) => {
+            let _ = stash_drop(repo.paths(), repo.refs(), Some(0));
+            if !quiet {
+                println!("Applied autostash.");
+            }
+            Ok(())
+        }
+        Err(_) => {
+            eprintln!("Applying autostash resulted in conflicts.");
+            eprintln!("Your changes are safe in the stash.");
+            eprintln!("You can run \"git stash pop\" or \"git stash drop\" at any time.");
+            Ok(())
+        }
+    }
+}
+
+fn execute_rebase_start(
+    repo: &mut Repo,
+    rebase_opts: &RebaseOptions,
+    ctx: &RebaseRunContext,
+) -> Result<i32, CliError> {
+    execute_rebase_start_with_prestash(repo, rebase_opts, ctx, None)
+}
+
+fn is_linear_descendant_commit(odb: &Odb, ancestor: &ObjectId, descendant: &ObjectId) -> bool {
+    let mut cur = *descendant;
+    let mut steps = 0usize;
+    while cur != *ancestor {
+        steps += 1;
+        if steps > 100_000 {
+            return false;
+        }
+        let Ok(Some(obj)) = odb.read(&cur) else {
+            return false;
+        };
+        let Ok(commit) = Commit::parse(obj.data()) else {
+            return false;
+        };
+        if commit.parents().len() != 1 {
+            return false;
+        }
+        cur = commit.parents()[0];
+    }
+    true
+}
+
+pub(crate) fn rebase_will_write_commits(
+    repo: &Repo,
+    orig_head: Option<ObjectId>,
+    rebase_opts: &RebaseOptions,
+    ctx: &RebaseRunContext,
+) -> bool {
+    let Some(orig_head) = orig_head else {
+        return false;
+    };
+    if rebase_opts.root {
+        return true;
+    }
+    let upstream = rebase_opts
+        .upstream
+        .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id));
+    let onto = rebase_opts.onto.or(upstream);
+    let Some(onto_oid) = onto else {
+        return false;
+    };
+    let can_skip_commits =
+        !rebase_opts.force && !rebase_opts.rebase_merges && ctx.exec_cmds.is_empty();
+    if can_skip_commits {
+        let same_base = upstream.is_some_and(|u| u == onto_oid);
+        if same_base && is_linear_descendant_commit(repo.odb(), &onto_oid, &orig_head) {
+            return false;
+        }
+        let no_local_commits = match upstream {
+            Some(u) => is_ancestor(repo.odb(), &orig_head, &u).unwrap_or(false),
+            None => false,
+        };
+        if no_local_commits && is_ancestor(repo.odb(), &orig_head, &onto_oid).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+fn execute_rebase_start_with_prestash(
+    repo: &mut Repo,
+    rebase_opts: &RebaseOptions,
+    ctx: &RebaseRunContext,
+    pre_stash: Option<ObjectId>,
+) -> Result<i32, CliError> {
+    let orig_head_before = repo.refs().read_head()?.id();
+    if rebase_will_write_commits(repo, orig_head_before, rebase_opts, ctx) {
+        if let Err(err) = IdentResolver::new(repo.config()).resolve_committer(None) {
+            if let Some(st) = pre_stash {
+                let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+            }
+            return Err(err);
+        }
+    }
+    let autostash_oid = if let Some(st) = pre_stash {
+        Some(st)
+    } else if ctx.autostash {
+        maybe_create_autostash(repo, ctx.quiet)?
+    } else {
+        None
+    };
+
+    // Route non-interactive linear merge-rebase through `merge_trees_cli` +
+    // `apply_merge_to_worktree_cli` whenever non-default `MergeRenameConfig`
+    // (`merge.renameLimit`, `merge.renames`, `diff.renameLimit`, `diff.renames`),
+    // explicit `merge.directoryRenames` configuration, active `GIT_TRACE2_PERF` tracing,
+    // or explicit `-s`/`-X` merge strategy options apply (`t6429` #10, `t6423` #59).
+    let rename_cfg = MergeRenameConfig::from_config(repo.config());
+    let has_dir_rename_config = repo.config().get("merge.directoryrenames").is_some();
+    let has_trace2_perf = crate::cmd::merge_ort::trace2_perf_enabled();
+    let has_custom_merge_opts = rename_cfg.has_non_default_behavior()
+        || has_dir_rename_config
+        || has_trace2_perf
+        || ctx.strategy.is_some()
+        || !ctx.strategy_options.is_empty();
+    if has_custom_merge_opts {
+        let eff_strategy = ctx.strategy.as_deref().unwrap_or("ort");
+        if !matches!(
+            eff_strategy,
+            "ort" | "recursive" | "resolve" | "ours" | "subtree"
+        ) {
+            if let Some(st) = autostash_oid {
+                let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+            }
+            return Err(CliError::fatal(format!(
+                "Could not find merge strategy '{}'.",
+                eff_strategy
+            )));
+        }
+        if eff_strategy != "ours" {
+            if let Err(err) = parse_cli_merge_opts(
+                repo.config(),
+                eff_strategy,
+                &ctx.strategy_options,
+                false,
+                "HEAD",
+                "",
+            ) {
+                if let Some(st) = autostash_oid {
+                    let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+                }
+                return Err(err);
+            }
+        }
+        if !rebase_opts.interactive
+            && !rebase_opts.rebase_merges
+            && !rebase_opts.update_refs
+            && (!rebase_opts.root || rebase_opts.onto.is_some())
+        {
+            return execute_cli_merge_rebase_start(
+                repo,
+                rebase_opts,
+                ctx,
+                eff_strategy,
+                autostash_oid,
+                orig_head_before,
+            );
+        }
+    }
+
+    let seq_editor = resolve_editor_value(repo.config(), true);
+    let msg_editor = resolve_editor_value(repo.config(), false);
+    let exec_cmds = ctx.exec_cmds.clone();
+    let work_tree_for_exec = repo.paths().work_tree().map(Path::to_path_buf);
+
+    let initial_onto_tree = if rebase_opts.root {
+        empty_tree_id()
+    } else {
+        let base_oid = rebase_opts
+            .onto
+            .or(rebase_opts.upstream)
+            .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id));
+        match base_oid {
+            Some(oid) => load_commit_obj(repo.odb(), &oid)
+                .map(|c| *c.tree())
+                .unwrap_or_else(|_| empty_tree_id()),
+            None => empty_tree_id(),
+        }
+    };
+
+    let mut index = repo.index()?;
+    let run_res = {
+        let odb = repo.odb();
+        let mut callbacks = RebaseCallbacks::new();
+        if rebase_opts.interactive {
+            let seq_ed = seq_editor.clone();
+            let execs = exec_cmds.clone();
+            let drop_orig_empty = ctx.drop_orig_empty;
+            let ask_empty = ctx.ask_empty;
+            let explicit_interactive = ctx.explicit_interactive;
+            callbacks = callbacks.with_todo_editor(move |todo_text| {
+                let mut text = todo_text.to_string();
+                if drop_orig_empty || ask_empty {
+                    text = preprocess_rebase_todo(
+                        odb,
+                        &text,
+                        initial_onto_tree,
+                        drop_orig_empty,
+                        ask_empty,
+                    );
+                }
+                if !execs.is_empty() {
+                    let mut augmented = String::new();
+                    for line in text.lines() {
+                        augmented.push_str(line);
+                        augmented.push('\n');
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("pick ")
+                            || trimmed.starts_with("p ")
+                            || trimmed.starts_with("merge ")
+                            || trimmed.starts_with("m ")
+                        {
+                            for cmd in &execs {
+                                augmented.push_str("exec ");
+                                augmented.push_str(cmd);
+                                augmented.push('\n');
+                            }
+                        }
+                    }
+                    text = augmented;
+                }
+                if explicit_interactive {
+                    apply_pure_rust_editor(seq_ed.as_deref(), &text)
+                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+                } else {
+                    Ok(text)
+                }
+            });
+        }
+        if let Some(ref me) = msg_editor {
+            let me_owned = me.clone();
+            callbacks = callbacks.with_message_editor(move |msg_text| {
+                apply_pure_rust_editor(Some(&me_owned), msg_text)
+                    .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+            });
+        }
+        if let Some(wt) = work_tree_for_exec {
+            callbacks = callbacks.with_exec_hook(move |cmd| Ok(run_builtin_exec_cmd(&wt, cmd)));
+        }
+
+        rebase_with_callbacks(
+            repo.paths(),
+            odb,
+            repo.refs(),
+            &mut index,
+            rebase_opts,
+            &mut callbacks,
+        )
+    };
+
+    let res = match run_res {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(st) = autostash_oid {
+                let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+            }
+            return Err(map_sequencer_error(e, "rebase"));
+        }
+    };
+
+    let gd = repo.paths().git_dir();
+    if res.stopped {
+        // Persist autostash OID and date-rewrite flags into `.git/rebase-merge/` for `--continue`/`--abort`.
+        if let Some(st) = autostash_oid {
+            let _ = write_oid_file(&RebaseMergeState::dir(gd).join("autostash"), &st);
+        }
+        if ctx.committer_date_is_author_date {
+            let _ = write_file_atomic(
+                &RebaseMergeState::dir(gd).join("rgit-committer-date-is-author-date"),
+                b"1\n",
+            );
+        }
+        if ctx.reset_author_date {
+            let _ = write_file_atomic(
+                &RebaseMergeState::dir(gd).join("rgit-reset-author-date"),
+                b"1\n",
+            );
+        }
+        maybe_reformat_rebase_merge_conflicts(repo)?;
+        return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, false);
+    }
+
+    // Rebase completed immediately: apply post-completion date overrides if requested.
+    if (ctx.committer_date_is_author_date || ctx.reset_author_date)
+        && res.head.is_some()
+        && res.head != orig_head_before
+    {
+        if let Some(new_head) = res.head {
+            let base_stop = rebase_opts.onto.or(rebase_opts.upstream);
+            rewrite_rebased_dates(
+                repo,
+                base_stop,
+                new_head,
+                ctx.committer_date_is_author_date,
+                ctx.reset_author_date,
+            )?;
+        }
+    }
+
+    if let Some(st) = autostash_oid {
+        restore_autostash_oid(repo, &st, ctx.quiet)?;
+    }
+
+    finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, ctx.show_stat)
+}
+
+const RGIT_CLI_MERGE_REBASE_FILE: &str = "rgit-cli-merge-rebase";
+const RGIT_CLI_STRATEGY_FILE: &str = "rgit-cli-strategy";
+const RGIT_CLI_STRATEGY_OPTS_FILE: &str = "rgit-cli-strategy-opts";
+const RGIT_CLI_SIGNOFF_FILE: &str = "rgit-cli-signoff";
+const RGIT_CLI_KEEP_EMPTY_FILE: &str = "rgit-cli-keep-empty";
+const RGIT_STOP_REASON_FILE: &str = "rgit-stop-reason";
+const RGIT_CONFLICT_HEAD_FILE: &str = "rgit-conflict-head";
+
+fn validate_cli_rebase_clean_worktree(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
+    if index.has_conflicts() {
+        return Err(CliError::fatal("cannot rebase: you have unmerged paths"));
+    }
+    let ignore = IgnoreStack::load_repo_defaults(repo.paths(), repo.config())?;
+    let status_opts = StatusOptions {
+        untracked: None,
+        show_ignored: false,
+        detect_renames: false,
+        rename_threshold: 50,
+        pathspec: None,
+        may_write_index: false,
+        show_branch: false,
+        submodule_summary: false,
+    };
+    let report = status(
+        repo.paths(),
+        repo.odb(),
+        repo.refs(),
+        index,
+        &ignore,
+        &status_opts,
+    )?;
+    for entry in &report.entries {
+        if entry.index_state != StatusState::Unmodified
+            && entry.index_state != StatusState::Untracked
+            && entry.index_state != StatusState::Ignored
+        {
+            return Err(CliError::fatal(
+                "cannot rebase: Your index contains uncommitted changes.",
+            ));
+        }
+        if entry.worktree_state != StatusState::Unmodified
+            && entry.worktree_state != StatusState::Untracked
+            && entry.worktree_state != StatusState::Ignored
+        {
+            return Err(CliError::fatal(
+                "cannot rebase: You have unstaged changes.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn execute_cli_merge_rebase_start(
+    repo: &mut Repo,
+    rebase_opts: &RebaseOptions,
+    ctx: &RebaseRunContext,
+    eff_strategy: &str,
+    autostash_oid: Option<ObjectId>,
+    orig_head_before: Option<ObjectId>,
+) -> Result<i32, CliError> {
+    let head = repo.refs().read_head()?;
+    let orig_head = head
+        .id()
+        .ok_or_else(|| CliError::fatal("cannot rebase: unborn HEAD"))?;
+    let head_name = match &head {
+        Head::Attached { refname, .. } => refname.clone(),
+        Head::Detached { .. } => "detached HEAD".to_string(),
+        Head::Unborn { .. } => unreachable!(),
+    };
+
+    let mut index = repo.index()?;
+    if let Err(err) = validate_cli_rebase_clean_worktree(repo, &mut index) {
+        if let Some(st) = autostash_oid {
+            let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+        }
+        return Err(err);
+    }
+
+    let upstream = if rebase_opts.root {
+        None
+    } else {
+        match rebase_opts.upstream {
+            Some(id) => Some(id),
+            None => Some(resolve_default_upstream_with_ref(repo)?.0),
+        }
+    };
+    let onto_oid = rebase_opts
+        .onto
+        .or(upstream)
+        .ok_or_else(|| CliError::fatal("cannot resolve rebase target"))?;
+
+    // Fast-path shortcuts when not forced and not `--root`.
+    if !rebase_opts.force && !rebase_opts.root {
+        let same_base = upstream.is_some_and(|u| u == onto_oid);
+        if same_base && is_linear_descendant_commit(repo.odb(), &onto_oid, &orig_head) {
+            if let Some(st) = autostash_oid {
+                restore_autostash_oid(repo, &st, ctx.quiet)?;
+            }
+            if !ctx.quiet {
+                let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
+                println!("Current branch {} is up to date.", label);
+            }
+            return Ok(0);
+        }
+        if let Some(up_oid) = upstream {
+            if is_ancestor(repo.odb(), &orig_head, &up_oid)?
+                && is_ancestor(repo.odb(), &orig_head, &onto_oid)?
+            {
+                let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
+                let onto_tree = *load_commit_obj(repo.odb(), &onto_oid)?.tree();
+                crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                    repo,
+                    &index,
+                    &onto_tree,
+                    crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+                )?;
+                checkout_tree(
+                    repo.paths(),
+                    repo.odb(),
+                    &mut index,
+                    Some(&orig_tree),
+                    &onto_tree,
+                    &CheckoutTreeOptions::default(),
+                )?;
+                index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+                let head_ref = RefName::from_raw("HEAD");
+                repo.refs().update(
+                    &head_ref,
+                    &onto_oid,
+                    Some(&orig_head),
+                    Some("rebase (finish): fast-forward"),
+                )?;
+                if let Some(st) = autostash_oid {
+                    restore_autostash_oid(repo, &st, ctx.quiet)?;
+                }
+                if !ctx.quiet {
+                    let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
+                    println!("Fast-forwarded {} to {}.", label, onto_oid.to_hex());
+                }
+                return Ok(0);
+            }
+        }
+    }
+
+    // Collect upstream patch-ids for cherry-pick skipping (unless `--reapply-cherry-picks` / `--root`).
+    let mut upstream_patch_ids = HashSet::new();
+    if !ctx.reapply_cherry_picks {
+        if let Some(up_oid) = upstream {
+            let mut up_walk = RevWalk::new(repo.odb());
+            up_walk.set_order(Order::Topo);
+            up_walk.push(up_oid);
+            up_walk.hide(orig_head);
+            for cid in up_walk.collect_all()? {
+                if let Ok(Some(pid)) = compute_commit_patch_id(repo.odb(), &cid) {
+                    upstream_patch_ids.insert(pid);
+                }
+            }
+        }
+    }
+
+    // Collect linear commits in `upstream..orig_head` oldest-first.
+    let mut walk = RevWalk::new(repo.odb());
+    walk.set_order(Order::Topo);
+    walk.push(orig_head);
+    if let Some(up_oid) = upstream {
+        walk.hide(up_oid);
+    }
+    let mut commits = walk.collect_all()?;
+    commits.reverse();
+
+    let mut todo_items: Vec<TodoItem> = Vec::new();
+    let mut pre_messages: Vec<String> = Vec::new();
+    for cid in commits {
+        let c = load_commit_obj(repo.odb(), &cid)?;
+        if c.parents().len() > 1 {
+            continue;
+        }
+        if !upstream_patch_ids.is_empty() {
+            if let Ok(Some(pid)) = compute_commit_patch_id(repo.odb(), &cid) {
+                if upstream_patch_ids.contains(&pid) {
+                    pre_messages.push(format!(
+                        "warning: skipped previously applied commit {}",
+                        abbrev_oid(repo.odb(), repo.config(), &cid, None)
+                    ));
+                    continue;
+                }
+            }
+        }
+        todo_items.push(TodoItem::pick(cid, c.subject()));
+    }
+
+    let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
+    let onto_tree = *load_commit_obj(repo.odb(), &onto_oid)?.tree();
+
+    // Refuse before creating `.git/rebase-merge/` or moving `HEAD` if checking out `onto`
+    // would overwrite any non-ignored untracked working-tree files.
+    if let Err(err) = crate::cmd::checkout::check_untracked_overwrite_for_tree(
+        repo,
+        &index,
+        &onto_tree,
+        crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+    ) {
+        if let Some(st) = autostash_oid {
+            let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+        }
+        return Err(err);
+    }
+
+    // Empty todo list (e.g. every commit skipped via patch-id): fast-forward to `onto_oid`.
+    if todo_items.is_empty() {
+        checkout_tree(
+            repo.paths(),
+            repo.odb(),
+            &mut index,
+            Some(&orig_tree),
+            &onto_tree,
+            &CheckoutTreeOptions::default(),
+        )?;
+        index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+        let head_ref = RefName::from_raw("HEAD");
+        repo.refs().update(
+            &head_ref,
+            &onto_oid,
+            Some(&orig_head),
+            Some("rebase (finish): fast-forward"),
+        )?;
+        if let Some(st) = autostash_oid {
+            restore_autostash_oid(repo, &st, ctx.quiet)?;
+        }
+        let mut msgs = pre_messages;
+        msgs.push(format!("Successfully rebased and updated {}.", head_name));
+        let res = RebaseResult {
+            head: Some(onto_oid),
+            stopped: false,
+            messages: msgs,
+        };
+        return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, ctx.show_stat);
+    }
+
+    // Persist standard `.git/rebase-merge/` state and CLI merge-rebase strategy metadata.
+    let gd = repo.paths().git_dir().to_path_buf();
+    let initial_todo_text = format_todo(&todo_items);
+    let total_steps = todo_items.len();
+    let state = RebaseMergeState {
+        head_name: head_name.clone(),
+        orig_head,
+        onto: onto_oid,
+        todo: todo_items,
+        todo_backup: Some(initial_todo_text),
+        done: Vec::new(),
+        msgnum: 0,
+        end: total_steps,
+        message: None,
+        message_squash: None,
+        author_script: None,
+        stopped_sha: None,
+        rewritten_list: Vec::new(),
+        update_refs: Vec::new(),
+        interactive: false,
+    };
+    write_orig_head(&gd, &orig_head).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    state
+        .write(&gd)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+    let rm_dir = RebaseMergeState::dir(&gd);
+    write_file_atomic(&rm_dir.join(RGIT_CLI_MERGE_REBASE_FILE), b"1\n")
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    write_file_atomic(
+        &rm_dir.join(RGIT_CLI_STRATEGY_FILE),
+        format!("{}\n", eff_strategy).as_bytes(),
+    )
+    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    if !ctx.strategy_options.is_empty() {
+        let mut opts_buf = String::new();
+        for opt in &ctx.strategy_options {
+            opts_buf.push_str(opt);
+            opts_buf.push('\n');
+        }
+        write_file_atomic(&rm_dir.join(RGIT_CLI_STRATEGY_OPTS_FILE), opts_buf.as_bytes())
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
+    if rebase_opts.signoff {
+        write_file_atomic(&rm_dir.join(RGIT_CLI_SIGNOFF_FILE), b"1\n")
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
+    if rebase_opts.keep_empty {
+        write_file_atomic(&rm_dir.join(RGIT_CLI_KEEP_EMPTY_FILE), b"1\n")
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
+    if let Some(st) = autostash_oid {
+        let _ = write_oid_file(&rm_dir.join("autostash"), &st);
+    }
+    if ctx.committer_date_is_author_date {
+        let _ = write_file_atomic(&rm_dir.join("rgit-committer-date-is-author-date"), b"1\n");
+    }
+    if ctx.reset_author_date {
+        let _ = write_file_atomic(&rm_dir.join("rgit-reset-author-date"), b"1\n");
+    }
+
+    // Detach HEAD onto `onto_oid` and check out its tree.
+    checkout_tree(
+        repo.paths(),
+        repo.odb(),
+        &mut index,
+        Some(&orig_tree),
+        &onto_tree,
+        &CheckoutTreeOptions::default(),
+    )?;
+    index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+    let head_ref = RefName::from_raw("HEAD");
+    repo.refs().update_no_deref(
+        &head_ref,
+        &onto_oid,
+        Some(&orig_head),
+        Some("rebase (start): checkout onto"),
+    )?;
+
+    let mut res = run_cli_merge_rebase_loop(
+        repo,
+        eff_strategy,
+        &ctx.strategy_options,
+        rebase_opts.signoff,
+        rebase_opts.keep_empty,
+    )?;
+    if !pre_messages.is_empty() {
+        pre_messages.extend(res.messages);
+        res.messages = pre_messages;
+    }
+
+    if res.stopped {
+        return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, false);
+    }
+
+    if (ctx.committer_date_is_author_date || ctx.reset_author_date)
+        && res.head.is_some()
+        && res.head != orig_head_before
+    {
+        if let Some(new_head) = res.head {
+            let base_stop = rebase_opts.onto.or(rebase_opts.upstream);
+            rewrite_rebased_dates(
+                repo,
+                base_stop,
+                new_head,
+                ctx.committer_date_is_author_date,
+                ctx.reset_author_date,
+            )?;
+        }
+    }
+
+    if let Some(st) = autostash_oid {
+        restore_autostash_oid(repo, &st, ctx.quiet)?;
+    }
+
+    finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, ctx.show_stat)
+}
+
+fn handle_cli_merge_rebase_continue_or_skip(
+    repo: &mut Repo,
+    ctrl: RebaseControl,
+) -> Result<RebaseResult, CliError> {
+    let gd = repo.paths().git_dir().to_path_buf();
+    let rm_dir = RebaseMergeState::dir(&gd);
+    let strategy = read_optional_string(&rm_dir.join(RGIT_CLI_STRATEGY_FILE))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ort".to_string());
+    let strategy_opts: Vec<String> = read_optional_string(&rm_dir.join(RGIT_CLI_STRATEGY_OPTS_FILE))
+        .ok()
+        .flatten()
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let signoff = rm_dir.join(RGIT_CLI_SIGNOFF_FILE).is_file();
+    let keep_empty = rm_dir.join(RGIT_CLI_KEEP_EMPTY_FILE).is_file();
+
+    let mut index = repo.index()?;
+    if ctrl == RebaseControl::Continue {
+        if index.has_conflicts() {
+            let paths: Vec<String> = index
+                .unmerged_paths()
+                .into_iter()
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
+                .collect();
+            return Err(map_sequencer_error(
+                rgit_merge_rebase::Error::Conflicts(paths),
+                "rebase",
+            ));
+        }
+
+        let cur_head = repo.refs().read_head()?.id();
+        let conflict_head = read_oid_file(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE))
+            .ok()
+            .flatten();
+        let user_already_committed =
+            conflict_head.is_some() && cur_head.is_some() && cur_head != conflict_head;
+
+        if !user_already_committed {
+            let head_oid = cur_head
+                .ok_or_else(|| CliError::fatal("cannot continue rebase: unborn HEAD"))?;
+            let head_tree = *load_commit_obj(repo.odb(), &head_oid)?.tree();
+            let idx_tree = index.write_tree_and_cache(repo.odb())?;
+            if idx_tree != head_tree || keep_empty {
+                let stopped_sha = RebaseMergeState::read_stopped_sha(&gd)
+                    .ok()
+                    .flatten()
+                    .or_else(|| read_oid_file(&gd.join("REBASE_HEAD")).ok().flatten());
+                let stopped_commit = stopped_sha
+                    .as_ref()
+                    .and_then(|oid| load_commit_obj(repo.odb(), oid).ok());
+
+                let comment_char = repo
+                    .config()
+                    .get("core.commentchar")
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('#');
+                let raw_msg = read_merge_msg(&gd)
+                    .ok()
+                    .flatten()
+                    .map(|m| strip_merge_msg_comments(&m, comment_char))
+                    .filter(|m| !m.trim().is_empty())
+                    .or_else(|| RebaseMergeState::read_message(&gd).ok().flatten())
+                    .or_else(|| stopped_commit.as_ref().map(|c| c.message().to_string()))
+                    .unwrap_or_default();
+                if raw_msg.trim().is_empty() {
+                    return Err(CliError::fatal(
+                        "Aborting commit due to empty commit message.",
+                    ));
+                }
+
+                let committer = IdentResolver::new(repo.config()).resolve_committer(None)?;
+                let final_msg = if signoff {
+                    append_signoff_line(&raw_msg, &committer)
+                } else {
+                    raw_msg
+                };
+                let author = match RebaseMergeState::read_author_script(&gd).ok().flatten() {
+                    Some(script) => script
+                        .to_signature()
+                        .map_err(|e| map_sequencer_error(e, "rebase"))?,
+                    None => stopped_commit
+                        .as_ref()
+                        .map(|c| c.author().clone())
+                        .unwrap_or_else(|| committer.clone()),
+                };
+                let extra_headers = stopped_commit
+                    .as_ref()
+                    .map(|c| c.extra_headers().to_vec())
+                    .unwrap_or_default();
+                let new_commit = Commit::new(
+                    idx_tree,
+                    vec![head_oid],
+                    author,
+                    committer,
+                    extra_headers,
+                    final_msg.clone(),
+                );
+                let new_oid = repo
+                    .odb()
+                    .write(ObjectKind::Commit, &new_commit.serialize())?;
+                let subject = final_msg.lines().next().unwrap_or("").trim();
+                let head_ref = RefName::from_raw("HEAD");
+                repo.refs().update_no_deref(
+                    &head_ref,
+                    &new_oid,
+                    Some(&head_oid),
+                    Some(&format!("rebase (continue): {}", subject)),
+                )?;
+                if let Some(orig) = stopped_sha {
+                    let _ = RebaseMergeState::append_rewritten(&gd, &orig, &new_oid);
+                }
+            }
+        }
+    } else if let Some(head_oid) = repo.refs().read_head()?.id() {
+        reset(
+            repo.paths(),
+            repo.odb(),
+            repo.refs(),
+            &mut index,
+            &ResetOptions {
+                kind: ResetKind::Hard,
+                target: Some(head_oid),
+                pathspec: None,
+                record_orig_head: false,
+            },
+        )
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
+
+    clear_cli_rebase_step_state(&gd)?;
+    run_cli_merge_rebase_loop(repo, &strategy, &strategy_opts, signoff, keep_empty)
+}
+
+fn clear_cli_rebase_step_state(git_dir: &Path) -> Result<(), CliError> {
+    clear_operation_pseudorefs(git_dir).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    let _ = remove_pseudoref(git_dir, "REBASE_HEAD");
+    let _ = RebaseMergeState::remove_stopped_sha(git_dir);
+    let _ = RebaseMergeState::remove_message(git_dir);
+    let rm_dir = RebaseMergeState::dir(git_dir);
+    let _ = remove_file_if_exists(&rm_dir.join("author-script"));
+    let _ = remove_file_if_exists(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE));
+    let _ = remove_file_if_exists(&rm_dir.join(RGIT_STOP_REASON_FILE));
+    Ok(())
+}
+
+fn run_cli_merge_rebase_loop(
+    repo: &mut Repo,
+    strategy: &str,
+    strategy_opts: &[String],
+    signoff: bool,
+    keep_empty: bool,
+) -> Result<RebaseResult, CliError> {
+    let gd = repo.paths().git_dir().to_path_buf();
+    let rm_dir = RebaseMergeState::dir(&gd);
+    let mut state = RebaseMergeState::read(&gd).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    let mut messages: Vec<String> = Vec::new();
+
+    while !state.todo.is_empty() {
+        let item = state.todo.remove(0);
+        state.msgnum += 1;
+        state.done.push(item.clone());
+        RebaseMergeState::write_todo(&gd, &state.todo)
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+        RebaseMergeState::write_done(&gd, &state.done)
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+        RebaseMergeState::write_msgnum(&gd, state.msgnum)
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+        let Some(commit_oid) = item.commit else {
+            continue;
+        };
+        let orig_commit = load_commit_obj(repo.odb(), &commit_oid)?;
+        let head_oid = repo
+            .refs()
+            .read_head()?
+            .id()
+            .ok_or_else(|| CliError::fatal("cannot rebase: unborn HEAD"))?;
+        let head_tree = *load_commit_obj(repo.odb(), &head_oid)?.tree();
+
+        let parent_tree = match orig_commit.parents().first() {
+            Some(p) => Some(*load_commit_obj(repo.odb(), p)?.tree()),
+            None => None,
+        };
+        let orig_was_empty = match parent_tree {
+            Some(pt) => pt == *orig_commit.tree(),
+            None => *orig_commit.tree() == empty_tree_id(),
+        };
+
+        let result_tree = if strategy == "ours" {
+            head_tree
+        } else {
+            let short = abbrev_oid(repo.odb(), repo.config(), &commit_oid, None);
+            let theirs_label = format!("{} ({})", short, orig_commit.subject());
+            let cli_merge_opts = parse_cli_merge_opts(
+                repo.config(),
+                strategy,
+                strategy_opts,
+                false,
+                "HEAD",
+                &theirs_label,
+            )?;
+
+            let mut merge_res = merge_trees_cli(
+                repo,
+                parent_tree.as_ref(),
+                &head_tree,
+                orig_commit.tree(),
+                &cli_merge_opts,
+            )?;
+
+            if merge_res.status == MergeStatus::Conflicts {
+                apply_merge_to_worktree_cli(repo, &mut merge_res)?;
+
+                let mut conflict_paths: Vec<String> = Vec::new();
+                for c in &merge_res.conflicts {
+                    let s = String::from_utf8_lossy(&c.path).into_owned();
+                    if !conflict_paths.contains(&s) {
+                        conflict_paths.push(s);
+                    }
+                }
+                for p in merge_res.index.unmerged_paths() {
+                    let s = String::from_utf8_lossy(&p).into_owned();
+                    if !conflict_paths.contains(&s) {
+                        conflict_paths.push(s);
+                    }
+                }
+                conflict_paths.sort();
+
+                let merge_msg = format_conflict_merge_msg(orig_commit.message(), &conflict_paths);
+                write_merge_msg(&gd, &merge_msg).map_err(|e| map_sequencer_error(e, "rebase"))?;
+                if let Some(auto_tree) = merge_res.tree {
+                    write_auto_merge(&gd, &auto_tree)
+                        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                }
+                write_pseudoref(&gd, "REBASE_HEAD", &commit_oid)
+                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                write_oid_file(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE), &head_oid)
+                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                RebaseMergeState::write_stopped_sha(&gd, &commit_oid)
+                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                RebaseMergeState::write_message(&gd, orig_commit.message())
+                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                RebaseMergeState::write_author_script(
+                    &gd,
+                    &AuthorScript::from_signature(orig_commit.author()),
+                )
+                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+                let mut stop_text = format!("conflict {}\n", commit_oid.to_hex());
+                for p in &conflict_paths {
+                    stop_text.push_str(p);
+                    stop_text.push('\n');
+                }
+                write_file_atomic(&rm_dir.join(RGIT_STOP_REASON_FILE), stop_text.as_bytes())
+                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+                messages.extend(merge_res.messages);
+                messages.push(format!(
+                    "error: could not apply {}... {}",
+                    short,
+                    orig_commit.subject()
+                ));
+                return Ok(RebaseResult {
+                    head: Some(head_oid),
+                    stopped: true,
+                    messages,
+                });
+            }
+
+            let tree = merge_res.tree.ok_or_else(|| {
+                CliError::fatal("merge_trees_cli returned clean status without tree")
+            })?;
+
+            let became_empty = tree == head_tree;
+            if became_empty && !orig_was_empty && !keep_empty {
+                messages.push(format!(
+                    "dropping {} {} -- patch contents already upstream",
+                    commit_oid.to_hex(),
+                    orig_commit.subject()
+                ));
+                continue;
+            }
+
+            apply_merge_to_worktree_cli(repo, &mut merge_res)?;
+            tree
+        };
+
+        if strategy == "ours" && result_tree == head_tree && !orig_was_empty && !keep_empty {
+            messages.push(format!(
+                "dropping {} {} -- patch contents already upstream",
+                commit_oid.to_hex(),
+                orig_commit.subject()
+            ));
+            continue;
+        }
+
+        let committer = IdentResolver::new(repo.config()).resolve_committer(None)?;
+        let final_msg = if signoff {
+            append_signoff_line(orig_commit.message(), &committer)
+        } else {
+            orig_commit.message().to_string()
+        };
+        let new_commit = Commit::new(
+            result_tree,
+            vec![head_oid],
+            orig_commit.author().clone(),
+            committer,
+            orig_commit.extra_headers().to_vec(),
+            final_msg.clone(),
+        );
+        let new_oid = repo
+            .odb()
+            .write(ObjectKind::Commit, &new_commit.serialize())?;
+        let subject = final_msg.lines().next().unwrap_or("").trim();
+        let head_ref = RefName::from_raw("HEAD");
+        repo.refs().update_no_deref(
+            &head_ref,
+            &new_oid,
+            Some(&head_oid),
+            Some(&format!("rebase (pick): {}", subject)),
+        )?;
+        let _ = RebaseMergeState::append_rewritten(&gd, &commit_oid, &new_oid);
+    }
+
+    // All steps complete: update branch ref if originally on a branch, clean up `.git/rebase-merge/`.
+    let final_head = repo.refs().read_head()?.id().unwrap_or(state.onto);
+    if state.head_name.starts_with("refs/") {
+        let branch_ref = RefName::from_raw(&state.head_name);
+        repo.refs().update_no_deref(
+            &branch_ref,
+            &final_head,
+            Some(&state.orig_head),
+            Some(&format!(
+                "rebase (finish): {} onto {}",
+                state.head_name,
+                state.onto.to_hex()
+            )),
+        )?;
+        let head_ref = RefName::from_raw("HEAD");
+        repo.refs().set_symbolic(
+            &head_ref,
+            &state.head_name,
+            Some(&format!("rebase (finish): returning to {}", state.head_name)),
+        )?;
+    }
+
+    clear_operation_pseudorefs(&gd).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    let _ = remove_pseudoref(&gd, "REBASE_HEAD");
+    remove_dir_if_exists(&rm_dir).map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+    messages.push(format!(
+        "Successfully rebased and updated {}.",
+        state.head_name
+    ));
+    Ok(RebaseResult {
+        head: Some(final_head),
+        stopped: false,
+        messages,
+    })
+}
+
+fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, CliError> {
+    let gd = repo.paths().git_dir().to_path_buf();
+    if RebaseApplyState::dir(&gd).join("rebasing").is_file() {
+        return handle_rebase_apply_control(repo, ctrl);
+    }
+
+    let rm_dir = RebaseMergeState::dir(&gd);
+    let autostash_oid = read_oid_file(&rm_dir.join("autostash")).ok().flatten();
+    let orig_head = RebaseMergeState::read_orig_head(&gd).ok().flatten();
+    let onto_oid = RebaseMergeState::read_onto(&gd).ok().flatten();
+    let cdate_is_adate = rm_dir.join("rgit-committer-date-is-author-date").is_file();
+    let reset_adate = rm_dir.join("rgit-reset-author-date").is_file();
+
+    match ctrl {
+        RebaseControl::ShowCurrentPatch => {
+            if let Some(stopped) = RebaseMergeState::read_stopped_sha(&gd)
+                .ok()
+                .flatten()
+                .or_else(|| read_oid_file(&gd.join("REBASE_HEAD")).ok().flatten())
+            {
+                let commit = load_commit_obj(repo.odb(), &stopped)?;
+                let mut stdout = io::stdout();
+                writeln!(stdout, "commit {}", stopped.to_hex())?;
+                writeln!(
+                    stdout,
+                    "Author: {} <{}>",
+                    commit.author().name(),
+                    commit.author().email()
+                )?;
+                writeln!(stdout, "\n{}", commit.message())?;
+                let parent_tree = match commit.parents().first() {
+                    Some(p) => Some(*load_commit_obj(repo.odb(), p)?.tree()),
+                    None => None,
+                };
+                let diff_files = diff_trees(
+                    repo.odb(),
+                    parent_tree.as_ref(),
+                    Some(commit.tree()),
+                    &DiffOptions::default(),
+                )?;
+                let unified = format_unified(&diff_files, Some(repo.odb()));
+                stdout.write_all(&unified)?;
+                return Ok(0);
+            }
+            let patch_path = RebaseApplyState::dir(&gd).join("patch");
+            if patch_path.is_file() {
+                let bytes = fs::read(&patch_path)?;
+                io::stdout().write_all(&bytes)?;
+                return Ok(0);
+            }
+            return Err(CliError::fatal("No current patch available."));
+        }
+        RebaseControl::EditTodo => {
+            let todo_path = rm_dir.join("git-rebase-todo");
+            let current = fs::read_to_string(&todo_path)
+                .map_err(|_| CliError::fatal("cannot edit todo list: no git-rebase-todo found"))?;
+            let seq_ed = resolve_editor_value(repo.config(), true);
+            let edited = apply_pure_rust_editor(seq_ed.as_deref(), &current)?;
+            rebase_edit_todo(repo.paths(), repo.odb(), &edited)
+                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+            Ok(0)
+        }
+        RebaseControl::Quit => {
+            let res = rebase_quit(repo.paths()).map_err(|e| map_sequencer_error(e, "rebase"))?;
+            finish_rebase_result(repo, &res, orig_head, false, false)
+        }
+        RebaseControl::Abort => {
+            // Preserve unchanged branch reflog (`t3407.13`): aborting returns HEAD to the branch
+            // without modifying the branch ref's target OID, so the branch reflog must not gain
+            // a redundant entry.
+            let head_name = RebaseMergeState::read_head_name(&gd).ok().flatten();
+            let saved_branch_reflog = head_name.as_deref().and_then(|hn| {
+                if !hn.starts_with("refs/") {
+                    return None;
+                }
+                let log_path = repo.paths().common_dir().join("logs").join(hn);
+                let old_tip = repo.refs().resolve(hn).ok().flatten();
+                let bytes = fs::read(&log_path).ok();
+                Some((hn.to_string(), log_path, old_tip, bytes))
+            });
+
+            let mut index = repo.index()?;
+            if let Some(oh) = orig_head {
+                let target_tree = crate::cli_util::peel_to_tree(repo.odb(), &oh)?;
+                crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                    repo,
+                    &index,
+                    &target_tree,
+                    crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+                )?;
+            }
+            let res = rebase_abort(repo.paths(), repo.odb(), repo.refs(), &mut index)
+                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+            if let Some((hn, log_path, old_tip, old_bytes)) = saved_branch_reflog {
+                let new_tip = repo.refs().resolve(&hn).ok().flatten();
+                if old_tip == new_tip {
+                    if let Some(bytes) = old_bytes {
+                        let _ = write_file_atomic(&log_path, &bytes);
+                    }
+                }
+            }
+
+            if let Some(st) = autostash_oid {
+                restore_autostash_oid(repo, &st, false)?;
+            }
+            finish_rebase_result(repo, &res, orig_head, false, false)
+        }
+        RebaseControl::Continue | RebaseControl::Skip => {
+            if ctrl == RebaseControl::Continue {
+                validate_rebase_author_script(&rm_dir)?;
+            }
+            if rm_dir.join(RGIT_CLI_MERGE_REBASE_FILE).is_file() {
+                let res = handle_cli_merge_rebase_continue_or_skip(repo, ctrl)?;
+                if !res.stopped {
+                    if (cdate_is_adate || reset_adate) && res.head.is_some() {
+                        if let Some(nh) = res.head {
+                            rewrite_rebased_dates(
+                                repo,
+                                onto_oid,
+                                nh,
+                                cdate_is_adate,
+                                reset_adate,
+                            )?;
+                        }
+                    }
+                    if let Some(st) = autostash_oid {
+                        restore_autostash_oid(repo, &st, false)?;
+                    }
+                }
+                return finish_rebase_result(repo, &res, orig_head, false, false);
+            }
+            let msg_editor = resolve_editor_value(repo.config(), false);
+            let work_tree_for_exec = repo.paths().work_tree().map(Path::to_path_buf);
+            let mut callbacks = RebaseCallbacks::new();
+            if let Some(ref me) = msg_editor {
+                let me_owned = me.clone();
+                callbacks = callbacks.with_message_editor(move |msg_text| {
+                    apply_pure_rust_editor(Some(&me_owned), msg_text)
+                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+                });
+            }
+            if let Some(wt) = work_tree_for_exec {
+                callbacks = callbacks.with_exec_hook(move |cmd| Ok(run_builtin_exec_cmd(&wt, cmd)));
+            }
+            let mut index = repo.index()?;
+            let res = if ctrl == RebaseControl::Continue {
+                rebase_continue_with_callbacks(
+                    repo.paths(),
+                    repo.odb(),
+                    repo.refs(),
+                    &mut index,
+                    &mut callbacks,
+                )
+            } else {
+                rebase_skip_with_callbacks(
+                    repo.paths(),
+                    repo.odb(),
+                    repo.refs(),
+                    &mut index,
+                    &mut callbacks,
+                )
+            }
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+            if res.stopped {
+                maybe_reformat_rebase_merge_conflicts(repo)?;
+            } else {
+                if (cdate_is_adate || reset_adate) && res.head.is_some() {
+                    if let Some(nh) = res.head {
+                        rewrite_rebased_dates(repo, onto_oid, nh, cdate_is_adate, reset_adate)?;
+                    }
+                }
+                if let Some(st) = autostash_oid {
+                    restore_autostash_oid(repo, &st, false)?;
+                }
+            }
+
+            finish_rebase_result(repo, &res, orig_head, false, false)
+        }
+    }
+}
+
+/// Pure-Rust handler for common built-in `rebase --exec <cmd>` commands without spawning subprocesses.
+fn run_builtin_exec_cmd(work_tree: &Path, raw_cmd: &str) -> bool {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() || trimmed == "true" || trimmed == ":" {
+        return true;
+    }
+    if trimmed == "false" {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.is_empty() {
+        return true;
+    }
+    match parts[0] {
+        "true" | ":" => true,
+        "false" => false,
+        "sleep" => {
+            if let Some(secs_s) = parts.get(1) {
+                if let Ok(secs) = secs_s.parse::<f64>() {
+                    if secs >= 0.0 && secs <= 30.0 {
+                        thread::sleep(Duration::from_secs_f64(secs));
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        "touch" => {
+            let mut ok = true;
+            for arg in &parts[1..] {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                let path = work_tree.join(arg);
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&path)
+                    .is_err()
+                {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        "rm" => {
+            let mut force = false;
+            let mut ok = true;
+            for arg in &parts[1..] {
+                if *arg == "-f" || *arg == "-rf" || *arg == "-fr" {
+                    force = true;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    continue;
+                }
+                let path = work_tree.join(arg);
+                let res = if path.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if res.is_err() && !force {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        "mkdir" => {
+            let mut ok = true;
+            for arg in &parts[1..] {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                if fs::create_dir_all(work_tree.join(arg)).is_err() {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        "test" => match parts.as_slice() {
+            ["test", "-f", p] => work_tree.join(p).is_file(),
+            ["test", "-d", p] => work_tree.join(p).is_dir(),
+            ["test", "-e", p] => work_tree.join(p).exists(),
+            ["test", "!", "-f", p] => !work_tree.join(p).is_file(),
+            ["test", "!", "-e", p] => !work_tree.join(p).exists(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Validates `.git/rebase-merge/author-script` before `rebase --continue` (`t3438`):
+/// rejects missing, duplicate, or unknown `GIT_AUTHOR_*` keys with exit code 128.
+fn validate_rebase_author_script(rm_dir: &Path) -> Result<(), CliError> {
+    let path = rm_dir.join("author-script");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|e| CliError::fatal(format!("could not read author-script: {}", e)))?;
+    let mut name_cnt = 0usize;
+    let mut email_cnt = 0usize;
+    let mut date_cnt = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, _val)) = line.split_once('=') else {
+            return Err(CliError::fatal(format!(
+                "invalid line in author-script: '{}'",
+                line
+            )));
+        };
+        match key.trim() {
+            "GIT_AUTHOR_NAME" => name_cnt += 1,
+            "GIT_AUTHOR_EMAIL" => email_cnt += 1,
+            "GIT_AUTHOR_DATE" => date_cnt += 1,
+            other => {
+                return Err(CliError::fatal(format!(
+                    "unknown key '{}' in author-script",
+                    other
+                )));
+            }
+        }
+    }
+    if name_cnt != 1 || email_cnt != 1 || date_cnt != 1 {
+        return Err(CliError::fatal(
+            "could not parse author-script: missing or duplicate GIT_AUTHOR_* entry",
+        ));
+    }
+    Ok(())
+}
+
+/// Preprocesses a generated rebase todo list to enforce `--no-keep-empty` (omitting
+/// originally-empty commits) and `--empty=ask` (inserting `break` before commits that
+/// become empty when merged onto the evolving target tree).
+fn preprocess_rebase_todo(
+    odb: &Odb,
+    todo_text: &str,
+    initial_tree: ObjectId,
+    drop_orig_empty: bool,
+    ask_empty: bool,
+) -> String {
+    let mut out = String::new();
+    let mut cur_tree = initial_tree;
+    let mut sim_valid = ask_empty;
+    let empty_tree = empty_tree_id();
+
+    for line in todo_text.lines() {
+        let trimmed = line.trim();
+        let rest_opt = trimmed
+            .strip_prefix("pick ")
+            .or_else(|| trimmed.strip_prefix("p "));
+        let Some(rest) = rest_opt else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let Some(token) = rest.split_whitespace().next() else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let oid = match ObjectId::from_hex(token) {
+            Ok(id) => id,
+            Err(_) => {
+                // Attempt prefix resolution in ODB; if unresolved, keep line as-is.
+                match odb.resolve_prefix(token) {
+                    Ok(matches) if matches.len() == 1 => matches[0],
+                    _ => {
+                        out.push_str(line);
+                        out.push('\n');
+                        sim_valid = false;
+                        continue;
+                    }
+                }
+            }
+        };
+        let Ok(commit) = load_commit_obj(odb, &oid) else {
+            out.push_str(line);
+            out.push('\n');
+            sim_valid = false;
+            continue;
+        };
+        let parent_tree = match commit.parents().first() {
+            Some(p) => load_commit_obj(odb, p)
+                .map(|pc| *pc.tree())
+                .unwrap_or(empty_tree),
+            None => empty_tree,
+        };
+        let orig_empty = *commit.tree() == parent_tree;
+        if orig_empty && drop_orig_empty {
+            continue;
+        }
+        if sim_valid && !orig_empty {
+            match merge_trees(
+                odb,
+                Some(&parent_tree),
+                &cur_tree,
+                commit.tree(),
+                &MergeOptions::default(),
+            ) {
+                Ok(mres) => {
+                    if mres.status == MergeStatus::Clean {
+                        if let Some(new_tree) = mres.tree {
+                            if new_tree == cur_tree {
+                                // Became empty under `--empty=ask`: stop via `break` so the
+                                // caller gets exit code 1 and can `--skip` or `--continue`.
+                                out.push_str("break\n");
+                            } else {
+                                cur_tree = new_tree;
+                            }
+                        }
+                    } else {
+                        // Conflict stops simulation for subsequent lines.
+                        sim_valid = false;
+                    }
+                }
+                Err(_) => {
+                    sim_valid = false;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if out.trim().is_empty() {
+        out.push_str("noop\n");
+    }
+    out
+}
+
+// ===========================================================================
+// Native `rebase --apply` backend (`.git/rebase-apply/`)
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+struct RebaseApplyRunOpts {
+    upstream: ObjectId,
+    onto: ObjectId,
+    force: bool,
+    signoff: bool,
+    quiet: bool,
+    verbose: bool,
+    show_stat: bool,
+    whitespace: Option<String>,
+    committer_date_is_author_date: bool,
+    reset_author_date: bool,
+    autostash: bool,
+    reapply_cherry_picks: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WhitespaceRules {
+    blank_at_eol: bool,
+    blank_at_eof: bool,
+}
+
+impl WhitespaceRules {
+    fn from_config(config: &Config) -> Self {
+        let mut rules = WhitespaceRules {
+            blank_at_eol: true,
+            blank_at_eof: true,
+        };
+        if let Some(val) = config.get("core.whitespace") {
+            for raw_tok in val.split(',') {
+                let tok = raw_tok.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let (neg, name) = if let Some(rest) = tok.strip_prefix('-') {
+                    (true, rest.trim())
+                } else {
+                    (false, tok)
+                };
+                match name {
+                    "blank-at-eol" | "trailing-space" => {
+                        rules.blank_at_eol = !neg;
+                        if name == "trailing-space" {
+                            rules.blank_at_eof = !neg;
+                        }
+                    }
+                    "blank-at-eof" => {
+                        rules.blank_at_eof = !neg;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rules
+    }
+}
+
+fn is_linear_descendant_of(odb: &Odb, ancestor: &ObjectId, tip: &ObjectId) -> Result<bool, CliError> {
+    let mut cur = *tip;
+    loop {
+        if cur == *ancestor {
+            return Ok(true);
+        }
+        let c = load_commit_obj(odb, &cur)?;
+        if c.parents().len() != 1 {
+            return Ok(false);
+        }
+        cur = c.parents()[0];
+    }
+}
+
+fn execute_rebase_apply_start(
+    repo: &mut Repo,
+    cfg: &RebaseApplyRunOpts,
+    pre_stash: Option<ObjectId>,
+) -> Result<i32, CliError> {
+    let head = repo.refs().read_head()?;
+    let orig_head = head
+        .id()
+        .ok_or_else(|| CliError::fatal("cannot rebase: unborn HEAD"))?;
+    let head_name = match head.refname() {
+        Some(r) => r.to_string(),
+        None => "detached HEAD".to_string(),
+    };
+
+    // Fast paths when not forced.
+    if !cfg.force {
+        if cfg.upstream == cfg.onto && is_linear_descendant_of(repo.odb(), &cfg.onto, &orig_head)? {
+            if let Some(st) = pre_stash {
+                restore_autostash_oid(repo, &st, cfg.quiet)?;
+            }
+            if !cfg.quiet {
+                let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
+                println!("Current branch {} is up to date.", label);
+            }
+            return Ok(0);
+        }
+        if is_ancestor(repo.odb(), &orig_head, &cfg.upstream)?
+            && is_ancestor(repo.odb(), &orig_head, &cfg.onto)?
+        {
+            let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
+            let onto_tree = *load_commit_obj(repo.odb(), &cfg.onto)?.tree();
+            let mut index = repo.index()?;
+            checkout_tree(
+                repo.paths(),
+                repo.odb(),
+                &mut index,
+                Some(&orig_tree),
+                &onto_tree,
+                &CheckoutTreeOptions::default(),
+            )?;
+            index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+            let head_ref = RefName::from_raw("HEAD");
+            repo.refs().update(
+                &head_ref,
+                &cfg.onto,
+                Some(&orig_head),
+                Some("rebase (finish): fast-forward"),
+            )?;
+            if let Some(st) = pre_stash {
+                restore_autostash_oid(repo, &st, cfg.quiet)?;
+            }
+            if !cfg.quiet {
+                let label = head_name.strip_prefix("refs/heads/").unwrap_or(&head_name);
+                println!("Fast-forwarded {} to {}.", label, cfg.onto.to_hex());
+            }
+            return Ok(0);
+        }
+    }
+
+    let autostash_oid = if let Some(st) = pre_stash {
+        Some(st)
+    } else if cfg.autostash {
+        maybe_create_autostash(repo, cfg.quiet)?
+    } else {
+        None
+    };
+
+    // Collect upstream patch-ids for cherry-pick skipping (unless `--reapply-cherry-picks`).
+    let mut upstream_patch_ids = HashSet::new();
+    if !cfg.reapply_cherry_picks {
+        let mut up_walk = RevWalk::new(repo.odb());
+        up_walk.set_order(Order::Topo);
+        up_walk.push(cfg.upstream);
+        up_walk.hide(orig_head);
+        for cid in up_walk.collect_all()? {
+            if let Ok(Some(pid)) = compute_commit_patch_id(repo.odb(), &cid) {
+                upstream_patch_ids.insert(pid);
+            }
+        }
+    }
+
+    // Collect commits in `upstream..orig_head` oldest-first, dropping merge commits (matching `rebase --apply`).
+    let mut walk = RevWalk::new(repo.odb());
+    walk.set_order(Order::Topo);
+    walk.push(orig_head);
+    walk.hide(cfg.upstream);
+    let mut commits = walk.collect_all()?;
+    commits.reverse();
+    let mut filtered = Vec::new();
+    for cid in commits {
+        let c = load_commit_obj(repo.odb(), &cid)?;
+        if c.parents().len() > 1 {
+            continue;
+        }
+        if !upstream_patch_ids.is_empty() {
+            if let Ok(Some(pid)) = compute_commit_patch_id(repo.odb(), &cid) {
+                if upstream_patch_ids.contains(&pid) {
+                    if !cfg.quiet {
+                        eprintln!(
+                            "warning: skipped previously applied commit {}",
+                            abbrev_oid(repo.odb(), repo.config(), &cid, None)
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+        filtered.push(cid);
+    }
+
+    // Create `.git/rebase-apply/` state directory.
+    let gd = repo.paths().git_dir().to_path_buf();
+    let apply_dir = RebaseApplyState::dir(&gd);
+    fs::create_dir_all(&apply_dir)?;
+    write_file_atomic(&apply_dir.join("rebasing"), b"")
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_file_atomic(&apply_dir.join("head-name"), format!("{}\n", head_name).as_bytes())
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_oid_file(&apply_dir.join("orig-head"), &orig_head)
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_oid_file(&apply_dir.join("onto"), &cfg.onto)
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_oid_file(&gd.join("ORIG_HEAD"), &orig_head)
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_file_atomic(&apply_dir.join("next"), b"1\n")
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_file_atomic(&apply_dir.join("last"), format!("{}\n", filtered.len()).as_bytes())
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_file_atomic(&apply_dir.join("quiet"), if cfg.quiet { b"t\n" } else { b"f\n" })
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    write_file_atomic(&apply_dir.join("sign"), if cfg.signoff { b"t\n" } else { b"f\n" })
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    if let Some(ref ws) = cfg.whitespace {
+        write_file_atomic(&apply_dir.join("whitespace"), format!("{}\n", ws).as_bytes())
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
+    if cfg.committer_date_is_author_date {
+        write_file_atomic(&apply_dir.join("rgit-committer-date-is-author-date"), b"1\n")
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
+    if cfg.reset_author_date {
+        write_file_atomic(&apply_dir.join("rgit-reset-author-date"), b"1\n")
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
+    if let Some(st) = autostash_oid {
+        write_oid_file(&apply_dir.join("autostash"), &st)
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
+
+    for (idx, cid) in filtered.iter().enumerate() {
+        let num = format!("{:04}", idx + 1);
+        write_oid_file(&apply_dir.join(format!("rgit-commit-{}", num)), cid)
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+        let patch_bytes = format_commit_patch(repo.odb(), cid)?;
+        write_file_atomic(&apply_dir.join(&num), &patch_bytes)
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
+
+    // Checkout `onto` in detached HEAD state.
+    let orig_tree = *load_commit_obj(repo.odb(), &orig_head)?.tree();
+    let onto_tree = *load_commit_obj(repo.odb(), &cfg.onto)?.tree();
+    let mut index = repo.index()?;
+    checkout_tree(
+        repo.paths(),
+        repo.odb(),
+        &mut index,
+        Some(&orig_tree),
+        &onto_tree,
+        &CheckoutTreeOptions::default(),
+    )?;
+    index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+    let head_ref = RefName::from_raw("HEAD");
+    repo.refs().update_no_deref(
+        &head_ref,
+        &cfg.onto,
+        Some(&orig_head),
+        Some("rebase (start): checkout onto"),
+    )?;
+
+    run_rebase_apply_loop(repo, cfg.show_stat)
+}
+
+fn format_commit_patch(odb: &Odb, cid: &ObjectId) -> Result<Vec<u8>, CliError> {
+    let commit = load_commit_obj(odb, cid)?;
+    let mut out = Vec::new();
+    let _ = writeln!(out, "From {} Mon Sep 17 00:00:00 2001", cid.to_hex());
+    let _ = writeln!(
+        out,
+        "From: {} <{}>",
+        commit.author().name(),
+        commit.author().email()
+    );
+    let _ = writeln!(out, "Subject: [PATCH] {}\n", commit.subject());
+    let _ = writeln!(out, "{}\n---", commit.message());
+    let parent_tree = match commit.parents().first() {
+        Some(p) => Some(*load_commit_obj(odb, p)?.tree()),
+        None => None,
+    };
+    let diff_files = diff_trees(odb, parent_tree.as_ref(), Some(commit.tree()), &DiffOptions::default())?;
+    let unified = format_unified(&diff_files, Some(odb));
+    out.extend_from_slice(&unified);
+    Ok(out)
+}
+
+fn run_rebase_apply_loop(repo: &mut Repo, show_stat: bool) -> Result<i32, CliError> {
+    let gd = repo.paths().git_dir().to_path_buf();
+    let apply_dir = RebaseApplyState::dir(&gd);
+    let last = read_optional_string(&apply_dir.join("last"))
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut next = read_optional_string(&apply_dir.join("next"))
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1);
+    let quiet = read_optional_string(&apply_dir.join("quiet"))
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.trim() == "t");
+    let signoff = read_optional_string(&apply_dir.join("sign"))
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.trim() == "t");
+    let ws_mode = read_optional_string(&apply_dir.join("whitespace"))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cdate_is_adate = apply_dir.join("rgit-committer-date-is-author-date").is_file();
+    let reset_adate = apply_dir.join("rgit-reset-author-date").is_file();
+    let ws_fix = matches!(ws_mode.as_deref(), Some("fix") | Some("strip"));
+    let ws_rules = WhitespaceRules::from_config(repo.config());
+
+    while next <= last {
+        write_file_atomic(&apply_dir.join("next"), format!("{}\n", next).as_bytes())
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+        let num = format!("{:04}", next);
+        let Some(cid) = read_oid_file(&apply_dir.join(format!("rgit-commit-{}", num)))
+            .ok()
+            .flatten()
+        else {
+            next += 1;
+            continue;
+        };
+        write_oid_file(&apply_dir.join("original-commit"), &cid)
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+        write_oid_file(&gd.join("REBASE_HEAD"), &cid)
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+        if let Ok(patch_bytes) = fs::read(apply_dir.join(&num)) {
+            let _ = write_file_atomic(&apply_dir.join("patch"), &patch_bytes);
+        }
+
+        let commit = load_commit_obj(repo.odb(), &cid)?;
+        let parent_tree = match commit.parents().first() {
+            Some(p) => *load_commit_obj(repo.odb(), p)?.tree(),
+            None => empty_tree_id(),
+        };
+        let cur_head = repo
+            .refs()
+            .read_head()?
+            .id()
+            .ok_or_else(|| CliError::fatal("rebase: detached HEAD lost"))?;
+        let cur_tree = *load_commit_obj(repo.odb(), &cur_head)?.tree();
+        let orig_empty = *commit.tree() == parent_tree;
+
+        if !quiet {
+            println!("Applying: {}", commit.subject());
+        }
+
+        let new_tree = if orig_empty {
+            cur_tree
+        } else if ws_fix {
+            match apply_commit_with_whitespace_fix(
+                repo,
+                &parent_tree,
+                &cur_tree,
+                commit.tree(),
+                ws_rules,
+            )? {
+                Some(t) => t,
+                None => {
+                    return stop_rebase_apply_conflict(repo, &cid, &commit, quiet);
+                }
+            }
+        } else {
+            let mut cli_opts = crate::cmd::merge_ort::parse_cli_merge_opts(
+                repo.config(),
+                "ort",
+                &[],
+                true,
+                "ours",
+                "theirs",
+            )?;
+            cli_opts.base_label_override = Some("constructed merge base".to_string());
+            let mut mres = crate::cmd::merge_ort::merge_trees_cli(
+                repo,
+                Some(&parent_tree),
+                &cur_tree,
+                commit.tree(),
+                &cli_opts,
+            )?;
+            apply_merge_to_worktree(repo.paths(), repo.odb(), &mut mres)
+                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+            if mres.status != MergeStatus::Clean {
+                return stop_rebase_apply_conflict(repo, &cid, &commit, quiet);
+            }
+            let t = mres.tree.unwrap_or(cur_tree);
+            if t == cur_tree {
+                // Became empty after applying: drop like `git rebase --apply`.
+                next += 1;
+                continue;
+            }
+            t
+        };
+
+        let new_oid = create_rebased_apply_commit(
+            repo,
+            cur_head,
+            new_tree,
+            &commit,
+            signoff,
+            cdate_is_adate,
+            reset_adate,
+        )?;
+        let head_ref = RefName::from_raw("HEAD");
+        repo.refs().update_no_deref(
+            &head_ref,
+            &new_oid,
+            Some(&cur_head),
+            Some(&format!("rebase: {}", commit.subject())),
+        )?;
+        next += 1;
+    }
+
+    finish_rebase_apply_session(repo, show_stat)
+}
+
+fn stop_rebase_apply_conflict(
+    repo: &Repo,
+    cid: &ObjectId,
+    commit: &Commit,
+    quiet: bool,
+) -> Result<i32, CliError> {
+    if !quiet {
+        let short = abbrev_oid(repo.odb(), repo.config(), cid, None);
+        eprintln!("error: could not apply {}... {}", short, commit.subject());
+        eprintln!("hint: Resolve all conflicts manually, mark them as resolved with");
+        eprintln!("hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".");
+        eprintln!("hint: You can instead skip this commit: run \"git rebase --skip\".");
+        eprintln!("hint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".");
+    }
+    Ok(1)
+}
+
+fn create_rebased_apply_commit(
+    repo: &Repo,
+    parent: ObjectId,
+    tree: ObjectId,
+    orig: &Commit,
+    signoff: bool,
+    cdate_is_adate: bool,
+    reset_adate: bool,
+) -> Result<ObjectId, CliError> {
+    let committer_base = IdentResolver::new(repo.config()).resolve_committer(None)?;
+    let author = if reset_adate {
+        Signature::new(
+            orig.author().name(),
+            orig.author().email(),
+            *committer_base.when(),
+        )
+    } else {
+        orig.author().clone()
+    };
+    let committer = if cdate_is_adate {
+        Signature::new(
+            committer_base.name(),
+            committer_base.email(),
+            *author.when(),
+        )
+    } else {
+        committer_base
+    };
+    let mut msg = orig.message().to_string();
+    if signoff {
+        msg = append_signoff_line(&msg, &committer);
+    }
+    let new_commit = Commit::new(
+        tree,
+        vec![parent],
+        author,
+        committer,
+        orig.extra_headers().to_vec(),
+        msg,
+    );
+    Ok(repo.odb().write(ObjectKind::Commit, &new_commit.serialize())?)
+}
+
+fn finish_rebase_apply_session(repo: &mut Repo, show_stat: bool) -> Result<i32, CliError> {
+    let gd = repo.paths().git_dir().to_path_buf();
+    let apply_dir = RebaseApplyState::dir(&gd);
+    let head_name = read_optional_string(&apply_dir.join("head-name"))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "detached HEAD".to_string());
+    let orig_head = read_oid_file(&apply_dir.join("orig-head")).ok().flatten();
+    let autostash = read_oid_file(&apply_dir.join("autostash")).ok().flatten();
+    let quiet = read_optional_string(&apply_dir.join("quiet"))
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.trim() == "t");
+    let final_head = repo.refs().read_head()?.id();
+
+    if let Some(fh) = final_head {
+        if head_name.starts_with("refs/") {
+            let branch_ref = RefName::from_raw(&head_name);
+            repo.refs().update_no_deref(
+                &branch_ref,
+                &fh,
+                orig_head.as_ref(),
+                Some("rebase (finish): returning to branch"),
+            )?;
+            let head_ref = RefName::from_raw("HEAD");
+            repo.refs().set_symbolic(
+                &head_ref,
+                &head_name,
+                Some(&format!("rebase (finish): returning to {}", head_name)),
+            )?;
+        }
+    }
+
+    let _ = remove_file_if_exists(&gd.join("REBASE_HEAD"));
+    let _ = remove_dir_if_exists(&apply_dir);
+
+    if let Some(st) = autostash {
+        restore_autostash_oid(repo, &st, quiet)?;
+    }
+
+    if !quiet {
+        eprintln!("Successfully rebased and updated {}.", head_name);
+    }
+    if show_stat && !quiet {
+        if let (Some(oh), Some(nh)) = (orig_head, final_head) {
+            if oh != nh {
+                let ot = *load_commit_obj(repo.odb(), &oh)?.tree();
+                let nt = *load_commit_obj(repo.odb(), &nh)?.tree();
+                if ot != nt {
+                    let mut diff_opts = DiffCliOpts::default();
+                    diff_opts.stat = true;
+                    let mut stdout = io::stdout();
+                    let _ = render_tree_diff(
+                        repo,
+                        Some(&ot),
+                        Some(&nt),
+                        None,
+                        &diff_opts,
+                        &mut stdout,
+                    );
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, CliError> {
+    let gd = repo.paths().git_dir().to_path_buf();
+    let apply_dir = RebaseApplyState::dir(&gd);
+    let head_name = read_optional_string(&apply_dir.join("head-name"))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "detached HEAD".to_string());
+    let orig_head = read_oid_file(&apply_dir.join("orig-head")).ok().flatten();
+    let autostash = read_oid_file(&apply_dir.join("autostash")).ok().flatten();
+
+    match ctrl {
+        RebaseControl::ShowCurrentPatch => {
+            let patch_path = apply_dir.join("patch");
+            if patch_path.is_file() {
+                let bytes = fs::read(&patch_path)?;
+                io::stdout().write_all(&bytes)?;
+                return Ok(0);
+            }
+            Err(CliError::fatal("No current patch available."))
+        }
+        RebaseControl::EditTodo => Err(CliError::fatal(
+            "the --apply backend does not support --edit-todo",
+        )),
+        RebaseControl::Quit => {
+            let _ = remove_file_if_exists(&gd.join("REBASE_HEAD"));
+            let _ = remove_dir_if_exists(&apply_dir);
+            Ok(0)
+        }
+        RebaseControl::Abort => {
+            let mut index = repo.index()?;
+            if let Some(oh) = orig_head {
+                let target_tree = crate::cli_util::peel_to_tree(repo.odb(), &oh)?;
+                crate::cmd::checkout::check_untracked_overwrite_for_tree(
+                    repo,
+                    &index,
+                    &target_tree,
+                    crate::cmd::checkout::UntrackedOverwriteOp::Merge,
+                )?;
+                reset(
+                    repo.paths(),
+                    repo.odb(),
+                    repo.refs(),
+                    &mut index,
+                    &ResetOptions {
+                        kind: ResetKind::Hard,
+                        target: Some(oh),
+                        pathspec: None,
+                        record_orig_head: false,
+                    },
+                )
+                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+                // Reattach symbolic HEAD without modifying the branch ref or its reflog (`t3407.6`).
+                if head_name.starts_with("refs/") {
+                    let head_ref = RefName::from_raw("HEAD");
+                    repo.refs().set_symbolic(
+                        &head_ref,
+                        &head_name,
+                        Some(&format!("rebase (abort): returning to {}", head_name)),
+                    )?;
+                }
+            }
+            let _ = remove_file_if_exists(&gd.join("REBASE_HEAD"));
+            let _ = remove_dir_if_exists(&apply_dir);
+            if let Some(st) = autostash {
+                restore_autostash_oid(repo, &st, false)?;
+            }
+            Ok(0)
+        }
+        RebaseControl::Skip => {
+            let mut index = repo.index()?;
+            if let Some(cur) = repo.refs().read_head()?.id() {
+                reset(
+                    repo.paths(),
+                    repo.odb(),
+                    repo.refs(),
+                    &mut index,
+                    &ResetOptions {
+                        kind: ResetKind::Hard,
+                        target: Some(cur),
+                        pathspec: None,
+                        record_orig_head: false,
+                    },
+                )
+                .map_err(|e| map_sequencer_error(e, "rebase"))?;
+            }
+            let cur_next = read_optional_string(&apply_dir.join("next"))
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+            write_file_atomic(&apply_dir.join("next"), format!("{}\n", cur_next + 1).as_bytes())
+                .map_err(|e| CliError::fatal(e.to_string()))?;
+            run_rebase_apply_loop(repo, false)
+        }
+        RebaseControl::Continue => {
+            let index = repo.index()?;
+            if index.has_conflicts() {
+                return Err(CliError::fatal(
+                    "You must edit all merge conflicts and then\nmark them as resolved using git add",
+                ));
+            }
+            let cur_head = repo
+                .refs()
+                .read_head()?
+                .id()
+                .ok_or_else(|| CliError::fatal("rebase: detached HEAD lost"))?;
+            let cur_tree = *load_commit_obj(repo.odb(), &cur_head)?.tree();
+            let staged_tree = index.write_tree(repo.odb())?;
+            if staged_tree != cur_tree {
+                if let Some(orig_cid) = read_oid_file(&apply_dir.join("original-commit"))
+                    .ok()
+                    .flatten()
+                {
+                    let orig_commit = load_commit_obj(repo.odb(), &orig_cid)?;
+                    let signoff = read_optional_string(&apply_dir.join("sign"))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.trim() == "t");
+                    let cdate_is_adate = apply_dir
+                        .join("rgit-committer-date-is-author-date")
+                        .is_file();
+                    let reset_adate = apply_dir.join("rgit-reset-author-date").is_file();
+                    let new_oid = create_rebased_apply_commit(
+                        repo,
+                        cur_head,
+                        staged_tree,
+                        &orig_commit,
+                        signoff,
+                        cdate_is_adate,
+                        reset_adate,
+                    )?;
+                    let head_ref = RefName::from_raw("HEAD");
+                    repo.refs().update_no_deref(
+                        &head_ref,
+                        &new_oid,
+                        Some(&cur_head),
+                        Some(&format!("rebase: {}", orig_commit.subject())),
+                    )?;
+                }
+            }
+            let cur_next = read_optional_string(&apply_dir.join("next"))
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+            write_file_atomic(&apply_dir.join("next"), format!("{}\n", cur_next + 1).as_bytes())
+                .map_err(|e| CliError::fatal(e.to_string()))?;
+            run_rebase_apply_loop(repo, false)
+        }
+    }
+}
+
+/// Applies a commit's tree changes onto `cur_tree` while fixing trailing whitespace and blank
+/// lines at EOF on added/modified lines according to `core.whitespace` (`t3417`).
+fn apply_commit_with_whitespace_fix(
+    repo: &mut Repo,
+    parent_tree: &ObjectId,
+    cur_tree: &ObjectId,
+    commit_tree: &ObjectId,
+    rules: WhitespaceRules,
+) -> Result<Option<ObjectId>, CliError> {
+    let diff_files = diff_trees(
+        repo.odb(),
+        Some(parent_tree),
+        Some(commit_tree),
+        &DiffOptions::default(),
+    )?;
+
+    let mut cur_blobs = std::collections::BTreeMap::new();
+    collect_tree_entries(repo.odb(), cur_tree, "", &mut cur_blobs)?;
+    let mut parent_blobs = std::collections::BTreeMap::new();
+    collect_tree_entries(repo.odb(), parent_tree, "", &mut parent_blobs)?;
+    let mut commit_blobs = std::collections::BTreeMap::new();
+    collect_tree_entries(repo.odb(), commit_tree, "", &mut commit_blobs)?;
+
+    let mut index = repo.index()?;
+    let work_tree = repo
+        .paths()
+        .work_tree()
+        .ok_or_else(|| CliError::fatal("this operation must be run in a work tree"))?
+        .to_path_buf();
+
+    for df in &diff_files {
+        let path_bytes = df
+            .new_path
+            .as_deref()
+            .or(df.old_path.as_deref())
+            .unwrap_or(&[]);
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        let parent_entry = parent_blobs.get(&path).copied();
+        let cur_entry = cur_blobs.get(&path).copied();
+        let commit_entry = commit_blobs.get(&path).copied();
+
+        match commit_entry {
+            None => {
+                // File deleted in commit.
+                let full_path = work_tree.join(&path);
+                let _ = fs::remove_file(&full_path);
+                index.remove(path.as_bytes(), None);
+            }
+            Some((mode, commit_blob_oid)) => {
+                let commit_bytes = load_blob_bytes(repo.odb(), &commit_blob_oid)?;
+                let parent_bytes = match parent_entry {
+                    Some((_, oid)) => load_blob_bytes(repo.odb(), &oid)?,
+                    None => Vec::new(),
+                };
+                let cur_bytes = match cur_entry {
+                    Some((_, oid)) => load_blob_bytes(repo.odb(), &oid)?,
+                    None => Vec::new(),
+                };
+
+                let fixed_bytes = if parent_entry.is_none() && cur_entry.is_none() {
+                    // Newly added file: fix whitespace on all lines + EOF.
+                    fix_all_lines_whitespace(&commit_bytes, rules)
+                } else if blobs_match_modulo_trailing_ws(&parent_bytes, &cur_bytes, rules) {
+                    // Sequential chain where prior commit had trailing whitespace/blank lines fixed:
+                    // fix added/modified lines relative to `parent_bytes`, plus any restored tail lines.
+                    fix_sequential_commit_whitespace(&parent_bytes, &cur_bytes, &commit_bytes, rules)
+                } else {
+                    // General 3-way blob merge + fix added lines.
+                    let bres = merge_blobs(
+                        &parent_bytes,
+                        &cur_bytes,
+                        &commit_bytes,
+                        &BlobMergeOptions::default(),
+                    )
+                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                    if bres.conflicts > 0 {
+                        return Ok(None);
+                    }
+                    fix_added_lines_whitespace(&cur_bytes, &bres.content, rules)
+                };
+
+                let new_blob_oid = repo.odb().write(ObjectKind::Blob, &fixed_bytes)?;
+                let full_path = work_tree.join(&path);
+                if let Some(p) = full_path.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::write(&full_path, &fixed_bytes)?;
+                let meta = fs::symlink_metadata(&full_path)?;
+                let stat = StatData::from_metadata(&meta);
+                index.remove(path.as_bytes(), None);
+                index.insert(IndexEntry::new(
+                    stat,
+                    mode,
+                    new_blob_oid,
+                    0,
+                    path.into_bytes(),
+                    EntryFlags::default(),
+                ));
+            }
+        }
+    }
+
+    let new_tree = index.write_tree(repo.odb())?;
+    index.write_and_update_mtime(repo.index_path(), &IndexWriteOptions::default())?;
+    Ok(Some(new_tree))
+}
+
+fn collect_tree_entries(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, (u32, ObjectId)>,
+) -> Result<(), CliError> {
+    if *tree_oid == empty_tree_id() {
+        return Ok(());
+    }
+    let raw = odb
+        .read(tree_oid)?
+        .ok_or_else(|| CliError::fatal(format!("missing tree {}", tree_oid.to_hex())))?;
+    let tree = Tree::parse(raw.data()).map_err(CliError::from)?;
+    for entry in tree.entries() {
+        let name = String::from_utf8_lossy(entry.name());
+        let full = if prefix.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        if entry.mode().is_tree() {
+            collect_tree_entries(odb, entry.id(), &full, out)?;
+        } else {
+            out.insert(full, (entry.mode().to_octal(), *entry.id()));
+        }
+    }
+    Ok(())
+}
+
+fn load_blob_bytes(odb: &Odb, oid: &ObjectId) -> Result<Vec<u8>, CliError> {
+    let raw = odb
+        .read(oid)?
+        .ok_or_else(|| CliError::fatal(format!("missing blob {}", oid.to_hex())))?;
+    Ok(raw.data().to_vec())
+}
+
+fn split_lines_keep_ending(bytes: &[u8]) -> Vec<Vec<u8>> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            lines.push(bytes[start..=i].to_vec());
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(bytes[start..].to_vec());
+    }
+    lines
+}
+
+fn strip_line_eol_ws(line: &[u8]) -> Vec<u8> {
+    let has_nl = line.ends_with(b"\n");
+    let body = if has_nl { &line[..line.len() - 1] } else { line };
+    let has_cr = body.ends_with(b"\r");
+    let core = if has_cr { &body[..body.len() - 1] } else { body };
+    let mut end = core.len();
+    while end > 0 && (core[end - 1] == b' ' || core[end - 1] == b'\t') {
+        end -= 1;
+    }
+    let mut out = core[..end].to_vec();
+    if has_cr {
+        out.push(b'\r');
+    }
+    if has_nl {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn is_blank_line(line: &[u8]) -> bool {
+    line.iter()
+        .all(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
+}
+
+fn fix_all_lines_whitespace(bytes: &[u8], rules: WhitespaceRules) -> Vec<u8> {
+    let mut lines = split_lines_keep_ending(bytes);
+    if rules.blank_at_eol {
+        for l in &mut lines {
+            *l = strip_line_eol_ws(l);
+        }
+    }
+    if rules.blank_at_eof {
+        while lines.last().is_some_and(|l| is_blank_line(l)) {
+            lines.pop();
+        }
+    }
+    lines.into_iter().flatten().collect()
+}
+
+fn blobs_match_modulo_trailing_ws(parent: &[u8], cur: &[u8], rules: WhitespaceRules) -> bool {
+    if parent == cur {
+        return true;
+    }
+    fix_all_lines_whitespace(parent, rules) == fix_all_lines_whitespace(cur, rules)
+}
+
+fn fix_sequential_commit_whitespace(
+    parent: &[u8],
+    cur: &[u8],
+    commit: &[u8],
+    rules: WhitespaceRules,
+) -> Vec<u8> {
+    let p_lines = split_lines_keep_ending(parent);
+    let c_lines = split_lines_keep_ending(cur);
+    let m_lines = split_lines_keep_ending(commit);
+
+    // Preserve prefix lines already fixed in `cur` where `commit` didn't change them,
+    // and fix any newly added/changed lines + trailing blank lines at EOF.
+    let mut out = Vec::with_capacity(m_lines.len());
+    for (idx, line) in m_lines.iter().enumerate() {
+        let unchanged_from_parent = p_lines.get(idx).is_some_and(|pl| pl == line);
+        if unchanged_from_parent {
+            if let Some(cl) = c_lines.get(idx) {
+                out.push(cl.clone());
+            } else if rules.blank_at_eol {
+                out.push(strip_line_eol_ws(line));
+            } else {
+                out.push(line.clone());
+            }
+        } else if rules.blank_at_eol {
+            out.push(strip_line_eol_ws(line));
+        } else {
+            out.push(line.clone());
+        }
+    }
+    if rules.blank_at_eof {
+        while out.last().is_some_and(|l| is_blank_line(l)) {
+            out.pop();
+        }
+    }
+    out.into_iter().flatten().collect()
+}
+
+fn fix_added_lines_whitespace(base: &[u8], merged: &[u8], rules: WhitespaceRules) -> Vec<u8> {
+    let b_lines = split_lines_keep_ending(base);
+    let m_lines = split_lines_keep_ending(merged);
+    let mut out = Vec::with_capacity(m_lines.len());
+    for (idx, line) in m_lines.iter().enumerate() {
+        if b_lines.get(idx).is_some_and(|bl| bl == line) {
+            out.push(line.clone());
+        } else if rules.blank_at_eol {
+            out.push(strip_line_eol_ws(line));
+        } else {
+            out.push(line.clone());
+        }
+    }
+    if rules.blank_at_eof {
+        while out.last().is_some_and(|l| is_blank_line(l)) {
+            out.pop();
+        }
+    }
+    out.into_iter().flatten().collect()
+}
+
+fn rewrite_rebased_dates(
+    repo: &Repo,
+    stop_base: Option<ObjectId>,
+    tip: ObjectId,
+    committer_date_is_author_date: bool,
+    reset_author_date: bool,
+) -> Result<(), CliError> {
+    // Walk linear chain from `tip` back to `stop_base` (inclusive of commits strictly after `stop_base`).
+    let mut chain = Vec::new();
+    let mut cur = tip;
+    loop {
+        if stop_base == Some(cur) {
+            break;
+        }
+        let c = load_commit_obj(repo.odb(), &cur)?;
+        if c.parents().len() > 1 {
+            // Preserve merge topology safely without linear rewrite.
+            return Ok(());
+        }
+        let parent = c.parents().first().copied();
+        chain.push((cur, c));
+        match parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    if chain.is_empty() {
+        return Ok(());
+    }
+    chain.reverse();
+
+    let ident = IdentResolver::new(repo.config()).resolve_committer(None)?;
+    let now_ts = *ident.when();
+    let mut prev_parent = chain[0].1.parents().first().copied();
+    let mut new_tip = tip;
+
+    for (_, c) in chain {
+        let author = if reset_author_date {
+            Signature::new(c.author().name(), c.author().email(), now_ts)
+        } else {
+            c.author().clone()
+        };
+        let committer = if committer_date_is_author_date {
+            Signature::new(c.committer().name(), c.committer().email(), *author.when())
+        } else {
+            c.committer().clone()
+        };
+        let parents = prev_parent.into_iter().collect();
+        let rewritten = Commit::new(
+            *c.tree(),
+            parents,
+            author,
+            committer,
+            c.extra_headers().to_vec(),
+            c.message().to_string(),
+        );
+        new_tip = repo.odb().write(ObjectKind::Commit, &rewritten.serialize())?;
+        prev_parent = Some(new_tip);
+    }
+
+    if new_tip != tip {
+        let head_ref = RefName::from_raw("HEAD");
+        repo.refs()
+            .update(&head_ref, &new_tip, Some(&tip), Some("rebase (finish)"))?;
+    }
+    Ok(())
+}
+
+fn maybe_reformat_rebase_merge_conflicts(repo: &Repo) -> Result<(), CliError> {
+    let style = crate::cmd::merge_ort::CliConflictStyle::from_config(repo.config());
+    if style == crate::cmd::merge_ort::CliConflictStyle::Merge {
+        return Ok(());
+    }
+    if let Ok(Some(RebaseStopReason::Conflict {
+        commit: Some(cid), ..
+    })) = rebase_stop_reason(repo.paths())
+    {
+        crate::cmd::merge_ort::reformat_rebase_merge_conflicts(repo, &cid, style)?;
+    }
+    Ok(())
+}
+
+fn finish_rebase_result(
+    repo: &Repo,
+    res: &RebaseResult,
+    orig_head: Option<ObjectId>,
+    quiet: bool,
+    show_stat: bool,
+) -> Result<i32, CliError> {
+    if !quiet {
+        for msg in &res.messages {
+            if msg.starts_with("error:")
+                || msg.starts_with("fatal:")
+                || msg.starts_with("hint:")
+                || msg.starts_with("CONFLICT")
+                || msg.starts_with("Successfully rebased")
+                || msg.starts_with("Rebasing")
+                || msg.starts_with("Stopped at")
+                || msg.starts_with("Executing:")
+            {
+                eprintln!("{}", msg);
+            } else {
+                println!("{}", msg);
+            }
+        }
+    }
+
+    if res.stopped {
+        if !quiet {
+            if let Ok(Some(reason)) = rebase_stop_reason(repo.paths()) {
+                match reason {
+                    RebaseStopReason::Conflict { .. } => {
+                        eprintln!(
+                            "hint: Resolve all conflicts manually, mark them as resolved with"
+                        );
+                        eprintln!(
+                            "hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\"."
+                        );
+                        eprintln!(
+                            "hint: You can instead skip this commit: run \"git rebase --skip\"."
+                        );
+                        eprintln!(
+                            "hint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\"."
+                        );
+                    }
+                    RebaseStopReason::Edit { .. } => {
+                        eprintln!(
+                            "You can amend the commit now, with\n\n\tgit commit --amend\n\nOnce you are satisfied with your changes, run\n\n\tgit rebase --continue"
+                        );
+                    }
+                    RebaseStopReason::Reword { .. } => {
+                        eprintln!("Edit the commit message and run \"git rebase --continue\".");
+                    }
+                    RebaseStopReason::Break => {
+                        eprintln!("Stopped at break; run \"git rebase --continue\" to resume.");
+                    }
+                    RebaseStopReason::Exec { ref command } => {
+                        eprintln!(
+                            "Execution stopped at: {}\nYou can fix the problem, and then run\n\n\tgit rebase --continue",
+                            command
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(1);
+    }
+
+    if show_stat && !quiet {
+        if let (Some(old_h), Some(new_h)) = (orig_head, res.head) {
+            if old_h != new_h {
+                let old_tree = *load_commit_obj(repo.odb(), &old_h)?.tree();
+                let new_tree = *load_commit_obj(repo.odb(), &new_h)?.tree();
+                if old_tree != new_tree {
+                    let mut diff_opts = DiffCliOpts::default();
+                    diff_opts.stat = true;
+                    let mut stdout = io::stdout();
+                    writeln!(
+                        stdout,
+                        "Changes from {} to {}:",
+                        old_h.to_hex(),
+                        new_h.to_hex()
+                    )?;
+                    let _ = render_tree_diff(
+                        repo,
+                        Some(&old_tree),
+                        Some(&new_tree),
+                        None,
+                        &diff_opts,
+                        &mut stdout,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(0)
+}
+
