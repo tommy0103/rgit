@@ -12,16 +12,16 @@
 //!   `binary` / `-merge` / `merge=union` / `merge=ours` / `conflict-marker-size` apply
 //!   consistently with `-Xours`/`-Xtheirs`.
 
-use crate::cli_util::{abbrev_oid, core_ignorecase, CliError};
+use crate::cli_util::{abbrev_oid, core_ignorecase, peel_to_commit, CliError};
 use crate::cmd::merge::{flatten_tree_leaves, read_commit, write_tree_from_leaves};
 use crate::repo::Repo;
-use rgit_index_worktree::{EntryFlags, Index, IndexEntry, StatData};
+use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
 use rgit_merge_rebase::conflict::{
     format_add_add_conflict, format_binary_warning, format_content_conflict,
     AUTOMATIC_MERGE_FAILED_MSG, DEFAULT_CONFLICT_MARKER_SIZE,
 };
 use rgit_merge_rebase::{
-    find_merge_bases, merge_blobs, merge_commits, merge_trees, resolve_blob_merge_attrs,
+    apply_merge_to_worktree, merge_blobs, merge_commits, merge_trees, resolve_blob_merge_attrs,
     BlobMergeAttrs, BlobMergeOptions, BlobMergeResult, ConflictKind, ConflictPath, ConflictStyle,
     MergeDriver, MergeFavor, MergeOptions, MergeResult, MergeStatus,
 };
@@ -29,12 +29,25 @@ use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{AttributeStack, Config, IgnoreStack, MatchResult};
 use rgit_revwalk_diff::DiffAlgorithm;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+/// Canonical SHA-1 of the 0-byte empty blob (`blob 0\0`).
+const EMPTY_BLOB_HEX: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// Inner virtual merge-base label for side 1 (matches upstream Git `merge-ort.c`).
+const VIRTUAL_OURS_LABEL: &str = "Temporary merge branch 1";
+
+/// Inner virtual merge-base label for side 2 (matches upstream Git `merge-ort.c`).
+const VIRTUAL_THEIRS_LABEL: &str = "Temporary merge branch 2";
+
+/// Outer `diff3` base label when merging against a synthesized virtual merge base.
+const MERGED_COMMON_ANCESTORS_LABEL: &str = "merged common ancestors";
 
 /// Whitespace handling strategy requested via `-Xignore-*` or `merge-recursive --ignore-*`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -433,17 +446,65 @@ pub fn merge_blobs_cli(
     Ok(merge_blobs(base, ours, theirs, &blob_opts)?)
 }
 
-/// Merges two commits via `rgit_merge_rebase::merge_commits`, then applies CLI-layer
-/// post-processing for `zdiff3`, `"empty tree"` / custom base labels, exact whitespace
-/// strategies, and layered worktree/info `.gitattributes`.
+/// Merges two commits using upstream-matching LCA discovery/ordering and recursive virtual
+/// merge-base folding (`call_depth + 1`, `Temporary merge branch 1`/`2`, `+2` marker width,
+/// `merged common ancestors` outer diff3 label), then applies CLI-layer post-processing for
+/// `zdiff3`, `"empty tree"` / custom base labels, exact whitespace strategies, layered
+/// worktree/info `.gitattributes`, and ignorecase/empty-file rename tie-breaking.
 pub fn merge_commits_cli(
     repo: &Repo,
     ours_commit: &ObjectId,
     theirs_commit: &ObjectId,
     opts: &CliMergeOpts,
 ) -> Result<MergeResult, CliError> {
-    let bases = find_merge_bases(repo.odb(), ours_commit, theirs_commit)?;
-    let mut result = merge_commits(repo.odb(), ours_commit, theirs_commit, &opts.to_merge_options())?;
+    let ours_cid = peel_to_commit(repo.odb(), ours_commit)?;
+    let theirs_cid = peel_to_commit(repo.odb(), theirs_commit)?;
+    let bases = find_merge_bases_upstream(repo.odb(), &ours_cid, &[theirs_cid])?;
+
+    let ours_tree = *read_commit(repo.odb(), &ours_cid)?.tree();
+    let theirs_tree = *read_commit(repo.odb(), &theirs_cid)?.tree();
+
+    // Multi-LCA criss-cross merge: fold virtual merge bases in exact upstream order
+    // (oldest-to-newest after `paint_down_to_common` date-desc + FIFO discovery order).
+    if bases.len() > 1
+        && ours_cid != theirs_cid
+        && !matches!(opts.strategy.as_str(), "resolve" | "ours" | "theirs")
+    {
+        let virtual_base_tree = resolve_virtual_merge_base_upstream(repo, &bases, opts, 0)?;
+        let mut result = merge_trees(
+            repo.odb(),
+            Some(&virtual_base_tree),
+            &ours_tree,
+            &theirs_tree,
+            &opts.to_merge_options(),
+        )?;
+        let raw_base_prefix = short_oid_7(&virtual_base_tree);
+        if opts.conflict_style != CliConflictStyle::Merge {
+            let target_base_label = opts
+                .base_label_override
+                .as_deref()
+                .unwrap_or(MERGED_COMMON_ANCESTORS_LABEL);
+            rewrite_base_label_in_merge_result(
+                repo.odb(),
+                &mut result,
+                &raw_base_prefix,
+                target_base_label,
+            )?;
+        }
+        post_process_merge_result(
+            repo,
+            Stage0Base::Tree(virtual_base_tree),
+            &ours_tree,
+            &theirs_tree,
+            MERGED_COMMON_ANCESTORS_LABEL,
+            Some(&raw_base_prefix),
+            opts,
+            &mut result,
+        )?;
+        return Ok(result);
+    }
+
+    let mut result = merge_commits(repo.odb(), &ours_cid, &theirs_cid, &opts.to_merge_options())?;
 
     if matches!(
         result.status,
@@ -452,9 +513,6 @@ pub fn merge_commits_cli(
     {
         return Ok(result);
     }
-
-    let ours_tree = *read_commit(repo.odb(), ours_commit)?.tree();
-    let theirs_tree = *read_commit(repo.odb(), theirs_commit)?.tree();
 
     let (stage0_base_tree, default_base_label) = match bases.len() {
         0 => (Stage0Base::Empty, "empty tree".to_string()),
@@ -465,7 +523,7 @@ pub fn merge_commits_cli(
         }
         _ => (
             Stage0Base::VirtualUnavailable,
-            "merged common ancestors".to_string(),
+            MERGED_COMMON_ANCESTORS_LABEL.to_string(),
         ),
     };
 
@@ -475,6 +533,7 @@ pub fn merge_commits_cli(
         &ours_tree,
         &theirs_tree,
         &default_base_label,
+        None,
         opts,
         &mut result,
     )?;
@@ -484,7 +543,8 @@ pub fn merge_commits_cli(
 
 /// Merges two trees against an optional explicit base tree via `rgit_merge_rebase::merge_trees`,
 /// then applies CLI-layer post-processing for `zdiff3`, `"empty tree"` / custom base labels,
-/// exact whitespace strategies, and layered worktree/info `.gitattributes`.
+/// exact whitespace strategies, layered worktree/info `.gitattributes`, and ignorecase/empty-file
+/// rename tie-breaking.
 pub fn merge_trees_cli(
     repo: &Repo,
     base_tree: Option<&ObjectId>,
@@ -522,11 +582,804 @@ pub fn merge_trees_cli(
         ours_tree,
         theirs_tree,
         &default_base_label,
+        None,
         opts,
         &mut result,
     )?;
 
     Ok(result)
+}
+
+/// Materializes `result` onto the working tree and updates `.git/index`, preserving exact target
+/// casing on case-insensitive filesystems (APFS / `core.ignorecase=true`) when a merge replaces
+/// an old-case path (e.g. `TestCase`) with a new-case path (e.g. `testcase`).
+pub fn apply_merge_to_worktree_cli(repo: &Repo, result: &mut MergeResult) -> Result<(), CliError> {
+    let ignorecase = core_ignorecase(repo.config());
+    let work_tree = repo.paths().work_tree().map(|p| p.to_path_buf());
+    let index_path = repo.paths().index_path();
+
+    let case_colliding_targets: Vec<Vec<u8>> = if ignorecase {
+        if let (Some(_), Some(tree_oid)) = (&work_tree, result.tree) {
+            let old_index = if index_path.exists() {
+                Index::read(&index_path).unwrap_or_else(|_| Index::new())
+            } else {
+                Index::new()
+            };
+            let target_leaves = flatten_tree_leaves(repo.odb(), &tree_oid)?;
+            let mut removed_lower: HashSet<Vec<u8>> = HashSet::new();
+            for entry in old_index.entries() {
+                if !target_leaves.contains_key(entry.path()) {
+                    removed_lower.insert(entry.path().to_ascii_lowercase());
+                }
+            }
+            target_leaves
+                .keys()
+                .filter(|p| removed_lower.contains(&p.to_ascii_lowercase()))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    apply_merge_to_worktree(repo.paths(), repo.odb(), result)?;
+
+    if ignorecase && !case_colliding_targets.is_empty() {
+        if let (Some(wt), Some(tree_oid)) = (work_tree, result.tree) {
+            let target_leaves = flatten_tree_leaves(repo.odb(), &tree_oid)?;
+            let mut index_dirty = false;
+
+            for rel in &case_colliding_targets {
+                let Some(&(mode, oid)) = target_leaves.get(rel) else {
+                    continue;
+                };
+                let fs_path = wt.join(Path::new(OsStr::from_bytes(rel)));
+
+                // If removing the old-case name on APFS deleted the same inode and
+                // `apply_merge_to_worktree` skipped rewriting an "unchanged" stage-0 path,
+                // rematerialize the target leaf cleanly now.
+                if fs::symlink_metadata(&fs_path).is_err() {
+                    materialize_leaf_cli(repo.odb(), &fs_path, mode, &oid)?;
+                    index_dirty = true;
+                } else {
+                    // Ensure the exact on-disk directory entry casing matches `rel`.
+                    ensure_exact_path_casing(&wt, rel)?;
+                }
+
+                if let Some(entry) = result.index.get_mut(rel, 0) {
+                    if let Ok(meta) = fs::symlink_metadata(&fs_path) {
+                        entry.set_stat(StatData::from_metadata(&meta));
+                        index_dirty = true;
+                    }
+                }
+            }
+
+            if index_dirty {
+                result
+                    .index
+                    .write_and_update_mtime(&index_path, &IndexWriteOptions::default())?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ===========================================================================
+// Upstream-exact LCA discovery & recursive virtual merge-base synthesis
+// ===========================================================================
+
+const UPSTREAM_PARENT1: u8 = 1 << 0;
+const UPSTREAM_PARENT2: u8 = 1 << 1;
+const UPSTREAM_STALE: u8 = 1 << 2;
+const UPSTREAM_RESULT: u8 = 1 << 3;
+
+#[derive(Clone, Debug)]
+struct UpstreamCommitMeta {
+    parents: Vec<ObjectId>,
+    commit_time: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UpstreamQueueEntry {
+    commit_time: i64,
+    seq: u64,
+    id: ObjectId,
+}
+
+impl Ord for UpstreamQueueEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.commit_time
+            .cmp(&other.commit_time)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for UpstreamQueueEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct UpstreamCommitCache<'a> {
+    odb: &'a Odb,
+    commits: HashMap<ObjectId, UpstreamCommitMeta>,
+}
+
+impl<'a> UpstreamCommitCache<'a> {
+    fn new(odb: &'a Odb) -> Self {
+        UpstreamCommitCache {
+            odb,
+            commits: HashMap::new(),
+        }
+    }
+
+    fn load(&mut self, id: &ObjectId) -> Result<&UpstreamCommitMeta, CliError> {
+        if !self.commits.contains_key(id) {
+            let commit = read_commit(self.odb, id)?;
+            self.commits.insert(
+                *id,
+                UpstreamCommitMeta {
+                    parents: commit.parents().to_vec(),
+                    commit_time: commit.committer().when().seconds(),
+                },
+            );
+        }
+        Ok(self.commits.get(id).expect("just inserted"))
+    }
+
+    fn commit_time(&self, id: &ObjectId) -> i64 {
+        self.commits.get(id).map(|m| m.commit_time).unwrap_or(0)
+    }
+}
+
+/// Computes all lowest common ancestors between `one` and `twos` matching upstream Git 2.39.5
+/// `paint_down_to_common` / `get_merge_bases_many`:
+/// - Commit-date descending priority queue with FIFO insertion-order tie-breaking (NO OID tie-break).
+/// - Stable date-descending candidate ordering (`commit_list_insert_by_date` semantics) so equal-date
+///   LCAs retain exact traversal discovery order (`t6404` #4: `F` vs `G` -> `[A, B, C]`).
+/// - Redundant-ancestor filtering preserving the stable order of surviving maximal LCAs.
+pub fn find_merge_bases_upstream(
+    odb: &Odb,
+    one: &ObjectId,
+    twos: &[ObjectId],
+) -> Result<Vec<ObjectId>, CliError> {
+    if twos.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache = UpstreamCommitCache::new(odb);
+    find_merge_bases_upstream_cached(&mut cache, one, twos)
+}
+
+fn find_merge_bases_upstream_cached(
+    cache: &mut UpstreamCommitCache<'_>,
+    one: &ObjectId,
+    twos: &[ObjectId],
+) -> Result<Vec<ObjectId>, CliError> {
+    let one_id = peel_to_commit(cache.odb, one)?;
+    let mut two_ids: Vec<ObjectId> = Vec::with_capacity(twos.len());
+    let mut seen_twos: HashSet<ObjectId> = HashSet::with_capacity(twos.len());
+    for two in twos {
+        let tid = peel_to_commit(cache.odb, two)?;
+        if tid == one_id {
+            return Ok(vec![one_id]);
+        }
+        if seen_twos.insert(tid) {
+            two_ids.push(tid);
+        }
+    }
+
+    let candidates = paint_down_to_common_upstream(cache, one_id, &two_ids)?;
+    if candidates.len() <= 1 {
+        return Ok(candidates);
+    }
+    remove_redundant_upstream(cache, &candidates)
+}
+
+fn paint_down_to_common_upstream(
+    cache: &mut UpstreamCommitCache<'_>,
+    one: ObjectId,
+    twos: &[ObjectId],
+) -> Result<Vec<ObjectId>, CliError> {
+    let mut flags: HashMap<ObjectId, u8> = HashMap::new();
+    let mut heap: BinaryHeap<UpstreamQueueEntry> = BinaryHeap::new();
+    let mut seq: u64 = 0;
+
+    let mut nonstale_in_queue: HashSet<ObjectId> = HashSet::new();
+    let mut in_queue: HashSet<ObjectId> = HashSet::new();
+
+    let one_time = cache.load(&one)?.commit_time;
+    flags.insert(one, UPSTREAM_PARENT1);
+    heap.push(UpstreamQueueEntry {
+        commit_time: one_time,
+        seq,
+        id: one,
+    });
+    seq += 1;
+    in_queue.insert(one);
+    nonstale_in_queue.insert(one);
+
+    for &two in twos {
+        let two_time = cache.load(&two)?.commit_time;
+        let entry_flags = flags.entry(two).or_insert(0);
+        *entry_flags |= UPSTREAM_PARENT2;
+        if in_queue.insert(two) {
+            heap.push(UpstreamQueueEntry {
+                commit_time: two_time,
+                seq,
+                id: two,
+            });
+            seq += 1;
+        }
+        if (*entry_flags & UPSTREAM_STALE) == 0 {
+            nonstale_in_queue.insert(two);
+        }
+    }
+
+    let mut result: Vec<ObjectId> = Vec::new();
+
+    while !nonstale_in_queue.is_empty() {
+        let Some(entry) = heap.pop() else {
+            break;
+        };
+        let id = entry.id;
+        in_queue.remove(&id);
+        nonstale_in_queue.remove(&id);
+
+        let cur_flags = *flags.get(&id).unwrap_or(&0);
+        let mut mark = cur_flags & (UPSTREAM_PARENT1 | UPSTREAM_PARENT2 | UPSTREAM_STALE);
+
+        if mark == (UPSTREAM_PARENT1 | UPSTREAM_PARENT2) {
+            if (cur_flags & UPSTREAM_RESULT) == 0 {
+                flags.insert(id, cur_flags | UPSTREAM_RESULT);
+                result.push(id);
+            }
+            mark |= UPSTREAM_STALE;
+        }
+
+        let parents = cache.load(&id)?.parents.clone();
+        for parent in parents {
+            let p_flags = *flags.get(&parent).unwrap_or(&0);
+            if (p_flags & mark) == mark {
+                continue;
+            }
+            let new_flags = p_flags | mark;
+            flags.insert(parent, new_flags);
+
+            let p_time = cache.load(&parent)?.commit_time;
+            if in_queue.insert(parent) {
+                heap.push(UpstreamQueueEntry {
+                    commit_time: p_time,
+                    seq,
+                    id: parent,
+                });
+                seq += 1;
+            }
+            if (new_flags & UPSTREAM_STALE) == 0 {
+                nonstale_in_queue.insert(parent);
+            } else {
+                nonstale_in_queue.remove(&parent);
+            }
+        }
+    }
+
+    // Filter out any candidate later painted STALE and stable-sort descending by commit_time
+    // (preserving exact discovery order on equal timestamps, matching `commit_list_insert_by_date`).
+    let mut filtered: Vec<ObjectId> = result
+        .into_iter()
+        .filter(|id| (*flags.get(id).unwrap_or(&0) & UPSTREAM_STALE) == 0)
+        .collect();
+    filtered.sort_by(|a, b| cache.commit_time(b).cmp(&cache.commit_time(a)));
+    Ok(filtered)
+}
+
+fn remove_redundant_upstream(
+    cache: &mut UpstreamCommitCache<'_>,
+    candidates: &[ObjectId],
+) -> Result<Vec<ObjectId>, CliError> {
+    let mut unique: Vec<ObjectId> = Vec::with_capacity(candidates.len());
+    let mut seen: HashSet<ObjectId> = HashSet::with_capacity(candidates.len());
+    for &id in candidates {
+        if seen.insert(id) {
+            cache.load(&id)?;
+            unique.push(id);
+        }
+    }
+    if unique.len() <= 1 {
+        return Ok(unique);
+    }
+
+    // Stable sort descending by commit_time so discovery order is preserved on ties.
+    unique.sort_by(|a, b| cache.commit_time(b).cmp(&cache.commit_time(a)));
+
+    let mut redundant = vec![false; unique.len()];
+    for i in 0..unique.len() {
+        if redundant[i] {
+            continue;
+        }
+        let others: Vec<ObjectId> = unique
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i && !redundant[j])
+            .map(|(_, &id)| id)
+            .collect();
+        if others.is_empty() {
+            continue;
+        }
+        let common = paint_down_to_common_upstream(cache, unique[i], &others)?;
+        if common.contains(&unique[i]) {
+            redundant[i] = true;
+        }
+    }
+
+    Ok(unique
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| !redundant[i])
+        .map(|(_, id)| id)
+        .collect())
+}
+
+#[derive(Clone, Debug)]
+struct VirtualMergeSide {
+    tree: ObjectId,
+    tips: Vec<ObjectId>,
+}
+
+impl VirtualMergeSide {
+    fn from_commit(odb: &Odb, id: &ObjectId) -> Result<Self, CliError> {
+        let cid = peel_to_commit(odb, id)?;
+        let commit = read_commit(odb, &cid)?;
+        Ok(VirtualMergeSide {
+            tree: *commit.tree(),
+            tips: vec![cid],
+        })
+    }
+}
+
+/// Folds multiple LCA commits oldest-to-newest into a single virtual merge-base tree
+/// matching upstream Git 2.39.5 `merge-ort.c` (`reverse_commit_list`, `call_depth + 1`,
+/// `Temporary merge branch 1` / `Temporary merge branch 2`, `+2` marker width per depth,
+/// `-Xours`/`-Xtheirs` disabled, `diff3` disabled, and base retention on virtual conflicts).
+fn resolve_virtual_merge_base_upstream(
+    repo: &Repo,
+    bases: &[ObjectId],
+    opts: &CliMergeOpts,
+    call_depth: usize,
+) -> Result<ObjectId, CliError> {
+    let mut ordered: Vec<ObjectId> = bases.to_vec();
+    ordered.reverse();
+    let mut acc = VirtualMergeSide::from_commit(repo.odb(), &ordered[0])?;
+
+    for next_id in &ordered[1..] {
+        let next_side = VirtualMergeSide::from_commit(repo.odb(), next_id)?;
+        let virtual_tree =
+            merge_sides_for_virtual_base_cli(repo, &acc, &next_side, opts, call_depth + 1)?;
+        acc.tree = virtual_tree;
+        acc.tips.push(*next_id);
+    }
+
+    Ok(acc.tree)
+}
+
+fn merge_sides_for_virtual_base_cli(
+    repo: &Repo,
+    a: &VirtualMergeSide,
+    b: &VirtualMergeSide,
+    opts: &CliMergeOpts,
+    call_depth: usize,
+) -> Result<ObjectId, CliError> {
+    if a.tree == b.tree {
+        return Ok(a.tree);
+    }
+
+    let inner_bases = find_bases_between_sides_upstream(repo.odb(), a, b)?;
+    let (base_tree, base_label): (Option<ObjectId>, String) = match inner_bases.len() {
+        0 => (None, String::new()),
+        1 => (
+            Some(*read_commit(repo.odb(), &inner_bases[0])?.tree()),
+            abbrev_oid(repo.odb(), repo.config(), &inner_bases[0], None),
+        ),
+        _ => (
+            Some(resolve_virtual_merge_base_upstream(
+                repo,
+                &inner_bases,
+                opts,
+                call_depth,
+            )?),
+            MERGED_COMMON_ANCESTORS_LABEL.to_string(),
+        ),
+    };
+
+    let base_ms = if opts.marker_size == 0 {
+        DEFAULT_CONFLICT_MARKER_SIZE
+    } else {
+        opts.marker_size
+    };
+    let inner_opts = MergeOptions {
+        diff3: opts.conflict_style != CliConflictStyle::Merge,
+        marker_size: base_ms.saturating_add(2 * call_depth),
+        detect_renames: opts.detect_renames,
+        rename_threshold: opts.rename_threshold,
+        allow_unrelated: true,
+        strategy: "ort".to_string(),
+        favor_ours: false,
+        favor_theirs: false,
+        ignore_whitespace: opts.whitespace == WhitespaceStrategy::IgnoreSpaceChange,
+        attribute_drivers: opts.attribute_drivers,
+        ours_label: VIRTUAL_OURS_LABEL.to_string(),
+        theirs_label: VIRTUAL_THEIRS_LABEL.to_string(),
+    };
+
+    let res = merge_trees(
+        repo.odb(),
+        base_tree.as_ref(),
+        &a.tree,
+        &b.tree,
+        &inner_opts,
+    )?;
+    let tree_oid = res
+        .tree
+        .ok_or_else(|| CliError::fatal("virtual merge base produced no tree"))?;
+    let mut sanitized = sanitize_virtual_base_tree(repo.odb(), &tree_oid, &res)?;
+    if inner_opts.diff3 && !base_label.is_empty() {
+        if let Some(bt) = base_tree {
+            let raw_prefix = short_oid_7(&bt);
+            sanitized = rewrite_base_label_in_tree_conflicts(
+                repo.odb(),
+                &sanitized,
+                &res.conflicts,
+                &raw_prefix,
+                &base_label,
+            )?;
+        }
+    }
+    Ok(sanitized)
+}
+
+fn rewrite_conflict_base_label_in_blob(
+    blob: &[u8],
+    raw_prefix: &str,
+    new_label: &str,
+) -> Option<Vec<u8>> {
+    if raw_prefix.is_empty() || raw_prefix == new_label {
+        return None;
+    }
+    let prefix_bytes = raw_prefix.as_bytes();
+    let new_bytes = new_label.as_bytes();
+    let mut out = Vec::with_capacity(blob.len());
+    let mut changed = false;
+    let mut pos = 0usize;
+
+    while pos < blob.len() {
+        let line_end = blob[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(blob.len());
+        let line = &blob[pos..line_end];
+        let content_end = if line.ends_with(b"\r\n") {
+            line.len() - 2
+        } else if line.ends_with(b"\n") {
+            line.len() - 1
+        } else {
+            line.len()
+        };
+        let body = &line[..content_end];
+        let n_pipes = body.iter().take_while(|&&b| b == b'|').count();
+        if n_pipes >= DEFAULT_CONFLICT_MARKER_SIZE
+            && body.len() > n_pipes
+            && body[n_pipes] == b' '
+            && body[n_pipes + 1..].starts_with(prefix_bytes)
+        {
+            let after_prefix = &body[n_pipes + 1 + prefix_bytes.len()..];
+            if after_prefix.is_empty() || after_prefix[0] == b':' {
+                out.extend_from_slice(&body[..n_pipes + 1]);
+                out.extend_from_slice(new_bytes);
+                out.extend_from_slice(after_prefix);
+                out.extend_from_slice(&line[content_end..]);
+                changed = true;
+                pos = line_end;
+                continue;
+            }
+        }
+        out.extend_from_slice(line);
+        pos = line_end;
+    }
+
+    changed.then_some(out)
+}
+
+fn rewrite_base_label_in_tree_conflicts(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    conflicts: &[ConflictPath],
+    raw_prefix: &str,
+    new_label: &str,
+) -> Result<ObjectId, CliError> {
+    if conflicts.is_empty() || raw_prefix.is_empty() || raw_prefix == new_label {
+        return Ok(*tree_oid);
+    }
+    let mut leaves = flatten_tree_leaves(odb, tree_oid)?;
+    let mut dirty = false;
+    for cp in conflicts {
+        if let Some((mode, oid)) = leaves.get_mut(&cp.path) {
+            if !is_regular_file_mode(*mode) {
+                continue;
+            }
+            let data = read_blob_bytes_cli(odb, oid)?;
+            if let Some(updated) = rewrite_conflict_base_label_in_blob(&data, raw_prefix, new_label)
+            {
+                *oid = odb.write(ObjectKind::Blob, &updated)?;
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        write_tree_from_leaves(odb, &leaves)
+    } else {
+        Ok(*tree_oid)
+    }
+}
+
+fn rewrite_base_label_in_merge_result(
+    odb: &Odb,
+    result: &mut MergeResult,
+    raw_prefix: &str,
+    new_label: &str,
+) -> Result<(), CliError> {
+    if raw_prefix.is_empty() || raw_prefix == new_label {
+        return Ok(());
+    }
+    if let Some(tree_oid) = result.tree {
+        let updated_tree = rewrite_base_label_in_tree_conflicts(
+            odb,
+            &tree_oid,
+            &result.conflicts,
+            raw_prefix,
+            new_label,
+        )?;
+        result.tree = Some(updated_tree);
+    }
+
+    let unmerged = result.index.unmerged_paths();
+    for path in &unmerged {
+        for stage in [2u8, 3u8] {
+            let Some(entry) = result.index.get_mut(path, stage) else {
+                continue;
+            };
+            if !is_regular_raw_mode(entry.mode()) {
+                continue;
+            }
+            let old_oid = *entry.id();
+            let data = read_blob_bytes_cli(odb, &old_oid)?;
+            if let Some(updated) = rewrite_conflict_base_label_in_blob(&data, raw_prefix, new_label)
+            {
+                let new_oid = odb.write(ObjectKind::Blob, &updated)?;
+                entry.set_id(new_oid);
+                for cp in &mut result.conflicts {
+                    if cp.path == *path {
+                        if stage == 2 && cp.ours == Some(old_oid) {
+                            cp.ours = Some(new_oid);
+                        } else if stage == 3 && cp.theirs == Some(old_oid) {
+                            cp.theirs = Some(new_oid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_bases_between_sides_upstream(
+    odb: &Odb,
+    a: &VirtualMergeSide,
+    b: &VirtualMergeSide,
+) -> Result<Vec<ObjectId>, CliError> {
+    if a.tips.is_empty() || b.tips.is_empty() {
+        return Ok(Vec::new());
+    }
+    if b.tips.len() == 1 {
+        return find_merge_bases_upstream(odb, &b.tips[0], &a.tips);
+    }
+    if a.tips.len() == 1 {
+        return find_merge_bases_upstream(odb, &a.tips[0], &b.tips);
+    }
+    let mut cache = UpstreamCommitCache::new(odb);
+    let mut combined = Vec::new();
+    for tip in &b.tips {
+        combined.extend(find_merge_bases_upstream_cached(&mut cache, tip, &a.tips)?);
+    }
+    if combined.len() <= 1 {
+        return Ok(combined);
+    }
+    remove_redundant_upstream(&mut cache, &combined)
+}
+
+/// Applies upstream Git's `call_depth > 0` virtual-base tree retention rules to a tree produced
+/// by `rgit_merge_rebase::merge_trees` (retaining base leaf or omitting path on binary, symlink,
+/// submodule, modify/delete, rename/delete, and distinct-type conflicts).
+fn sanitize_virtual_base_tree(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    res: &MergeResult,
+) -> Result<ObjectId, CliError> {
+    if res.conflicts.is_empty() {
+        return Ok(*tree_oid);
+    }
+
+    let mut leaves = flatten_tree_leaves(odb, tree_oid)?;
+    let mut dirty = false;
+
+    for cp in &res.conflicts {
+        match cp.kind {
+            ConflictKind::Content | ConflictKind::AddAdd => {
+                let is_symlink = cp.ours_mode == Some(FileMode::Symlink.to_octal())
+                    || cp.theirs_mode == Some(FileMode::Symlink.to_octal());
+                if is_symlink {
+                    if let (Some(boid), Some(bmode)) = (cp.base, cp.base_mode) {
+                        let entry = (file_mode_from_raw(bmode), boid);
+                        if leaves.get(&cp.path) != Some(&entry) {
+                            leaves.insert(cp.path.clone(), entry);
+                            dirty = true;
+                        }
+                    } else if leaves.remove(&cp.path).is_some() {
+                        dirty = true;
+                    }
+                } else {
+                    let bin_prefix = format!(
+                        "warning: Cannot merge binary files: {} (",
+                        String::from_utf8_lossy(&cp.path)
+                    );
+                    if res.messages.iter().any(|m| m.starts_with(&bin_prefix)) {
+                        let (mode, oid) = match (cp.base, cp.base_mode) {
+                            (Some(boid), Some(bmode)) if is_regular_raw_mode(bmode) => {
+                                (file_mode_from_raw(bmode), boid)
+                            }
+                            _ => {
+                                let m = cp
+                                    .ours_mode
+                                    .or(cp.theirs_mode)
+                                    .map(file_mode_from_raw)
+                                    .unwrap_or(FileMode::Regular);
+                                (m, odb.write(ObjectKind::Blob, &[])?)
+                            }
+                        };
+                        if leaves.get(&cp.path) != Some(&(mode, oid)) {
+                            leaves.insert(cp.path.clone(), (mode, oid));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            ConflictKind::ModifyDelete | ConflictKind::RenameDelete => {
+                if let (Some(boid), Some(bmode)) = (cp.base, cp.base_mode) {
+                    let entry = (file_mode_from_raw(bmode), boid);
+                    if leaves.get(&cp.path) != Some(&entry) {
+                        leaves.insert(cp.path.clone(), entry);
+                        dirty = true;
+                    }
+                }
+            }
+            ConflictKind::Submodule => {
+                if let (Some(boid), Some(bmode)) = (cp.base, cp.base_mode) {
+                    let entry = (file_mode_from_raw(bmode), boid);
+                    if leaves.get(&cp.path) != Some(&entry) {
+                        leaves.insert(cp.path.clone(), entry);
+                        dirty = true;
+                    }
+                } else if leaves.remove(&cp.path).is_some() {
+                    dirty = true;
+                }
+            }
+            ConflictKind::TypeChange => {
+                let mut disp_prefix = cp.path.clone();
+                disp_prefix.push(b'~');
+                let to_drop: Vec<Vec<u8>> = leaves
+                    .keys()
+                    .filter(|k| k.as_slice() == cp.path.as_slice() || k.starts_with(&disp_prefix))
+                    .cloned()
+                    .collect();
+                for k in to_drop {
+                    leaves.remove(&k);
+                    dirty = true;
+                }
+                if let (Some(boid), Some(bmode)) = (cp.base, cp.base_mode) {
+                    leaves.insert(cp.path.clone(), (file_mode_from_raw(bmode), boid));
+                    dirty = true;
+                }
+            }
+            ConflictKind::DirectoryFile => {
+                if cp.ours.is_none() || cp.theirs.is_none() {
+                    if let (Some(boid), Some(bmode)) = (cp.base, cp.base_mode) {
+                        let entry = (file_mode_from_raw(bmode), boid);
+                        if leaves.get(&cp.path) != Some(&entry) {
+                            leaves.insert(cp.path.clone(), entry);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if dirty {
+        write_tree_from_leaves(odb, &leaves)
+    } else {
+        Ok(*tree_oid)
+    }
+}
+
+fn short_oid_7(id: &ObjectId) -> String {
+    let hex = id.to_hex();
+    hex[..7.min(hex.len())].to_string()
+}
+
+fn file_mode_from_raw(mode: u32) -> FileMode {
+    FileMode::from_octal(mode).unwrap_or(FileMode::Regular)
+}
+
+fn materialize_leaf_cli(
+    odb: &Odb,
+    fs_path: &Path,
+    mode: FileMode,
+    oid: &ObjectId,
+) -> Result<(), CliError> {
+    if let Some(parent) = fs_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match mode {
+        FileMode::Gitlink => {
+            fs::create_dir_all(fs_path)?;
+        }
+        FileMode::Symlink => {
+            let target = read_blob_bytes_cli(odb, oid)?;
+            let _ = fs::remove_file(fs_path);
+            std::os::unix::fs::symlink(Path::new(OsStr::from_bytes(&target)), fs_path)?;
+        }
+        FileMode::Regular | FileMode::Executable => {
+            let data = read_blob_bytes_cli(odb, oid)?;
+            fs::write(fs_path, &data)?;
+            let perm = if mode == FileMode::Executable {
+                0o755
+            } else {
+                0o644
+            };
+            let _ = fs::set_permissions(fs_path, fs::Permissions::from_mode(perm));
+        }
+        FileMode::Tree => {}
+    }
+    Ok(())
+}
+
+fn ensure_exact_path_casing(wt: &Path, rel: &[u8]) -> Result<(), CliError> {
+    let mut cur = wt.to_path_buf();
+    for comp in rel.split(|&b| b == b'/') {
+        if comp.is_empty() {
+            continue;
+        }
+        let target_os = OsStr::from_bytes(comp);
+        if let Ok(rd) = fs::read_dir(&cur) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if name.as_os_str() == target_os {
+                    break;
+                }
+                if name.as_bytes().eq_ignore_ascii_case(comp) {
+                    let from = cur.join(&name);
+                    let to = cur.join(target_os);
+                    let _ = fs::rename(&from, &to);
+                    break;
+                }
+            }
+        }
+        cur.push(target_os);
+    }
+    Ok(())
 }
 
 /// Reformats conflicted worktree files (and `.git/AUTO_MERGE` if present) after a
@@ -728,9 +1581,29 @@ fn post_process_merge_result(
     ours_tree: &ObjectId,
     theirs_tree: &ObjectId,
     default_base_label: &str,
+    replace_base_label_prefix: Option<&str>,
     opts: &CliMergeOpts,
     result: &mut MergeResult,
 ) -> Result<(), CliError> {
+    if result.tree.is_none() {
+        return Ok(());
+    }
+
+    // Repair false exact/empty-file and ignorecase rename conflicts (e.g., `t6419` #2 where
+    // `TestCase` vs `testcase` vs `foo` share the 0-byte empty blob or case-insensitive match).
+    if opts.detect_renames
+        && (!result.conflicts.is_empty() || result.index.has_conflicts())
+        && !matches!(stage0_base, Stage0Base::VirtualUnavailable)
+    {
+        fix_empty_and_ignorecase_rename_conflicts(
+            repo,
+            &stage0_base,
+            ours_tree,
+            theirs_tree,
+            result,
+        )?;
+    }
+
     let Some(res_tree_oid) = result.tree else {
         return Ok(());
     };
@@ -744,7 +1617,9 @@ fn post_process_merge_result(
     let needs_non_default_algo = opts.diff_algorithm != DiffAlgorithm::Myers;
     let needs_style_or_label_rewrite = opts.conflict_style == CliConflictStyle::ZDiff3
         || (opts.conflict_style != CliConflictStyle::Merge
-            && (opts.base_label_override.is_some() || default_base_label == "empty tree"));
+            && (opts.base_label_override.is_some()
+                || default_base_label == "empty tree"
+                || replace_base_label_prefix.is_some()));
 
     let has_conflicts = !result.conflicts.is_empty() || result.index.has_conflicts();
 
@@ -918,6 +1793,7 @@ fn post_process_merge_result(
                 extracted.as_ref(),
                 opts,
                 default_base_label,
+                replace_base_label_prefix,
                 base_ms,
                 attr_cfg.marker_size,
             );
@@ -1108,6 +1984,7 @@ fn resolve_effective_labels_and_marker_bump(
     extracted: Option<&ExtractedConflictLabels>,
     opts: &CliMergeOpts,
     default_base_label: &str,
+    replace_base_label_prefix: Option<&str>,
     base_ms: usize,
     attr_marker_size: Option<usize>,
 ) -> (String, String, String, usize) {
@@ -1123,7 +2000,19 @@ fn resolve_effective_labels_and_marker_bump(
 
     let eff_base = match (&opts.base_label_override, extracted) {
         (Some(ov), Some(ext)) => {
-            if !default_base_label.is_empty()
+            if let Some(old_pref) = replace_base_label_prefix {
+                if ext.base_label == old_pref {
+                    ov.clone()
+                } else if ext.base_label.starts_with(old_pref)
+                    && ext.base_label[old_pref.len()..].starts_with(':')
+                {
+                    format!("{}{}", ov, &ext.base_label[old_pref.len()..])
+                } else if ext.base_label.starts_with(':') {
+                    format!("{}{}", ov, ext.base_label)
+                } else {
+                    ov.clone()
+                }
+            } else if !default_base_label.is_empty()
                 && ext.base_label.starts_with(default_base_label)
                 && ext.base_label[default_base_label.len()..].starts_with(':')
             {
@@ -1136,7 +2025,19 @@ fn resolve_effective_labels_and_marker_bump(
         }
         (Some(ov), None) => ov.clone(),
         (None, Some(ext)) => {
-            if ext.base_label.is_empty() {
+            if let Some(old_pref) = replace_base_label_prefix {
+                if ext.base_label == old_pref || ext.base_label.is_empty() {
+                    default_base_label.to_string()
+                } else if ext.base_label.starts_with(old_pref)
+                    && ext.base_label[old_pref.len()..].starts_with(':')
+                {
+                    format!("{}{}", default_base_label, &ext.base_label[old_pref.len()..])
+                } else if ext.base_label.starts_with(':') && !default_base_label.is_empty() {
+                    format!("{}{}", default_base_label, ext.base_label)
+                } else {
+                    ext.base_label.clone()
+                }
+            } else if ext.base_label.is_empty() {
                 default_base_label.to_string()
             } else if ext.base_label.starts_with(':') && !default_base_label.is_empty() {
                 format!("{}{}", default_base_label, ext.base_label)
@@ -1156,6 +2057,230 @@ fn resolve_effective_labels_and_marker_bump(
     };
 
     (eff_ours, eff_base, eff_theirs, extra_ms)
+}
+
+/// Resolves false `RenameRename` / `RenameDelete` conflicts caused by exact matching of
+/// 0-byte empty blobs (`e69de29...`) or arbitrary alphabetical tie-breaking on
+/// `core.ignorecase=true` (`TestCase -> foo` instead of `TestCase -> testcase`, `t6419` #2).
+fn fix_empty_and_ignorecase_rename_conflicts(
+    repo: &Repo,
+    stage0_base: &Stage0Base,
+    ours_tree: &ObjectId,
+    theirs_tree: &ObjectId,
+    result: &mut MergeResult,
+) -> Result<(), CliError> {
+    let has_rename_conflict = result.conflicts.iter().any(|c| {
+        matches!(
+            c.kind,
+            ConflictKind::RenameRename | ConflictKind::RenameDelete
+        )
+    });
+    if !has_rename_conflict {
+        return Ok(());
+    }
+
+    let Some(res_tree_oid) = result.tree else {
+        return Ok(());
+    };
+
+    let empty_blob = ObjectId::from_hex(EMPTY_BLOB_HEX).expect("valid empty blob oid");
+    let ignorecase = core_ignorecase(repo.config());
+
+    let base_leaves = match stage0_base {
+        Stage0Base::Empty => BTreeMap::new(),
+        Stage0Base::Tree(bt) => flatten_tree_leaves(repo.odb(), bt)?,
+        Stage0Base::VirtualUnavailable => return Ok(()),
+    };
+    let ours_leaves = flatten_tree_leaves(repo.odb(), ours_tree)?;
+    let theirs_leaves = flatten_tree_leaves(repo.odb(), theirs_tree)?;
+    let mut result_leaves = flatten_tree_leaves(repo.odb(), &res_tree_oid)?;
+
+    let mut drop_conflict_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut drop_messages: BTreeSet<String> = BTreeSet::new();
+    let mut tree_dirty = false;
+
+    for (idx, cp) in result.conflicts.iter().enumerate() {
+        if cp.kind == ConflictKind::RenameRename {
+            let src = &cp.path;
+            let Some(&(b_mode, b_oid)) = base_leaves.get(src) else {
+                continue;
+            };
+            if ours_leaves.contains_key(src) || theirs_leaves.contains_key(src) {
+                continue;
+            }
+
+            let is_empty_blob = b_oid == empty_blob;
+            let (ours_added, theirs_added) = (
+                exact_added_candidates(&base_leaves, &ours_leaves, b_oid),
+                exact_added_candidates(&base_leaves, &theirs_leaves, b_oid),
+            );
+
+            // Preferred target matching `src` by case-insensitive path or basename.
+            let best_ours = best_case_insensitive_match(src, &ours_added);
+            let best_theirs = best_case_insensitive_match(src, &theirs_added);
+            let case_same_dest = ignorecase
+                && best_ours.is_some()
+                && best_ours == best_theirs;
+
+            if !is_empty_blob && !case_same_dest {
+                continue;
+            }
+
+            // Collect all unmerged single-side destination entries created by this 1to2 split.
+            let mut single_side_dests: Vec<(Vec<u8>, FileMode, ObjectId)> = Vec::new();
+            for cand in ours_added.iter().chain(theirs_added.iter()) {
+                let in_o = ours_leaves.get(cand).copied();
+                let in_t = theirs_leaves.get(cand).copied();
+                match (in_o, in_t) {
+                    (Some((om, ooid)), None) => {
+                        if result.index.get(cand, 2).is_some() && result.index.get(cand, 0).is_none() {
+                            single_side_dests.push((cand.clone(), om, ooid));
+                        }
+                    }
+                    (None, Some((tm, toid))) => {
+                        if result.index.get(cand, 3).is_some() && result.index.get(cand, 0).is_none() {
+                            single_side_dests.push((cand.clone(), tm, toid));
+                        }
+                    }
+                    (Some((om, ooid)), Some((tm, toid))) if om == tm && ooid == toid => {
+                        if result.index.get(cand, 0).is_none() {
+                            single_side_dests.push((cand.clone(), om, ooid));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Verify there are no remaining unresolved collisions on the shared destination.
+            let shared_dest_clean = best_ours
+                .as_ref()
+                .map(|d| {
+                    matches!(
+                        (ours_leaves.get(d), theirs_leaves.get(d)),
+                        (Some(o), Some(t)) if o == t
+                    )
+                })
+                .unwrap_or(is_empty_blob);
+            if !shared_dest_clean {
+                continue;
+            }
+
+            // Clean up stage 1 at `src` and promote the falsely-unmerged added paths to stage 0.
+            let _ = b_mode;
+            result.index.remove(src, None);
+            if result_leaves.remove(src).is_some() {
+                tree_dirty = true;
+            }
+            for (dest, dmode, doid) in single_side_dests {
+                result.index.remove(&dest, None);
+                result.index.insert(IndexEntry::new(
+                    StatData::default(),
+                    dmode.to_octal(),
+                    doid,
+                    0,
+                    dest.clone(),
+                    EntryFlags::default(),
+                ));
+                if result_leaves.get(&dest) != Some(&(dmode, doid)) {
+                    result_leaves.insert(dest, (dmode, doid));
+                    tree_dirty = true;
+                }
+            }
+            drop_conflict_indices.insert(idx);
+            drop_messages.insert(cp.message.clone());
+        } else if cp.kind == ConflictKind::RenameDelete {
+            // Upstream Git never detects renames of 0-byte empty blobs; if `base` was empty and
+            // deleted on one side while added on the other, keep the added file cleanly at stage 0.
+            if cp.base.is_some_and(|boid| boid == empty_blob) {
+                let dst = &cp.path;
+                let kept = match (ours_leaves.get(dst).copied(), theirs_leaves.get(dst).copied()) {
+                    (Some(leaf), None) | (None, Some(leaf)) => Some(leaf),
+                    (Some(o), Some(t)) if o == t => Some(o),
+                    _ => None,
+                };
+                if let Some((kmode, koid)) = kept {
+                    result.index.remove(dst, None);
+                    result.index.insert(IndexEntry::new(
+                        StatData::default(),
+                        kmode.to_octal(),
+                        koid,
+                        0,
+                        dst.clone(),
+                        EntryFlags::default(),
+                    ));
+                    if result_leaves.get(dst) != Some(&(kmode, koid)) {
+                        result_leaves.insert(dst.clone(), (kmode, koid));
+                        tree_dirty = true;
+                    }
+                    drop_conflict_indices.insert(idx);
+                    drop_messages.insert(cp.message.clone());
+                }
+            }
+        }
+    }
+
+    if !drop_conflict_indices.is_empty() {
+        let mut new_conflicts = Vec::with_capacity(result.conflicts.len());
+        for (i, c) in result.conflicts.drain(..).enumerate() {
+            if !drop_conflict_indices.contains(&i) {
+                new_conflicts.push(c);
+            }
+        }
+        result.conflicts = new_conflicts;
+        result.messages.retain(|m| !drop_messages.contains(m));
+
+        if result.conflicts.is_empty() && !result.index.has_conflicts() {
+            result.status = MergeStatus::Clean;
+            result
+                .messages
+                .retain(|m| m != AUTOMATIC_MERGE_FAILED_MSG);
+        }
+    }
+
+    if tree_dirty {
+        result.tree = Some(write_tree_from_leaves(repo.odb(), &result_leaves)?);
+    }
+
+    Ok(())
+}
+
+fn exact_added_candidates(
+    base_leaves: &BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
+    side_leaves: &BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
+    target_oid: ObjectId,
+) -> Vec<Vec<u8>> {
+    side_leaves
+        .iter()
+        .filter(|(p, &(_, oid))| oid == target_oid && !base_leaves.contains_key(*p))
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+fn best_case_insensitive_match(src: &[u8], candidates: &[Vec<u8>]) -> Option<Vec<u8>> {
+    // Tier 1: exact case-insensitive full-path match (`TestCase` -> `testcase`).
+    if let Some(hit) = candidates.iter().find(|c| c.eq_ignore_ascii_case(src)) {
+        return Some(hit.clone());
+    }
+    let (src_dir, src_base) = split_dir_basename(src);
+    // Tier 2: same parent directory (case-insensitive) + case-insensitive basename match.
+    if let Some(hit) = candidates.iter().find(|c| {
+        let (cd, cb) = split_dir_basename(c);
+        cd.eq_ignore_ascii_case(src_dir) && cb.eq_ignore_ascii_case(src_base)
+    }) {
+        return Some(hit.clone());
+    }
+    // Tier 3: case-insensitive basename match anywhere.
+    candidates
+        .iter()
+        .find(|c| split_dir_basename(c).1.eq_ignore_ascii_case(src_base))
+        .cloned()
+}
+
+fn split_dir_basename(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(pos) => (&path[..pos], &path[pos + 1..]),
+        None => (b"", path),
+    }
 }
 
 fn has_possible_external_attrs(repo: &Repo) -> bool {
@@ -1765,6 +2890,214 @@ mod tests {
         assert!(err_non_ff
             .message
             .ends_with("\nAborting\nMerge with strategy ort failed."));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upstream_lca_equal_date_and_nested_diff3_virtual_base_folding() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_merge_ort_lca_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        let opts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&opts).unwrap();
+        let odb = repo.odb();
+
+        let mk_commit = |content: &[u8], parents: &[ObjectId], ts: i64, msg: &str| -> ObjectId {
+            let blob = odb.write(ObjectKind::Blob, content).unwrap();
+            let mut leaves = BTreeMap::new();
+            leaves.insert(b"file".to_vec(), (FileMode::Regular, blob));
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                parents.to_vec(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                format!("{}\n", msg),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        // 3 equal-timestamp LCAs A, B, C under criss-cross F(parents: A, B, C) and G(parents: C, B, A).
+        let root = mk_commit(b"base\n", &[], 1_000, "root");
+        let a = mk_commit(b"from A\n", &[root], 2_000, "A");
+        let b = mk_commit(b"from B\n", &[root], 2_000, "B");
+        let c = mk_commit(b"from C\n", &[root], 2_000, "C");
+        let f = mk_commit(b"from F\n", &[a, b, c], 3_000, "F");
+        let g = mk_commit(b"from G\n", &[c, b, a], 3_000, "G");
+
+        // Upstream `paint_down_to_common` preserves FIFO discovery order `[A, B, C]` on equal dates.
+        let lcas = find_merge_bases_upstream(odb, &f, &[g]).unwrap();
+        assert_eq!(lcas, vec![a, b, c]);
+
+        // Swapping timestamps reverses LCA ordering (`t6416` #7).
+        let b_older = mk_commit(b"from B\n", &[root], 1_500, "B-old");
+        let c_newer = mk_commit(b"from C\n", &[root], 2_500, "C-new");
+        let f2 = mk_commit(b"from F2\n", &[b_older, c_newer], 3_000, "F2");
+        let g2 = mk_commit(b"from G2\n", &[c_newer, b_older], 3_000, "G2");
+        let lcas_ts = find_merge_bases_upstream(odb, &f2, &[g2]).unwrap();
+        assert_eq!(lcas_ts, vec![c_newer, b_older]);
+
+        // Nested 2-level criss-cross with `diff3` (`t6416` #40): stage-1 carries both 9-char
+        // `merged common ancestors` and 11-char `<short(root)>` markers.
+        let l1 = mk_commit(b"ctx1\nctx2\nleft\n", &[root], 2_100, "L1");
+        let r1 = mk_commit(b"ctx1\nctx2\nright\n", &[root], 2_100, "R1");
+        let l2 = mk_commit(b"ctx1\nctx2\nleft\n", &[l1, r1], 2_200, "L2");
+        let r2 = mk_commit(b"ctx1\nctx2\nright\n", &[r1, l1], 2_200, "R2");
+        let l3 = mk_commit(b"ctx1\nctx2\nleft\n", &[l2, r2], 2_300, "L3");
+        let r3 = mk_commit(b"ctx1\nctx2\nright\n", &[r2, l2], 2_300, "R3");
+
+        let cli_opts = CliMergeOpts {
+            conflict_style: CliConflictStyle::Diff3,
+            ours_label: "HEAD".to_string(),
+            theirs_label: "R3^0".to_string(),
+            ..CliMergeOpts::default()
+        };
+        let res = merge_commits_cli(&repo, &l3, &r3, &cli_opts).unwrap();
+        assert_eq!(res.status, MergeStatus::Conflicts);
+        let s1 = res.index.get(b"file", 1).expect("stage 1 must exist");
+        let s1_blob = read_blob_bytes_cli(odb, s1.id()).unwrap();
+        let s1_text = String::from_utf8(s1_blob).unwrap();
+        let root_short = abbrev_oid(odb, repo.config(), &root, None);
+        assert!(
+            s1_text.contains("<<<<<<<<< Temporary merge branch 1\n"),
+            "missing 9-char virtual marker: {s1_text}"
+        );
+        assert!(
+            s1_text.contains("||||||||| merged common ancestors\n"),
+            "missing 9-char diff3 merged common ancestors label: {s1_text}"
+        );
+        assert!(
+            s1_text.contains(&format!("||||||||||| {}\n", root_short)),
+            "missing 11-char diff3 root short oid label: {s1_text}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_blob_ignorecase_rename_and_case_preserving_checkout() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgit_merge_ort_icase_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tignorecase = true\n\
+             [user]\n\tname = Test User\n\temail = test@example.com\n",
+        )
+        .unwrap();
+        let opts = crate::global::GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..crate::global::GlobalOpts::default()
+        };
+        let repo = Repo::open(&opts).unwrap();
+        let odb = repo.odb();
+
+        let empty_blob = odb.write(ObjectKind::Blob, b"").unwrap();
+        let mk_commit = |paths: &[&[u8]], parents: &[ObjectId], ts: i64, msg: &str| -> ObjectId {
+            let mut leaves = BTreeMap::new();
+            for p in paths {
+                leaves.insert(p.to_vec(), (FileMode::Regular, empty_blob));
+            }
+            let tree = write_tree_from_leaves(odb, &leaves).unwrap();
+            let sig = rgit_object::Signature::new(
+                "Test",
+                "test@example.com",
+                rgit_object::Timestamp::new(ts, 0),
+            );
+            let c = rgit_object::Commit::new(
+                tree,
+                parents.to_vec(),
+                sig.clone(),
+                sig,
+                Vec::new(),
+                format!("{}\n", msg),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        // Base has 0-byte `TestCase`; ours has `TestCase` + 0-byte `foo`; theirs renames `TestCase -> testcase`.
+        let base = mk_commit(&[b"TestCase"], &[], 1_000, "base");
+        let ours = mk_commit(&[b"TestCase", b"foo"], &[base], 2_000, "ours");
+        let theirs = mk_commit(&[b"testcase"], &[base], 2_100, "theirs");
+
+        // Materialize ours into worktree + index before merging theirs.
+        let mut idx = Index::new();
+        for p in [b"TestCase".as_slice(), b"foo".as_slice()] {
+            fs::write(dir.join(OsStr::from_bytes(p)), b"").unwrap();
+            idx.insert(IndexEntry::new(
+                StatData::default(),
+                FileMode::Regular.to_octal(),
+                empty_blob,
+                0,
+                p.to_vec(),
+                EntryFlags::default(),
+            ));
+        }
+        idx.write_and_update_mtime(&repo.paths().index_path(), &IndexWriteOptions::default())
+            .unwrap();
+
+        let cli_opts = CliMergeOpts {
+            ours_label: "HEAD".to_string(),
+            theirs_label: "theirs".to_string(),
+            ..CliMergeOpts::default()
+        };
+        let mut res = merge_commits_cli(&repo, &ours, &theirs, &cli_opts).unwrap();
+        assert_eq!(res.status, MergeStatus::Clean);
+        assert!(res.conflicts.is_empty());
+        assert!(res.index.get(b"testcase", 0).is_some());
+        assert!(res.index.get(b"foo", 0).is_some());
+        assert!(res.index.get(b"TestCase", 0).is_none());
+
+        apply_merge_to_worktree_cli(&repo, &mut res).unwrap();
+
+        // Exact directory entry names on disk must preserve lowercase `testcase` alongside `foo`.
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".git")
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["foo".to_string(), "testcase".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

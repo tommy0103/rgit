@@ -9,7 +9,8 @@ use crate::cli_util::{
 };
 use crate::cmd::diff::{render_tree_diff, DiffCliOpts};
 use crate::cmd::merge_ort::{
-    ensure_merge_worktree_safe, merge_commits_cli, merge_trees_cli, parse_cli_merge_opts,
+    apply_merge_to_worktree_cli, ensure_merge_worktree_safe, merge_commits_cli, merge_trees_cli,
+    parse_cli_merge_opts,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -19,9 +20,9 @@ use rgit_index_worktree::{
     StatusOptions,
 };
 use rgit_merge_rebase::{
-    abort_merge, apply_merge_to_worktree, clear_merge_state, is_merge_in_progress, merge_blobs,
-    reset_with_reflog_label, stash_store, write_merge_state, BlobMergeOptions, ConflictStyle,
-    MergeFavor, MergeResult, MergeState, MergeStatus, ResetKind, ResetOptions,
+    abort_merge, clear_merge_state, is_merge_in_progress, merge_blobs, reset_with_reflog_label,
+    stash_store, write_merge_state, BlobMergeOptions, ConflictStyle, MergeFavor, MergeResult,
+    MergeState, MergeStatus, ResetKind, ResetOptions,
 };
 use rgit_object::{
     compare_tree_names, Commit, FileMode, ObjectId, ObjectKind, Signature, Tree, TreeEntry,
@@ -1204,7 +1205,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         }
     }
 
-    apply_merge_to_worktree(repo.paths(), repo.odb(), &mut result)?;
+    apply_merge_to_worktree_cli(repo, &mut result)?;
     enforce_core_symlinks_false_after_merge(repo, &result)?;
 
     let msg = build_merge_commit_message(repo, &head_oid, req)?;
@@ -1385,7 +1386,7 @@ fn execute_octopus_merge(
         conflicts: Vec::new(),
         messages: Vec::new(),
     };
-    apply_merge_to_worktree(repo.paths(), repo.odb(), &mut apply_res)?;
+    apply_merge_to_worktree_cli(repo, &mut apply_res)?;
 
     let msg = build_merge_commit_message(repo, head_oid, req)?;
     if req.squash {

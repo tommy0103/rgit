@@ -3,12 +3,13 @@
 
 use crate::cli_util::{peel_to_commit, peel_to_tree, quote_path_for_config, resolve_rev, CliError};
 use crate::cmd::merge::{empty_tree_oid, flatten_tree_leaves};
-use crate::cmd::merge_ort::{merge_commits_cli, merge_trees_cli, parse_cli_merge_opts};
+use crate::cmd::merge_ort::{
+    apply_merge_to_worktree_cli, merge_commits_cli, merge_trees_cli, parse_cli_merge_opts,
+};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_merge_rebase::{
-    apply_merge_to_worktree, merge_blobs, merge_trees, BlobMergeOptions, MergeFavor, MergeOptions,
-    MergeStatus,
+    merge_blobs, merge_trees, BlobMergeOptions, MergeFavor, MergeOptions, MergeStatus,
 };
 use rgit_object::ObjectId;
 use rgit_odb_pack::Odb;
@@ -638,7 +639,7 @@ pub(crate) fn cmd_merge_recursive(
     }
 
     if repo.paths().work_tree().is_some() {
-        apply_merge_to_worktree(repo.paths(), repo.odb(), &mut result)?;
+        apply_merge_to_worktree_cli(&repo, &mut result)?;
     }
 
     Ok(if result.status == MergeStatus::Conflicts {

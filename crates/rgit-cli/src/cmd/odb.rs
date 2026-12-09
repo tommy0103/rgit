@@ -1,6 +1,6 @@
 //! Object database plumbing subcommands:
 //! `hash-object`, `mktree`, `mktag`, `write-tree`, `commit-tree`, `ls-tree`,
-//! `unpack-file`, `count-objects`, `fast-import`, `notes`.
+//! `unpack-file`, `count-objects`, `fast-export`, `fast-import`, `notes`.
 
 use crate::cli_util::{
     abbrev_oid, adjust_shared_perm_repo, emit_odb_permission_denied, freshen_file,
@@ -18,7 +18,7 @@ use rgit_object::{
 };
 use rgit_odb_pack::{Odb, PackFile};
 use rgit_refs_config::refname::CheckRefFormatOptions;
-use rgit_refs_config::{AttributeStack, AttributeValue, Config, RefName};
+use rgit_refs_config::{AttributeStack, AttributeValue, Config, RefName, RefValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -40,6 +40,7 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
         "unpack-file" => cmd_unpack_file(opts, args),
         "count-objects" => cmd_count_objects(opts, args),
         "notes" => cmd_notes(opts, args),
+        "fast-export" => cmd_fast_export(opts, args),
         "fast-import" => cmd_fast_import(opts, args),
         _ => Err(CliError::usage(format!(
             "git: '{}' is not a git command. See 'git --help'.",
@@ -3753,6 +3754,905 @@ fn save_marks_file(path: &Path, marks: &BTreeMap<u64, ObjectId>) -> Result<(), C
 }
 
 // ============================================================================
+// `git fast-export`
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeSignedTagsMode {
+    Abort,
+    Verbatim,
+    WarnVerbatim,
+    WarnStrip,
+    Strip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeTagOfFilteredMode {
+    Abort,
+    Drop,
+    Rewrite,
+}
+
+struct FeOptions {
+    all: bool,
+    branches_glob: Option<String>,
+    tags_glob: Option<String>,
+    remotes_glob: Option<String>,
+    no_data: bool,
+    full_tree: bool,
+    signed_tags: FeSignedTagsMode,
+    tag_of_filtered: FeTagOfFilteredMode,
+    export_marks: Option<PathBuf>,
+    import_marks: Option<PathBuf>,
+    import_marks_if_exists: Option<PathBuf>,
+    fake_missing_tagger: bool,
+    show_original_ids: bool,
+    reference_excluded_parents: bool,
+    progress: Option<u64>,
+    rev_args: Vec<(bool, String)>,
+    pathspecs: Vec<Vec<u8>>,
+}
+
+impl Default for FeOptions {
+    fn default() -> Self {
+        FeOptions {
+            all: false,
+            branches_glob: None,
+            tags_glob: None,
+            remotes_glob: None,
+            no_data: false,
+            full_tree: false,
+            signed_tags: FeSignedTagsMode::Abort,
+            tag_of_filtered: FeTagOfFilteredMode::Abort,
+            export_marks: None,
+            import_marks: None,
+            import_marks_if_exists: None,
+            fake_missing_tagger: false,
+            show_original_ids: false,
+            reference_excluded_parents: false,
+            progress: None,
+            rev_args: Vec::new(),
+            pathspecs: Vec::new(),
+        }
+    }
+}
+
+fn cmd_fast_export(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    fast_export_with_io(opts, args, &mut out)?;
+    out.flush()?;
+    Ok(0)
+}
+
+fn fast_export_with_io<W: Write>(
+    opts: &GlobalOpts,
+    args: &[String],
+    out: &mut W,
+) -> Result<(), CliError> {
+    let fe_opts = parse_fe_options(args)?;
+    let repo = Repo::open(opts)?;
+
+    // Load imported marks if requested (mapping ObjectId <-> mark number).
+    let mut id_to_mark: HashMap<ObjectId, u64> = HashMap::new();
+    let mut mark_to_id: BTreeMap<u64, ObjectId> = BTreeMap::new();
+    if let Some(ref p) = fe_opts.import_marks {
+        load_marks_file(p, &mut mark_to_id)?;
+    }
+    if let Some(ref p) = fe_opts.import_marks_if_exists {
+        if p.exists() {
+            load_marks_file(p, &mut mark_to_id)?;
+        }
+    }
+    for (&m, &oid) in &mark_to_id {
+        id_to_mark.insert(oid, m);
+    }
+    let mut next_mark: u64 = mark_to_id.keys().next_back().copied().unwrap_or(0) + 1;
+
+    // Resolve positive and negative ref specs.
+    let mut commit_refs: Vec<(String, ObjectId)> = Vec::new();
+    let mut annotated_tags: Vec<(String, ObjectId, Tag)> = Vec::new();
+    let mut negative_tips: Vec<ObjectId> = Vec::new();
+    let mut seen_commit_ref: HashSet<String> = HashSet::new();
+    let mut seen_tag_ref: HashSet<String> = HashSet::new();
+
+    if fe_opts.all {
+        for entry in repo.refs().list("refs/")? {
+            if matches!(entry.value(), RefValue::Symbolic(_)) {
+                continue;
+            }
+            let rname = entry.name().as_str().to_string();
+            if let Some(oid) = repo.refs().resolve(&rname)? {
+                classify_fe_positive_ref(
+                    &repo,
+                    rname,
+                    oid,
+                    &mut commit_refs,
+                    &mut annotated_tags,
+                    &mut seen_commit_ref,
+                    &mut seen_tag_ref,
+                )?;
+            }
+        }
+    }
+
+    for (prefix, glob_opt) in [
+        ("refs/heads/", &fe_opts.branches_glob),
+        ("refs/tags/", &fe_opts.tags_glob),
+        ("refs/remotes/", &fe_opts.remotes_glob),
+    ] {
+        if let Some(glob) = glob_opt {
+            for entry in repo.refs().list(prefix)? {
+                if matches!(entry.value(), RefValue::Symbolic(_)) {
+                    continue;
+                }
+                let rname = entry.name().as_str().to_string();
+                let short = rname.strip_prefix(prefix).unwrap_or(&rname);
+                if glob.is_empty() || notes_ref_glob_match(glob.as_bytes(), short.as_bytes()) {
+                    if let Some(oid) = repo.refs().resolve(&rname)? {
+                        classify_fe_positive_ref(
+                            &repo,
+                            rname,
+                            oid,
+                            &mut commit_refs,
+                            &mut annotated_tags,
+                            &mut seen_commit_ref,
+                            &mut seen_tag_ref,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    for (is_neg, spec) in &fe_opts.rev_args {
+        if let Some((lhs, rhs)) = spec.split_once("...") {
+            let l_spec = if lhs.is_empty() { "HEAD" } else { lhs };
+            let r_spec = if rhs.is_empty() { "HEAD" } else { rhs };
+            let l_oid = resolve_fe_spec_oid(&repo, l_spec)?;
+            let r_oid = resolve_fe_spec_oid(&repo, r_spec)?;
+            let l_cid = peel_to_commit(repo.odb(), &l_oid)?;
+            let r_cid = peel_to_commit(repo.odb(), &r_oid)?;
+            for mb in rgit_revwalk_diff::merge_base_all(repo.odb(), &l_cid, &r_cid)? {
+                negative_tips.push(mb);
+            }
+            for (sp, oid) in [(l_spec, l_oid), (r_spec, r_oid)] {
+                let rname = expand_fe_refname(&repo, sp);
+                classify_fe_positive_ref(
+                    &repo,
+                    rname,
+                    oid,
+                    &mut commit_refs,
+                    &mut annotated_tags,
+                    &mut seen_commit_ref,
+                    &mut seen_tag_ref,
+                )?;
+            }
+        } else if let Some((lhs, rhs)) = spec.split_once("..") {
+            let l_spec = if lhs.is_empty() { "HEAD" } else { lhs };
+            let r_spec = if rhs.is_empty() { "HEAD" } else { rhs };
+            let l_oid = resolve_fe_spec_oid(&repo, l_spec)?;
+            let l_cid = peel_to_commit(repo.odb(), &l_oid)?;
+            negative_tips.push(l_cid);
+            let r_oid = resolve_fe_spec_oid(&repo, r_spec)?;
+            let rname = expand_fe_refname(&repo, r_spec);
+            classify_fe_positive_ref(
+                &repo,
+                rname,
+                r_oid,
+                &mut commit_refs,
+                &mut annotated_tags,
+                &mut seen_commit_ref,
+                &mut seen_tag_ref,
+            )?;
+        } else if *is_neg {
+            let oid = resolve_fe_spec_oid(&repo, spec)?;
+            let cid = peel_to_commit(repo.odb(), &oid)?;
+            negative_tips.push(cid);
+        } else {
+            let oid = resolve_fe_spec_oid(&repo, spec)?;
+            let rname = expand_fe_refname(&repo, spec);
+            classify_fe_positive_ref(
+                &repo,
+                rname,
+                oid,
+                &mut commit_refs,
+                &mut annotated_tags,
+                &mut seen_commit_ref,
+                &mut seen_tag_ref,
+            )?;
+        }
+    }
+
+    // Collect excluded ancestor commits.
+    let mut excluded: HashSet<ObjectId> = HashSet::new();
+    {
+        let mut stack = negative_tips;
+        while let Some(cid) = stack.pop() {
+            if !excluded.insert(cid) {
+                continue;
+            }
+            if let Ok(Some(obj)) = repo.odb().read(&cid) {
+                if obj.kind() == ObjectKind::Commit {
+                    if let Ok(c) = Commit::parse(obj.data()) {
+                        for &p in c.parents() {
+                            if !excluded.contains(&p) {
+                                stack.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect all reachable positive commits (not in `excluded`).
+    let mut commits_map: HashMap<ObjectId, Commit> = HashMap::new();
+    let mut walk_stack: Vec<ObjectId> = Vec::new();
+    for (_, cid) in &commit_refs {
+        walk_stack.push(*cid);
+    }
+    for (_, _, tag) in &annotated_tags {
+        if let Ok(cid) = peel_to_commit(repo.odb(), tag.object()) {
+            walk_stack.push(cid);
+        }
+    }
+    while let Some(cid) = walk_stack.pop() {
+        if excluded.contains(&cid) || commits_map.contains_key(&cid) {
+            continue;
+        }
+        let obj = repo
+            .odb()
+            .read(&cid)?
+            .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
+        if obj.kind() != ObjectKind::Commit {
+            continue;
+        }
+        let c = Commit::parse(obj.data())?;
+        for &p in c.parents() {
+            if !excluded.contains(&p) && !commits_map.contains_key(&p) {
+                walk_stack.push(p);
+            }
+        }
+        commits_map.insert(cid, c);
+    }
+
+    // Topological sort (parents strictly before children; oldest commit_time first on ties).
+    let topo_commits = fe_topo_sort(&commits_map);
+
+    // Assign an emitting refname to every commit in `commits_map`.
+    // Prefer `refs/heads/*`, then other refs, then `refs/tags/*`.
+    let mut sorted_commit_refs = commit_refs.clone();
+    sorted_commit_refs.sort_by(|a, b| {
+        fe_ref_priority(&a.0)
+            .cmp(&fe_ref_priority(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut commit_owner: HashMap<ObjectId, String> = HashMap::new();
+    for (rname, tip) in &sorted_commit_refs {
+        let mut cur = *tip;
+        while commits_map.contains_key(&cur) && !commit_owner.contains_key(&cur) {
+            commit_owner.insert(cur, rname.clone());
+            if let Some(p0) = commits_map.get(&cur).and_then(|c| c.parents().first().copied()) {
+                cur = p0;
+            } else {
+                break;
+            }
+        }
+    }
+    // Second pass: assign any remaining unowned commits (e.g. non-first-parent ancestry or
+    // commits only reachable via annotated tags).
+    let mut owner_seeds: Vec<(String, ObjectId)> = sorted_commit_refs.clone();
+    for (rname, _, tag) in &annotated_tags {
+        if let Ok(cid) = peel_to_commit(repo.odb(), tag.object()) {
+            owner_seeds.push((rname.clone(), cid));
+        }
+    }
+    for (rname, seed) in &owner_seeds {
+        let mut stack = vec![*seed];
+        let mut visited: HashSet<ObjectId> = HashSet::new();
+        while let Some(cid) = stack.pop() {
+            if !commits_map.contains_key(&cid) || !visited.insert(cid) {
+                continue;
+            }
+            commit_owner.entry(cid).or_insert_with(|| rname.clone());
+            if let Some(c) = commits_map.get(&cid) {
+                for &p in c.parents() {
+                    if commits_map.contains_key(&p) && !commit_owner.contains_key(&p) {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // Track current ref tips in the fast-import stream + flattened tree cache.
+    let mut branch_tip: HashMap<String, ObjectId> = HashMap::new();
+    let mut tree_cache: HashMap<ObjectId, BTreeMap<Vec<u8>, (FileMode, ObjectId)>> = HashMap::new();
+    let mut emitted_commits: u64 = 0;
+
+    for cid in &topo_commits {
+        let c = &commits_map[cid];
+        let ref_name = commit_owner
+            .get(cid)
+            .cloned()
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let filtered_parents: Vec<ObjectId> = c
+            .parents()
+            .iter()
+            .copied()
+            .filter(|p| {
+                commits_map.contains_key(p)
+                    || id_to_mark.contains_key(p)
+                    || fe_opts.reference_excluded_parents
+            })
+            .collect();
+
+        let cur_leaves = fe_flatten_tree_filtered(
+            repo.odb(),
+            c.tree(),
+            &fe_opts.pathspecs,
+            &mut tree_cache,
+        )?;
+        let parent_leaves: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = if fe_opts.full_tree {
+            BTreeMap::new()
+        } else if let Some(&p0) = filtered_parents.first() {
+            let p0_tree = if let Some(pc) = commits_map.get(&p0) {
+                *pc.tree()
+            } else {
+                peel_to_tree(repo.odb(), &p0)?
+            };
+            fe_flatten_tree_filtered(repo.odb(), &p0_tree, &fe_opts.pathspecs, &mut tree_cache)?
+        } else {
+            BTreeMap::new()
+        };
+
+        // Determine deleted and modified/added paths.
+        let mut deletions: Vec<&[u8]> = Vec::new();
+        let mut modifications: Vec<(&[u8], FileMode, ObjectId)> = Vec::new();
+        let use_deleteall = fe_opts.full_tree
+            || (filtered_parents.is_empty() && branch_tip.contains_key(&ref_name));
+
+        if use_deleteall {
+            for (path, &(mode, oid)) in &cur_leaves {
+                modifications.push((path.as_slice(), mode, oid));
+            }
+        } else {
+            for path in parent_leaves.keys() {
+                if !cur_leaves.contains_key(path) {
+                    deletions.push(path.as_slice());
+                }
+            }
+            for (path, &(mode, oid)) in &cur_leaves {
+                if parent_leaves.get(path) != Some(&(mode, oid)) {
+                    modifications.push((path.as_slice(), mode, oid));
+                }
+            }
+        }
+
+        // Emit any required blobs BEFORE the commit command (unless `--no-data`).
+        if !fe_opts.no_data {
+            for &(_, mode, oid) in &modifications {
+                if mode == FileMode::Gitlink || id_to_mark.contains_key(&oid) {
+                    continue;
+                }
+                let obj = repo
+                    .odb()
+                    .read(&oid)?
+                    .ok_or_else(|| CliError::fatal(format!("missing blob {}", oid)))?;
+                let bmark = next_mark;
+                next_mark += 1;
+                id_to_mark.insert(oid, bmark);
+                mark_to_id.insert(bmark, oid);
+                writeln!(out, "blob")?;
+                writeln!(out, "mark :{}", bmark)?;
+                if fe_opts.show_original_ids {
+                    writeln!(out, "original-oid {}", oid)?;
+                }
+                writeln!(out, "data {}", obj.data().len())?;
+                out.write_all(obj.data())?;
+                writeln!(out)?;
+            }
+        }
+
+        // Emit `reset <ref>` before a root commit so fast-import clears any pre-existing ref.
+        if filtered_parents.is_empty() {
+            writeln!(out, "reset {}", ref_name)?;
+        }
+
+        let cmark = *id_to_mark.entry(*cid).or_insert_with(|| {
+            let m = next_mark;
+            next_mark += 1;
+            mark_to_id.insert(m, *cid);
+            m
+        });
+
+        writeln!(out, "commit {}", ref_name)?;
+        writeln!(out, "mark :{}", cmark)?;
+        if fe_opts.show_original_ids {
+            writeln!(out, "original-oid {}", cid)?;
+        }
+        writeln!(out, "author {}", c.author().format())?;
+        writeln!(out, "committer {}", c.committer().format())?;
+        if let Some(enc) = c.encoding() {
+            writeln!(out, "encoding {}", enc)?;
+        }
+        let msg = c.message_bytes();
+        writeln!(out, "data {}", msg.len())?;
+        out.write_all(msg)?;
+        if !msg.is_empty() && !msg.ends_with(b"\n") {
+            writeln!(out)?;
+        }
+
+        if let Some(&p0) = filtered_parents.first() {
+            if let Some(&pm) = id_to_mark.get(&p0) {
+                writeln!(out, "from :{}", pm)?;
+            } else {
+                writeln!(out, "from {}", p0)?;
+            }
+            for &pm_oid in &filtered_parents[1..] {
+                if let Some(&mm) = id_to_mark.get(&pm_oid) {
+                    writeln!(out, "merge :{}", mm)?;
+                } else {
+                    writeln!(out, "merge {}", pm_oid)?;
+                }
+            }
+        }
+
+        if use_deleteall {
+            writeln!(out, "deleteall")?;
+        }
+        for path in deletions {
+            writeln!(out, "D {}", format_fe_path(path))?;
+        }
+        for (path, mode, oid) in modifications {
+            let mode_str = format_mode_octal(mode);
+            if fe_opts.no_data || mode == FileMode::Gitlink {
+                writeln!(out, "M {} {} {}", mode_str, oid, format_fe_path(path))?;
+            } else if let Some(&bm) = id_to_mark.get(&oid) {
+                writeln!(out, "M {} :{} {}", mode_str, bm, format_fe_path(path))?;
+            } else {
+                writeln!(out, "M {} {} {}", mode_str, oid, format_fe_path(path))?;
+            }
+        }
+        writeln!(out)?;
+
+        branch_tip.insert(ref_name, *cid);
+        emitted_commits += 1;
+        if let Some(step) = fe_opts.progress {
+            if step > 0 && emitted_commits % step == 0 {
+                writeln!(out, "progress {} objects", emitted_commits)?;
+            }
+        }
+    }
+
+    // Emit `reset <ref>\nfrom <target>\n\n` for any branch or lightweight tag whose final tip
+    // differs from `branch_tip`.
+    for (rname, target_oid) in &sorted_commit_refs {
+        if branch_tip.get(rname) == Some(target_oid) {
+            continue;
+        }
+        if excluded.contains(target_oid) && !id_to_mark.contains_key(target_oid) {
+            continue;
+        }
+        writeln!(out, "reset {}", rname)?;
+        if let Some(&m) = id_to_mark.get(target_oid) {
+            writeln!(out, "from :{}", m)?;
+        } else {
+            writeln!(out, "from {}", target_oid)?;
+        }
+        writeln!(out)?;
+    }
+
+    // Emit annotated tags (tags targeting non-tags first, then nested tags).
+    annotated_tags.sort_by(|a, b| {
+        let a_nested = a.2.target_kind() == ObjectKind::Tag;
+        let b_nested = b.2.target_kind() == ObjectKind::Tag;
+        a_nested.cmp(&b_nested).then_with(|| a.0.cmp(&b.0))
+    });
+
+    for (rname, tag_oid, tag) in &annotated_tags {
+        let short_name = rname.strip_prefix("refs/tags/").unwrap_or(rname);
+        let target_oid = *tag.object();
+
+        // Check if target object was exported or filtered out.
+        let resolved_target = if id_to_mark.contains_key(&target_oid)
+            || tag.target_kind() != ObjectKind::Commit
+        {
+            Some(target_oid)
+        } else {
+            match fe_opts.tag_of_filtered {
+                FeTagOfFilteredMode::Drop => continue,
+                FeTagOfFilteredMode::Abort => {
+                    return Err(CliError::fatal(format!(
+                        "Tag {} points to filtered/unexported object {}",
+                        short_name, target_oid
+                    )));
+                }
+                FeTagOfFilteredMode::Rewrite => {
+                    // Walk first-parent chain to nearest exported ancestor.
+                    let mut cur = target_oid;
+                    let mut found = None;
+                    let mut guard = 0usize;
+                    while guard < 10_000 {
+                        guard += 1;
+                        if id_to_mark.contains_key(&cur) {
+                            found = Some(cur);
+                            break;
+                        }
+                        match repo.odb().read(&cur)? {
+                            Some(obj) if obj.kind() == ObjectKind::Commit => {
+                                let c = Commit::parse(obj.data())?;
+                                match c.parents().first().copied() {
+                                    Some(p) => cur = p,
+                                    None => break,
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    match found {
+                        Some(oid) => Some(oid),
+                        None => continue,
+                    }
+                }
+            }
+        };
+
+        let Some(final_target) = resolved_target else {
+            continue;
+        };
+
+        // Handle `--signed-tags=...`.
+        let raw_msg = tag.message_bytes();
+        let sig_marker = b"-----BEGIN PGP SIGNATURE-----";
+        let msg_bytes: Vec<u8> = if let Some(pos) = find_subslice(raw_msg, sig_marker) {
+            match fe_opts.signed_tags {
+                FeSignedTagsMode::Abort => {
+                    return Err(CliError::fatal(format!(
+                        "encountered signed tag {}; use --signed-tags=<mode> to handle it",
+                        tag_oid
+                    )));
+                }
+                FeSignedTagsMode::Verbatim => raw_msg.to_vec(),
+                FeSignedTagsMode::WarnVerbatim => {
+                    eprintln!("warning: exporting signed tag {}", short_name);
+                    raw_msg.to_vec()
+                }
+                FeSignedTagsMode::WarnStrip => {
+                    eprintln!("warning: stripping signature from tag {}", short_name);
+                    raw_msg[..pos].to_vec()
+                }
+                FeSignedTagsMode::Strip => raw_msg[..pos].to_vec(),
+            }
+        } else {
+            raw_msg.to_vec()
+        };
+
+        writeln!(out, "tag {}", short_name)?;
+        if let Some(&m) = id_to_mark.get(&final_target) {
+            writeln!(out, "from :{}", m)?;
+        } else {
+            writeln!(out, "from {}", final_target)?;
+        }
+        if fe_opts.show_original_ids {
+            writeln!(out, "original-oid {}", tag_oid)?;
+        }
+        if let Some(tagger) = tag.tagger() {
+            writeln!(out, "tagger {}", tagger.format())?;
+        } else if fe_opts.fake_missing_tagger {
+            writeln!(
+                out,
+                "tagger Unspecified Tagger <unspecified-tagger> 0 +0000"
+            )?;
+        }
+        writeln!(out, "data {}", msg_bytes.len())?;
+        out.write_all(&msg_bytes)?;
+        if !msg_bytes.is_empty() && !msg_bytes.ends_with(b"\n") {
+            writeln!(out)?;
+        }
+        writeln!(out)?;
+    }
+
+    if let Some(ref p) = fe_opts.export_marks {
+        save_marks_file(p, &mark_to_id)?;
+    }
+
+    Ok(())
+}
+
+fn parse_fe_options(args: &[String]) -> Result<FeOptions, CliError> {
+    let mut opts = FeOptions::default();
+    let mut i = 0;
+    let mut after_dd = false;
+    let mut negate = false;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if after_dd {
+            opts.pathspecs.push(arg.as_bytes().to_vec());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--all" => opts.all = true,
+            "--branches" => opts.branches_glob = Some(String::new()),
+            "--tags" => opts.tags_glob = Some(String::new()),
+            "--remotes" => opts.remotes_glob = Some(String::new()),
+            "--no-data" => opts.no_data = true,
+            "--data" => opts.no_data = false,
+            "--full-tree" => opts.full_tree = true,
+            "--no-full-tree" => opts.full_tree = false,
+            "--fake-missing-tagger" => opts.fake_missing_tagger = true,
+            "--show-original-ids" => opts.show_original_ids = true,
+            "--reference-excluded-parents" => opts.reference_excluded_parents = true,
+            "--not" => negate = !negate,
+            "--use-done-feature" | "--mark-tags" => {}
+            _ if arg.starts_with("--branches=") => {
+                opts.branches_glob = Some(arg["--branches=".len()..].to_string());
+            }
+            _ if arg.starts_with("--tags=") => {
+                opts.tags_glob = Some(arg["--tags=".len()..].to_string());
+            }
+            _ if arg.starts_with("--remotes=") => {
+                opts.remotes_glob = Some(arg["--remotes=".len()..].to_string());
+            }
+            _ if arg.starts_with("--signed-tags=") => {
+                opts.signed_tags = parse_fe_signed_tags(&arg["--signed-tags=".len()..])?;
+            }
+            "--signed-tags" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--signed-tags requires a value"))?;
+                opts.signed_tags = parse_fe_signed_tags(val)?;
+            }
+            _ if arg.starts_with("--tag-of-filtered-object=") => {
+                opts.tag_of_filtered =
+                    parse_fe_tag_of_filtered(&arg["--tag-of-filtered-object=".len()..])?;
+            }
+            "--tag-of-filtered-object" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--tag-of-filtered-object requires a value"))?;
+                opts.tag_of_filtered = parse_fe_tag_of_filtered(val)?;
+            }
+            _ if arg.starts_with("--export-marks=") => {
+                opts.export_marks = Some(PathBuf::from(&arg["--export-marks=".len()..]));
+            }
+            "--export-marks" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--export-marks requires a path"))?;
+                opts.export_marks = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--import-marks=") => {
+                opts.import_marks = Some(PathBuf::from(&arg["--import-marks=".len()..]));
+            }
+            "--import-marks" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--import-marks requires a path"))?;
+                opts.import_marks = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--import-marks-if-exists=") => {
+                opts.import_marks_if_exists =
+                    Some(PathBuf::from(&arg["--import-marks-if-exists=".len()..]));
+            }
+            _ if arg.starts_with("--progress=") => {
+                let n = arg["--progress=".len()..]
+                    .parse::<u64>()
+                    .map_err(|_| CliError::usage(format!("invalid --progress '{}'", arg)))?;
+                opts.progress = Some(n);
+            }
+            _ if arg.starts_with("--reencode=") || arg.starts_with("--date-format=") => {}
+            _ if arg.starts_with("--") => {
+                return Err(CliError::usage(format!("unknown option '{}'", arg)));
+            }
+            _ => {
+                if let Some(stripped) = arg.strip_prefix('^') {
+                    opts.rev_args.push((!negate, stripped.to_string()));
+                } else {
+                    opts.rev_args.push((negate, arg.clone()));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(opts)
+}
+
+fn parse_fe_signed_tags(val: &str) -> Result<FeSignedTagsMode, CliError> {
+    match val {
+        "abort" => Ok(FeSignedTagsMode::Abort),
+        "verbatim" | "ignore" => Ok(FeSignedTagsMode::Verbatim),
+        "warn" | "warn-verbatim" => Ok(FeSignedTagsMode::WarnVerbatim),
+        "warn-strip" => Ok(FeSignedTagsMode::WarnStrip),
+        "strip" => Ok(FeSignedTagsMode::Strip),
+        other => Err(CliError::usage(format!(
+            "unknown --signed-tags mode '{}'",
+            other
+        ))),
+    }
+}
+
+fn parse_fe_tag_of_filtered(val: &str) -> Result<FeTagOfFilteredMode, CliError> {
+    match val {
+        "abort" => Ok(FeTagOfFilteredMode::Abort),
+        "drop" => Ok(FeTagOfFilteredMode::Drop),
+        "rewrite" => Ok(FeTagOfFilteredMode::Rewrite),
+        other => Err(CliError::usage(format!(
+            "unknown --tag-of-filtered-object mode '{}'",
+            other
+        ))),
+    }
+}
+
+fn resolve_fe_spec_oid(repo: &Repo, spec: &str) -> Result<ObjectId, CliError> {
+    crate::cli_util::resolve_rev(repo, spec)
+}
+
+fn expand_fe_refname(repo: &Repo, spec: &str) -> String {
+    if spec == "HEAD" || spec.starts_with("refs/") {
+        return spec.to_string();
+    }
+    for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+        let cand = format!("{}{}", prefix, spec);
+        if repo.refs().resolve(&cand).ok().flatten().is_some() {
+            return cand;
+        }
+    }
+    spec.to_string()
+}
+
+fn classify_fe_positive_ref(
+    repo: &Repo,
+    ref_name: String,
+    oid: ObjectId,
+    commit_refs: &mut Vec<(String, ObjectId)>,
+    annotated_tags: &mut Vec<(String, ObjectId, Tag)>,
+    seen_commit_ref: &mut HashSet<String>,
+    seen_tag_ref: &mut HashSet<String>,
+) -> Result<(), CliError> {
+    let Some(obj) = repo.odb().read(&oid)? else {
+        return Err(CliError::fatal(format!("missing object {} for {}", oid, ref_name)));
+    };
+    match obj.kind() {
+        ObjectKind::Commit => {
+            if seen_commit_ref.insert(ref_name.clone()) {
+                commit_refs.push((ref_name, oid));
+            }
+        }
+        ObjectKind::Tag => {
+            if seen_tag_ref.insert(ref_name.clone()) {
+                let tag = Tag::parse(obj.data())?;
+                annotated_tags.push((ref_name, oid, tag));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn fe_ref_priority(ref_name: &str) -> u8 {
+    if ref_name.starts_with("refs/heads/") {
+        0
+    } else if ref_name.starts_with("refs/tags/") {
+        2
+    } else {
+        1
+    }
+}
+
+fn fe_topo_sort(commits: &HashMap<ObjectId, Commit>) -> Vec<ObjectId> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut in_deg: HashMap<ObjectId, usize> = HashMap::with_capacity(commits.len());
+    let mut children: HashMap<ObjectId, Vec<ObjectId>> = HashMap::with_capacity(commits.len());
+
+    for (&cid, c) in commits {
+        let mut deg = 0usize;
+        let mut seen_p: HashSet<ObjectId> = HashSet::new();
+        for &p in c.parents() {
+            if commits.contains_key(&p) && seen_p.insert(p) {
+                deg += 1;
+                children.entry(p).or_default().push(cid);
+            }
+        }
+        in_deg.insert(cid, deg);
+    }
+
+    let mut heap: BinaryHeap<Reverse<(i64, ObjectId)>> = BinaryHeap::new();
+    for (&cid, &deg) in &in_deg {
+        if deg == 0 {
+            let t = commits[&cid].committer().when().seconds();
+            heap.push(Reverse((t, cid)));
+        }
+    }
+
+    let mut order = Vec::with_capacity(commits.len());
+    while let Some(Reverse((_, cid))) = heap.pop() {
+        order.push(cid);
+        if let Some(ch_list) = children.get(&cid) {
+            for &ch in ch_list {
+                if let Some(d) = in_deg.get_mut(&ch) {
+                    *d -= 1;
+                    if *d == 0 {
+                        let t = commits[&ch].committer().when().seconds();
+                        heap.push(Reverse((t, ch)));
+                    }
+                }
+            }
+        }
+    }
+    order
+}
+
+fn fe_flatten_tree_filtered(
+    odb: &Odb,
+    tree_oid: &ObjectId,
+    pathspecs: &[Vec<u8>],
+    cache: &mut HashMap<ObjectId, BTreeMap<Vec<u8>, (FileMode, ObjectId)>>,
+) -> Result<BTreeMap<Vec<u8>, (FileMode, ObjectId)>, CliError> {
+    if !cache.contains_key(tree_oid) {
+        let all = crate::cmd::merge::flatten_tree_leaves(odb, tree_oid)?;
+        let filtered = if pathspecs.is_empty() {
+            all
+        } else {
+            all.into_iter()
+                .filter(|(p, _)| fe_path_matches_any(p, pathspecs))
+                .collect()
+        };
+        cache.insert(*tree_oid, filtered);
+    }
+    Ok(cache.get(tree_oid).expect("just inserted").clone())
+}
+
+fn fe_path_matches_any(path: &[u8], pathspecs: &[Vec<u8>]) -> bool {
+    for spec in pathspecs {
+        let trimmed = spec.strip_suffix(b"/").unwrap_or(spec.as_slice());
+        if trimmed.is_empty() || trimmed == b"." {
+            return true;
+        }
+        if path == trimmed || (path.starts_with(trimmed) && path.get(trimmed.len()) == Some(&b'/')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_fe_path(path: &[u8]) -> String {
+    let needs_quote = path.starts_with(b"\"")
+        || path
+            .iter()
+            .any(|&b| b < 0x20 || b == b'\\' || b == b'"' || b >= 0x80);
+    if needs_quote {
+        quote_path(path, true)
+    } else {
+        String::from_utf8_lossy(path).into_owned()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+// ============================================================================
 // Unit tests
 // ============================================================================
 
@@ -4431,6 +5331,147 @@ done
         )
         .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "1.txt\n");
+    }
+
+    #[test]
+    fn fast_export_and_fast_import_roundtrip_all_nodata_and_tags() {
+        let src = TempRepo::new("fe_src");
+        let src_opts = src.opts();
+        let src_repo = Repo::open(&src_opts).unwrap();
+        let odb = src_repo.odb();
+
+        let b1 = odb.write(ObjectKind::Blob, b"hello world\n").unwrap();
+        let b2 = odb.write(ObjectKind::Blob, b"updated line\n").unwrap();
+        let b3 = odb.write(ObjectKind::Blob, b"side branch\n").unwrap();
+
+        let mk_tree = |entries: &[(&[u8], FileMode, ObjectId)]| -> ObjectId {
+            let mut t = Tree::new();
+            for &(name, mode, oid) in entries {
+                t.insert(TreeEntry::new(mode, name.to_vec(), oid));
+            }
+            odb.write(ObjectKind::Tree, &t.serialize()).unwrap()
+        };
+        let mk_sig = |ts: i64| {
+            Signature::new(
+                "Test Author",
+                "author@example.com",
+                Timestamp::new(ts, 0),
+            )
+        };
+        let mk_commit = |tree: ObjectId, parents: Vec<ObjectId>, ts: i64, msg: &str| -> ObjectId {
+            let sig = mk_sig(ts);
+            let c = Commit::new(
+                tree,
+                parents,
+                sig.clone(),
+                sig,
+                Vec::new(),
+                format!("{}\n", msg),
+            );
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        let t1 = mk_tree(&[(b"a.txt", FileMode::Regular, b1)]);
+        let c1 = mk_commit(t1, vec![], 1_112_911_993, "first");
+        let t2 = mk_tree(&[(b"a.txt", FileMode::Regular, b2)]);
+        let c2 = mk_commit(t2, vec![c1], 1_112_912_053, "second");
+        let t3 = mk_tree(&[
+            (b"a.txt", FileMode::Regular, b1),
+            (b"b.txt", FileMode::Regular, b3),
+        ]);
+        let c3 = mk_commit(t3, vec![c1], 1_112_912_113, "side");
+        let t4 = mk_tree(&[(b"b.txt", FileMode::Regular, b3)]);
+        let c4 = mk_commit(t4, vec![c2, c3], 1_112_912_173, "merge drop a");
+
+        src_repo
+            .refs()
+            .update(&RefName::new("refs/heads/main").unwrap(), &c4, None, None)
+            .unwrap();
+        src_repo
+            .refs()
+            .update(&RefName::new("refs/heads/side").unwrap(), &c3, None, None)
+            .unwrap();
+        src_repo
+            .refs()
+            .update(&RefName::new("refs/tags/light").unwrap(), &c1, None, None)
+            .unwrap();
+
+        let tag_obj = Tag::new(
+            c4,
+            ObjectKind::Commit,
+            "v1.0",
+            Some(mk_sig(1_112_912_200)),
+            "Release 1.0\n",
+        );
+        let tag_oid = odb.write(ObjectKind::Tag, &tag_obj.serialize()).unwrap();
+        src_repo
+            .refs()
+            .update(&RefName::new("refs/tags/v1.0").unwrap(), &tag_oid, None, None)
+            .unwrap();
+        drop(src_repo);
+
+        // 1. Full export (`--all`) -> import into a brand-new repo preserves exact OIDs.
+        let mut full_stream = Vec::new();
+        fast_export_with_io(&src_opts, &s(&["--all"]), &mut full_stream).unwrap();
+        let stream_text = String::from_utf8(full_stream.clone()).unwrap();
+        assert!(stream_text.contains("blob\n"), "missing blob commands");
+        assert!(stream_text.contains("commit refs/heads/main\n"));
+        assert!(stream_text.contains("tag v1.0\n"));
+        assert!(stream_text.contains("D a.txt\n"), "missing delete op in merge");
+
+        let dst = TempRepo::new("fe_dst");
+        let dst_opts = dst.opts();
+        let mut fi_out = Vec::new();
+        fast_import_with_io(
+            &dst_opts,
+            &s(&["--quiet"]),
+            io::Cursor::new(&full_stream),
+            &mut fi_out,
+        )
+        .unwrap();
+        let dst_repo = Repo::open(&dst_opts).unwrap();
+        assert_eq!(
+            dst_repo.refs().resolve("refs/heads/main").unwrap(),
+            Some(c4)
+        );
+        assert_eq!(
+            dst_repo.refs().resolve("refs/heads/side").unwrap(),
+            Some(c3)
+        );
+        assert_eq!(
+            dst_repo.refs().resolve("refs/tags/light").unwrap(),
+            Some(c1)
+        );
+        assert_eq!(
+            dst_repo.refs().resolve("refs/tags/v1.0").unwrap(),
+            Some(tag_oid)
+        );
+        drop(dst_repo);
+
+        // 2. `--no-data --all` + timestamp swap + `fast-import --force --quiet` (`t6416` #7 flow).
+        let mut nodata_stream = Vec::new();
+        fast_export_with_io(&src_opts, &s(&["--no-data", "--all"]), &mut nodata_stream).unwrap();
+        let nodata_text = String::from_utf8(nodata_stream).unwrap();
+        assert!(!nodata_text.contains("\nblob\n"), "--no-data must omit blobs");
+        assert!(nodata_text.contains(&format!("M 100644 {} a.txt\n", b1.to_hex())));
+
+        let rewritten = nodata_text
+            .replace("1112912053", "1112912999")
+            .replace("1112912113", "1112912000");
+        let mut fi_out2 = Vec::new();
+        fast_import_with_io(
+            &src_opts,
+            &s(&["--force", "--quiet"]),
+            io::Cursor::new(rewritten.as_bytes()),
+            &mut fi_out2,
+        )
+        .unwrap();
+        let src_repo = Repo::open(&src_opts).unwrap();
+        let new_side = src_repo.refs().resolve("refs/heads/side").unwrap().unwrap();
+        assert_ne!(new_side, c3);
+        let side_raw = src_repo.odb().read(&new_side).unwrap().unwrap();
+        let side_commit = Commit::parse(side_raw.data()).unwrap();
+        assert_eq!(side_commit.committer().when().seconds(), 1_112_912_000);
     }
 }
 

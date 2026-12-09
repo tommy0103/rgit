@@ -43,6 +43,7 @@ pub const COMMANDS: &[&str] = &[
     "diff-files",
     "diff-index",
     "diff-tree",
+    "fast-export",
     "fast-import",
     "fetch",
     "fetch-pack",
@@ -479,7 +480,7 @@ pub fn route_builtin(
 
         // Object database plumbing
         "hash-object" | "mktree" | "mktag" | "write-tree" | "commit-tree" | "ls-tree"
-        | "unpack-file" | "count-objects" | "fast-import" | "notes" => {
+        | "unpack-file" | "count-objects" | "fast-export" | "fast-import" | "notes" => {
             Some(cmd::odb::run(opts, command, args))
         }
 
@@ -771,6 +772,7 @@ mod tests {
             "format-patch",
             "am",
             "rerere",
+            "fast-export",
             "fast-import",
             "notes",
             "stripspace",
