@@ -3967,7 +3967,7 @@ fn fast_export_with_io<W: Write>(
     // Collect excluded ancestor commits.
     let mut excluded: HashSet<ObjectId> = HashSet::new();
     {
-        let mut stack = negative_tips;
+        let mut stack = negative_tips.clone();
         while let Some(cid) = stack.pop() {
             if !excluded.insert(cid) {
                 continue;
@@ -3986,39 +3986,107 @@ fn fast_export_with_io<W: Write>(
         }
     }
 
-    // Collect all reachable positive commits (not in `excluded`).
+    // Parse pathspec if provided (used for both history simplification and tree filtering).
+    let pathspec: Option<rgit_refs_config::Pathspec> = if fe_opts.pathspecs.is_empty() {
+        None
+    } else {
+        let ps_strings: Vec<String> = fe_opts
+            .pathspecs
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        Some(rgit_refs_config::Pathspec::parse(
+            &ps_strings,
+            &rgit_refs_config::PathspecOptions::default(),
+            Path::new(repo.prefix()),
+        )?)
+    };
+
+    // Collect commits to export and topological order (parents strictly before children).
+    // When pathspecs are given, apply Git TREESAME history simplification & parent rewriting.
     let mut commits_map: HashMap<ObjectId, Commit> = HashMap::new();
-    let mut walk_stack: Vec<ObjectId> = Vec::new();
-    for (_, cid) in &commit_refs {
-        walk_stack.push(*cid);
-    }
-    for (_, _, tag) in &annotated_tags {
-        if let Ok(cid) = peel_to_commit(repo.odb(), tag.object()) {
-            walk_stack.push(cid);
+    let mut rewritten_parents: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let topo_commits: Vec<ObjectId>;
+
+    if let Some(ref ps) = pathspec {
+        let mut walk_opts = crate::cmd::rev_list::WalkOpts::default();
+        for (_, cid) in &commit_refs {
+            walk_opts.include.push(*cid);
         }
-    }
-    while let Some(cid) = walk_stack.pop() {
-        if excluded.contains(&cid) || commits_map.contains_key(&cid) {
-            continue;
-        }
-        let obj = repo
-            .odb()
-            .read(&cid)?
-            .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
-        if obj.kind() != ObjectKind::Commit {
-            continue;
-        }
-        let c = Commit::parse(obj.data())?;
-        for &p in c.parents() {
-            if !excluded.contains(&p) && !commits_map.contains_key(&p) {
-                walk_stack.push(p);
+        for (_, _, tag) in &annotated_tags {
+            if let Ok(cid) = peel_to_commit(repo.odb(), tag.object()) {
+                walk_opts.include.push(cid);
             }
         }
-        commits_map.insert(cid, c);
-    }
+        walk_opts.exclude = negative_tips;
+        walk_opts.parents = true;
+        walk_opts.order_explicit = true;
+        walk_opts.sort_mode = crate::cmd::rev_simplify::SortMode::Topo;
+        walk_opts.reverse = true;
 
-    // Topological sort (parents strictly before children; oldest commit_time first on ties).
-    let topo_commits = fe_topo_sort(&commits_map);
+        let simplified =
+            crate::cmd::rev_simplify::run_simplified_walk(repo.odb(), &walk_opts, Some(ps))?;
+        for &cid in &simplified.commits {
+            let obj = repo
+                .odb()
+                .read(&cid)?
+                .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
+            if obj.kind() == ObjectKind::Commit {
+                commits_map.insert(cid, Commit::parse(obj.data())?);
+            }
+        }
+        rewritten_parents = simplified.rewritten_parents;
+        topo_commits = simplified
+            .commits
+            .into_iter()
+            .filter(|cid| commits_map.contains_key(cid))
+            .collect();
+
+        // Remap ref tips to their simplified commit targets (dropping refs with no matching commits).
+        let mut remapped_refs: Vec<(String, ObjectId)> = Vec::with_capacity(commit_refs.len());
+        for (rname, orig_tip) in commit_refs {
+            match simplified.simplified_to.get(&orig_tip) {
+                Some(Some(new_tip)) => remapped_refs.push((rname, *new_tip)),
+                Some(None) => {}
+                None => {
+                    if commits_map.contains_key(&orig_tip) {
+                        remapped_refs.push((rname, orig_tip));
+                    }
+                }
+            }
+        }
+        commit_refs = remapped_refs;
+    } else {
+        let mut walk_stack: Vec<ObjectId> = Vec::new();
+        for (_, cid) in &commit_refs {
+            walk_stack.push(*cid);
+        }
+        for (_, _, tag) in &annotated_tags {
+            if let Ok(cid) = peel_to_commit(repo.odb(), tag.object()) {
+                walk_stack.push(cid);
+            }
+        }
+        while let Some(cid) = walk_stack.pop() {
+            if excluded.contains(&cid) || commits_map.contains_key(&cid) {
+                continue;
+            }
+            let obj = repo
+                .odb()
+                .read(&cid)?
+                .ok_or_else(|| CliError::fatal(format!("missing commit {}", cid)))?;
+            if obj.kind() != ObjectKind::Commit {
+                continue;
+            }
+            let c = Commit::parse(obj.data())?;
+            for &p in c.parents() {
+                if !excluded.contains(&p) && !commits_map.contains_key(&p) {
+                    walk_stack.push(p);
+                }
+            }
+            commits_map.insert(cid, c);
+        }
+        topo_commits = fe_topo_sort(&commits_map);
+    }
 
     // Assign an emitting refname to every commit in `commits_map`.
     // Prefer `refs/heads/*`, then other refs, then `refs/tags/*`.
@@ -4034,7 +4102,11 @@ fn fast_export_with_io<W: Write>(
         let mut cur = *tip;
         while commits_map.contains_key(&cur) && !commit_owner.contains_key(&cur) {
             commit_owner.insert(cur, rname.clone());
-            if let Some(p0) = commits_map.get(&cur).and_then(|c| c.parents().first().copied()) {
+            let first_parent = rewritten_parents
+                .get(&cur)
+                .and_then(|ps| ps.first().copied())
+                .or_else(|| commits_map.get(&cur).and_then(|c| c.parents().first().copied()));
+            if let Some(p0) = first_parent {
                 cur = p0;
             } else {
                 break;
@@ -4057,11 +4129,14 @@ fn fast_export_with_io<W: Write>(
                 continue;
             }
             commit_owner.entry(cid).or_insert_with(|| rname.clone());
-            if let Some(c) = commits_map.get(&cid) {
-                for &p in c.parents() {
-                    if commits_map.contains_key(&p) && !commit_owner.contains_key(&p) {
-                        stack.push(p);
-                    }
+            let parents_slice: &[ObjectId] = rewritten_parents
+                .get(&cid)
+                .map(|v| v.as_slice())
+                .or_else(|| commits_map.get(&cid).map(|c| c.parents()))
+                .unwrap_or(&[]);
+            for &p in parents_slice {
+                if commits_map.contains_key(&p) && !commit_owner.contains_key(&p) {
+                    stack.push(p);
                 }
             }
         }
@@ -4079,21 +4154,25 @@ fn fast_export_with_io<W: Write>(
             .cloned()
             .unwrap_or_else(|| "HEAD".to_string());
 
-        let filtered_parents: Vec<ObjectId> = c
-            .parents()
-            .iter()
-            .copied()
-            .filter(|p| {
-                commits_map.contains_key(p)
-                    || id_to_mark.contains_key(p)
-                    || fe_opts.reference_excluded_parents
-            })
-            .collect();
+        let raw_parents: &[ObjectId] = rewritten_parents
+            .get(cid)
+            .map(|v| v.as_slice())
+            .unwrap_or_else(|| c.parents());
+        let mut filtered_parents: Vec<ObjectId> = Vec::with_capacity(raw_parents.len());
+        for &p in raw_parents {
+            if (commits_map.contains_key(&p)
+                || id_to_mark.contains_key(&p)
+                || fe_opts.reference_excluded_parents)
+                && !filtered_parents.contains(&p)
+            {
+                filtered_parents.push(p);
+            }
+        }
 
         let cur_leaves = fe_flatten_tree_filtered(
             repo.odb(),
             c.tree(),
-            &fe_opts.pathspecs,
+            pathspec.as_ref(),
             &mut tree_cache,
         )?;
         let parent_leaves: BTreeMap<Vec<u8>, (FileMode, ObjectId)> = if fe_opts.full_tree {
@@ -4104,7 +4183,7 @@ fn fast_export_with_io<W: Write>(
             } else {
                 peel_to_tree(repo.odb(), &p0)?
             };
-            fe_flatten_tree_filtered(repo.odb(), &p0_tree, &fe_opts.pathspecs, &mut tree_cache)?
+            fe_flatten_tree_filtered(repo.odb(), &p0_tree, pathspec.as_ref(), &mut tree_cache)?
         } else {
             BTreeMap::new()
         };
@@ -4504,7 +4583,17 @@ fn resolve_fe_spec_oid(repo: &Repo, spec: &str) -> Result<ObjectId, CliError> {
 }
 
 fn expand_fe_refname(repo: &Repo, spec: &str) -> String {
-    if spec == "HEAD" || spec.starts_with("refs/") {
+    if spec == "HEAD" || spec == "@" {
+        let mut cur = "HEAD".to_string();
+        for _ in 0..8 {
+            match repo.refs().read(&cur) {
+                Ok(Some(RefValue::Symbolic(target))) => cur = target,
+                _ => break,
+            }
+        }
+        return cur;
+    }
+    if spec.starts_with("refs/") {
         return spec.to_string();
     }
     for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
@@ -4603,34 +4692,21 @@ fn fe_topo_sort(commits: &HashMap<ObjectId, Commit>) -> Vec<ObjectId> {
 fn fe_flatten_tree_filtered(
     odb: &Odb,
     tree_oid: &ObjectId,
-    pathspecs: &[Vec<u8>],
+    pathspec: Option<&rgit_refs_config::Pathspec>,
     cache: &mut HashMap<ObjectId, BTreeMap<Vec<u8>, (FileMode, ObjectId)>>,
 ) -> Result<BTreeMap<Vec<u8>, (FileMode, ObjectId)>, CliError> {
     if !cache.contains_key(tree_oid) {
         let all = crate::cmd::merge::flatten_tree_leaves(odb, tree_oid)?;
-        let filtered = if pathspecs.is_empty() {
-            all
-        } else {
-            all.into_iter()
-                .filter(|(p, _)| fe_path_matches_any(p, pathspecs))
-                .collect()
+        let filtered = match pathspec {
+            None => all,
+            Some(ps) => all
+                .into_iter()
+                .filter(|(p, _)| ps.matches(p, false))
+                .collect(),
         };
         cache.insert(*tree_oid, filtered);
     }
     Ok(cache.get(tree_oid).expect("just inserted").clone())
-}
-
-fn fe_path_matches_any(path: &[u8], pathspecs: &[Vec<u8>]) -> bool {
-    for spec in pathspecs {
-        let trimmed = spec.strip_suffix(b"/").unwrap_or(spec.as_slice());
-        if trimmed.is_empty() || trimmed == b"." {
-            return true;
-        }
-        if path == trimmed || (path.starts_with(trimmed) && path.get(trimmed.len()) == Some(&b'/')) {
-            return true;
-        }
-    }
-    false
 }
 
 fn format_fe_path(path: &[u8]) -> String {
@@ -5472,6 +5548,85 @@ done
         let side_raw = src_repo.odb().read(&new_side).unwrap().unwrap();
         let side_commit = Commit::parse(side_raw.data()).unwrap();
         assert_eq!(side_commit.committer().when().seconds(), 1_112_912_000);
+    }
+
+    #[test]
+    fn fast_export_pathspec_simplifies_history_and_resolves_symbolic_head() {
+        let tr = TempRepo::new("fe_pathspec");
+        let opts = tr.opts();
+        let repo = Repo::open(&opts).unwrap();
+        let odb = repo.odb();
+
+        let b_readme = odb.write(ObjectKind::Blob, b"readme\n").unwrap();
+        let b_readme2 = odb.write(ObjectKind::Blob, b"readme2\n").unwrap();
+        let b_sub1 = odb.write(ObjectKind::Blob, b"sub1\n").unwrap();
+        let b_sub2 = odb.write(ObjectKind::Blob, b"sub2\n").unwrap();
+
+        let mk_tree = |entries: &[(&[u8], FileMode, ObjectId)]| -> ObjectId {
+            let mut t = Tree::new();
+            for &(name, mode, id) in entries {
+                t.insert(TreeEntry::new(mode, name.to_vec(), id));
+            }
+            odb.write(ObjectKind::Tree, &t.serialize()).unwrap()
+        };
+        let mk_commit = |tree: ObjectId, parents: Vec<ObjectId>, ts: i64, msg: &str| -> ObjectId {
+            let sig = Signature::new("Test", "test@example.com", Timestamp::new(ts, 0));
+            let c = Commit::new(tree, parents, sig.clone(), sig, Vec::new(), format!("{}\n", msg));
+            odb.write(ObjectKind::Commit, &c.serialize()).unwrap()
+        };
+
+        // Unrelated root commit touching only README, merged with unrelated branch into sub/
+        let t_readme = mk_tree(&[(b"README", FileMode::Regular, b_readme)]);
+        let c_readme = mk_commit(t_readme, vec![], 1_700_000_001, "README");
+
+        let t_side = mk_tree(&[(b"topic.t", FileMode::Regular, b_sub1)]);
+        let c_side = mk_commit(t_side, vec![], 1_700_000_002, "side_root");
+
+        let sub_tree1 = mk_tree(&[(b"topic.t", FileMode::Regular, b_sub1)]);
+        let t_merge = mk_tree(&[
+            (b"README", FileMode::Regular, b_readme),
+            (b"sub", FileMode::Tree, sub_tree1),
+        ]);
+        let c_merge = mk_commit(t_merge, vec![c_readme, c_side], 1_700_000_003, "Add subtree");
+
+        let sub_tree2 = mk_tree(&[
+            (b"topic.t", FileMode::Regular, b_sub1),
+            (b"topic2.t", FileMode::Regular, b_sub2),
+        ]);
+        let t_sub2 = mk_tree(&[
+            (b"README", FileMode::Regular, b_readme),
+            (b"sub", FileMode::Tree, sub_tree2),
+        ]);
+        let c_sub2 = mk_commit(t_sub2, vec![c_merge], 1_700_000_004, "Touch sub");
+
+        let t_tail = mk_tree(&[
+            (b"README", FileMode::Regular, b_readme2),
+            (b"sub", FileMode::Tree, sub_tree2),
+        ]);
+        let c_tail = mk_commit(t_tail, vec![c_sub2], 1_700_000_005, "Touch README only");
+
+        repo.refs()
+            .update(&RefName::new("refs/heads/main").unwrap(), &c_tail, None, None)
+            .unwrap();
+        drop(repo);
+
+        let mut stream = Vec::new();
+        fast_export_with_io(&opts, &s(&["--no-data", "HEAD", "--", "sub/"]), &mut stream).unwrap();
+        let text = String::from_utf8(stream).unwrap();
+
+        // Symbolic HEAD resolves to refs/heads/main, never literal "commit HEAD".
+        assert!(text.contains("reset refs/heads/main\n"), "got:\n{}", text);
+        assert!(text.contains("commit refs/heads/main\n"), "got:\n{}", text);
+        assert!(!text.contains("commit HEAD\n"), "got:\n{}", text);
+
+        // Only the 2 commits touching sub/ are emitted; Add subtree is simplified to a root commit.
+        assert_eq!(text.matches("commit refs/heads/main\n").count(), 2, "got:\n{}", text);
+        assert!(text.contains("Add subtree\n"), "got:\n{}", text);
+        assert!(text.contains("Touch sub\n"), "got:\n{}", text);
+        assert!(!text.contains("README\n"), "got:\n{}", text);
+        assert!(!text.contains("side_root\n"), "got:\n{}", text);
+        assert!(!text.contains("Touch README only\n"), "got:\n{}", text);
+        assert!(!text.contains("merge :"), "simplified merge must become root:\n{}", text);
     }
 }
 

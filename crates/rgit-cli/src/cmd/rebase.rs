@@ -682,8 +682,10 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             Some("--keep-empty")
         } else if reapply_cherry_picks.is_some() {
             Some("--reapply-cherry-picks")
-        } else if root {
-            Some("--root")
+        } else if root && onto_arg.is_none() {
+            return Err(CliError::fatal(
+                "--root without --onto requires the merge backend",
+            ));
         } else if strategy.is_some() {
             Some("--strategy")
         } else if !strategy_options.is_empty() {
@@ -832,18 +834,40 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         && !reset_author_date
         && exec_cmds.is_empty()
         && !drop_orig_empty
-        && !interactive
+        && !rebase_merges
+        && !eff_autosquash
         && is_strictly_linear_to_root(repo.odb(), &head_id)?
     {
+        if !eff_autostash && pre_stash.is_none() {
+            let mut index = repo.index()?;
+            validate_cli_rebase_clean_worktree(&repo, &mut index)?;
+        }
+        if interactive {
+            let seq_ed = resolve_editor_value(repo.config(), true);
+            if let Err(err) = apply_pure_rust_editor(seq_ed.as_deref(), "") {
+                if let Some(st) = pre_stash {
+                    let _ = restore_autostash_oid(&repo, &st, quiet);
+                }
+                return Err(err);
+            }
+        }
         if let Some(st) = pre_stash {
             restore_autostash_oid(&repo, &st, quiet)?;
         }
         if !quiet {
-            let label = match head_info.refname() {
-                Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
-                None => "HEAD".to_string(),
-            };
-            println!("Current branch {} is up to date.", label);
+            if interactive {
+                let head_label = match head_info.refname() {
+                    Some(r) => r.to_string(),
+                    None => "detached HEAD".to_string(),
+                };
+                eprintln!("Successfully rebased and updated {}.", head_label);
+            } else {
+                let label = match head_info.refname() {
+                    Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
+                    None => "HEAD".to_string(),
+                };
+                println!("Current branch {} is up to date.", label);
+            }
         }
         return Ok(0);
     }
@@ -934,6 +958,19 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         }
     }
 
+    // In Git 2.39.5, `--onto <onto> --root [<branch>]` uses `<onto>` as the symmetric range
+    // limit (`onto...HEAD`): disjoint histories still walk to root while dropping patches
+    // already present in `<onto>`, and histories sharing a merge-base stop at the merge-base
+    // (`t3421` #44, #50..#55).
+    let effective_root = if root && final_onto_oid.is_some() {
+        if final_upstream_oid.is_none() {
+            final_upstream_oid = final_onto_oid;
+        }
+        false
+    } else {
+        root
+    };
+
     // Dispatch apply-backend (`--apply`, `--whitespace`, `-C`) to native `.git/rebase-apply/` engine.
     if has_apply_only_opt {
         let up = match final_upstream_oid {
@@ -963,9 +1000,11 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     }
 
     // Interactive linear no-op fast-forward when `upstream == onto` and HEAD is a strictly
-    // linear descendant with no forcing/rewriting flags (`t3416.16`, `t3421.8`).
+    // linear descendant with no forcing/rewriting flags (`t3421.8`). When `upstream != onto`
+    // (e.g. `--keep-base` in `t3416.16` / `t3416.17`), let the interactive sequencer build
+    // and filter the todo list (respecting `--[no-]reapply-cherry-picks` and editor counts).
     if interactive
-        && !root
+        && !effective_root
         && !force_rebase
         && !signoff
         && !committer_date_is_author_date
@@ -975,10 +1014,22 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         && !rebase_merges
         && !eff_autosquash
     {
-        if let (Some(u), Some(o)) = (final_upstream_oid, final_onto_oid) {
+        let eff_up = final_upstream_oid
+            .or_else(|| resolve_default_upstream_with_ref(&repo).ok().map(|(id, _)| id));
+        let eff_onto = final_onto_oid.or(eff_up);
+        if let (Some(u), Some(o)) = (eff_up, eff_onto) {
             if u == o && is_linear_descendant_of(repo.odb(), &o, &head_id)? {
+                if !eff_autostash && pre_stash.is_none() {
+                    let mut index = repo.index()?;
+                    validate_cli_rebase_clean_worktree(&repo, &mut index)?;
+                }
                 let seq_ed = resolve_editor_value(repo.config(), true);
-                apply_pure_rust_editor(seq_ed.as_deref(), "")?;
+                if let Err(err) = apply_pure_rust_editor(seq_ed.as_deref(), "") {
+                    if let Some(st) = pre_stash {
+                        let _ = restore_autostash_oid(&repo, &st, quiet);
+                    }
+                    return Err(err);
+                }
                 if let Some(st) = pre_stash {
                     restore_autostash_oid(&repo, &st, quiet)?;
                 }
@@ -1000,7 +1051,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         autosquash: eff_autosquash,
         onto: final_onto_oid,
         upstream: final_upstream_oid,
-        root,
+        root: effective_root,
         rebase_merges,
         force: force_rebase
             || signoff
@@ -1333,6 +1384,38 @@ fn is_linear_descendant_commit(odb: &Odb, ancestor: &ObjectId, descendant: &Obje
     true
 }
 
+fn can_fast_forward_noop(
+    odb: &Odb,
+    upstream: &ObjectId,
+    onto: &ObjectId,
+    orig_head: &ObjectId,
+) -> Result<bool, CliError> {
+    let bases = merge_base_all(odb, upstream, orig_head)?;
+    if bases.len() != 1 || bases[0] != *onto {
+        return Ok(false);
+    }
+    is_linear_descendant_of(odb, onto, orig_head)
+}
+
+fn range_has_merge_commits(
+    odb: &Odb,
+    upstream: Option<ObjectId>,
+    orig_head: ObjectId,
+) -> Result<bool, CliError> {
+    let mut walk = RevWalk::new(odb);
+    walk.set_order(Order::Topo);
+    walk.push(orig_head);
+    if let Some(up) = upstream {
+        walk.hide(up);
+    }
+    for cid in walk.collect_all()? {
+        if load_commit_obj(odb, &cid)?.parents().len() > 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn rebase_will_write_commits(
     repo: &Repo,
     orig_head: Option<ObjectId>,
@@ -1355,8 +1438,10 @@ pub(crate) fn rebase_will_write_commits(
     let can_skip_commits =
         !rebase_opts.force && !rebase_opts.rebase_merges && ctx.exec_cmds.is_empty();
     if can_skip_commits {
-        let same_base = upstream.is_some_and(|u| u == onto_oid);
-        if same_base && is_linear_descendant_commit(repo.odb(), &onto_oid, &orig_head) {
+        let same_merge_base = upstream.is_some_and(|u| {
+            can_fast_forward_noop(repo.odb(), &u, &onto_oid, &orig_head).unwrap_or(false)
+        });
+        if same_merge_base {
             return false;
         }
         let no_local_commits = match upstream {
@@ -1435,8 +1520,20 @@ fn execute_rebase_start_with_prestash(
                 return Err(err);
             }
         }
-        if !rebase_opts.interactive
-            && !rebase_opts.rebase_merges
+        let eff_up_for_check = if rebase_opts.root {
+            None
+        } else {
+            rebase_opts
+                .upstream
+                .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id))
+        };
+        let linear_for_cli_merge = !rebase_opts.rebase_merges
+            || orig_head_before.is_some_and(|oh| {
+                !range_has_merge_commits(repo.odb(), eff_up_for_check, oh).unwrap_or(true)
+            });
+        if !ctx.explicit_interactive
+            && ctx.exec_cmds.is_empty()
+            && linear_for_cli_merge
             && !rebase_opts.update_refs
             && (!rebase_opts.root || rebase_opts.onto.is_some())
         {
@@ -1448,6 +1545,45 @@ fn execute_rebase_start_with_prestash(
                 autostash_oid,
                 orig_head_before,
             );
+        }
+    }
+
+    // Fast-forward up-to-date check matching Git 2.39.5 `can_fast_forward()` (`t3432` #186, #188):
+    // when `onto` equals the unique merge-base of `(upstream, HEAD)` and `HEAD` is a strictly
+    // linear descendant of `onto`, the branch is already up to date (noop with unchanged reflog).
+    if !rebase_opts.force
+        && !rebase_opts.interactive
+        && !rebase_opts.rebase_merges
+        && !rebase_opts.root
+    {
+        if let Some(orig_head) = orig_head_before {
+            let eff_up = rebase_opts
+                .upstream
+                .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id));
+            let eff_onto = rebase_opts.onto.or(eff_up);
+            if let (Some(u), Some(o)) = (eff_up, eff_onto) {
+                if can_fast_forward_noop(repo.odb(), &u, &o, &orig_head)? {
+                    let mut idx = repo.index()?;
+                    if let Err(err) = validate_cli_rebase_clean_worktree(repo, &mut idx) {
+                        if let Some(st) = autostash_oid {
+                            let _ = restore_autostash_oid(repo, &st, ctx.quiet);
+                        }
+                        return Err(err);
+                    }
+                    if let Some(st) = autostash_oid {
+                        restore_autostash_oid(repo, &st, ctx.quiet)?;
+                    }
+                    if !ctx.quiet {
+                        let head = repo.refs().read_head()?;
+                        let label = match head.refname() {
+                            Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
+                            None => "HEAD".to_string(),
+                        };
+                        println!("Current branch {} is up to date.", label);
+                    }
+                    return Ok(0);
+                }
+            }
         }
     }
 
@@ -1602,6 +1738,8 @@ const RGIT_CLI_STRATEGY_FILE: &str = "rgit-cli-strategy";
 const RGIT_CLI_STRATEGY_OPTS_FILE: &str = "rgit-cli-strategy-opts";
 const RGIT_CLI_SIGNOFF_FILE: &str = "rgit-cli-signoff";
 const RGIT_CLI_KEEP_EMPTY_FILE: &str = "rgit-cli-keep-empty";
+const RGIT_CLI_ASK_EMPTY_FILE: &str = "rgit-cli-ask-empty";
+const RGIT_CLI_DROP_ORIG_EMPTY_FILE: &str = "rgit-cli-drop-orig-empty";
 const RGIT_STOP_REASON_FILE: &str = "rgit-stop-reason";
 const RGIT_CONFLICT_HEAD_FILE: &str = "rgit-conflict-head";
 
@@ -1688,10 +1826,12 @@ fn execute_cli_merge_rebase_start(
         .or(upstream)
         .ok_or_else(|| CliError::fatal("cannot resolve rebase target"))?;
 
-    // Fast-path shortcuts when not forced and not `--root`.
-    if !rebase_opts.force && !rebase_opts.root {
-        let same_base = upstream.is_some_and(|u| u == onto_oid);
-        if same_base && is_linear_descendant_commit(repo.odb(), &onto_oid, &orig_head) {
+    // Fast-path shortcuts when not forced, not `--root`, and not `--rebase-merges`.
+    if !rebase_opts.force && !rebase_opts.root && !rebase_opts.rebase_merges {
+        let same_merge_base = upstream.is_some_and(|u| {
+            can_fast_forward_noop(repo.odb(), &u, &onto_oid, &orig_head).unwrap_or(false)
+        });
+        if same_merge_base {
             if let Some(st) = autostash_oid {
                 restore_autostash_oid(repo, &st, ctx.quiet)?;
             }
@@ -1887,6 +2027,14 @@ fn execute_cli_merge_rebase_start(
         write_file_atomic(&rm_dir.join(RGIT_CLI_KEEP_EMPTY_FILE), b"1\n")
             .map_err(|e| map_sequencer_error(e, "rebase"))?;
     }
+    if ctx.ask_empty {
+        write_file_atomic(&rm_dir.join(RGIT_CLI_ASK_EMPTY_FILE), b"1\n")
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
+    if ctx.drop_orig_empty {
+        write_file_atomic(&rm_dir.join(RGIT_CLI_DROP_ORIG_EMPTY_FILE), b"1\n")
+            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
     if let Some(st) = autostash_oid {
         let _ = write_oid_file(&rm_dir.join("autostash"), &st);
     }
@@ -1921,6 +2069,8 @@ fn execute_cli_merge_rebase_start(
         &ctx.strategy_options,
         rebase_opts.signoff,
         rebase_opts.keep_empty,
+        ctx.ask_empty,
+        ctx.drop_orig_empty,
     )?;
     if !pre_messages.is_empty() {
         pre_messages.extend(res.messages);
@@ -1979,6 +2129,8 @@ fn handle_cli_merge_rebase_continue_or_skip(
         .unwrap_or_default();
     let signoff = rm_dir.join(RGIT_CLI_SIGNOFF_FILE).is_file();
     let keep_empty = rm_dir.join(RGIT_CLI_KEEP_EMPTY_FILE).is_file();
+    let ask_empty = rm_dir.join(RGIT_CLI_ASK_EMPTY_FILE).is_file();
+    let drop_orig_empty = rm_dir.join(RGIT_CLI_DROP_ORIG_EMPTY_FILE).is_file();
 
     let mut index = repo.index()?;
     if ctrl == RebaseControl::Continue {
@@ -2094,7 +2246,15 @@ fn handle_cli_merge_rebase_continue_or_skip(
     }
 
     clear_cli_rebase_step_state(&gd)?;
-    run_cli_merge_rebase_loop(repo, &strategy, &strategy_opts, signoff, keep_empty)
+    run_cli_merge_rebase_loop(
+        repo,
+        &strategy,
+        &strategy_opts,
+        signoff,
+        keep_empty,
+        ask_empty,
+        drop_orig_empty,
+    )
 }
 
 fn clear_cli_rebase_step_state(git_dir: &Path) -> Result<(), CliError> {
@@ -2109,12 +2269,62 @@ fn clear_cli_rebase_step_state(git_dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+fn stop_cli_merge_rebase_empty(
+    repo: &Repo,
+    gd: &Path,
+    rm_dir: &Path,
+    head_oid: ObjectId,
+    commit_oid: ObjectId,
+    orig_commit: &Commit,
+    mut messages: Vec<String>,
+) -> Result<RebaseResult, CliError> {
+    let short = abbrev_oid(repo.odb(), repo.config(), &commit_oid, None);
+    write_merge_msg(gd, orig_commit.message()).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    write_pseudoref(gd, "REBASE_HEAD", &commit_oid)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    write_oid_file(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE), &head_oid)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    RebaseMergeState::write_stopped_sha(gd, &commit_oid)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    RebaseMergeState::write_message(gd, orig_commit.message())
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    RebaseMergeState::write_author_script(gd, &AuthorScript::from_signature(orig_commit.author()))
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    write_file_atomic(
+        &rm_dir.join(RGIT_STOP_REASON_FILE),
+        format!("empty {}\n", commit_oid.to_hex()).as_bytes(),
+    )
+    .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+    messages.push(
+        "The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
+         If you wish to commit it anyway, use:\n\
+         \n\
+             git commit --allow-empty\n\
+         \n\
+         Otherwise, please use 'git rebase --skip'"
+            .to_string(),
+    );
+    messages.push(format!(
+        "Could not apply {}... {}",
+        short,
+        orig_commit.subject()
+    ));
+    Ok(RebaseResult {
+        head: Some(head_oid),
+        stopped: true,
+        messages,
+    })
+}
+
 fn run_cli_merge_rebase_loop(
     repo: &mut Repo,
     strategy: &str,
     strategy_opts: &[String],
     signoff: bool,
     keep_empty: bool,
+    ask_empty: bool,
+    drop_orig_empty: bool,
 ) -> Result<RebaseResult, CliError> {
     let gd = repo.paths().git_dir().to_path_buf();
     let rm_dir = RebaseMergeState::dir(&gd);
@@ -2151,6 +2361,9 @@ fn run_cli_merge_rebase_loop(
             Some(pt) => pt == *orig_commit.tree(),
             None => *orig_commit.tree() == empty_tree_id(),
         };
+        if orig_was_empty && drop_orig_empty {
+            continue;
+        }
 
         let result_tree = if strategy == "ours" {
             head_tree
@@ -2239,6 +2452,17 @@ fn run_cli_merge_rebase_loop(
 
             let became_empty = tree == head_tree;
             if became_empty && !orig_was_empty && !keep_empty {
+                if ask_empty {
+                    return stop_cli_merge_rebase_empty(
+                        repo,
+                        &gd,
+                        &rm_dir,
+                        head_oid,
+                        commit_oid,
+                        &orig_commit,
+                        messages,
+                    );
+                }
                 messages.push(format!(
                     "dropping {} {} -- patch contents already upstream",
                     commit_oid.to_hex(),
@@ -2252,6 +2476,17 @@ fn run_cli_merge_rebase_loop(
         };
 
         if strategy == "ours" && result_tree == head_tree && !orig_was_empty && !keep_empty {
+            if ask_empty {
+                return stop_cli_merge_rebase_empty(
+                    repo,
+                    &gd,
+                    &rm_dir,
+                    head_oid,
+                    commit_oid,
+                    &orig_commit,
+                    messages,
+                );
+            }
             messages.push(format!(
                 "dropping {} {} -- patch contents already upstream",
                 commit_oid.to_hex(),
@@ -2837,7 +3072,7 @@ fn execute_rebase_apply_start(
 
     // Fast paths when not forced.
     if !cfg.force {
-        if cfg.upstream == cfg.onto && is_linear_descendant_of(repo.odb(), &cfg.onto, &orig_head)? {
+        if can_fast_forward_noop(repo.odb(), &cfg.upstream, &cfg.onto, &orig_head)? {
             if let Some(st) = pre_stash {
                 restore_autostash_oid(repo, &st, cfg.quiet)?;
             }
@@ -2913,6 +3148,15 @@ fn execute_rebase_apply_start(
     for cid in commits {
         let c = load_commit_obj(repo.odb(), &cid)?;
         if c.parents().len() > 1 {
+            continue;
+        }
+        // `git rebase --apply` uses `format-patch`/`am` which skips begin-empty commits
+        // (matching Git 2.39.5 `t3421` #35).
+        let parent_tree = match c.parents().first() {
+            Some(p) => *load_commit_obj(repo.odb(), p)?.tree(),
+            None => empty_tree_id(),
+        };
+        if *c.tree() == parent_tree {
             continue;
         }
         if !upstream_patch_ids.is_empty() {
@@ -3092,9 +3336,11 @@ fn run_rebase_apply_loop(repo: &mut Repo, show_stat: bool) -> Result<i32, CliErr
             println!("Applying: {}", commit.subject());
         }
 
-        let new_tree = if orig_empty {
-            cur_tree
-        } else if ws_fix {
+        if orig_empty {
+            next += 1;
+            continue;
+        }
+        let new_tree = if ws_fix {
             match apply_commit_with_whitespace_fix(
                 repo,
                 &parent_tree,

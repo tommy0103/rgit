@@ -35,6 +35,9 @@ pub(crate) struct SimplifiedWalk {
     pub(crate) commits: Vec<ObjectId>,
     /// Rewritten parent lists keyed by commit OID (populated when parent rewriting is active).
     pub(crate) rewritten_parents: HashMap<ObjectId, Vec<ObjectId>>,
+    /// Mapping from every walked commit to its nearest non-omitted ancestor (or `None` if all
+    /// ancestors were omitted), populated when parent rewriting with pathspecs is active.
+    pub(crate) simplified_to: HashMap<ObjectId, Option<ObjectId>>,
     /// Boundary commits (populated when `w.boundary` is set).
     pub(crate) boundaries: Vec<ObjectId>,
 }
@@ -587,6 +590,7 @@ pub(crate) fn run_simplified_walk(
         return Ok(SimplifiedWalk {
             commits: Vec::new(),
             rewritten_parents: HashMap::new(),
+            simplified_to: HashMap::new(),
             boundaries: Vec::new(),
         });
     }
@@ -809,6 +813,7 @@ pub(crate) fn run_simplified_walk(
     }
 
     // Phase 5: Simplification & parent rewriting (bottom-up over `discovered`).
+    let mut simplified_to: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
     if w.simplify_merges && has_pathspec {
         simplify_merges_pass(odb, &discovered, &mut ctx.nodes, w.sparse)?;
     } else {
@@ -832,7 +837,7 @@ pub(crate) fn run_simplified_walk(
         }
 
         if rewrite_parents && has_pathspec {
-            rewrite_parents_pass(&discovered, &mut ctx.nodes);
+            simplified_to = rewrite_parents_pass(&discovered, &mut ctx.nodes);
         }
     }
 
@@ -871,6 +876,7 @@ pub(crate) fn run_simplified_walk(
     Ok(SimplifiedWalk {
         commits,
         rewritten_parents,
+        simplified_to,
         boundaries,
     })
 }
@@ -981,7 +987,10 @@ fn kahn_sort(
 }
 
 /// Bottom-up parent rewriting for `--parents` / `--children` / `--graph` (without `--simplify-merges`).
-fn rewrite_parents_pass(discovered: &[ObjectId], nodes: &mut HashMap<ObjectId, CommitNode>) {
+fn rewrite_parents_pass(
+    discovered: &[ObjectId],
+    nodes: &mut HashMap<ObjectId, CommitNode>,
+) -> HashMap<ObjectId, Option<ObjectId>> {
     // Ensure bottom-up order (parents before children) even if `discovered` was in CommitDate order.
     let topo = kahn_sort(discovered, nodes, SortMode::Topo, false);
     let mut simplified_to: HashMap<ObjectId, Option<ObjectId>> = HashMap::new();
@@ -1012,6 +1021,7 @@ fn rewrite_parents_pass(discovered: &[ObjectId], nodes: &mut HashMap<ObjectId, C
             simplified_to.insert(cid, Some(cid));
         }
     }
+    simplified_to
 }
 
 /// Bottom-up `--simplify-merges` pass matching Git `simplify_merges` + `remove_redundant_parents`.

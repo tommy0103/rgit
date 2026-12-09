@@ -279,7 +279,7 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
     if prefix.is_some() && (merge || reset) {
         return Err(CliError::usage("which one? -m, --reset, or --prefix?"));
     }
-    if let Some(ref p) = prefix {
+    if let Some(ref mut p) = prefix {
         if p.starts_with('/') {
             return Err(CliError::fatal(format!(
                 "invalid prefix '{}' (must not start with '/')",
@@ -287,10 +287,7 @@ pub fn cmd_read_tree(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError
             )));
         }
         if !p.is_empty() && !p.ends_with('/') {
-            return Err(CliError::fatal(format!(
-                "invalid prefix '{}' (must end with '/')",
-                p
-            )));
+            p.push('/');
         }
         if !p.is_empty() {
             for comp in p.trim_end_matches('/').split('/') {
