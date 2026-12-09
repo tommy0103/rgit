@@ -27,6 +27,8 @@ pub mod line_log;
 pub mod linked_worktree;
 pub mod ls_files;
 pub mod merge;
+pub mod merge_ort;
+pub mod merge_tree;
 pub mod odb;
 pub mod pack;
 pub mod pack_idx;

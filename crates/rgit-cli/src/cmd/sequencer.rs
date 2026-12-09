@@ -2964,6 +2964,7 @@ fn execute_rebase_start_with_prestash(
                 b"1\n",
             );
         }
+        maybe_reformat_rebase_merge_conflicts(repo)?;
         return finish_rebase_result(repo, &res, orig_head_before, ctx.quiet, false);
     }
 
@@ -3136,7 +3137,9 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             }
             .map_err(|e| map_sequencer_error(e, "rebase"))?;
 
-            if !res.stopped {
+            if res.stopped {
+                maybe_reformat_rebase_merge_conflicts(repo)?;
+            } else {
                 if (cdate_is_adate || reset_adate) && res.head.is_some() {
                     if let Some(nh) = res.head {
                         rewrite_rebased_dates(repo, onto_oid, nh, cdate_is_adate, reset_adate)?;
@@ -3752,14 +3755,22 @@ fn run_rebase_apply_loop(repo: &mut Repo, show_stat: bool) -> Result<i32, CliErr
                 }
             }
         } else {
-            let mut mres = merge_trees(
-                repo.odb(),
+            let mut cli_opts = crate::cmd::merge_ort::parse_cli_merge_opts(
+                repo.config(),
+                "ort",
+                &[],
+                true,
+                "ours",
+                "theirs",
+            )?;
+            cli_opts.base_label_override = Some("constructed merge base".to_string());
+            let mut mres = crate::cmd::merge_ort::merge_trees_cli(
+                repo,
                 Some(&parent_tree),
                 &cur_tree,
                 commit.tree(),
-                &MergeOptions::default(),
-            )
-            .map_err(|e| map_sequencer_error(e, "rebase"))?;
+                &cli_opts,
+            )?;
             apply_merge_to_worktree(repo.paths(), repo.odb(), &mut mres)
                 .map_err(|e| map_sequencer_error(e, "rebase"))?;
             if mres.status != MergeStatus::Clean {
@@ -4407,6 +4418,20 @@ fn rewrite_rebased_dates(
         let head_ref = RefName::from_raw("HEAD");
         repo.refs()
             .update(&head_ref, &new_tip, Some(&tip), Some("rebase (finish)"))?;
+    }
+    Ok(())
+}
+
+fn maybe_reformat_rebase_merge_conflicts(repo: &Repo) -> Result<(), CliError> {
+    let style = crate::cmd::merge_ort::CliConflictStyle::from_config(repo.config());
+    if style == crate::cmd::merge_ort::CliConflictStyle::Merge {
+        return Ok(());
+    }
+    if let Ok(Some(RebaseStopReason::Conflict {
+        commit: Some(cid), ..
+    })) = rebase_stop_reason(repo.paths())
+    {
+        crate::cmd::merge_ort::reformat_rebase_merge_conflicts(repo, &cid, style)?;
     }
     Ok(())
 }
