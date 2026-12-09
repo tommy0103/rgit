@@ -2803,6 +2803,10 @@ mod tests {
             strategy: None,
             strategy_options: Vec::new(),
             range_base: None,
+            autosquash: false,
+            explicit_no_autosquash: false,
+            rerere_autoupdate: None,
+            reschedule_failed_exec: false,
         };
         let repo = Repo::open(&opts).unwrap();
 

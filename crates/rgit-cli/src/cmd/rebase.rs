@@ -43,7 +43,7 @@ use rgit_revwalk_diff::{
     diff_trees, fork_point, format_unified, is_ancestor, merge_base_all, DiffOptions,
     Order, RevWalk,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
@@ -87,7 +87,7 @@ pub fn rebase_after_fetch(
 
     let rebase_opts = RebaseOptions {
         interactive: opts.interactive,
-        autosquash: opts.interactive && config_autosquash,
+        autosquash: false,
         onto: opts.onto,
         upstream: Some(*upstream),
         root: false,
@@ -119,6 +119,10 @@ pub fn rebase_after_fetch(
         strategy: opts.strategy.clone(),
         strategy_options: opts.strategy_options.clone(),
         range_base: None,
+        autosquash: opts.interactive && config_autosquash,
+        explicit_no_autosquash: false,
+        rerere_autoupdate: None,
+        reschedule_failed_exec: false,
     };
 
     execute_rebase_start(repo, &rebase_opts, &cli_ctx)
@@ -166,6 +170,10 @@ pub(crate) struct RebaseRunContext {
     pub(crate) strategy: Option<String>,
     pub(crate) strategy_options: Vec<String>,
     pub(crate) range_base: Option<ObjectId>,
+    pub(crate) autosquash: bool,
+    pub(crate) explicit_no_autosquash: bool,
+    pub(crate) rerere_autoupdate: Option<bool>,
+    pub(crate) reschedule_failed_exec: bool,
 }
 
 pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
@@ -197,9 +205,9 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut verbose = false;
     let mut show_stat: Option<bool> = None;
     let mut exec_cmds: Vec<String> = Vec::new();
-    let mut _reschedule_failed_exec: Option<bool> = None;
-    let mut _rerere_autoupdate: Option<bool> = None;
-    let mut _ignore_whitespace = false;
+    let mut reschedule_failed_exec: Option<bool> = None;
+    let mut rerere_autoupdate: Option<bool> = None;
+    let mut ignore_whitespace = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -423,23 +431,23 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 i += 2;
             }
             "--reschedule-failed-exec" => {
-                _reschedule_failed_exec = Some(true);
+                reschedule_failed_exec = Some(true);
                 i += 1;
             }
             "--no-reschedule-failed-exec" => {
-                _reschedule_failed_exec = Some(false);
+                reschedule_failed_exec = Some(false);
                 i += 1;
             }
             "--rerere-autoupdate" => {
-                _rerere_autoupdate = Some(true);
+                rerere_autoupdate = Some(true);
                 i += 1;
             }
             "--no-rerere-autoupdate" => {
-                _rerere_autoupdate = Some(false);
+                rerere_autoupdate = Some(false);
                 i += 1;
             }
             "--ignore-whitespace" => {
-                _ignore_whitespace = true;
+                ignore_whitespace = true;
                 i += 1;
             }
             "-S" | "--gpg-sign" | "--no-gpg-sign" | "--verify" | "--no-verify" => {
@@ -627,9 +635,9 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             || quiet
             || verbose
             || show_stat.is_some()
-            || _reschedule_failed_exec.is_some()
-            || _rerere_autoupdate.is_some()
-            || _ignore_whitespace
+            || reschedule_failed_exec.is_some()
+            || rerere_autoupdate.is_some()
+            || ignore_whitespace
             || !exec_cmds.is_empty()
             || !positionals.is_empty();
         if has_other_opts {
@@ -696,6 +704,8 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             Some("--strategy-option")
         } else if allow_empty_message {
             Some("--allow-empty-message")
+        } else if reschedule_failed_exec.is_some() {
+            Some("--reschedule-failed-exec")
         } else {
             None
         };
@@ -1043,18 +1053,29 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             verbose,
             show_stat: eff_show_stat,
             whitespace,
+            ignore_whitespace,
             committer_date_is_author_date,
             reset_author_date,
             autostash: eff_autostash && pre_stash.is_none(),
             reapply_cherry_picks: eff_reapply,
+            rerere_autoupdate,
         };
         return execute_rebase_apply_start(&mut repo, &apply_cfg, pre_stash);
     }
 
+    if ignore_whitespace {
+        strategy_options.push("ignore-space-change".to_string());
+    }
+
+    let eff_reschedule_failed_exec = reschedule_failed_exec.unwrap_or_else(|| {
+        (interactive || !exec_cmds.is_empty())
+            && config_bool(repo.config(), "rebase.reschedulefailedexec", false)
+    });
+
     // Interactive linear no-op fast-forward when `upstream == onto` and HEAD is a strictly
-    // linear descendant with no forcing/rewriting flags (`t3421.8`). When `upstream != onto`
-    // (e.g. `--keep-base` in `t3416.16` / `t3416.17`), let the interactive sequencer build
-    // and filter the todo list (respecting `--[no-]reapply-cherry-picks` and editor counts).
+    // linear descendant with no forcing/rewriting flags (`t3421.8`, `t3415.6`). When
+    // `upstream != onto` (e.g. `--keep-base` in `t3416.16` / `t3416.17`), let the
+    // interactive sequencer build and filter the todo list.
     if interactive
         && !effective_root
         && !force_rebase
@@ -1064,13 +1085,15 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         && exec_cmds.is_empty()
         && !drop_orig_empty
         && !rebase_merges
-        && !eff_autosquash
     {
         let eff_up = final_upstream_oid
             .or_else(|| resolve_default_upstream_with_ref(&repo).ok().map(|(id, _)| id));
         let eff_onto = final_onto_oid.or(eff_up);
         if let (Some(u), Some(o)) = (eff_up, eff_onto) {
-            if u == o && is_linear_descendant_of(repo.odb(), &o, &head_id)? {
+            if u == o
+                && is_linear_descendant_of(repo.odb(), &o, &head_id)?
+                && (!eff_autosquash || !commits_would_autosquash(repo.odb(), &o, &head_id)?)
+            {
                 if !eff_autostash && pre_stash.is_none() {
                     let mut index = repo.index()?;
                     validate_cli_rebase_clean_worktree(&repo, &mut index)?;
@@ -1100,7 +1123,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let need_todo_preprocess = !exec_cmds.is_empty() || drop_orig_empty || ask_empty;
     let rebase_opts = RebaseOptions {
         interactive: interactive || need_todo_preprocess,
-        autosquash: eff_autosquash,
+        autosquash: false,
         onto: final_onto_oid,
         upstream: if use_lib_fork_point && upstream_spec.is_none() {
             None
@@ -1139,6 +1162,10 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         strategy,
         strategy_options,
         range_base: final_range_base_oid,
+        autosquash: eff_autosquash,
+        explicit_no_autosquash: autosquash == Some(false),
+        rerere_autoupdate,
+        reschedule_failed_exec: eff_reschedule_failed_exec,
     };
 
     let code = execute_rebase_start_with_prestash(&mut repo, &rebase_opts, &cli_ctx, pre_stash)?;
@@ -1746,6 +1773,35 @@ fn execute_rebase_start_with_prestash(
         Vec::new()
     };
 
+    let config_autosquash = config_bool(repo.config(), "rebase.autosquash", false);
+    let orig_order: HashMap<ObjectId, usize> = if rebase_opts.interactive
+        && config_autosquash
+        && (ctx.autosquash || ctx.explicit_no_autosquash)
+    {
+        if let Some(oh) = orig_head_before {
+            let range_base = if rebase_opts.root {
+                None
+            } else {
+                ctx.range_base
+                    .or(rebase_opts.upstream)
+                    .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id))
+            };
+            let mut walk = RevWalk::new(repo.odb());
+            walk.set_order(Order::Topo);
+            walk.push(oh);
+            if let Some(base) = range_base {
+                walk.hide(base);
+            }
+            let mut oids = walk.collect_all().unwrap_or_default();
+            oids.reverse();
+            oids.into_iter().enumerate().map(|(i, oid)| (oid, i)).collect()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
+
     let reflog_snap = capture_reflog_snapshot(repo, Some(&head_name_before));
     let mut index = repo.index()?;
     let run_res = {
@@ -1757,8 +1813,17 @@ fn execute_rebase_start_with_prestash(
             let drop_orig_empty = ctx.drop_orig_empty;
             let ask_empty = ctx.ask_empty;
             let explicit_interactive = ctx.explicit_interactive;
+            let do_cli_autosquash = ctx.autosquash;
+            let explicit_no_autosquash = ctx.explicit_no_autosquash;
+            let orig_order_map = orig_order;
             callbacks = callbacks.with_todo_editor(move |todo_text| {
                 let mut text = todo_text.to_string();
+                if config_autosquash && (do_cli_autosquash || explicit_no_autosquash) {
+                    text = restore_chronological_pick_todo(odb, &text, &orig_order_map);
+                }
+                if do_cli_autosquash {
+                    text = apply_cli_autosquash_todo(odb, &text);
+                }
                 if drop_orig_empty || ask_empty {
                     text = preprocess_rebase_todo(
                         odb,
@@ -1796,10 +1861,11 @@ fn execute_rebase_start_with_prestash(
                 }
             });
         }
-        if let Some(ref me) = msg_editor {
-            let me_owned = me.clone();
+        {
+            let me_owned = msg_editor.clone();
             callbacks = callbacks.with_message_editor(move |msg_text| {
-                apply_pure_rust_editor(Some(&me_owned), msg_text)
+                let preprocessed = comment_autosquash_subjects_in_squash_draft(msg_text);
+                apply_pure_rust_editor(me_owned.as_deref(), &preprocessed)
                     .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
             });
         }
@@ -1839,25 +1905,39 @@ fn execute_rebase_start_with_prestash(
         }
     }
 
-    let gd = repo.paths().git_dir();
+    let gd = repo.paths().git_dir().to_path_buf();
     if res.stopped {
-        // Persist autostash OID and date-rewrite flags into `.git/rebase-merge/` for `--continue`/`--abort`.
+        let rm_dir = RebaseMergeState::dir(&gd);
+        // Persist autostash OID, rerere, reschedule, and date-rewrite flags into `.git/rebase-merge/`.
         if let Some(st) = autostash_oid {
-            let _ = write_oid_file(&RebaseMergeState::dir(gd).join("autostash"), &st);
+            let _ = write_oid_file(&rm_dir.join("autostash"), &st);
+        }
+        write_rerere_autoupdate_state(&rm_dir, ctx.rerere_autoupdate);
+        if ctx.reschedule_failed_exec {
+            let _ = write_file_atomic(&rm_dir.join(RESCHEDULE_FAILED_EXEC_FILE), b"1\n");
         }
         if ctx.committer_date_is_author_date {
             let _ = write_file_atomic(
-                &RebaseMergeState::dir(gd).join("rgit-committer-date-is-author-date"),
+                &rm_dir.join("rgit-committer-date-is-author-date"),
                 b"1\n",
             );
         }
         if ctx.reset_author_date {
             let _ = write_file_atomic(
-                &RebaseMergeState::dir(gd).join("rgit-reset-author-date"),
+                &rm_dir.join("rgit-reset-author-date"),
                 b"1\n",
             );
         }
         maybe_reformat_rebase_merge_conflicts(repo)?;
+        if matches!(
+            rebase_stop_reason(repo.paths()),
+            Ok(Some(RebaseStopReason::Conflict { .. }))
+        ) {
+            let autoupdate =
+                resolve_rerere_autoupdate(repo.config(), &rm_dir, ctx.rerere_autoupdate);
+            crate::cmd::merge::run_rerere_auto(repo, autoupdate)?;
+        }
+        maybe_reschedule_failed_exec(&rm_dir, &mut res)?;
         return finish_rebase_result(
             repo,
             &res,
@@ -1871,12 +1951,13 @@ fn execute_rebase_start_with_prestash(
 
     // Rebase completed immediately: apply post-completion date overrides if requested.
     let pre_date_head = res.head;
-    if (ctx.committer_date_is_author_date || ctx.reset_author_date)
-        && res.head.is_some()
-        && res.head != orig_head_before
-    {
+    if (ctx.committer_date_is_author_date || ctx.reset_author_date) && res.head.is_some() {
         if let Some(new_head) = res.head {
-            let base_stop = rebase_opts.onto.or(rebase_opts.upstream);
+            let base_stop = if rebase_opts.root {
+                rebase_opts.onto
+            } else {
+                rebase_opts.onto.or(rebase_opts.upstream)
+            };
             rewrite_rebased_dates(
                 repo,
                 base_stop,
@@ -1921,6 +2002,9 @@ const RGIT_CLI_ASK_EMPTY_FILE: &str = "rgit-cli-ask-empty";
 const RGIT_CLI_DROP_ORIG_EMPTY_FILE: &str = "rgit-cli-drop-orig-empty";
 const RGIT_STOP_REASON_FILE: &str = "rgit-stop-reason";
 const RGIT_CONFLICT_HEAD_FILE: &str = "rgit-conflict-head";
+const ALLOW_RERERE_AUTOUPDATE_FILE: &str = "allow_rerere_autoupdate";
+const RESCHEDULE_FAILED_EXEC_FILE: &str = "reschedule-failed-exec";
+const IGNORE_WHITESPACE_FILE: &str = "ignore-whitespace";
 
 fn validate_cli_rebase_clean_worktree(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
     if index.has_conflicts() {
@@ -2306,6 +2390,7 @@ fn execute_cli_merge_rebase_start(
     if let Some(st) = autostash_oid {
         let _ = write_oid_file(&rm_dir.join("autostash"), &st);
     }
+    write_rerere_autoupdate_state(&rm_dir, ctx.rerere_autoupdate);
     if ctx.committer_date_is_author_date {
         let _ = write_file_atomic(&rm_dir.join("rgit-committer-date-is-author-date"), b"1\n");
     }
@@ -2357,12 +2442,13 @@ fn execute_cli_merge_rebase_start(
         );
     }
 
-    if (ctx.committer_date_is_author_date || ctx.reset_author_date)
-        && res.head.is_some()
-        && res.head != orig_head_before
-    {
+    if (ctx.committer_date_is_author_date || ctx.reset_author_date) && res.head.is_some() {
         if let Some(new_head) = res.head {
-            let base_stop = rebase_opts.onto.or(rebase_opts.upstream);
+            let base_stop = if rebase_opts.root {
+                rebase_opts.onto
+            } else {
+                rebase_opts.onto.or(rebase_opts.upstream)
+            };
             rewrite_rebased_dates(
                 repo,
                 base_stop,
@@ -2429,6 +2515,8 @@ fn handle_cli_merge_rebase_continue_or_skip(
                 "rebase",
             ));
         }
+        crate::cmd::merge::run_rerere_auto(repo, false)?;
+        index = repo.index()?;
 
         let cur_head = repo.refs().read_head()?.id();
         let conflict_head = read_oid_file(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE))
@@ -2515,6 +2603,7 @@ fn handle_cli_merge_rebase_continue_or_skip(
             }
         }
     } else if let Some(head_oid) = repo.refs().read_head()?.id() {
+        let _ = remove_file_if_exists(&gd.join("MERGE_RR"));
         let head_tree = *load_commit_obj(repo.odb(), &head_oid)?.tree();
         checkout_tree_case_aware(
             repo,
@@ -2716,6 +2805,9 @@ fn run_cli_merge_rebase_loop(
                 }
                 write_file_atomic(&rm_dir.join(RGIT_STOP_REASON_FILE), stop_text.as_bytes())
                     .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+                let autoupdate = resolve_rerere_autoupdate(repo.config(), &rm_dir, None);
+                crate::cmd::merge::run_rerere_auto(repo, autoupdate)?;
 
                 messages.extend(merge_res.messages);
                 messages.push(format!(
@@ -2956,6 +3048,7 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             }
             let res = rebase_abort(repo.paths(), repo.odb(), repo.refs(), &mut index)
                 .map_err(|e| map_sequencer_error(e, "rebase"))?;
+            let _ = remove_file_if_exists(&gd.join("MERGE_RR"));
 
             let action = rebase_reflog_action();
             let abort_target = match head_name.as_deref() {
@@ -3020,10 +3113,11 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             let msg_editor = resolve_editor_value(repo.config(), false);
             let work_tree_for_exec = repo.paths().work_tree().map(Path::to_path_buf);
             let mut callbacks = RebaseCallbacks::new();
-            if let Some(ref me) = msg_editor {
-                let me_owned = me.clone();
+            {
+                let me_owned = msg_editor.clone();
                 callbacks = callbacks.with_message_editor(move |msg_text| {
-                    apply_pure_rust_editor(Some(&me_owned), msg_text)
+                    let preprocessed = comment_autosquash_subjects_in_squash_draft(msg_text);
+                    apply_pure_rust_editor(me_owned.as_deref(), &preprocessed)
                         .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
                 });
             }
@@ -3031,7 +3125,15 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
                 callbacks = callbacks.with_exec_hook(move |cmd| Ok(run_builtin_exec_cmd(&wt, cmd)));
             }
             let mut index = repo.index()?;
-            let res = if ctrl == RebaseControl::Continue {
+            if ctrl == RebaseControl::Continue {
+                if !index.has_conflicts() {
+                    crate::cmd::merge::run_rerere_auto(repo, false)?;
+                    index = repo.index()?;
+                }
+            } else {
+                let _ = remove_file_if_exists(&gd.join("MERGE_RR"));
+            }
+            let mut res = if ctrl == RebaseControl::Continue {
                 rebase_continue_with_callbacks(
                     repo.paths(),
                     repo.odb(),
@@ -3063,6 +3165,14 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
 
             if res.stopped {
                 maybe_reformat_rebase_merge_conflicts(repo)?;
+                if matches!(
+                    rebase_stop_reason(repo.paths()),
+                    Ok(Some(RebaseStopReason::Conflict { .. }))
+                ) {
+                    let autoupdate = resolve_rerere_autoupdate(repo.config(), &rm_dir, None);
+                    crate::cmd::merge::run_rerere_auto(repo, autoupdate)?;
+                }
+                maybe_reschedule_failed_exec(&rm_dir, &mut res)?;
             } else {
                 if (cdate_is_adate || reset_adate) && res.head.is_some() {
                     if let Some(nh) = res.head {
@@ -3250,6 +3360,9 @@ fn preprocess_rebase_todo(
             .strip_prefix("pick ")
             .or_else(|| trimmed.strip_prefix("p "));
         let Some(rest) = rest_opt else {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                sim_valid = false;
+            }
             out.push_str(line);
             out.push('\n');
             continue;
@@ -3346,10 +3459,12 @@ struct RebaseApplyRunOpts {
     verbose: bool,
     show_stat: bool,
     whitespace: Option<String>,
+    ignore_whitespace: bool,
     committer_date_is_author_date: bool,
     reset_author_date: bool,
     autostash: bool,
     reapply_cherry_picks: bool,
+    rerere_autoupdate: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3586,6 +3701,11 @@ fn execute_rebase_apply_start(
         write_file_atomic(&apply_dir.join("whitespace"), format!("{}\n", ws).as_bytes())
             .map_err(|e| CliError::fatal(e.to_string()))?;
     }
+    if cfg.ignore_whitespace {
+        write_file_atomic(&apply_dir.join(IGNORE_WHITESPACE_FILE), b"1\n")
+            .map_err(|e| CliError::fatal(e.to_string()))?;
+    }
+    write_rerere_autoupdate_state(&apply_dir, cfg.rerere_autoupdate);
     if cfg.committer_date_is_author_date {
         write_file_atomic(&apply_dir.join("rgit-committer-date-is-author-date"), b"1\n")
             .map_err(|e| CliError::fatal(e.to_string()))?;
@@ -3682,6 +3802,7 @@ fn run_rebase_apply_loop(repo: &mut Repo, show_stat: bool) -> Result<i32, CliErr
         .filter(|s| !s.is_empty());
     let cdate_is_adate = apply_dir.join("rgit-committer-date-is-author-date").is_file();
     let reset_adate = apply_dir.join("rgit-reset-author-date").is_file();
+    let ignore_ws = apply_dir.join(IGNORE_WHITESPACE_FILE).is_file();
     let ws_fix = matches!(ws_mode.as_deref(), Some("fix") | Some("strip"));
     let ws_rules = WhitespaceRules::from_config(repo.config());
 
@@ -3739,10 +3860,15 @@ fn run_rebase_apply_loop(repo: &mut Repo, show_stat: bool) -> Result<i32, CliErr
                 }
             }
         } else {
+            let xopts: Vec<String> = if ignore_ws {
+                vec!["ignore-space-change".to_string()]
+            } else {
+                Vec::new()
+            };
             let mut cli_opts = crate::cmd::merge_ort::parse_cli_merge_opts(
                 repo.config(),
                 "ort",
-                &[],
+                &xopts,
                 true,
                 "ours",
                 "theirs",
@@ -3805,6 +3931,9 @@ fn stop_rebase_apply_conflict(
     commit: &Commit,
     quiet: bool,
 ) -> Result<i32, CliError> {
+    let apply_dir = RebaseApplyState::dir(repo.paths().git_dir());
+    let autoupdate = resolve_rerere_autoupdate(repo.config(), &apply_dir, None);
+    crate::cmd::merge::run_rerere_auto(repo, autoupdate)?;
     if !quiet {
         let short = abbrev_oid(repo.odb(), repo.config(), cid, None);
         eprintln!("error: could not apply {}... {}", short, commit.subject());
@@ -3830,7 +3959,7 @@ fn create_rebased_apply_commit(
         Signature::new(
             orig.author().name(),
             orig.author().email(),
-            *committer_base.when(),
+            current_local_timestamp(),
         )
     } else {
         orig.author().clone()
@@ -4001,6 +4130,7 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
                     )?;
                 }
             }
+            let _ = remove_file_if_exists(&gd.join("MERGE_RR"));
             let _ = remove_file_if_exists(&gd.join("REBASE_HEAD"));
             let _ = remove_dir_if_exists(&apply_dir);
             if let Some(st) = autostash {
@@ -4009,6 +4139,7 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
             Ok(0)
         }
         RebaseControl::Skip => {
+            let _ = remove_file_if_exists(&gd.join("MERGE_RR"));
             let mut index = repo.index()?;
             if let Some(cur) = repo.refs().read_head()?.id() {
                 let cur_tree = *load_commit_obj(repo.odb(), &cur)?.tree();
@@ -4040,6 +4171,8 @@ fn handle_rebase_apply_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i
                     "You must edit all merge conflicts and then\nmark them as resolved using git add",
                 ));
             }
+            crate::cmd::merge::run_rerere_auto(repo, false)?;
+            let index = repo.index()?;
             let cur_head = repo
                 .refs()
                 .read_head()?
@@ -4369,38 +4502,31 @@ fn rewrite_rebased_dates(
     committer_date_is_author_date: bool,
     reset_author_date: bool,
 ) -> Result<(), CliError> {
-    // Walk linear chain from `tip` back to `stop_base` (inclusive of commits strictly after `stop_base`).
-    let mut chain = Vec::new();
-    let mut cur = tip;
-    loop {
-        if stop_base == Some(cur) {
-            break;
-        }
-        let c = load_commit_obj(repo.odb(), &cur)?;
-        if c.parents().len() > 1 {
-            // Preserve merge topology safely without linear rewrite.
-            return Ok(());
-        }
-        let parent = c.parents().first().copied();
-        chain.push((cur, c));
-        match parent {
-            Some(p) => cur = p,
-            None => break,
-        }
-    }
-    if chain.is_empty() {
+    if stop_base == Some(tip) {
         return Ok(());
     }
-    chain.reverse();
+    // Walk the rebased DAG `stop_base..tip` in topological parent-first order so both linear
+    // histories and `rebase -r` / `--root` merge graphs preserve full topology while rewriting
+    // author/committer dates (`t3436` #5, #6, #8, #10..#15, #18).
+    let mut walk = RevWalk::new(repo.odb());
+    walk.set_order(Order::Topo);
+    walk.push(tip);
+    if let Some(base) = stop_base {
+        walk.hide(base);
+    }
+    let mut oids = walk.collect_all()?;
+    if oids.is_empty() {
+        return Ok(());
+    }
+    oids.reverse();
 
-    let ident = IdentResolver::new(repo.config()).resolve_committer(None)?;
-    let now_ts = *ident.when();
-    let mut prev_parent = chain[0].1.parents().first().copied();
-    let mut new_tip = tip;
+    let now_ts = current_local_timestamp();
     let copy_notes = rebase_notes_rewrite_enabled(repo);
+    let mut remap: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut rewritten_pairs: Vec<(ObjectId, ObjectId)> = Vec::new();
 
-    for (old_oid, c) in chain {
+    for old_oid in oids {
+        let c = load_commit_obj(repo.odb(), &old_oid)?;
         let author = if reset_author_date {
             Signature::new(c.author().name(), c.author().email(), now_ts)
         } else {
@@ -4411,7 +4537,11 @@ fn rewrite_rebased_dates(
         } else {
             c.committer().clone()
         };
-        let parents = prev_parent.into_iter().collect();
+        let parents: Vec<ObjectId> = c
+            .parents()
+            .iter()
+            .map(|p| remap.get(p).copied().unwrap_or(*p))
+            .collect();
         let rewritten = Commit::new(
             *c.tree(),
             parents,
@@ -4420,13 +4550,14 @@ fn rewrite_rebased_dates(
             c.extra_headers().to_vec(),
             c.message().to_string(),
         );
-        new_tip = repo.odb().write(ObjectKind::Commit, &rewritten.serialize())?;
-        if copy_notes && old_oid != new_tip {
-            rewritten_pairs.push((old_oid, new_tip));
+        let new_oid = repo.odb().write(ObjectKind::Commit, &rewritten.serialize())?;
+        remap.insert(old_oid, new_oid);
+        if copy_notes && old_oid != new_oid {
+            rewritten_pairs.push((old_oid, new_oid));
         }
-        prev_parent = Some(new_tip);
     }
 
+    let new_tip = remap.get(&tip).copied().unwrap_or(tip);
     if new_tip != tip {
         let action = rebase_reflog_action();
         let head_ref = RefName::from_raw("HEAD");
@@ -4441,6 +4572,442 @@ fn rewrite_rebased_dates(
         }
     }
     Ok(())
+}
+
+// ===========================================================================
+// Rerere, reschedule-failed-exec & Git 2.39.5 CLI autosquash helpers
+// ===========================================================================
+
+fn current_local_timestamp() -> rgit_object::Timestamp {
+    let secs = crate::cli_util::current_unix_seconds();
+    let tz_minutes = crate::cli_util::local_tz_offset_minutes(secs);
+    rgit_object::Timestamp::new(secs, tz_minutes)
+}
+
+fn write_rerere_autoupdate_state(state_dir: &Path, opt: Option<bool>) {
+    let path = state_dir.join(ALLOW_RERERE_AUTOUPDATE_FILE);
+    match opt {
+        Some(true) => {
+            let _ = write_file_atomic(&path, b"--rerere-autoupdate\n");
+        }
+        Some(false) => {
+            let _ = write_file_atomic(&path, b"--no-rerere-autoupdate\n");
+        }
+        None => {
+            let _ = remove_file_if_exists(&path);
+        }
+    }
+}
+
+fn resolve_rerere_autoupdate(config: &Config, state_dir: &Path, cli_opt: Option<bool>) -> bool {
+    if let Some(v) = cli_opt {
+        return v;
+    }
+    if let Ok(Some(raw)) = read_optional_string(&state_dir.join(ALLOW_RERERE_AUTOUPDATE_FILE)) {
+        match raw.trim() {
+            "--rerere-autoupdate" => return true,
+            "--no-rerere-autoupdate" => return false,
+            _ => {}
+        }
+    }
+    config_bool(config, "rerere.autoupdate", false)
+}
+
+fn maybe_reschedule_failed_exec(rm_dir: &Path, res: &mut RebaseResult) -> Result<(), CliError> {
+    if !rm_dir.join(RESCHEDULE_FAILED_EXEC_FILE).is_file() {
+        return Ok(());
+    }
+    let Some(stop_raw) = read_optional_string(&rm_dir.join(RGIT_STOP_REASON_FILE))
+        .ok()
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let stop_line = stop_raw.trim_end_matches(['\r', '\n']);
+    let Some(cmd) = stop_line.strip_prefix("exec ") else {
+        return Ok(());
+    };
+    let todo_path = rm_dir.join("git-rebase-todo");
+    let existing = read_optional_string(&todo_path).ok().flatten().unwrap_or_default();
+    let mut updated = format!("exec {}\n", cmd);
+    updated.push_str(&existing);
+    write_file_atomic(&todo_path, updated.as_bytes())
+        .map_err(|e| CliError::fatal(e.to_string()))?;
+    res.messages.push(
+        "hint: It has been rescheduled; To edit the command before continuing, please\n\
+         hint: edit the todo list first:\n\
+         hint: \n\
+         hint:     git rebase --edit-todo\n\
+         hint:     git rebase --continue"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Computes Git's unwrapped `%s` commit subject by joining non-blank lines in the first
+/// paragraph with single spaces (`t3415` #22).
+fn unwrap_commit_subject(message: &str) -> String {
+    let mut out = String::new();
+    let mut started = false;
+    for raw_line in message.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if started {
+                break;
+            }
+            continue;
+        }
+        if started {
+            out.push(' ');
+        }
+        out.push_str(line);
+        started = true;
+    }
+    out
+}
+
+/// Parses a single leading `fixup! `, `squash! `, or `amend! ` prefix, returning the target
+/// todo command (`"fixup"`, `"squash"`, `"fixup -C"`) and the remaining target text with extra
+/// leading spaces stripped.
+fn parse_autosquash_prefix(subject: &str) -> Option<(&'static str, &str)> {
+    let (action, rest) = if let Some(r) = subject.strip_prefix("fixup! ") {
+        ("fixup", r)
+    } else if let Some(r) = subject.strip_prefix("squash! ") {
+        ("squash", r)
+    } else if let Some(r) = subject.strip_prefix("amend! ") {
+        ("fixup -C", r)
+    } else {
+        return None;
+    };
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((action, trimmed))
+    }
+}
+
+fn is_hex_oid_prefix(s: &str) -> bool {
+    s.len() >= 4 && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Finds the earliest target index `j < idx` matching `items[idx]`'s autosquash prefix,
+/// checking strictly earlier entries ONLY (preventing self-cycles).
+/// Each item is `Option<(hex_oid, unwrapped_subject)>` (`None` for non-pick lines).
+fn find_cli_autosquash_target(
+    items: &[Option<(String, String)>],
+    idx: usize,
+) -> Option<(&'static str, usize)> {
+    let (_, subject) = items[idx].as_ref()?;
+    let (action, after_first) = parse_autosquash_prefix(subject)?;
+
+    let mut after_all = after_first;
+    while let Some((_, next)) = parse_autosquash_prefix(after_all) {
+        after_all = next;
+    }
+
+    // Pass 1: subject prefix match with `after_first` against strictly earlier commits `0..idx`.
+    for (j, entry) in items.iter().enumerate().take(idx) {
+        if let Some((_, earlier_subj)) = entry {
+            if earlier_subj.starts_with(after_first) {
+                return Some((action, j));
+            }
+        }
+    }
+
+    // Pass 2: hex OID prefix match (len >= 4) against ALL earlier commits `0..idx`,
+    // including earlier fixup/squash commits (`t3415` #24 `XZWY`).
+    if is_hex_oid_prefix(after_first) {
+        let needle_lower = after_first.to_ascii_lowercase();
+        let mut matched: Option<usize> = None;
+        let mut ambiguous = false;
+        for (j, entry) in items.iter().enumerate().take(idx) {
+            if let Some((earlier_hex, _)) = entry {
+                if earlier_hex.starts_with(&needle_lower) {
+                    if matched.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    matched = Some(j);
+                }
+            }
+        }
+        if !ambiguous {
+            if let Some(j) = matched {
+                return Some((action, j));
+            }
+        }
+    }
+
+    // Pass 3: chained prefix (`fixup! squash! foo` -> `after_all = "foo"`).
+    if after_all != after_first {
+        for (j, entry) in items.iter().enumerate().take(idx) {
+            if let Some((_, earlier_subj)) = entry {
+                if earlier_subj.starts_with(after_all) {
+                    return Some((action, j));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses a todo line's OID token and trailing suffix when it begins with a commit-pick/squash/fixup
+/// action (`pick`/`p`/`fixup`/`f`/`squash`/`s`, including `fixup -c`/`fixup -C`).
+fn parse_todo_commit_action_line(
+    odb: &Odb,
+    line: &str,
+    allow_squash_fixup: bool,
+) -> Option<(ObjectId, String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed
+        .strip_prefix("pick ")
+        .or_else(|| trimmed.strip_prefix("p "))
+    {
+        r.trim_start()
+    } else if allow_squash_fixup {
+        if let Some(r) = trimmed
+            .strip_prefix("fixup ")
+            .or_else(|| trimmed.strip_prefix("f "))
+        {
+            let r = r.trim_start();
+            r.strip_prefix("-C ")
+                .or_else(|| r.strip_prefix("-c "))
+                .map(str::trim_start)
+                .unwrap_or(r)
+        } else if let Some(r) = trimmed
+            .strip_prefix("squash ")
+            .or_else(|| trimmed.strip_prefix("s "))
+        {
+            r.trim_start()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let token_end = rest
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let token = &rest[..token_end];
+    if token.is_empty() {
+        return None;
+    }
+    let suffix = &rest[token_end..];
+    let oid = match ObjectId::from_hex(token) {
+        Ok(id) => id,
+        Err(_) => match odb.resolve_prefix(token) {
+            Ok(matches) if matches.len() == 1 => matches[0],
+            _ => return None,
+        },
+    };
+    Some((oid, token.to_string(), suffix.to_string()))
+}
+
+/// Restores chronological `pick` lines from a todo list that `rgit-merge-rebase` pre-reordered
+/// because `rebase.autosquash=true` was set in gitconfig (used for explicit `--no-autosquash`
+/// and before running `apply_cli_autosquash_todo`).
+fn restore_chronological_pick_todo(
+    odb: &Odb,
+    todo_text: &str,
+    orig_order: &HashMap<ObjectId, usize>,
+) -> String {
+    let mut commit_lines: Vec<(usize, usize, String)> = Vec::new();
+    let mut other_lines: Vec<String> = Vec::new();
+    let mut has_non_comment_other = false;
+
+    for (seq, line) in todo_text.lines().enumerate() {
+        if let Some((oid, token, suffix)) = parse_todo_commit_action_line(odb, line, true) {
+            let order = orig_order.get(&oid).copied().unwrap_or(usize::MAX);
+            commit_lines.push((order, seq, format!("pick {}{}", token, suffix)));
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                has_non_comment_other = true;
+            }
+            other_lines.push(line.to_string());
+        }
+    }
+
+    if has_non_comment_other || commit_lines.is_empty() {
+        return todo_text.to_string();
+    }
+
+    commit_lines.sort_by_key(|(order, seq, _)| (*order, *seq));
+    let mut out = String::new();
+    for (_, _, line) in commit_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for line in other_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Applies full Git 2.39.5 `--autosquash` reordering over a todo list:
+/// - Unwrapped first-paragraph subject matching (`t3415` #22).
+/// - Hex OID prefix matching against ALL strictly earlier commits including fixup/squash (`t3415` #24).
+/// - Tree DFS preorder attachment for nested fixup-a-fixup (`XZWY`).
+/// - Self-cycle safety (`j < i` strictly).
+/// - `amend!` -> `fixup -C`, `fixup!` -> `fixup`, `squash!` -> `squash`.
+fn apply_cli_autosquash_todo(odb: &Odb, todo_text: &str) -> String {
+    let raw_lines: Vec<&str> = todo_text.lines().collect();
+    let n = raw_lines.len();
+    let mut match_items: Vec<Option<(String, String)>> = Vec::with_capacity(n);
+    let mut pick_parts: Vec<Option<(String, String)>> = Vec::with_capacity(n);
+
+    for &line in &raw_lines {
+        if let Some((oid, token, suffix)) = parse_todo_commit_action_line(odb, line, false) {
+            if let Ok(commit) = load_commit_obj(odb, &oid) {
+                let subj = unwrap_commit_subject(commit.message());
+                match_items.push(Some((oid.to_hex(), subj)));
+                pick_parts.push(Some((token, suffix)));
+                continue;
+            }
+        }
+        match_items.push(None);
+        pick_parts.push(None);
+    }
+
+    let mut rewritten: Vec<String> = raw_lines.iter().map(|s| (*s).to_string()).collect();
+    let mut attached_to: Vec<Option<usize>> = vec![None; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for i in 0..n {
+        if let Some((action, target)) = find_cli_autosquash_target(&match_items, i) {
+            if let Some((ref token, ref suffix)) = pick_parts[i] {
+                rewritten[i] = format!("{} {}{}", action, token, suffix);
+                attached_to[i] = Some(target);
+                children[target].push(i);
+            }
+        }
+    }
+
+    fn emit_dfs(idx: usize, lines: &[String], children: &[Vec<usize>], out: &mut String) {
+        out.push_str(&lines[idx]);
+        out.push('\n');
+        for &child in &children[idx] {
+            emit_dfs(child, lines, children, out);
+        }
+    }
+
+    let mut out = String::new();
+    for i in 0..n {
+        if attached_to[i].is_none() {
+            emit_dfs(i, &rewritten, &children, &mut out);
+        }
+    }
+    out
+}
+
+/// Returns `true` if any commit in the linear range `base..tip` would match an earlier commit
+/// under `--autosquash` (used so no-op/misspelled autosquash preserves original OIDs in `t3415` #6).
+fn commits_would_autosquash(
+    odb: &Odb,
+    base: &ObjectId,
+    tip: &ObjectId,
+) -> Result<bool, CliError> {
+    let mut oids = Vec::new();
+    let mut cur = *tip;
+    while cur != *base {
+        let c = load_commit_obj(odb, &cur)?;
+        let next = if c.parents().len() == 1 {
+            Some(c.parents()[0])
+        } else {
+            None
+        };
+        oids.push((cur, c));
+        match next {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    oids.reverse();
+    let items: Vec<Option<(String, String)>> = oids
+        .into_iter()
+        .map(|(oid, c)| Some((oid.to_hex(), unwrap_commit_subject(c.message()))))
+        .collect();
+    for i in 0..items.len() {
+        if find_cli_autosquash_target(&items, i).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Comments out leading `squash! ` / `fixup! ` / `amend! ` subject lines inside `#2+` sections
+/// of a squash-chain message draft and elides the duplicate blank lines so `strip_merge_msg_comments`
+/// produces exact Git 2.39.5 single-blank-line paragraph separation (`t3415` #4, #5, #7, #9, #10, #13, #18).
+fn comment_autosquash_subjects_in_squash_draft(draft: &str) -> String {
+    if !draft.starts_with("# This is a combination of ") {
+        return draft.to_string();
+    }
+    let lines: Vec<&str> = draft.lines().collect();
+    let mut out = String::with_capacity(draft.len() + 32);
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        out.push_str(line);
+        out.push('\n');
+        i += 1;
+
+        let is_subsequent_msg_header = line.starts_with("# This is the commit message #")
+            && line.ends_with(':');
+        if !is_subsequent_msg_header {
+            continue;
+        }
+
+        // Collect this section up to the next squash-chain header comment (or EOF).
+        let sec_start = i;
+        while i < lines.len()
+            && !lines[i].starts_with("# This is the commit message #")
+            && !lines[i].starts_with("# The commit message #")
+        {
+            i += 1;
+        }
+        let sec = &lines[sec_start..i];
+
+        // Find the first non-blank line in the section.
+        let mut first_non_blank = 0usize;
+        while first_non_blank < sec.len() && sec[first_non_blank].trim().is_empty() {
+            first_non_blank += 1;
+        }
+
+        if first_non_blank < sec.len()
+            && (sec[first_non_blank].starts_with("squash! ")
+                || sec[first_non_blank].starts_with("fixup! ")
+                || sec[first_non_blank].starts_with("amend! "))
+        {
+            // Comment out the autosquash subject line and elide leading blank lines after it
+            // so the single blank line left at the end of the previous section separates paragraphs.
+            out.push_str("# ");
+            out.push_str(sec[first_non_blank]);
+            out.push('\n');
+            let mut body_idx = first_non_blank + 1;
+            while body_idx < sec.len() && sec[body_idx].trim().is_empty() {
+                body_idx += 1;
+            }
+            for &body_line in &sec[body_idx..] {
+                out.push_str(body_line);
+                out.push('\n');
+            }
+        } else {
+            for &sec_line in sec {
+                out.push_str(sec_line);
+                out.push('\n');
+            }
+        }
+    }
+
+    out
 }
 
 // ===========================================================================
@@ -5206,6 +5773,419 @@ mod tests {
                  {OID_C} {OID_C} {IDENT}\tmy-action (finish): returning to refs/heads/conflicts\n"
             )
         );
+    }
+
+    fn make_rebase_test_repo(tag: &str) -> (std::path::PathBuf, Repo) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rgit-rebase-unit-{}-{}-{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gd = dir.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[user]\n\tname = Test User\n\temail = test@example.com\n",
+        )
+        .unwrap();
+        let opts = GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(dir.clone()),
+            ..GlobalOpts::default()
+        };
+        let repo = Repo::open(&opts).unwrap();
+        (dir, repo)
+    }
+
+    fn write_test_commit(
+        odb: &Odb,
+        parents: Vec<ObjectId>,
+        author: Signature,
+        committer: Signature,
+        msg: &str,
+    ) -> ObjectId {
+        let tree = empty_tree_id();
+        let _ = odb.write(ObjectKind::Tree, &[]);
+        let commit = Commit::new(tree, parents, author, committer, Vec::new(), msg.to_string());
+        odb.write(ObjectKind::Commit, &commit.serialize()).unwrap()
+    }
+
+    #[test]
+    fn apply_cli_autosquash_handles_wrapped_nested_xzwy_self_cycle_and_amend() {
+        let (dir, repo) = make_rebase_test_repo("autosquash");
+        let sig = Signature::new(
+            "A U Thor",
+            "author@example.com",
+            rgit_object::Timestamp::new(1_112_911_993, 0),
+        );
+
+        // 1. Wrapped original subject (`To\nfixup` matched by `fixup! To fixup`) + `amend!` -> `fixup -C`
+        let c_wrap = write_test_commit(repo.odb(), vec![], sig.clone(), sig.clone(), "To\nfixup\n");
+        let c_other = write_test_commit(
+            repo.odb(),
+            vec![c_wrap],
+            sig.clone(),
+            sig.clone(),
+            "unrelated commit\n",
+        );
+        let c_fix = write_test_commit(
+            repo.odb(),
+            vec![c_other],
+            sig.clone(),
+            sig.clone(),
+            "fixup!  To fixup\n",
+        );
+        let c_amend = write_test_commit(
+            repo.odb(),
+            vec![c_fix],
+            sig.clone(),
+            sig.clone(),
+            "amend! To fixup\n\nreplacement subject\n",
+        );
+        let c_self = write_test_commit(
+            repo.odb(),
+            vec![c_amend],
+            sig.clone(),
+            sig.clone(),
+            "fixup! self-cycle\n",
+        );
+
+        let todo = format!(
+            "pick {} To fixup\n\
+             pick {} unrelated commit\n\
+             pick {} fixup!  To fixup\n\
+             pick {} amend! To fixup\n\
+             pick {} fixup! self-cycle\n",
+            c_wrap.to_hex(),
+            c_other.to_hex(),
+            c_fix.to_hex(),
+            c_amend.to_hex(),
+            c_self.to_hex(),
+        );
+        let out = apply_cli_autosquash_todo(repo.odb(), &todo);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with(&format!("pick {}", c_wrap.to_hex())));
+        assert!(lines[1].starts_with(&format!("fixup {}", c_fix.to_hex())));
+        assert!(lines[2].starts_with(&format!("fixup -C {}", c_amend.to_hex())));
+        assert!(lines[3].starts_with(&format!("pick {}", c_other.to_hex())));
+        // Self-cycle safety: `fixup! self-cycle` matches no earlier commit so stays `pick`.
+        assert!(lines[4].starts_with(&format!("pick {}", c_self.to_hex())));
+
+        // Verify `restore_chronological_pick_todo` restores original order from pre-reordered todo.
+        let mut orig_order = HashMap::new();
+        for (i, oid) in [c_wrap, c_other, c_fix, c_amend, c_self].iter().enumerate() {
+            orig_order.insert(*oid, i);
+        }
+        let restored = restore_chronological_pick_todo(repo.odb(), &out, &orig_order);
+        let rlines: Vec<&str> = restored.lines().collect();
+        assert!(rlines[0].starts_with(&format!("pick {}", c_wrap.to_hex())));
+        assert!(rlines[1].starts_with(&format!("pick {}", c_other.to_hex())));
+        assert!(rlines[2].starts_with(&format!("pick {}", c_fix.to_hex())));
+        assert!(rlines[3].starts_with(&format!("pick {}", c_amend.to_hex())));
+        assert!(rlines[4].starts_with(&format!("pick {}", c_self.to_hex())));
+
+        // 2. Nested fixup-a-fixup (`t3415` #24 `XZWY`) via OID targeting an earlier `squash!` commit.
+        let c0 = write_test_commit(repo.odb(), vec![], sig.clone(), sig.clone(), "to-fixup\n");
+        let cx = write_test_commit(
+            repo.odb(),
+            vec![c0],
+            sig.clone(),
+            sig.clone(),
+            "squash! to-fixup\n\nX\n",
+        );
+        let cy = write_test_commit(
+            repo.odb(),
+            vec![cx],
+            sig.clone(),
+            sig.clone(),
+            "squash! to-fixup\n\nY\n",
+        );
+        let cz = write_test_commit(
+            repo.odb(),
+            vec![cy],
+            sig.clone(),
+            sig.clone(),
+            &format!("squash! {}\n\nZ\n", cx.to_hex()),
+        );
+        let cw = write_test_commit(
+            repo.odb(),
+            vec![cz],
+            sig.clone(),
+            sig.clone(),
+            &format!("squash! {}\n\nW\n", &cx.to_hex()[..10]),
+        );
+        let todo_xzwy = format!(
+            "pick {} to-fixup\n\
+             pick {} squash! to-fixup\n\
+             pick {} squash! to-fixup\n\
+             pick {} squash! X\n\
+             pick {} squash! X2\n",
+            c0.to_hex(),
+            cx.to_hex(),
+            cy.to_hex(),
+            cz.to_hex(),
+            cw.to_hex(),
+        );
+        let out_xzwy = apply_cli_autosquash_todo(repo.odb(), &todo_xzwy);
+        let xlines: Vec<&str> = out_xzwy.lines().collect();
+        assert_eq!(xlines.len(), 5);
+        assert!(xlines[0].starts_with(&format!("pick {}", c0.to_hex())));
+        assert!(xlines[1].starts_with(&format!("squash {}", cx.to_hex())));
+        assert!(xlines[2].starts_with(&format!("squash {}", cz.to_hex())));
+        assert!(xlines[3].starts_with(&format!("squash {}", cw.to_hex())));
+        assert!(xlines[4].starts_with(&format!("squash {}", cy.to_hex())));
+
+        // 3. `commits_would_autosquash` returns false for misspelled target and true on match.
+        let c_miss = write_test_commit(
+            repo.odb(),
+            vec![c0],
+            sig.clone(),
+            sig.clone(),
+            "squash! to-fixup-misspelled\n",
+        );
+        assert!(!commits_would_autosquash(repo.odb(), &c0, &c_miss).unwrap());
+        assert!(commits_would_autosquash(repo.odb(), &c0, &cw).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_autosquash_subjects_produces_git_squash_message() {
+        let draft = "\
+# This is a combination of 3 commits.
+# This is the 1st commit message:
+
+first commit
+
+# This is the commit message #2:
+
+squash! first
+
+extra para for first
+
+# This is the commit message #3:
+
+squash! deadbeef
+
+second extra para
+";
+        let commented = comment_autosquash_subjects_in_squash_draft(draft);
+        assert!(commented.contains("# squash! first\n"));
+        assert!(commented.contains("# squash! deadbeef\n"));
+        let stripped = rgit_merge_rebase::sequencer::strip_merge_msg_comments(&commented, '#');
+        assert_eq!(
+            stripped,
+            "first commit\n\nextra para for first\n\nsecond extra para\n"
+        );
+
+        // Subject-only squash commit (no body) leaves only the 1st commit message.
+        let subject_only = "\
+# This is a combination of 2 commits.
+# This is the 1st commit message:
+
+first commit
+
+# This is the commit message #2:
+
+fixup! first
+
+";
+        let stripped_only = rgit_merge_rebase::sequencer::strip_merge_msg_comments(
+            &comment_autosquash_subjects_in_squash_draft(subject_only),
+            '#',
+        );
+        assert_eq!(stripped_only, "first commit\n");
+
+        // Non-squash draft (e.g. reword) is returned untouched.
+        let reword = "squash! keep me verbatim\n\nbody\n";
+        assert_eq!(comment_autosquash_subjects_in_squash_draft(reword), reword);
+    }
+
+    #[test]
+    fn rerere_autoupdate_persistence_and_reschedule_failed_exec() {
+        let (dir, repo) = make_rebase_test_repo("rerere-reschedule");
+        let state_dir = dir.join(".git/rebase-merge");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // Default: no file, config false -> false
+        assert!(!resolve_rerere_autoupdate(repo.config(), &state_dir, None));
+
+        // Persisted `--rerere-autoupdate` overrides config=false; CLI overrides persisted state.
+        write_rerere_autoupdate_state(&state_dir, Some(true));
+        assert!(resolve_rerere_autoupdate(repo.config(), &state_dir, None));
+        assert!(!resolve_rerere_autoupdate(repo.config(), &state_dir, Some(false)));
+
+        // Persisted `--no-rerere-autoupdate` overrides config=true.
+        let cfg_true = Config::parse("[rerere]\n\tautoUpdate = true\n").unwrap();
+        write_rerere_autoupdate_state(&state_dir, Some(false));
+        assert!(!resolve_rerere_autoupdate(&cfg_true, &state_dir, None));
+
+        // Clearing state falls back to config.
+        write_rerere_autoupdate_state(&state_dir, None);
+        assert!(resolve_rerere_autoupdate(&cfg_true, &state_dir, None));
+
+        // Reschedule failed exec: inactive without marker file.
+        let todo_path = state_dir.join("git-rebase-todo");
+        fs::write(&todo_path, "pick 1111111 next\n").unwrap();
+        fs::write(state_dir.join(RGIT_STOP_REASON_FILE), "exec false\n").unwrap();
+        let mut res = RebaseResult {
+            head: None,
+            stopped: true,
+            messages: Vec::new(),
+        };
+        maybe_reschedule_failed_exec(&state_dir, &mut res).unwrap();
+        assert_eq!(fs::read_to_string(&todo_path).unwrap(), "pick 1111111 next\n");
+        assert!(res.messages.is_empty());
+
+        // Active with marker file: prepends failed exec and appends Git 2.39.5 hint.
+        fs::write(state_dir.join(RESCHEDULE_FAILED_EXEC_FILE), "1\n").unwrap();
+        maybe_reschedule_failed_exec(&state_dir, &mut res).unwrap();
+        assert_eq!(
+            fs::read_to_string(&todo_path).unwrap(),
+            "exec false\npick 1111111 next\n"
+        );
+        assert!(res
+            .messages
+            .iter()
+            .any(|m| m.contains("has been rescheduled")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_rebased_dates_rewrites_merge_dag_and_root() {
+        let (dir, repo) = make_rebase_test_repo("dag-dates");
+        let author_sig = Signature::new(
+            "A U Thor",
+            "author@example.com",
+            rgit_object::Timestamp::new(923_020_400, 330), // +0530
+        );
+        let committer_sig = Signature::new(
+            "C O Mitter",
+            "committer@example.com",
+            rgit_object::Timestamp::new(1_112_911_993, -420), // -0700
+        );
+
+        let c_root = write_test_commit(
+            repo.odb(),
+            vec![],
+            author_sig.clone(),
+            committer_sig.clone(),
+            "root\n",
+        );
+        let c_left = write_test_commit(
+            repo.odb(),
+            vec![c_root],
+            author_sig.clone(),
+            committer_sig.clone(),
+            "left\n",
+        );
+        let c_right = write_test_commit(
+            repo.odb(),
+            vec![c_root],
+            author_sig.clone(),
+            committer_sig.clone(),
+            "right\n",
+        );
+        let c_merge = write_test_commit(
+            repo.odb(),
+            vec![c_left, c_right],
+            author_sig.clone(),
+            committer_sig.clone(),
+            "merge left and right\n",
+        );
+        repo.refs()
+            .update(&RefName::from_raw("HEAD"), &c_merge, None, Some("init"))
+            .unwrap();
+
+        // 1. `--committer-date-is-author-date` from `--root` (`stop_base = None`).
+        rewrite_rebased_dates(&repo, None, c_merge, true, false).unwrap();
+        let new_tip = repo.refs().read_head().unwrap().id().unwrap();
+        assert_ne!(new_tip, c_merge);
+        let new_merge = load_commit_obj(repo.odb(), &new_tip).unwrap();
+        assert_eq!(new_merge.parents().len(), 2);
+        assert_eq!(new_merge.committer().when(), new_merge.author().when());
+        assert_eq!(new_merge.committer().when().tz_minutes(), 330);
+        let new_left = load_commit_obj(repo.odb(), &new_merge.parents()[0]).unwrap();
+        let new_right = load_commit_obj(repo.odb(), &new_merge.parents()[1]).unwrap();
+        assert_eq!(new_left.parents()[0], new_right.parents()[0]);
+        let new_root_oid = new_left.parents()[0];
+        let new_root = load_commit_obj(repo.odb(), &new_root_oid).unwrap();
+        assert_eq!(new_root.committer().when(), new_root.author().when());
+
+        // 2. `--reset-author-date --committer-date-is-author-date` above `stop_base = Some(new_root_oid)`.
+        rewrite_rebased_dates(&repo, Some(new_root_oid), new_tip, true, true).unwrap();
+        let tip2 = repo.refs().read_head().unwrap().id().unwrap();
+        let merge2 = load_commit_obj(repo.odb(), &tip2).unwrap();
+        assert_eq!(merge2.parents().len(), 2);
+        assert_ne!(merge2.author().when().seconds(), 923_020_400);
+        assert_eq!(merge2.committer().when(), merge2.author().when());
+        let left2 = load_commit_obj(repo.odb(), &merge2.parents()[0]).unwrap();
+        // `new_root_oid` was hidden (`stop_base`), so its OID and original +0530 date are untouched.
+        assert_eq!(left2.parents()[0], new_root_oid);
+        let root_after = load_commit_obj(repo.odb(), &new_root_oid).unwrap();
+        assert_eq!(root_after.author().when().seconds(), 923_020_400);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_fixup_amend_and_reword_cli_parsing_with_autosquash_fixup_c() {
+        let (dir, repo) = make_rebase_test_repo("fixup-amend-cli");
+        let opts = GlobalOpts {
+            git_dir: Some(dir.join(".git")),
+            work_tree: Some(dir.clone()),
+            ..GlobalOpts::default()
+        };
+        let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Initial commit via CLI.
+        fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        crate::cmd::worktree::run(&opts, "add", &v(&["a.txt"])).unwrap();
+        crate::cmd::commit::cmd_commit(&opts, &v(&["-m", "base subject"])).unwrap();
+        let base_oid = repo.refs().read_head().unwrap().id().unwrap();
+
+        // `--fixup=amend:` / `--fixup=reword:` reject `-m` per Git 2.39.5 (`t3437` / `t7500`).
+        let err_a =
+            crate::cmd::commit::cmd_commit(&opts, &v(&["--fixup=amend:HEAD", "-m", "x"]))
+                .unwrap_err();
+        assert!(err_a.message.contains("--fixup:amend"));
+        let err_r =
+            crate::cmd::commit::cmd_commit(&opts, &v(&["--fixup=reword:HEAD", "-m", "x"]))
+                .unwrap_err();
+        assert!(err_r.message.contains("--fixup:reword"));
+
+        // Valid `--fixup=reword:HEAD` with non-interactive editor creates an `amend! base subject` commit.
+        let mut opts_reword = opts.clone();
+        opts_reword
+            .config_overrides
+            .push(("core.editor".to_string(), Some(":".to_string())));
+        crate::cmd::commit::cmd_commit(&opts_reword, &v(&["--fixup=reword:HEAD"])).unwrap();
+        let amend_oid = repo.refs().read_head().unwrap().id().unwrap();
+        let amend_commit = load_commit_obj(repo.odb(), &amend_oid).unwrap();
+        assert_eq!(amend_commit.subject(), "amend! base subject");
+
+        // Autosquash turns the `amend!` commit into `fixup -C`.
+        let todo = format!(
+            "pick {} base subject\npick {} amend! base subject\n",
+            base_oid.to_hex(),
+            amend_oid.to_hex()
+        );
+        let reordered = apply_cli_autosquash_todo(repo.odb(), &todo);
+        let lines: Vec<&str> = reordered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with(&format!("pick {}", base_oid.to_hex())));
+        assert!(lines[1].starts_with(&format!("fixup -C {}", amend_oid.to_hex())));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
