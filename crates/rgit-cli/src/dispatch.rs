@@ -57,6 +57,7 @@ pub const COMMANDS: &[&str] = &[
     "help",
     "index-pack",
     "init",
+    "init-db",
     "log",
     "ls-files",
     "ls-remote",
@@ -468,7 +469,8 @@ pub fn route_builtin(
 ) -> Option<Result<i32, CliError>> {
     match command {
         // Setup, config, ignore/attributes & metadata plumbing
-        "init" | "config" | "var" | "version" | "help" | "for-each-repo" | "check-ignore"
+        "init" | "init-db" | "config" | "var" | "version" | "help" | "for-each-repo"
+        | "check-ignore"
         | "check-attr" | "stripspace" => Some(cmd::setup::run(opts, command, args)),
 
         // Reference plumbing

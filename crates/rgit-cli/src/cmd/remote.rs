@@ -8,8 +8,9 @@
 use crate::cli_util::CliError;
 use crate::cmd::diff_userdiff::PosixRegex;
 use crate::cmd::pack::Trace2ProgressGuard;
+use crate::cmd::fetch::cmd_fetch;
 use crate::cmd::transport::{
-    absolutize_path, cmd_fetch, config_bool, default_fetch_remote_name, effective_client_protocol,
+    absolutize_path, config_bool, default_fetch_remote_name, effective_client_protocol,
     is_ancestor_in_odb, is_remote_configured, list_all_remotes, matches_ls_remote_pattern,
     protocol_from_config, resolve_local_repo_path, resolve_remote_spec, short_ref_display,
     upload_pack_is_strict, version_cmp, HideRefsMatcher, LegacyRemoteSpec,

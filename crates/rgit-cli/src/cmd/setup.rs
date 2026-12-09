@@ -31,7 +31,7 @@ use std::path::{Component, Path, PathBuf};
 /// Dispatches setup and metadata plumbing subcommands.
 pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, CliError> {
     match command {
-        "init" => cmd_init(opts, args),
+        "init" | "init-db" => cmd_init(opts, args),
         "config" => cmd_config(opts, args),
         "var" => cmd_var(opts, args),
         "version" => cmd_version(args),
