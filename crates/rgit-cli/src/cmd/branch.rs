@@ -2,9 +2,10 @@
 //! resolution and ref formatting (`--format`, `-v`, `-vv`, `--sort`).
 
 use crate::cli_util::{abbrev_oid, peel_to_commit, resolve_rev, CliError, IdentResolver};
+use crate::cmd::commit::merge_cleanup_mode;
 use crate::cmd::merge::{
     cleanup_message, comment_char_from_config, compare_version_refname, compute_ahead_behind,
-    glob_match_pattern, read_file_or_stdin, resolve_cleanup_mode, CleanupMode,
+    glob_match_pattern, read_file_or_stdin,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -2151,7 +2152,7 @@ pub(crate) fn cmd_tag(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
     let is_annotated = annotated || !messages.is_empty();
     let final_msg = if is_annotated {
         let raw = messages.join("\n\n");
-        let mode = resolve_cleanup_mode(repo.config(), cleanup.as_deref(), CleanupMode::Strip)?;
+        let mode = merge_cleanup_mode(repo.config(), cleanup.as_deref())?;
         Some(cleanup_message(&raw, mode, comment_char_from_config(repo.config())))
     } else {
         None

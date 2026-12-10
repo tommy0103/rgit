@@ -15,7 +15,13 @@
 //! - Stash, commit-message cleanup/trailer, and reset primitives stay in
 //!   [`crate::cmd::stash`], [`crate::cmd::commit`], and
 //!   [`crate::cmd::reset`]; `pull` reuses them through the merge/rebase hooks
-//!   instead of duplicating commit or worktree logic here.
+//!   instead of duplicating commit or worktree logic here. In particular the
+//!   merge path validates and resolves `--cleanup` with the single
+//!   `cmd::commit` cleanup grammar (`default` maps to `strip` for merges) and
+//!   routes `--signoff` through `cmd::trailer::append_signoff_bytes`.
+//! - `--autostash` / `--no-autostash` stay tri-state ([`PullInvocation::autostash`]):
+//!   unset defers to `merge.autostash` (merge path) or `rebase.autostash` (rebase
+//!   path), while an explicit flag always overrides the configuration.
 //! - [`crate::cmd::transport`] keeps the shared transfer foundation and only
 //!   delegates the `"pull"` command name to [`cmd_pull`].
 //!
@@ -1005,6 +1011,12 @@ mod tests {
         assert!(PullInvocation::parse(&s(&["--cleanup", "bogus"])).is_err());
         let ok = PullInvocation::parse(&s(&["--cleanup=whitespace"])).unwrap();
         assert_eq!(ok.cleanup.as_deref(), Some("whitespace"));
+        // Uppercase and the caller-independent `default` value are validated with the
+        // same grammar the merge path later uses, so they cannot fail after fetch.
+        let upper = PullInvocation::parse(&s(&["--cleanup=WHITESPACE"])).unwrap();
+        assert_eq!(upper.cleanup.as_deref(), Some("WHITESPACE"));
+        let default = PullInvocation::parse(&s(&["--cleanup=DEFAULT"])).unwrap();
+        assert_eq!(default.cleanup.as_deref(), Some("DEFAULT"));
     }
 
     #[test]

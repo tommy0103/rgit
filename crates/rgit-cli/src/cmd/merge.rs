@@ -2,16 +2,29 @@
 //! `merge`, `merge-file`, `merge-tree`, `merge-recursive`, `merge-recursive-ours`,
 //! `merge-recursive-theirs`, `reset`, `branch`, `tag`, `stash`, `rerere`, plus the
 //! `merge_after_fetch` composition hook for `pull`.
+//!
+//! ## Message & option invariants
+//! - [`PullMergeOpts::autostash`] is tri-state: `None` follows `merge.autostash`,
+//!   while `Some(true)` / `Some(false)` from `--autostash` / `--no-autostash`
+//!   always wins (see [`resolve_merge_autostash`]).
+//! - Commit-message cleanup uses the single `cmd::commit` resolver via
+//!   [`merge_cleanup_mode`], which maps the caller-independent `Default` value
+//!   to `Strip`; this module does not parse cleanup spellings itself.
+//! - `Signed-off-by:` trailers are produced only by
+//!   [`crate::cmd::trailer::append_signoff_bytes`], so merge/pull bytes match
+//!   `git commit --signoff` exactly.
 
 use crate::cli_util::{
     abbrev_oid, build_pathspec, checkout_tree_case_aware, peel_to_commit, resolve_rev, CliError,
     IdentResolver,
 };
+use crate::cmd::commit::{merge_cleanup_mode, CleanupMode};
 use crate::cmd::diff::{render_tree_diff, DiffCliOpts};
 use crate::cmd::merge_ort::{
     apply_merge_to_worktree_cli, ensure_merge_worktree_safe, merge_commits_cli, merge_trees_cli,
     parse_cli_merge_opts,
 };
+use crate::cmd::trailer::{append_signoff_bytes, TrailerConfig};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_hash_zlib::Sha1;
@@ -152,28 +165,6 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
 // Shared helpers
 // ===========================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CleanupMode {
-    Strip,
-    Whitespace,
-    Verbatim,
-    Scissors,
-}
-
-pub(crate) fn resolve_cleanup_mode(config: &Config, explicit: Option<&str>, default_mode: CleanupMode) -> Result<CleanupMode, CliError> {
-    let raw = explicit
-        .map(str::to_string)
-        .or_else(|| config.get("commit.cleanup"));
-    match raw.as_deref() {
-        None | Some("default") => Ok(default_mode),
-        Some("strip") => Ok(CleanupMode::Strip),
-        Some("whitespace") => Ok(CleanupMode::Whitespace),
-        Some("verbatim") => Ok(CleanupMode::Verbatim),
-        Some("scissors") => Ok(CleanupMode::Scissors),
-        Some(other) => Err(CliError::fatal(format!("Invalid cleanup mode {}", other))),
-    }
-}
-
 pub(crate) fn comment_char_from_config(config: &Config) -> char {
     config
         .get("core.commentchar")
@@ -183,6 +174,12 @@ pub(crate) fn comment_char_from_config(config: &Config) -> char {
 }
 
 pub(crate) fn cleanup_message(raw: &str, mode: CleanupMode, comment_char: char) -> String {
+    // Merge/tag treat an unspecified (`default`) cleanup as `strip`; `commit` keeps the
+    // editor-dependent default. The parser itself lives only in `cmd::commit`.
+    let mode = match mode {
+        CleanupMode::Default => CleanupMode::Strip,
+        other => other,
+    };
     if mode == CleanupMode::Verbatim {
         return raw.to_string();
     }
@@ -222,30 +219,19 @@ pub(crate) fn cleanup_message(raw: &str, mode: CleanupMode, comment_char: char) 
     }
 }
 
-fn append_signoff(msg: &str, committer: &Signature) -> String {
-    let trailer = format!("Signed-off-by: {} <{}>", committer.name(), committer.email());
-    if msg.lines().any(|l| l.trim() == trailer) {
-        return msg.to_string();
-    }
-    let mut out = msg.trim_end_matches('\n').to_string();
-    if !out.is_empty() {
-        // Check if last paragraph already looks like trailers.
-        let last_para = out.rsplit("\n\n").next().unwrap_or("");
-        let has_trailers = !last_para.is_empty()
-            && last_para.lines().all(|l| {
-                l.contains(": ")
-                    && l.split_once(": ")
-                        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-            });
-        if has_trailers {
-            out.push('\n');
-        } else {
-            out.push_str("\n\n");
-        }
-    }
-    out.push_str(&trailer);
-    out.push('\n');
-    out
+/// Appends the committer's `Signed-off-by:` trailer through the canonical
+/// [`crate::cmd::trailer`] implementation so merge/pull commit bytes stay
+/// identical to `git commit --signoff` and `git cherry-pick -s`.
+fn append_merge_signoff(repo: &Repo, msg: &str) -> Result<String, CliError> {
+    let committer = IdentResolver::new(repo.config()).resolve_committer(None)?;
+    let sob = format!(
+        "Signed-off-by: {} <{}>",
+        committer.name(),
+        committer.email()
+    );
+    let cfg = TrailerConfig::from_config(repo.config());
+    let signed = append_signoff_bytes(msg.as_bytes(), &sob, &cfg, false);
+    Ok(String::from_utf8_lossy(&signed).into_owned())
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
@@ -942,13 +928,8 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         ));
     }
 
-    // Determine autostash setting.
-    let use_autostash = req.autostash.unwrap_or_else(|| {
-        repo.config()
-            .get_bool("merge.autostash")
-            .and_then(|r| r.ok())
-            .unwrap_or(false)
-    });
+    // Determine autostash setting: CLI tri-state wins, otherwise `merge.autostash`.
+    let use_autostash = resolve_merge_autostash(repo.config(), req.autostash);
 
     if use_autostash {
         maybe_create_merge_autostash(repo, req.quiet)?;
@@ -1511,14 +1492,13 @@ fn finish_merge_continue(
     }
 
     let raw_msg = fs::read_to_string(gd.join("MERGE_MSG")).unwrap_or_else(|_| "Merge\n".to_string());
-    let mode = resolve_cleanup_mode(repo.config(), cleanup_arg, CleanupMode::Strip)?;
+    let mode = merge_cleanup_mode(repo.config(), cleanup_arg)?;
     let mut msg = cleanup_message(&raw_msg, mode, comment_char_from_config(repo.config()));
     if msg.is_empty() {
         return Err(CliError::fatal("Aborting commit due to empty commit message."));
     }
     if signoff {
-        let committer = IdentResolver::new(repo.config()).resolve_committer(None)?;
-        msg = append_signoff(&msg, &committer);
+        msg = append_merge_signoff(repo, &msg)?;
     }
 
     let tree_oid = idx.write_tree(repo.odb())?;
@@ -1707,11 +1687,10 @@ fn build_merge_commit_message(
         }
     }
 
-    let mode = resolve_cleanup_mode(repo.config(), req.cleanup.as_deref(), CleanupMode::Strip)?;
+    let mode = merge_cleanup_mode(repo.config(), req.cleanup.as_deref())?;
     let mut msg = cleanup_message(&raw, mode, comment_char_from_config(repo.config()));
     if req.signoff {
-        let committer = IdentResolver::new(repo.config()).resolve_committer(None)?;
-        msg = append_signoff(&msg, &committer);
+        msg = append_merge_signoff(repo, &msg)?;
     }
     Ok(msg)
 }
@@ -1796,6 +1775,20 @@ fn create_commit_object(
     let commit = Commit::new(tree_oid, parents, author, committer, Vec::new(), message.to_string());
     let oid = repo.odb().write(ObjectKind::Commit, &commit.serialize())?;
     Ok(oid)
+}
+
+/// Resolves the tri-state merge autostash flag.
+///
+/// An explicit `--autostash` / `--no-autostash` always wins; only when the CLI
+/// leaves the flag unset does `merge.autostash` participate. A malformed config
+/// value falls back to `false`, matching Git's boolean-config parsing.
+fn resolve_merge_autostash(config: &Config, explicit: Option<bool>) -> bool {
+    explicit.unwrap_or_else(|| {
+        config
+            .get_bool("merge.autostash")
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+    })
 }
 
 fn maybe_create_merge_autostash(repo: &Repo, quiet: bool) -> Result<(), CliError> {
@@ -3333,6 +3326,143 @@ mod tests {
         assert_eq!(run(&opts, "rerere", &v(&["clear"])).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn merge_request_for_shortlog(
+        head: ObjectId,
+        log_count: Option<usize>,
+        signoff: bool,
+    ) -> MergeRequest {
+        MergeRequest {
+            ff_mode: FfMode::Allow,
+            squash: false,
+            no_commit: false,
+            messages: Vec::new(),
+            strategy: None,
+            strategy_opts: Vec::new(),
+            allow_unrelated_histories: false,
+            signoff,
+            show_stat: None,
+            log_count,
+            overwrite_ignore: false,
+            cleanup: None,
+            autostash: None,
+            rerere_autoupdate: None,
+            into_name: None,
+            reflog_action: None,
+            quiet: true,
+            verbose: false,
+            heads: vec![(head, "side".to_string(), None)],
+        }
+    }
+
+    #[test]
+    fn merge_shortlog_limits_and_verbatim_dollar_subjects() {
+        let root = make_test_repo("merge-shortlog");
+        let opts = opts_for(&root);
+        let base = commit_file(&opts, &root, "base.txt", "base\n", "base");
+        checkout_branch(&opts, &["-b", "side"]);
+        commit_file(&opts, &root, "one.txt", "1\n", "one $HOME");
+        commit_file(&opts, &root, "two.txt", "2\n", "two cost $5");
+        let tip = commit_file(&opts, &root, "three.txt", "3\n", "three `cmd` $PATH");
+        checkout_branch(&opts, &["main"]);
+        let repo = Repo::open(&opts).unwrap();
+
+        let subjects = ["one $HOME", "two cost $5", "three `cmd` $PATH"];
+        let logged_subjects = |msg: &str| -> Vec<String> {
+            msg.lines()
+                .filter_map(|line| line.strip_prefix("  "))
+                .filter(|line| *line != "...")
+                .map(str::to_string)
+                .collect()
+        };
+
+        // `--log=2`: only two subject lines plus Git's ellipsis marker.
+        let two = build_merge_commit_message(
+            &repo,
+            &base,
+            &merge_request_for_shortlog(tip, Some(2), false),
+        )
+        .unwrap();
+        assert_eq!(two.lines().next(), Some("Merge branch 'side'"));
+        assert_eq!(two.matches("\n* side:\n").count(), 1);
+        let two_subjects = logged_subjects(&two);
+        assert_eq!(two_subjects.len(), 2, "unexpected shortlog: {two}");
+        for subject in &two_subjects {
+            assert!(
+                subjects.contains(&subject.as_str()),
+                "subject must be copied verbatim (including `$`): {subject:?}"
+            );
+        }
+        assert!(two.contains("  ...\n"), "expected truncation marker: {two}");
+
+        // `--log` defaults to 20, which is enough for all three commits here.
+        let many = build_merge_commit_message(
+            &repo,
+            &base,
+            &merge_request_for_shortlog(tip, Some(20), false),
+        )
+        .unwrap();
+        let many_subjects = logged_subjects(&many);
+        assert_eq!(many_subjects.len(), 3, "unexpected shortlog: {many}");
+        assert!(!many.contains("\n  ...\n"));
+        for subject in subjects {
+            assert!(
+                many_subjects.iter().any(|s| s == subject),
+                "subject must be preserved byte-for-byte: {subject:?}"
+            );
+        }
+
+        // `--no-log` disables the shortlog entirely.
+        let none = build_merge_commit_message(
+            &repo,
+            &base,
+            &merge_request_for_shortlog(tip, Some(0), false),
+        )
+        .unwrap();
+        assert!(!none.contains("* side:"));
+        assert!(logged_subjects(&none).is_empty(), "unexpected shortlog: {none}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_signoff_uses_canonical_trailer_bytes() {
+        let root = make_test_repo("merge-signoff");
+        let opts = opts_for(&root);
+        let base = commit_file(&opts, &root, "base.txt", "base\n", "base");
+        checkout_branch(&opts, &["-b", "side"]);
+        let tip = commit_file(&opts, &root, "side.txt", "side\n", "side change");
+        checkout_branch(&opts, &["main"]);
+        let repo = Repo::open(&opts).unwrap();
+
+        let msg = build_merge_commit_message(
+            &repo,
+            &base,
+            &merge_request_for_shortlog(tip, Some(0), true),
+        )
+        .unwrap();
+        assert_eq!(
+            msg,
+            "Merge branch 'side'\n\nSigned-off-by: Test User <test@example.com>\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_autostash_tristate_precedence() {
+        let cfg_true = Config::parse("[merge]\n\tautostash = true\n").unwrap();
+        assert!(resolve_merge_autostash(&cfg_true, None));
+        assert!(!resolve_merge_autostash(&cfg_true, Some(false)));
+
+        let cfg_false = Config::parse("[merge]\n\tautostash = false\n").unwrap();
+        assert!(!resolve_merge_autostash(&cfg_false, None));
+        assert!(resolve_merge_autostash(&cfg_false, Some(true)));
+
+        let cfg_unset = Config::new();
+        assert!(!resolve_merge_autostash(&cfg_unset, None));
+        assert!(resolve_merge_autostash(&cfg_unset, Some(true)));
     }
 
     #[test]

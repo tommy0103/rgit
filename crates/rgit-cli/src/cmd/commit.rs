@@ -1890,22 +1890,48 @@ fn assemble_commit_message(
     })
 }
 
+/// Parses a caller-independent cleanup mode value.
+///
+/// `None`, an empty string and `default` all yield [`CleanupMode::Default`], so
+/// callers decide which concrete mode their command treats as the default.
+/// Values are trimmed and matched case-insensitively, matching `git commit`,
+/// `git merge`/`git pull`, and `git tag` (so a value accepted by the `pull`
+/// parser can never fail later during merge-message cleanup).
+pub(crate) fn parse_cleanup_mode(raw: Option<&str>) -> Result<CleanupMode, CliError> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()) {
+        None => Ok(CleanupMode::Default),
+        Some(s) => match s.as_str() {
+            "default" | "" => Ok(CleanupMode::Default),
+            "strip" => Ok(CleanupMode::Strip),
+            "whitespace" => Ok(CleanupMode::Whitespace),
+            "verbatim" => Ok(CleanupMode::Verbatim),
+            "scissors" => Ok(CleanupMode::Scissors),
+            other => Err(CliError::fatal(format!("Invalid cleanup mode {}", other))),
+        },
+    }
+}
+
 pub(crate) fn resolve_cleanup_mode(
     config: &Config,
     explicit: Option<&str>,
 ) -> Result<CleanupMode, CliError> {
     let raw = explicit
         .map(str::to_string)
-        .or_else(|| config.get("commit.cleanup"))
-        .unwrap_or_else(|| "default".to_string());
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "default" | "" => Ok(CleanupMode::Default),
-        "strip" => Ok(CleanupMode::Strip),
-        "whitespace" => Ok(CleanupMode::Whitespace),
-        "verbatim" => Ok(CleanupMode::Verbatim),
-        "scissors" => Ok(CleanupMode::Scissors),
-        other => Err(CliError::fatal(format!("Invalid cleanup mode {}", other))),
-    }
+        .or_else(|| config.get("commit.cleanup"));
+    parse_cleanup_mode(raw.as_deref())
+}
+
+/// Resolves cleanup for commands whose unspecified mode means `strip`
+/// (`merge`, `pull --no-rebase`, and annotated tags). This is a thin adapter
+/// over [`resolve_cleanup_mode`], so the cleanup grammar exists exactly once.
+pub(crate) fn merge_cleanup_mode(
+    config: &Config,
+    explicit: Option<&str>,
+) -> Result<CleanupMode, CliError> {
+    Ok(match resolve_cleanup_mode(config, explicit)? {
+        CleanupMode::Default => CleanupMode::Strip,
+        other => other,
+    })
 }
 
 pub(crate) fn clean_commit_message_bytes(
@@ -2097,6 +2123,57 @@ mod tests {
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cleanup_mode_is_case_insensitive_and_default_independent() {
+        assert_eq!(parse_cleanup_mode(None).unwrap(), CleanupMode::Default);
+        assert_eq!(parse_cleanup_mode(Some("")).unwrap(), CleanupMode::Default);
+        assert_eq!(
+            parse_cleanup_mode(Some(" Default ")).unwrap(),
+            CleanupMode::Default
+        );
+        assert_eq!(parse_cleanup_mode(Some("STRIP")).unwrap(), CleanupMode::Strip);
+        assert_eq!(
+            parse_cleanup_mode(Some("Whitespace")).unwrap(),
+            CleanupMode::Whitespace
+        );
+        assert_eq!(
+            parse_cleanup_mode(Some("VERBATIM")).unwrap(),
+            CleanupMode::Verbatim
+        );
+        assert_eq!(
+            parse_cleanup_mode(Some("Scissors")).unwrap(),
+            CleanupMode::Scissors
+        );
+        assert!(parse_cleanup_mode(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn merge_cleanup_mode_maps_default_to_strip_and_accepts_uppercase() {
+        let cfg = Config::parse("[commit]\n\tcleanup = whitespace\n").unwrap();
+        assert_eq!(
+            merge_cleanup_mode(&cfg, None).unwrap(),
+            CleanupMode::Whitespace
+        );
+        assert_eq!(
+            merge_cleanup_mode(&cfg, Some("DEFAULT")).unwrap(),
+            CleanupMode::Strip
+        );
+        assert_eq!(
+            merge_cleanup_mode(&cfg, Some(" Scissors ")).unwrap(),
+            CleanupMode::Scissors
+        );
+        let empty = Config::new();
+        assert_eq!(
+            merge_cleanup_mode(&empty, Some("STRIP")).unwrap(),
+            CleanupMode::Strip
+        );
+        assert_eq!(
+            merge_cleanup_mode(&empty, None).unwrap(),
+            CleanupMode::Strip
+        );
+        assert!(merge_cleanup_mode(&empty, Some("invalid")).is_err());
     }
 
     #[test]
