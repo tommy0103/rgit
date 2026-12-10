@@ -13,7 +13,7 @@
 //! - `server_lazy_fetch_allowed()` mirrors `upload-pack`, which internally defaults the
 //!   variable to `1`: it is disabled unless `GIT_NO_LAZY_FETCH` is explicitly present and
 //!   falsey (`0` re-enables). The two policies must never be collapsed into one.
-//! - `Command::new` stays in [`crate::ssh`]. A configured `remote.<name>.uploadpack` is
+//! - All subprocess creation stays in [`crate::ssh`]. A configured `remote.<name>.uploadpack` is
 //!   executed through [`run_program`] or [`run_shell`] with inherited stderr and a non-zero
 //!   exit is surfaced as an error; no local `git` implementation is ever spawned.
 //! - Every object-filter interpretation goes through [`crate::filter::ObjectFilter`]; this

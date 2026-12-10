@@ -15,7 +15,7 @@
 //!   carries the full draft; `.git/rebase-merge/rgit-squash-prev` snapshots the pre-step chain so
 //!   `--skip` and a no-change `--continue` roll the dropped step (message segment and flags) back
 //!   out before finalizing.
-//! - `TodoCommand::Exec` NEVER spawns a subprocess (`Command::new` is forbidden). It invokes
+//! - `TodoCommand::Exec` NEVER spawns a subprocess (process creation is forbidden). It invokes
 //!   the caller-provided `exec_hook` callback when present, or stops cleanly with
 //!   [`RebaseStopReason::Exec`] so the CLI/caller can run the command and resume with
 //!   `rebase_continue`.
