@@ -10,6 +10,7 @@ pub mod blame;
 pub mod blame_engine;
 pub mod blame_fuzzy;
 pub mod branch;
+pub mod bundle;
 pub mod cat_file;
 pub mod checkout;
 pub mod cherry_pick;

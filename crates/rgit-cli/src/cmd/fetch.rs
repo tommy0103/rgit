@@ -52,6 +52,7 @@
 //! aligned with transport execution while leaving fetch connectivity untouched.
 
 use crate::cli_util::CliError;
+use crate::cmd::bundle::{bundle_path_from_url, materialize_bundle_repo, TempBundleRepo};
 use crate::cmd::pack_idx::{self, CliPackIndex};
 use crate::cmd::transport::{
     absolutize_path, collect_object_graph, collect_object_issues, config_bool, current_branch_short,
@@ -822,7 +823,11 @@ impl FetchSpecPlan {
         if named_remote {
             if let Some(remote) = Remote::from_config(&config, &target)? {
                 if let Some(url) = remote.effective_fetch_url(&config) {
-                    let resolved = resolve_local_url_if_local(&url, false)?;
+                    // A bundle file is not a Git directory; leave it verbatim so the
+                    // bundle-aware fetch path can materialize it later instead of
+                    // failing repository discovery here.
+                    let resolved = resolve_local_url_if_local(&url, false)
+                        .unwrap_or_else(|_| url.clone());
                     if resolved != url {
                         config.add_command_override(
                             &format!("remote.{}.url", target),
@@ -833,7 +838,8 @@ impl FetchSpecPlan {
                 }
             }
         } else {
-            resolved_url = resolve_local_url_if_local(&target, false)?;
+            resolved_url = resolve_local_url_if_local(&target, false)
+                .unwrap_or_else(|_| target.clone());
 
             // A raw URL never auto-follows tags (configured remotes do). Model that
             // internal named remote so transport's tag mode becomes `None`, while
@@ -1315,11 +1321,37 @@ pub(crate) fn run_single_fetch(
         tag_keyword && !no_tags,
         fopts.protocol,
     )?;
-    let eff_config = plan.config.clone();
+    let mut eff_config = plan.config.clone();
     fopts.refspecs = plan.transport_refspecs();
     let fetch_target = plan.target.clone();
     let resolved_fetch_url = plan.resolved_url.clone();
     let display_url = plan.display_url.clone();
+
+    // Bundle origin: materialize the bundle as a temporary bare repository and point this
+    // fetch's remote URL at it. Reusing the ordinary fetch engine then applies configured
+    // refspecs, FETCH_HEAD rules and object installation exactly as for a local remote.
+    let _bundle_temp: Option<TempBundleRepo> =
+        match bundle_path_from_url(&resolved_fetch_url) {
+            Some(bundle_path) => {
+                let default_branch = crate::cmd::setup::default_branch_name(&eff_config);
+                let temp = materialize_bundle_repo(
+                    &bundle_path,
+                    &default_branch,
+                    Some(&repo.odb().objects_dir()),
+                )?;
+                let temp_url = temp.path().to_string_lossy().into_owned();
+                eff_config.add_command_override(
+                    &format!("remote.{}.url", fetch_target),
+                    Some(&temp_url),
+                );
+                Some(temp)
+            }
+            None => None,
+        };
+    let local_source_url = match &_bundle_temp {
+        Some(temp) => temp.path().to_string_lossy().into_owned(),
+        None => resolved_fetch_url.clone(),
+    };
 
     // Capture tracing state before transport installs packs/refs so the projection
     // reports the wants Git would have sent for this fetch (`t5503`).
@@ -1372,7 +1404,7 @@ pub(crate) fn run_single_fetch(
         let quickfetch_roots = LocalQuickfetch::selected_roots(&report.head_entries);
         if let Some(quickfetch) = LocalQuickfetch::open(
             repo.odb(),
-            &resolved_fetch_url,
+            &local_source_url,
             quickfetch_roots,
         )? {
             if let Err(err) = quickfetch.run() {
@@ -1434,7 +1466,7 @@ pub(crate) fn run_single_fetch(
     // Restore source-side symbolic refs (e.g. `refs/remotes/origin/HEAD`) after the fetcher
     // installed their concrete targets: the wire advertises them as direct OIDs (t5535).
     if !fopts.dry_run {
-        if let Some(source) = open_local_transfer_repo(&resolved_fetch_url, &[])? {
+        if let Some(source) = open_local_transfer_repo(&local_source_url, &[])? {
             preserve_fetched_symbolic_refs(repo.refs(), &source.refs, &plan.active_specs)?;
         }
     }

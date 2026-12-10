@@ -12,6 +12,7 @@
 //! reference/alternates hardening build on this module in sibling work.
 
 use crate::cli_util::{empty_tree_oid, CliError};
+use crate::cmd::bundle::{is_bundle_source, materialize_bundle_repo, TempBundleRepo};
 use crate::cmd::transport::{
     absolutize_path, check_local_clone_safe_directory, copy_template_dir, is_valid_git_repo_path,
     protocol_from_config, resolve_local_repo_with_worktree, upload_pack_is_strict,
@@ -22,7 +23,7 @@ use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteO
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{repack, Odb, RepackOptions};
 use rgit_refs_config::repo::resolve_common_dir;
-use rgit_refs_config::{Head, RefStore, RefValue, RepoPaths};
+use rgit_refs_config::{Head, RefName, RefStore, RefValue, RepoPaths};
 use rgit_transport::{
     clone, default_clone_dir, parse_url, rewrite_url_with_config, CloneOptions, Url,
 };
@@ -114,6 +115,22 @@ fn find_scp_colon(s: &str) -> Option<usize> {
         return None;
     }
     Some(colon_pos)
+}
+
+/// Derives the default destination directory for a bundle source: Git strips a
+/// trailing `.bundle` suffix (never the path used to open the bundle itself) and
+/// appends `.git` for `--bare`.
+fn guess_bundle_dir_name(path: &Path, is_bare: bool) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let base = name.strip_suffix(".bundle").unwrap_or(name);
+    if base.is_empty() {
+        return None;
+    }
+    if is_bare && !base.ends_with(".git") {
+        Some(format!("{}.git", base))
+    } else {
+        Some(base.to_string())
+    }
 }
 
 fn extract_host_from_authority(authority: &str) -> String {
@@ -475,10 +492,27 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     let effective_url = rewrite_url_with_config(raw_url, &cfg, false);
     let parsed_url = parse_url(&effective_url)?;
 
+    // Bundle sources are detected by file content, never by a `.bundle` suffix: both
+    // `git clone dir/b3` and `git clone b4` resolve to the same reader path.
+    let bundle_path = match &parsed_url {
+        Url::Local { path } | Url::File { path } => {
+            let p = PathBuf::from(path);
+            if is_bundle_source(&p) {
+                Some(p)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
     let dest_str = if let Some(d) = positional.get(1) {
         d.clone()
     } else {
-        guess_clone_dir_name(raw_url, bare)
+        bundle_path
+            .as_deref()
+            .and_then(|p| guess_bundle_dir_name(p, bare))
+            .or_else(|| guess_clone_dir_name(raw_url, bare))
             .or_else(|| {
                 let base = default_clone_dir(&parsed_url)?;
                 if bare && !base.ends_with(".git") {
@@ -514,7 +548,22 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     // Resolve local source repository via upstream `enter_repo` priority and enforce
     // `safe.directory` ownership checks BEFORE creating the destination directory.
     let strict_upload_pack = upload_pack_is_strict(upload_pack_exec.as_deref());
-    let (clone_source_url, desired_stored_url, resolved_local_git_dir) = match &parsed_url {
+    let default_branch = crate::cmd::setup::default_branch_name(&cfg);
+    let bundle_source: Option<TempBundleRepo> = match bundle_path.as_deref() {
+        Some(bp) => Some(materialize_bundle_repo(bp, &default_branch, None)?),
+        None => None,
+    };
+    let (clone_source_url, desired_stored_url, resolved_local_git_dir) =
+        if let Some(ref bsrc) = bundle_source {
+            let temp_str = bsrc.path().to_string_lossy().into_owned();
+            let stored = bundle_path
+                .as_deref()
+                .map(absolutize_path)
+                .transpose()?
+                .map(|p| p.to_string_lossy().into_owned());
+            (temp_str.clone(), stored, Some(temp_str))
+        } else {
+            match &parsed_url {
         Url::Local { path } => {
             let (gd, wt) = resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
             let abs_gd = absolutize_path(&gd)?;
@@ -544,7 +593,8 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             )
         }
         _ => (raw_url.to_string(), None, None),
-    };
+            }
+        };
 
     // Resolve `--shared` / `--reference` / `--reference-if-able`.
     let mut effective_reference = reference;
@@ -850,6 +900,21 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             return Err(err);
         }
     };
+
+    // Bundle clone: `rgit_transport::clone` sees a temporary bare repository, so when the
+    // chosen default branch is absent from the bundle it may have attached `HEAD` to the
+    // first concrete branch. Restore the contract: an unborn default branch and no local
+    // branches copied from the bundle's non-default heads.
+    if let Some(ref bsrc) = bundle_source {
+        if !bsrc.head_exists {
+            if let Ok(local_heads) = refs.list("refs/heads/") {
+                for entry in local_heads {
+                    let _ = refs.delete(entry.name(), None);
+                }
+            }
+        }
+        refs.set_symbolic(&RefName::from_raw("HEAD"), &bsrc.head_ref, None)?;
+    }
 
     // Populate working tree and index for non-bare clones unless `-n` / `--no-checkout`.
     // Matches upstream Git's `JUNK_LEAVE_REPO`: once repository cloning has succeeded,

@@ -874,7 +874,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     Ok(0)
 }
 
-fn default_branch_name(config: &Config) -> String {
+pub(crate) fn default_branch_name(config: &Config) -> String {
     default_branch_name_with_source(config).0
 }
 

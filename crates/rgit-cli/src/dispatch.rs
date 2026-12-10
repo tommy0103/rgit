@@ -24,6 +24,7 @@ pub const COMMANDS: &[&str] = &[
     "bisect",
     "blame",
     "branch",
+    "bundle",
     "cat-file",
     "check-attr",
     "check-ignore",
@@ -544,6 +545,9 @@ pub fn route_builtin(
         | "pull" | "upload-pack" | "receive-pack" | "upload-archive" | "archive" | "shell" => {
             Some(cmd::transport::run(opts, command, args))
         }
+
+        // Bundle v2 creation/consumption (shares the transport-adjacent pack plumbing)
+        "bundle" => Some(cmd::bundle::run(opts, args)),
 
         _ => None,
     }

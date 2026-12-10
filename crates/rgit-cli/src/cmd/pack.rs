@@ -14,7 +14,7 @@ use rgit_hash_zlib::{crc32, deflate_zlib, CompressionLevel, InflateStream, Sha1}
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::delta::{create_delta, DeltaIndex};
 use rgit_odb_pack::{
-    fsck, unpack_objects, FsckOptions, Odb, PackWriterOptions, UnpackObjectsOptions,
+    fsck, unpack_objects, FsckOptions, Odb, PackWriter, PackWriterOptions, UnpackObjectsOptions,
 };
 use rgit_refs_config::{Config, RefStore, RefValue, RepoPaths};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -447,6 +447,32 @@ fn collect_reachable_objects_excluding(
     }
 
     Ok((ordered, hints))
+}
+
+/// Writes a pack containing every object reachable from `positive` but not from `negative`.
+///
+/// This is the shared reachability walker for `git pack-objects` and `git bundle create`:
+/// it reuses [`PackObjectSource::open`] (healthy [`Repo`] fast path plus tolerant `.idx` v1
+/// fallback) and [`collect_reachable_objects_excluding`] (path hints included) instead of
+/// growing a second traversal. The finished `.pack` path is returned; callers stream it
+/// into their destination and own cleanup of `out_dir`.
+pub(crate) fn write_pack_for_bundle(
+    opts: &GlobalOpts,
+    positive: &[ObjectId],
+    negative: &[ObjectId],
+    out_dir: &Path,
+) -> Result<PathBuf, CliError> {
+    let no_chdir = opts_without_chdirs(opts);
+    let source = PackObjectSource::open(&no_chdir)?;
+    let (oids, hints) = collect_reachable_objects_excluding(&source, positive, negative)?;
+    let mut writer = PackWriter::new(out_dir, PackWriterOptions::default());
+    for oid in &oids {
+        let (kind, payload) = source
+            .read_object(oid)?
+            .ok_or_else(|| CliError::fatal(format!("missing object {}", oid)))?;
+        writer.add_with_path_hint(kind, *oid, &payload, hints.get(oid).map(|h| h.as_slice()))?;
+    }
+    Ok(writer.finish()?.pack_path)
 }
 
 // ============================================================================

@@ -9,9 +9,9 @@
 //! individual commands import. `clone` orchestration lives in
 //! [`crate::cmd::clone`], `fetch` / `fetch-pack` in [`crate::cmd::fetch`], remote
 //! management and `ls-remote` in [`crate::cmd::remote`], push in
-//! [`crate::cmd::push`], `pull` composition in [`crate::cmd::pull`], and the
-//! server-side wire commands plus archive helpers in
-//! [`crate::cmd::wire_server`]. The [`run`] dispatcher below only delegates
+//! [`crate::cmd::push`], `pull` composition in [`crate::cmd::pull`], bundle v2
+//! creation/consumption in [`crate::cmd::bundle`], and the server-side wire
+//! commands plus archive helpers in [`crate::cmd::wire_server`]. The [`run`] dispatcher below only delegates
 //! command names to those owners.
 
 use crate::cli_util::CliError;
