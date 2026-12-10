@@ -19,6 +19,11 @@
 //!   the caller-provided `exec_hook` callback when present, or stops cleanly with
 //!   [`RebaseStopReason::Exec`] so the CLI/caller can run the command and resume with
 //!   `rebase_continue`.
+//! - `RebaseOptions::strategy` / `strategy_options` are persisted in `rgit-opts`. Built-in
+//!   names keep the in-process merge engines; any other name calls
+//!   [`RebaseCallbacks::custom_merge`] for pick/squash/merge steps. That hook owns the
+//!   worktree/index, so the library adopts its result and never replays an in-process merge
+//!   or worktree application over it.
 //! - Generated todo lines spell commit ids with an unambiguous `%h` abbreviation honoring
 //!   `core.abbrev` (default 7), and append ` # empty` to pick/squash/fixup lines whose tree
 //!   equals the first parent's tree (including `--allow-empty` commits). `--autosquash`
@@ -128,6 +133,15 @@ pub struct RebaseOptions {
     /// reflog resolution; `upstream` is still used for patch-id deduplication.
     /// `None` preserves the historical upstream/`--fork-point` behavior.
     pub range_base: Option<ObjectId>,
+    /// Explicit merge strategy (`-s` / `--strategy`).
+    ///
+    /// Built-in names ([`is_builtin_merge_strategy`]) run through the existing in-process
+    /// merge engines. Any other name is executed through the caller-provided
+    /// [`RebaseCallbacks::custom_merge`] hook so CLI pipelines can spawn `git-merge-<name>`.
+    pub strategy: Option<String>,
+    /// Merge strategy options (`-X` / `--strategy-option`) forwarded verbatim to a
+    /// custom-strategy helper. Persisted so `--continue` replays the same helper argv.
+    pub strategy_options: Vec<String>,
 }
 
 /// Result of a rebase run.
@@ -172,6 +186,24 @@ pub enum RebaseStopReason {
     },
 }
 
+/// Description of a custom merge-strategy invocation requested by a rebase step.
+///
+/// The CLI attaches a hook that resolves `git-merge-<strategy>` on `PATH`, runs it with
+/// `[--<option>]... <bases>... -- HEAD <remotes>...`, and snapshots the resulting index.
+#[derive(Clone, Debug)]
+pub struct CustomMergeRequest {
+    /// Custom strategy name (without the `git-merge-` prefix).
+    pub strategy: String,
+    /// `-X` options passed as `--<option>`.
+    pub options: Vec<String>,
+    /// Merge-base commit OIDs passed before `--`.
+    pub bases: Vec<ObjectId>,
+    /// Label for the current side (always `HEAD` for rebase steps).
+    pub head_label: String,
+    /// `(commit-oid, refname)` pairs for the merged heads.
+    pub remotes: Vec<(ObjectId, String)>,
+}
+
 /// Pure-Rust caller hooks for interactive rebase operations (`-i`, `reword`, `squash`,
 /// `fixup -c`, `merge -c`, and `exec`).
 ///
@@ -195,6 +227,12 @@ pub struct RebaseCallbacks<'a> {
     pub message_editor: Option<Box<dyn FnMut(&str) -> Result<String> + 'a>>,
     /// Pure-Rust handler for `exec <cmd>` instructions.
     pub exec_hook: Option<Box<dyn FnMut(&str) -> Result<bool> + 'a>>,
+    /// External custom merge-strategy hook (`git rebase -s <name>`).
+    ///
+    /// When the persisted strategy is not built-in, every replay/merge step calls this
+    /// hook with the merge bases and merged heads. The returned [`MergeResult`] must
+    /// carry the strategy-owned index (and tree when the merge is clean).
+    pub custom_merge: Option<Box<dyn FnMut(&CustomMergeRequest) -> Result<MergeResult> + 'a>>,
 }
 
 impl<'a> RebaseCallbacks<'a> {
@@ -227,6 +265,15 @@ impl<'a> RebaseCallbacks<'a> {
         F: FnMut(&str) -> Result<bool> + 'a,
     {
         self.exec_hook = Some(Box::new(f));
+        self
+    }
+
+    /// Sets the external custom merge-strategy hook (`-s <custom>`).
+    pub fn with_custom_merge<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&CustomMergeRequest) -> Result<MergeResult> + 'a,
+    {
+        self.custom_merge = Some(Box::new(f));
         self
     }
 }
@@ -2371,6 +2418,67 @@ struct StepOutcome {
     stopped: bool,
 }
 
+/// Built-in merge strategies that are implemented in-process.
+///
+/// This is the single source of truth for the built-in set; CLI predicates delegate here so
+/// there is never a second literal list to drift.
+pub fn is_builtin_merge_strategy(name: &str) -> bool {
+    matches!(
+        name,
+        "ort" | "recursive" | "resolve" | "octopus" | "ours" | "subtree"
+    )
+}
+
+/// Result of one replay-step merge plus whether an external strategy owned the worktree.
+#[derive(Debug)]
+struct StepMerge {
+    result: MergeResult,
+    /// True when [`RebaseCallbacks::custom_merge`] produced `result`; the helper already
+    /// updated the worktree/index, so callers must not replay an in-process merge over it.
+    external: bool,
+}
+
+/// Runs the persisted strategy for one replay step.
+///
+/// Built-in strategies (and the default `ort`) use `builtin`, preserving the existing
+/// in-process merge behavior. A non-built-in name calls the caller's
+/// [`RebaseCallbacks::custom_merge`] hook with the merge bases/remotes; if no hook was
+/// installed the helper is reported as missing with Git's exact message.
+fn run_rebase_merge<F>(
+    callbacks: &mut RebaseCallbacks<'_>,
+    opts: &PersistedRebaseOpts,
+    bases: Vec<ObjectId>,
+    remotes: Vec<(ObjectId, String)>,
+    builtin: F,
+) -> Result<StepMerge>
+where
+    F: FnOnce() -> Result<MergeResult>,
+{
+    if let Some(strategy) = opts.strategy.as_deref() {
+        if !is_builtin_merge_strategy(strategy) {
+            let hook = callbacks.custom_merge.as_mut().ok_or_else(|| {
+                Error::Refused(format!("Could not find merge strategy '{}'.", strategy))
+            })?;
+            let request = CustomMergeRequest {
+                strategy: strategy.to_string(),
+                options: opts.strategy_options.clone(),
+                bases,
+                head_label: "HEAD".to_string(),
+                remotes,
+            };
+            let result = hook(&request)?;
+            return Ok(StepMerge {
+                result,
+                external: true,
+            });
+        }
+    }
+    Ok(StepMerge {
+        result: builtin()?,
+        external: false,
+    })
+}
+
 /// Executes `pick`, `reword`, or `edit`.
 #[allow(clippy::too_many_arguments)]
 fn execute_pick_like_step(
@@ -2416,16 +2524,29 @@ fn execute_pick_like_step(
         // Whitespace mode is noted; standard ort merge preserves exact lines.
     }
 
-    let mut merge_res = merge_trees(
-        odb,
-        parent_tree.as_ref(),
-        &head_tree,
-        orig_commit.tree(),
-        &merge_opts,
+    let StepMerge {
+        result: mut merge_res,
+        external,
+    } = run_rebase_merge(
+        callbacks,
+        opts,
+        orig_commit.parents().first().copied().into_iter().collect(),
+        vec![(commit_oid, merge_opts.theirs_label.clone())],
+        || {
+            merge_trees(
+                odb,
+                parent_tree.as_ref(),
+                &head_tree,
+                orig_commit.tree(),
+                &merge_opts,
+            )
+        },
     )?;
 
     if merge_res.status == MergeStatus::Conflicts {
-        apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+        if !external {
+            apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+        }
         *index = merge_res.index.clone();
         let conflict_paths = collect_conflict_paths(&merge_res);
         let merge_msg = format_conflict_merge_msg(orig_commit.message(), &conflict_paths);
@@ -2477,8 +2598,11 @@ fn execute_pick_like_step(
         return Ok(StepOutcome { stopped: false });
     }
 
-    // Apply resulting tree to working tree and index.
-    apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+    // Apply resulting tree to working tree and index. A custom strategy already owns both
+    // (the hook ran `git-merge-<name>` from the worktree top), so only adopt its index.
+    if !external {
+        apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+    }
     *index = merge_res.index;
 
     // Prepare commit message (handling `reword` and `--signoff`).
@@ -2677,16 +2801,29 @@ fn execute_squash_like_step(
     merge_opts.theirs_label = format!("{} ({})", short_oid(&commit_oid), orig_commit.subject());
     merge_opts.ignore_whitespace = opts.ignore_whitespace;
 
-    let mut merge_res = merge_trees(
-        odb,
-        parent_tree.as_ref(),
-        head_commit.tree(),
-        orig_commit.tree(),
-        &merge_opts,
+    let StepMerge {
+        result: mut merge_res,
+        external,
+    } = run_rebase_merge(
+        callbacks,
+        opts,
+        orig_commit.parents().first().copied().into_iter().collect(),
+        vec![(commit_oid, merge_opts.theirs_label.clone())],
+        || {
+            merge_trees(
+                odb,
+                parent_tree.as_ref(),
+                head_commit.tree(),
+                orig_commit.tree(),
+                &merge_opts,
+            )
+        },
     )?;
 
     if merge_res.status == MergeStatus::Conflicts {
-        apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+        if !external {
+            apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+        }
         *index = merge_res.index.clone();
         let conflict_paths = collect_conflict_paths(&merge_res);
         let merge_msg = format_conflict_merge_msg(orig_commit.message(), &conflict_paths);
@@ -2722,7 +2859,9 @@ fn execute_squash_like_step(
         .tree
         .ok_or_else(|| Error::Other("merge_trees returned clean status without tree".to_string()))?;
 
-    apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+    if !external {
+        apply_merge_to_worktree(repo, odb, &mut merge_res)?;
+    }
     *index = merge_res.index;
 
     // The step merged cleanly; its pre-step snapshot is no longer needed by `--skip`.
@@ -2874,6 +3013,7 @@ fn execute_merge_step(
     // Perform 2-way (or sequential octopus) merge of `head_oid` with each merged parent.
     let mut cur_tree = *load_commit(odb, &head_oid)?.tree();
     let mut final_merge_res: Option<MergeResult> = None;
+    let mut final_merge_external = false;
 
     for (idx, &theirs_oid) in parent_oids.iter().skip(1).enumerate() {
         let mut merge_opts = MergeOptions::default();
@@ -2882,21 +3022,41 @@ fn execute_merge_step(
         merge_opts.theirs_label = head_specs[idx].to_string();
         merge_opts.ignore_whitespace = opts.ignore_whitespace;
 
-        let merge_res = if idx == 0 {
-            merge_commits(odb, &head_oid, &theirs_oid, &merge_opts)?
-        } else {
-            let base_oid = merge_base(odb, &head_oid, &theirs_oid)?;
-            let base_tree = match base_oid {
-                Some(b) => Some(*load_commit(odb, &b)?.tree()),
-                None => None,
-            };
-            let theirs_tree = *load_commit(odb, &theirs_oid)?.tree();
-            merge_trees(odb, base_tree.as_ref(), &cur_tree, &theirs_tree, &merge_opts)?
-        };
+        let base_oid = merge_base(odb, &head_oid, &theirs_oid)?;
+        let StepMerge {
+            result: merge_res,
+            external,
+        } = run_rebase_merge(
+            callbacks,
+            opts,
+            base_oid.into_iter().collect(),
+            vec![(theirs_oid, head_specs[idx].to_string())],
+            || {
+                if idx == 0 {
+                    merge_commits(odb, &head_oid, &theirs_oid, &merge_opts)
+                } else {
+                    let base_tree = match base_oid {
+                        Some(b) => Some(*load_commit(odb, &b)?.tree()),
+                        None => None,
+                    };
+                    let theirs_tree = *load_commit(odb, &theirs_oid)?.tree();
+                    merge_trees(
+                        odb,
+                        base_tree.as_ref(),
+                        &cur_tree,
+                        &theirs_tree,
+                        &merge_opts,
+                    )
+                }
+            },
+        )?;
 
         if merge_res.status == MergeStatus::Conflicts {
             let mut mres = merge_res;
-            apply_merge_to_worktree(repo, odb, &mut mres)?;
+            // External strategies own the worktree/index; never overwrite their conflict state.
+            if !external {
+                apply_merge_to_worktree(repo, odb, &mut mres)?;
+            }
             *index = mres.index.clone();
 
             let msg_text = build_merge_commit_message(
@@ -2949,11 +3109,15 @@ fn execute_merge_step(
             MergeStatus::Unrelated | MergeStatus::Conflicts => unreachable!(),
         };
         final_merge_res = Some(merge_res);
+        final_merge_external = external;
     }
 
     if let Some(mut mres) = final_merge_res {
         if mres.tree.is_some() {
-            apply_merge_to_worktree(repo, odb, &mut mres)?;
+            // External strategies already staged their result; adopt it without replaying.
+            if !final_merge_external {
+                apply_merge_to_worktree(repo, odb, &mut mres)?;
+            }
             *index = mres.index;
         }
     }
@@ -3578,6 +3742,8 @@ struct PersistedRebaseOpts {
     force: bool,
     whitespace: Option<String>,
     ignore_whitespace: bool,
+    strategy: Option<String>,
+    strategy_options: Vec<String>,
 }
 
 impl PersistedRebaseOpts {
@@ -3588,6 +3754,8 @@ impl PersistedRebaseOpts {
             force: opts.force,
             whitespace: opts.whitespace.clone(),
             ignore_whitespace: opts.ignore_whitespace,
+            strategy: opts.strategy.clone(),
+            strategy_options: opts.strategy_options.clone(),
         }
     }
 
@@ -3605,6 +3773,12 @@ impl PersistedRebaseOpts {
         ));
         if let Some(ref ws) = self.whitespace {
             out.push_str(&format!("whitespace={}\n", ws));
+        }
+        if let Some(ref strategy) = self.strategy {
+            out.push_str(&format!("strategy={}\n", strategy));
+        }
+        for option in &self.strategy_options {
+            out.push_str(&format!("strategy_option={}\n", option));
         }
         write_file_atomic(
             &RebaseMergeState::dir(git_dir).join(RGIT_REBASE_OPTS_FILE),
@@ -3626,6 +3800,10 @@ impl PersistedRebaseOpts {
                     "force" => opts.force = v == "1",
                     "ignore_whitespace" => opts.ignore_whitespace = v == "1",
                     "whitespace" if !v.is_empty() => opts.whitespace = Some(v.to_string()),
+                    "strategy" if !v.is_empty() => opts.strategy = Some(v.to_string()),
+                    "strategy_option" if !v.is_empty() => {
+                        opts.strategy_options.push(v.to_string())
+                    }
                     _ => {}
                 }
             }
@@ -4459,6 +4637,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    fn clean_merge_result() -> MergeResult {
+        MergeResult {
+            status: MergeStatus::Clean,
+            tree: Some(ObjectId::null()),
+            index: Index::new(),
+            conflicts: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn persisted_strategy_and_options_roundtrip_for_continue() {
+        let git_dir = temp_dir("persist-strategy");
+        std::fs::create_dir_all(RebaseMergeState::dir(&git_dir)).unwrap();
+        let opts = PersistedRebaseOpts {
+            signoff: true,
+            strategy: Some("funny".to_string()),
+            strategy_options: vec!["opt".to_string(), "foo=bar".to_string()],
+            ..Default::default()
+        };
+        opts.write(&git_dir).unwrap();
+        let restored = PersistedRebaseOpts::read(&git_dir).unwrap();
+        assert_eq!(restored.strategy.as_deref(), Some("funny"));
+        assert_eq!(restored.strategy_options, vec!["opt", "foo=bar"]);
+        assert!(restored.signoff);
+        let _ = std::fs::remove_dir_all(&git_dir);
+    }
+
+    #[test]
+    fn run_rebase_merge_dispatches_only_non_builtin_strategies() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let base = ObjectId::null();
+        let remote = ObjectId::null();
+
+        // No strategy (and a built-in name) keeps the in-process closure untouched.
+        let mut cb = RebaseCallbacks::new().with_custom_merge(|_| {
+            panic!("custom hook must not run for built-in strategies")
+        });
+        let called = Cell::new(false);
+        let opts = PersistedRebaseOpts::default();
+        let step = run_rebase_merge(&mut cb, &opts, vec![base], vec![(remote, "r".into())], || {
+            called.set(true);
+            Ok(clean_merge_result())
+        })
+        .unwrap();
+        assert!(called.get());
+        assert!(!step.external);
+
+        for builtin in ["ort", "recursive", "resolve", "octopus", "ours", "subtree"] {
+            let opts = PersistedRebaseOpts {
+                strategy: Some(builtin.to_string()),
+                ..Default::default()
+            };
+            let step = run_rebase_merge(&mut cb, &opts, Vec::new(), Vec::new(), || {
+                Ok(clean_merge_result())
+            })
+            .unwrap();
+            assert!(!step.external, "{builtin} must stay in-process");
+        }
+
+        // A non-built-in name receives the exact merge request and is marked external.
+        let seen: Rc<RefCell<Vec<CustomMergeRequest>>> = Rc::new(RefCell::new(Vec::new()));
+        let seen_hook = Rc::clone(&seen);
+        let mut cb = RebaseCallbacks::new().with_custom_merge(move |req| {
+            seen_hook.borrow_mut().push(req.clone());
+            Ok(clean_merge_result())
+        });
+        let opts = PersistedRebaseOpts {
+            strategy: Some("funny".to_string()),
+            strategy_options: vec!["opt".to_string(), "foo".to_string()],
+            ..Default::default()
+        };
+        let step = run_rebase_merge(
+            &mut cb,
+            &opts,
+            vec![base],
+            vec![(remote, "refs/heads/topic".to_string())],
+            || panic!("built-in merge must not run for a custom strategy"),
+        )
+        .unwrap();
+        assert!(step.external);
+        let requests = seen.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].strategy, "funny");
+        assert_eq!(requests[0].options, vec!["opt", "foo"]);
+        assert_eq!(requests[0].bases, vec![base]);
+        assert_eq!(requests[0].head_label, "HEAD");
+        assert_eq!(requests[0].remotes, vec![(remote, "refs/heads/topic".to_string())]);
+
+        // Without a hook a custom strategy reports Git's exact missing-helper error.
+        let mut no_hook = RebaseCallbacks::new();
+        let err = run_rebase_merge(&mut no_hook, &opts, Vec::new(), Vec::new(), || {
+            panic!("built-in merge must not run for a custom strategy")
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Refused(ref msg) if msg == "Could not find merge strategy 'funny'."
+        ));
     }
 
     struct TestRepo {

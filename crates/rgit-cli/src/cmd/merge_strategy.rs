@@ -32,11 +32,11 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// Built-in strategy names that must run in-process and never reach this module.
+///
+/// Delegates to [`rgit_merge_rebase::is_builtin_merge_strategy`], the single source of
+/// truth shared with the library rebase engine, so there is never a second literal list.
 pub(crate) fn is_builtin_strategy(name: &str) -> bool {
-    matches!(
-        name,
-        "ort" | "recursive" | "resolve" | "octopus" | "ours" | "subtree"
-    )
+    rgit_merge_rebase::is_builtin_merge_strategy(name)
 }
 
 /// Resolves `git-merge-<name>` on `PATH`, returning an absolute launch path when possible.
@@ -106,6 +106,23 @@ pub(crate) fn run_custom_strategy(
         .to_path_buf();
 
     run_executable(&program, &argv, Some(&cwd), &env, ProgramIo::INHERIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_builtin_strategy;
+
+    #[test]
+    fn builtin_predicate_delegates_to_library() {
+        for name in ["ort", "recursive", "resolve", "octopus", "ours", "subtree"] {
+            assert!(is_builtin_strategy(name), "{name} must be built-in");
+            assert!(rgit_merge_rebase::is_builtin_merge_strategy(name));
+        }
+        for name in ["funny", "test", "merge-recursive", "ORT", ""] {
+            assert!(!is_builtin_strategy(name), "{name} must be external");
+            assert!(!rgit_merge_rebase::is_builtin_merge_strategy(name));
+        }
+    }
 }
 
 /// Reloads the strategy-owned `.git/index` and adopts its staged tree when it is clean.

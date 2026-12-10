@@ -26,6 +26,9 @@
 //!   on a non-zero/conflicted result it never re-applies a merge and writes only stop metadata.
 //! - `rgit-cli-strategy` / `rgit-cli-strategy-opts` persist the external strategy and `-X`
 //!   options so `--continue`/`--skip` replay the remaining picks through the same helper.
+//! - Interactive/`-r` rebase attaches `RebaseCallbacks::custom_merge`, which calls the same
+//!   [`crate::cmd::merge_strategy::run_replay_strategy`] helper; the library persists
+//!   `strategy=` / `strategy_option=` in `.git/rebase-merge/rgit-opts` for `--continue`.
 
 use crate::cli_util::{
     abbrev_oid, apply_smudge_filters_to_worktree, checkout_tree_case_aware,
@@ -59,9 +62,9 @@ use rgit_merge_rebase::{
     apply_merge_to_worktree, compute_commit_patch_id, format_todo, merge_blobs, merge_trees,
     rebase_abort, rebase_continue_with_callbacks, rebase_edit_todo, rebase_quit,
     rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, stash_apply,
-    stash_drop, stash_push_with_options, stash_store, BlobMergeOptions, MergeOptions, MergeResult,
-    MergeStatus, RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason, StashPushOptions,
-    TodoItem,
+    stash_drop, stash_push_with_options, stash_store, BlobMergeOptions, CustomMergeRequest,
+    MergeOptions, MergeResult, MergeStatus, RebaseCallbacks, RebaseOptions, RebaseResult,
+    RebaseStopReason, StashPushOptions, TodoItem,
 };
 use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tree};
 use rgit_odb_pack::Odb;
@@ -146,6 +149,8 @@ pub fn rebase_after_fetch(
         keep_empty: false,
         update_refs: config_update_refs,
         range_base: opts.range_base,
+        strategy: opts.strategy.clone(),
+        strategy_options: opts.strategy_options.clone(),
     };
 
     let onto_name = opts.onto.unwrap_or(*upstream).to_hex();
@@ -1175,6 +1180,8 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         keep_empty: keep_became_empty,
         update_refs: eff_update_refs,
         range_base: None,
+        strategy: strategy.clone(),
+        strategy_options: strategy_options.clone(),
     };
 
     let cli_ctx = RebaseRunContext {
@@ -1979,6 +1986,12 @@ fn execute_rebase_start_with_prestash(
             callbacks = callbacks.with_exec_hook(move |cmd| {
                 run_rebase_exec_command(&wt, cmd)
                     .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+            });
+        }
+        {
+            let repo_for_strategy: &Repo = repo;
+            callbacks = callbacks.with_custom_merge(move |req| {
+                run_rebase_custom_strategy(repo_for_strategy, req)
             });
         }
 
@@ -3347,6 +3360,12 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
                         .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
                 });
             }
+            {
+                let repo_for_strategy: &Repo = repo;
+                callbacks = callbacks.with_custom_merge(move |req| {
+                    run_rebase_custom_strategy(repo_for_strategy, req)
+                });
+            }
             let mut index = repo.index()?;
             if ctrl == RebaseControl::Continue {
                 if !index.has_conflicts() {
@@ -3422,6 +3441,25 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             finish_rebase_result(repo, &res, orig_head, onto_oid, false, false, false)
         }
     }
+}
+
+/// Bridges the library's custom-strategy callback onto the shared CLI helper.
+///
+/// The helper executes `git-merge-<name>`, which owns the worktree and index, then returns
+/// a [`MergeResult`] carrying the strategy's staged tree (or conflict state). Callers must
+/// not replay an in-process merge over it.
+fn run_rebase_custom_strategy(
+    repo: &Repo,
+    req: &CustomMergeRequest,
+) -> rgit_merge_rebase::Result<MergeResult> {
+    crate::cmd::merge_strategy::run_replay_strategy(
+        repo,
+        &req.strategy,
+        &req.options,
+        &req.bases,
+        &req.remotes,
+    )
+    .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
 }
 
 /// Runs a `rebase --exec <cmd>` shell line from the worktree top.

@@ -41,10 +41,11 @@ pub use merge::{
     MergeResult, MergeState, MergeStatus,
 };
 pub use rebase::{
-    apply_autosquash, compute_commit_patch_id, compute_patch_id_from_diff, rebase, rebase_abort,
-    rebase_continue, rebase_continue_with_callbacks, rebase_edit_todo, rebase_quit, rebase_skip,
-    rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, RebaseCallbacks,
-    RebaseOptions, RebaseResult, RebaseStopReason,
+    apply_autosquash, compute_commit_patch_id, compute_patch_id_from_diff,
+    is_builtin_merge_strategy, rebase, rebase_abort, rebase_continue,
+    rebase_continue_with_callbacks, rebase_edit_todo, rebase_quit, rebase_skip,
+    rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, CustomMergeRequest,
+    RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason,
 };
 pub use reset::{reset, reset_with_reflog_label, ResetKind, ResetOptions};
 pub use sequencer::{
