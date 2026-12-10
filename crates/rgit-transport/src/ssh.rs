@@ -271,6 +271,52 @@ pub fn run_shell(
     wait_status(OsStr::new("/bin/sh"), status)
 }
 
+/// Captured result of a shell command executed with [`run_shell_capture`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramOutput {
+    /// Numeric exit code (signal deaths are reported as an error instead).
+    pub code: i32,
+    /// Everything the program wrote to standard output.
+    pub stdout: Vec<u8>,
+}
+
+/// Runs a shell command line like [`run_shell`] but captures standard output.
+///
+/// This is used by callers that must forward a child's output through their own output sink
+/// (for example `GIT_EXTERNAL_DIFF` combined with `--output=<file>`). Standard error and
+/// standard input still follow `io`, so diagnostics remain visible to the user.
+pub fn run_shell_capture(
+    command: &str,
+    extra_args: &[OsString],
+    cwd: Option<&Path>,
+    env: &ProgramEnv,
+    io: ProgramIo,
+) -> Result<ProgramOutput> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!("{} \"$@\"", command))
+        .arg(command)
+        .args(extra_args);
+    configure_command(&mut cmd, cwd, env, io);
+    cmd.stdout(Stdio::piped());
+    let child = cmd.spawn().map_err(|e| {
+        Error::Connection(format!(
+            "failed to run shell command '{}': {}",
+            command, e
+        ))
+    })?;
+    let output = child.wait_with_output().map_err(|e| {
+        Error::Connection(format!(
+            "failed to wait for shell command '{}': {}",
+            command, e
+        ))
+    })?;
+    Ok(ProgramOutput {
+        code: wait_status(OsStr::new("/bin/sh"), output.status)?,
+        stdout: output.stdout,
+    })
+}
+
 /// POSIX single-quote escapes `value` for safe interpolation into a remote shell command.
 ///
 /// Wraps `value` in single quotes and replaces each interior `'` with `'\''`.
@@ -1607,6 +1653,39 @@ cat >/dev/null
         )
         .unwrap();
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn run_shell_capture_returns_stdout_and_exit_code() {
+        let dir = temp_test_dir("shell-capture");
+        let script = write_executable_script(
+            &dir,
+            "print-args.sh",
+            "#!/bin/sh\nprintf '%s:%s' \"$1\" \"$2\"\n",
+        );
+        let command = posix_single_quote(script.to_str().unwrap());
+        let output = run_shell_capture(
+            &command,
+            &os_vec(&["a b", "c"]),
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(output.stdout, b"a b:c");
+        assert_eq!(output.code, 0);
+
+        let output = run_shell_capture(
+            "printf partial; exit 9",
+            &[],
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(output.stdout, b"partial");
+        assert_eq!(output.code, 9);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

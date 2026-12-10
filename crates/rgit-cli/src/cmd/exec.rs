@@ -25,11 +25,18 @@
 //!   back to `/bin/sh <program>` so shebang-less scripts still run like Git on POSIX.
 //! - Non-zero exits are surfaced to the caller with the program's exact code; signal deaths are
 //!   reported as failures rather than pretending success.
+//! - `!alias` bodies that are not a pure `git ...` invocation run through `/bin/sh` from the
+//!   repository top (or the invocation directory outside a repo), with only `GIT_PREFIX`
+//!   injected; repository-discovery variables inherited from the caller are never rewritten.
+//! - `GIT_EXTERNAL_DIFF` / `diff.external` run through the same shell boundary with Git's
+//!   seven-argument contract and a captured stdout so `--output` still works.
 
 use crate::cli_util::CliError;
 use crate::repo::Repo;
 use rgit_refs_config::Config;
-use rgit_transport::{run_program, run_shell, Error as TransportError, ProgramEnv, ProgramIo};
+use rgit_transport::{
+    run_program, run_shell, run_shell_capture, Error as TransportError, ProgramEnv, ProgramIo,
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +68,20 @@ pub(crate) fn run_shell_line(
 ) -> Result<i32, CliError> {
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     run_shell(command, &os_args, cwd, env, io).map_err(|e| to_cli_error("failed to run command", e))
+}
+
+/// Runs an arbitrary shell command line and captures stdout (`GIT_EXTERNAL_DIFF`).
+pub(crate) fn run_shell_line_capture(
+    command: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &ProgramEnv,
+    io: ProgramIo,
+) -> Result<(i32, Vec<u8>), CliError> {
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let output = run_shell_capture(command, &os_args, cwd, env, io)
+        .map_err(|e| to_cli_error("failed to run command", e))?;
+    Ok((output.code, output.stdout))
 }
 
 /// Runs an extension program directly (`hook`, merge driver) with a shell fallback when the

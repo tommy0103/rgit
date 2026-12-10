@@ -1,5 +1,6 @@
-//! Subcommand registry, `[alias]` expansion with loop detection (including in-process
-//! `!git ...` handling without spawning), and routing to every `cmd::<module>::run`.
+//! Subcommand registry, `[alias]` expansion with loop detection (pure `!git ...` aliases are
+//! resolved in-process without spawning; every other `!` alias executes through the single
+//! shell-process boundary), and routing to every `cmd::<module>::run`.
 
 use crate::cli_util::CliError;
 use crate::cmd;
@@ -7,6 +8,8 @@ use crate::env_helper;
 use crate::global::{self, GlobalOpts};
 use crate::repo::Repo;
 use rgit_refs_config::Config;
+use rgit_transport::{ProgramEnv, ProgramIo};
+use std::path::PathBuf;
 
 /// Maximum alias expansion depth before aborting.
 const MAX_ALIAS_DEPTH: usize = 64;
@@ -139,14 +142,17 @@ pub enum AliasResolution {
         command: String,
         args: Vec<String>,
     },
-    /// Handled a trivial in-process shell builtin (e.g. `!true`, `!false`, `!echo ...`).
+    /// Handled a trivial in-process shell builtin (e.g. `!true`, `!false`).
     BuiltinExit { code: i32, stdout: Option<String> },
+    /// A general shell alias: execute `command` with `args` bound to `"$@"`.
+    Shell { command: String, args: Vec<String> },
     /// No alias matched; command remains unknown.
     NotFound(String),
 }
 
 /// Expands `command` + `args` through `alias.<name>` entries in `config`, detecting cycles and
-/// resolving in-process `!git ...` aliases without spawning any subprocess.
+/// resolving in-process pure `!git ...` aliases without spawning any subprocess. General shell
+/// aliases stop expansion and are returned as [`AliasResolution::Shell`] for the caller to run.
 pub fn expand_alias(
     config: &Config,
     command: &str,
@@ -207,6 +213,9 @@ pub fn expand_alias(
                 BangAction::BuiltinExit { code, stdout } => {
                     return Ok(AliasResolution::BuiltinExit { code, stdout });
                 }
+                BangAction::Shell { command, args } => {
+                    return Ok(AliasResolution::Shell { command, args });
+                }
             }
         }
 
@@ -237,6 +246,10 @@ enum BangAction {
         code: i32,
         stdout: Option<String>,
     },
+    Shell {
+        command: String,
+        args: Vec<String>,
+    },
 }
 
 fn expand_bang_alias(shell_cmd: &str, user_args: &[String]) -> Result<BangAction, CliError> {
@@ -247,13 +260,74 @@ fn expand_bang_alias(shell_cmd: &str, user_args: &[String]) -> Result<BangAction
             stdout: None,
         });
     }
-
-    // Support common shell-function wrapper: `f() { git ... "$@"; }; f`
-    if let Some(inner) = strip_simple_shell_fn_wrapper(body) {
-        return parse_inprocess_bang_command(inner, user_args, true);
+    match body {
+        "true" | ":" => {
+            return Ok(BangAction::BuiltinExit {
+                code: 0,
+                stdout: None,
+            })
+        }
+        "false" => {
+            return Ok(BangAction::BuiltinExit {
+                code: 1,
+                stdout: None,
+            })
+        }
+        _ => {}
     }
 
-    parse_inprocess_bang_command(body, user_args, false)
+    // Support common shell-function wrapper: `f() { git ... "$@"; }; f`. Only a wrapper whose
+    // entire body is a plain `git ...` invocation is safe to resolve in-process; anything else
+    // (pipelines, redirections, multiple commands) must run through the shell.
+    if let Some(inner) = strip_simple_shell_fn_wrapper(body) {
+        if is_pure_git_invocation(inner, true) {
+            return parse_inprocess_bang_command(inner, user_args, true);
+        }
+        return Ok(BangAction::Shell {
+            command: body.to_string(),
+            args: user_args.to_vec(),
+        });
+    }
+
+    if is_pure_git_invocation(body, false) {
+        return parse_inprocess_bang_command(body, user_args, false);
+    }
+
+    Ok(BangAction::Shell {
+        command: body.to_string(),
+        args: user_args.to_vec(),
+    })
+}
+
+/// True when `body` is a single `git ...` command with no shell operators.
+///
+/// `from_fn_wrapper` allows `"$@"` / `$1`..`$9` positional substitution; outside a wrapper those
+/// would be bound by the shell as well as appended by Git, so such bodies always execute.
+fn is_pure_git_invocation(body: &str, from_fn_wrapper: bool) -> bool {
+    let trimmed = body.trim();
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let starts_with_git = matches!(first, "git" | "$GIT" | "${GIT}");
+    if !starts_with_git {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| matches!(b, b';' | b'&' | b'|' | b'<' | b'>' | b'`' | b'\n' | b'\r'))
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    if !from_fn_wrapper {
+        if trimmed.contains("$@") || trimmed.contains("${") {
+            return false;
+        }
+        for n in 1..=9 {
+            if trimmed.contains(&format!("${}", n)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn strip_simple_shell_fn_wrapper(body: &str) -> Option<&str> {
@@ -342,10 +416,10 @@ fn parse_inprocess_bang_command(
                 stdout: Some(line),
             })
         }
-        _ => Err(CliError::fatal(format!(
-            "cannot run external shell alias '!{}' without shell subprocess execution",
-            body
-        ))),
+        _ => Ok(BangAction::Shell {
+            command: body.to_string(),
+            args: user_args.to_vec(),
+        }),
     }
 }
 
@@ -642,6 +716,22 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> i32 {
             }
             code
         }
+        Ok(AliasResolution::Shell { command, args }) => {
+            let (cwd, env) = shell_alias_context(opts);
+            match cmd::exec::run_shell_line(
+                &command,
+                &args,
+                cwd.as_deref(),
+                &env,
+                ProgramIo::INHERIT,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    err.print();
+                    err.code
+                }
+            }
+        }
         Ok(AliasResolution::NotFound(unknown)) => {
             let trace_line = format_run_command_trace(&format!("git-{}", unknown), args);
             crate::repo::write_git_trace("GIT_TRACE", &trace_line);
@@ -743,6 +833,44 @@ fn finish_result(res: Result<i32, CliError>) -> i32 {
         Err(err) => {
             err.print();
             err.code
+        }
+    }
+}
+
+/// Working directory and environment for a general `!alias` shell command.
+///
+/// Git runs shell aliases from the repository top (or the git directory for a bare repo) and
+/// exports only `GIT_PREFIX`; outside a repository it runs from the invocation directory with
+/// an empty `GIT_PREFIX`. Caller-provided `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` values are
+/// inherited untouched and never synthesized.
+fn shell_alias_context(opts: &GlobalOpts) -> (Option<PathBuf>, ProgramEnv) {
+    let mut start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    for dir in &opts.chdirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        start = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            start.join(dir)
+        };
+    }
+
+    // `Repo::open_at` applies `-C` itself, so strip the already-applied chdirs.
+    let mut no_chdir = opts.clone();
+    no_chdir.chdirs.clear();
+    match Repo::open_at(&no_chdir, &start) {
+        Ok(repo) => {
+            let cwd = repo
+                .work_tree()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|_| repo.paths().git_dir().to_path_buf());
+            (Some(cwd), cmd::exec::extension_env(&repo, &[]))
+        }
+        Err(_) => {
+            let mut env = ProgramEnv::default();
+            env.with("GIT_PREFIX", "");
+            (Some(start), env)
         }
     }
 }
@@ -895,6 +1023,7 @@ mod tests {
              \tlg = !git -c core.pager=cat log --oneline\n\
              \tfn = \"!f() { git rev-parse \\\"$@\\\"; }; f\"\n\
              \tok = !true\n\
+             \tsh = !echo hi | cat\n\
              \tbad = !git\n\
              \tbroken = 'unterminated\n",
         )
@@ -934,6 +1063,14 @@ mod tests {
             AliasResolution::BuiltinExit {
                 code: 0,
                 stdout: None,
+            }
+        );
+
+        assert_eq!(
+            expand_alias(&cfg, "sh", &v(&["extra"])).unwrap(),
+            AliasResolution::Shell {
+                command: "echo hi | cat".into(),
+                args: v(&["extra"]),
             }
         );
 

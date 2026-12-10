@@ -47,7 +47,8 @@ pub use server::{
 };
 pub use ssh::{
     build_invocation, build_invocation_from_env, posix_single_quote, run_program, run_shell,
-    ProgramEnv, ProgramIo, SshChild, SshCommand, SshInvocation, DEFAULT_SSH,
+    run_shell_capture, ProgramEnv, ProgramIo, ProgramOutput, SshChild, SshCommand, SshInvocation,
+    DEFAULT_SSH,
 };
 pub use transports::{
     connect, connect_for_service, HttpTransport, LocalTransport, RemoteRef, Service, SshTransport,

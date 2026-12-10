@@ -34,6 +34,7 @@ use crate::cmd::diff_combined::{
     populate_unmerged_combined_patches, render_combined_diff, render_remerge_diff,
 };
 use crate::cmd::diff_format::{render_diff_files_internal, write_line_prefixed};
+use crate::cmd::diff_opts::{ExternalDiffContext, ExternalNewSide};
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_object::{hash_object, Commit, ObjectId, ObjectKind};
@@ -42,6 +43,7 @@ use rgit_refs_config::{Config, Head, Pathspec};
 use rgit_revwalk_diff::{merge_base_all, peel, PrettyOptions};
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 #[allow(unused_imports)]
 pub use crate::cmd::diff_format::render_diff_files;
@@ -307,6 +309,58 @@ fn finalize_relative_opt(opts: &mut DiffCliOpts, repo_prefix: &str) {
     }
 }
 
+/// Attaches the process context used to run `GIT_EXTERNAL_DIFF` / `diff.external`.
+fn attach_external_diff(
+    repo: &Repo,
+    opts: &DiffCliOpts,
+    extra: &mut DiffExtra,
+    new_side: ExternalNewSide,
+) {
+    let cwd = repo
+        .work_tree()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|_| repo.paths().git_dir().to_path_buf());
+    extra.external_diff = Some(ExternalDiffContext {
+        cwd,
+        prefix: repo.prefix().to_string(),
+        no_index: false,
+        new_side,
+        relative_prefix: opts
+            .relative
+            .as_ref()
+            .and_then(|r| r.clone())
+            .unwrap_or_default(),
+    });
+}
+
+/// External-diff context for `--no-index`: cwd/prefix still follow repository discovery, but
+/// both files are literal filesystem paths and object hashes are null.
+fn no_index_external_diff(global: &GlobalOpts) -> ExternalDiffContext {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut no_chdir = global.clone();
+    no_chdir.chdirs.clear();
+    if let Ok(repo) = Repo::open_at(&no_chdir, &cwd) {
+        let repo_cwd = repo
+            .work_tree()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|_| repo.paths().git_dir().to_path_buf());
+        return ExternalDiffContext {
+            cwd: repo_cwd,
+            prefix: repo.prefix().to_string(),
+            no_index: true,
+            new_side: ExternalNewSide::Worktree,
+            relative_prefix: String::new(),
+        };
+    }
+    ExternalDiffContext {
+        cwd,
+        prefix: std::env::var("GIT_PREFIX").unwrap_or_default(),
+        no_index: true,
+        new_side: ExternalNewSide::Worktree,
+        relative_prefix: String::new(),
+    }
+}
+
 fn run_diff_no_index(
     global: &GlobalOpts,
     opts: DiffCliOpts,
@@ -314,8 +368,9 @@ fn run_diff_no_index(
     preloaded_config: Option<&Config>,
     chdirs_applied: bool,
 ) -> Result<i32, CliError> {
-    let (files, extra, opts, loaded_config) =
+    let (files, mut extra, opts, loaded_config) =
         collect_no_index_diff(global, opts, paths, preloaded_config, chdirs_applied)?;
+    extra.external_diff = Some(no_index_external_diff(global));
     let config_ref = preloaded_config.or(loaded_config.as_ref());
     let has_diff = with_output_sink(&opts, |out| {
         render_diff_files_internal(&files, None, config_ref, &extra, &opts, true, out)
@@ -468,7 +523,7 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                             opts.apply_mnemonic_prefix(repo.config(), "c", "w");
                             let index = repo.index()?;
                             let need_hunks = opts.needs_hunks(true);
-                            let (files, extra) = collect_tree_to_worktree_diff(
+                            let (files, mut extra) = collect_tree_to_worktree_diff(
                                 &repo,
                                 Some(&commit_tree),
                                 &index,
@@ -476,6 +531,12 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
                                 &opts,
                                 need_hunks,
                             )?;
+                            attach_external_diff(
+                                &repo,
+                                &opts,
+                                &mut extra,
+                                ExternalNewSide::Worktree,
+                            );
                             with_output_sink(&opts, |out| {
                                 render_diff_files_internal(
                                     &files,
@@ -658,8 +719,9 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         };
         let index = repo.index()?;
         let need_hunks = opts.needs_hunks(true);
-        let (files, extra) =
+        let (files, mut extra) =
             collect_tree_to_index_diff(&repo, tree_id.as_ref(), &index, ps_ref, &opts, need_hunks)?;
+        attach_external_diff(&repo, &opts, &mut extra, ExternalNewSide::Odb);
         let has_diff = with_output_sink(&opts, |out| {
             render_diff_files_internal(
                 &files,
@@ -727,7 +789,7 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         };
         let index = repo.index()?;
         let need_hunks = opts.needs_hunks(true);
-        let (files, extra) = collect_tree_to_worktree_diff(
+        let (files, mut extra) = collect_tree_to_worktree_diff(
             &repo,
             Some(&tree_id),
             &index,
@@ -735,6 +797,7 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             &opts,
             need_hunks,
         )?;
+        attach_external_diff(&repo, &opts, &mut extra, ExternalNewSide::Worktree);
         let has_diff = with_output_sink(&opts, |out| {
             render_diff_files_internal(
                 &files,
@@ -756,6 +819,7 @@ fn run_diff(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let need_hunks = opts.needs_hunks(true);
     let (files, mut extra) =
         collect_index_to_worktree_diff(&repo, &index, ps_ref, &opts, need_hunks)?;
+    attach_external_diff(&repo, &opts, &mut extra, ExternalNewSide::Worktree);
     // Porcelain `git diff` renders combined `--cc` diffs for unmerged index entries that have
     // both stage 2 (ours) and stage 3 (theirs) plus a working tree file (`t2030.5`).
     if show_patch && opts.stage_filter.is_none() {
@@ -1154,11 +1218,21 @@ fn run_diff_index(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
 
     let need_hunks = opts.needs_hunks(false);
 
-    let (files, extra) = if opts.cached {
+    let (files, mut extra) = if opts.cached {
         collect_tree_to_index_diff(&repo, Some(&tree_id), &index, ps_ref, &opts, need_hunks)?
     } else {
         collect_tree_to_worktree_diff(&repo, Some(&tree_id), &index, ps_ref, &opts, need_hunks)?
     };
+    attach_external_diff(
+        &repo,
+        &opts,
+        &mut extra,
+        if opts.cached {
+            ExternalNewSide::Odb
+        } else {
+            ExternalNewSide::Worktree
+        },
+    );
 
     let has_diff = with_output_sink(&opts, |out| {
         render_diff_files_internal(
@@ -1198,8 +1272,9 @@ fn run_diff_files(global: &GlobalOpts, args: &[String]) -> Result<i32, CliError>
 
     let need_hunks = opts.needs_hunks(false);
 
-    let (files, extra) =
+    let (files, mut extra) =
         collect_index_to_worktree_diff(&repo, &index, ps_ref, &opts, need_hunks)?;
+    attach_external_diff(&repo, &opts, &mut extra, ExternalNewSide::Worktree);
 
     let has_diff = with_output_sink(&opts, |out| {
         render_diff_files_internal(

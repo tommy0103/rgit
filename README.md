@@ -46,7 +46,15 @@ through the single subprocess boundary in `crates/rgit-transport/src/ssh.rs`:
 - `run_program` — direct execution; rejects a local program named `git`.
 - `run_shell` — Git `prepare_shell_cmd()` semantics: `<command> "$@"`, so extra arguments are
   always distinct argv entries.
+- `run_shell_capture` — same shell boundary with stdout captured, used by `GIT_EXTERNAL_DIFF`
+  so `--output=<file>` still receives the program's output.
 - `ProgramEnv` / `ProgramIo` — variable set/remove overrides and inherit/null stdio.
+- `!alias` bodies that are not a pure `git ...` invocation execute through `run_shell` from the
+  repository top (or the invocation directory outside a repository). Only `GIT_PREFIX` is added;
+  `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` are inherited from the caller, never synthesized.
+- `GIT_EXTERNAL_DIFF` / `diff.external` run once per changed path with Git's seven-argument
+  contract (`path old-file old-hex old-mode new-file new-hex new-mode`), including worktree,
+  index/`--cached`, and `--no-index` diffs.
 - `rebase --exec` runs its shell line through `cmd::exec::run_shell_line` from the worktree top
   with the ambient environment (no injected `GIT_DIR`/`GIT_WORK_TREE`), so pipelines,
   redirections, and variable expansion behave exactly as in Git.

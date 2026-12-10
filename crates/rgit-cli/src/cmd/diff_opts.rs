@@ -11,7 +11,7 @@ use rgit_revwalk_diff::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Public CLI option types
@@ -1875,6 +1875,30 @@ pub fn parse_diff_cli_opts(args: &[String]) -> Result<(DiffCliOpts, Vec<String>)
 // Extra blob store & mode helpers
 // ---------------------------------------------------------------------------
 
+/// How the new side of an external diff is stored:
+/// - `Worktree`: the path is a real file under the worktree.
+/// - `Odb`: the content must be materialized from the object database to a temporary file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalNewSide {
+    Worktree,
+    Odb,
+}
+
+/// Process context for Git's `GIT_EXTERNAL_DIFF` / `diff.external` extension program.
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalDiffContext {
+    /// Repository top (or git dir for a bare repo), used as the child's working directory.
+    pub(crate) cwd: PathBuf,
+    /// Value exported as `GIT_PREFIX` (the caller's repository-relative prefix).
+    pub(crate) prefix: String,
+    /// True for `--no-index` diffs: both files are literal filesystem paths and hashes are null.
+    pub(crate) no_index: bool,
+    /// Where the new side lives.
+    pub(crate) new_side: ExternalNewSide,
+    /// Active `--relative[=<dir>]` prefix, used to reconstruct repo-relative worktree paths.
+    pub(crate) relative_prefix: String,
+}
+
 /// Side-channel storage for blobs that live in the working tree or `--no-index` paths rather
 /// than the repository ODB, plus the set of paths whose worktree side is dirty (so `--raw`
 /// emits an all-zero destination OID while `-p` emits the real blob OID).
@@ -1898,6 +1922,9 @@ pub(crate) struct DiffExtra {
     /// `old_path.or(new_path)` (printed after `diff --git` + rename/copy lines and before
     /// `index`/`---`/`+++`).
     pub(crate) remerge_headers: HashMap<Vec<u8>, Vec<String>>,
+    /// External-diff process context. `Some` only for diff-family commands that should honor
+    /// `GIT_EXTERNAL_DIFF` / `diff.external` (worktree, index, and `--no-index` diffs).
+    pub(crate) external_diff: Option<ExternalDiffContext>,
 }
 
 /// Loads `.gitattributes` for a worktree repository (global + root `.gitattributes` +

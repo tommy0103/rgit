@@ -8,7 +8,10 @@
 
 use crate::cli_util::{abbrev_oid, quote_path, CliError};
 use crate::cmd::diff_algo::{compute_blob_hunks, split_raw_lines};
-use crate::cmd::diff_opts::{is_gitlink_mode, DiffCliOpts, DiffExtra, DirstatOpts, WordDiffMode};
+use crate::cmd::diff_opts::{
+    is_gitlink_mode, is_tree_mode, DiffCliOpts, DiffExtra, DirstatOpts, ExternalDiffContext,
+    ExternalNewSide, WordDiffMode,
+};
 use crate::cmd::diff_userdiff::{
     resolve_funcname_matcher, resolve_word_regex, FuncnameMatcher, PosixRegex,
 };
@@ -21,8 +24,10 @@ use rgit_revwalk_diff::{
     format_numstat, format_rename_path, format_shortstat, format_stat_width, is_binary_blob,
     DiffFile, DiffStatus, Hunk, Line, LineKind,
 };
+use rgit_transport::{ProgramEnv, ProgramIo};
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Formatting & Rendering (`render_diff_files`, `render_tree_diff`, `render_commit_diff`)
@@ -360,11 +365,227 @@ pub(crate) fn render_diff_files_internal(
             if emitted_pre_patch {
                 write_line_prefixed(out, &opts.line_prefix, b"\n")?;
             }
+            if let Some(ctx) = extra.external_diff.as_ref() {
+                if let Some(command) = external_diff_command(config) {
+                    run_external_diffs(&command, files, odb, extra, opts, ctx, out)?;
+                    return Ok(has_diff);
+                }
+            }
             emit_patch(files, odb, config, extra, opts, out)?;
         }
     }
 
     Ok(has_diff)
+}
+
+// ---------------------------------------------------------------------------
+// `GIT_EXTERNAL_DIFF` / `diff.external`
+// ---------------------------------------------------------------------------
+
+/// Repository-configured external diff command (`GIT_EXTERNAL_DIFF` wins over `diff.external`).
+fn external_diff_command(config: Option<&Config>) -> Option<String> {
+    match std::env::var("GIT_EXTERNAL_DIFF") {
+        Ok(cmd) if !cmd.is_empty() => return Some(cmd),
+        _ => {}
+    }
+    config
+        .and_then(|c| c.get("diff.external"))
+        .filter(|cmd| !cmd.is_empty())
+}
+
+/// Temporary directory holding legacy-side blobs for an external diff run.
+struct ExternalDiffTempDir {
+    path: PathBuf,
+}
+
+impl ExternalDiffTempDir {
+    fn new() -> Result<Self, CliError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rgit-external-diff-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&path).map_err(CliError::from)?;
+        Ok(Self { path })
+    }
+
+    fn write(&self, seq: usize, hint: &[u8], data: &[u8]) -> Result<PathBuf, CliError> {
+        let hint = String::from_utf8_lossy(hint);
+        let base = Path::new(hint.as_ref())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("blob");
+        let path = self.path.join(format!("{}-{}", seq, base));
+        std::fs::write(&path, data).map_err(CliError::from)?;
+        Ok(path)
+    }
+}
+
+impl Drop for ExternalDiffTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn external_mode(mode: Option<u32>) -> String {
+    match mode {
+        Some(m) if (m & 0o170000) != 0 => format!("{:06o}", m),
+        _ => ".".to_string(),
+    }
+}
+
+fn external_zero_hex() -> String {
+    "0".repeat(40)
+}
+
+fn external_id_hex(id: Option<&ObjectId>) -> String {
+    id.map(|oid| oid.to_hex()).unwrap_or_else(|| ".".to_string())
+}
+
+fn external_worktree_path(ctx: &ExternalDiffContext, display: &[u8]) -> String {
+    let display = String::from_utf8_lossy(display);
+    if ctx.relative_prefix.is_empty() {
+        display.into_owned()
+    } else {
+        format!(
+            "{}/{}",
+            ctx.relative_prefix.trim_end_matches('/'),
+            display.trim_start_matches('/')
+        )
+    }
+}
+
+/// Runs `command` once per file with Git's seven-argument external-diff contract:
+/// `path old-file old-hex old-mode new-file new-hex new-mode`.
+fn run_external_diffs(
+    command: &str,
+    files: &[DiffFile],
+    odb: Option<&Odb>,
+    extra: &DiffExtra,
+    opts: &DiffCliOpts,
+    ctx: &ExternalDiffContext,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let pending: Vec<&DiffFile> = files
+        .iter()
+        .filter(|f| !is_ignored_empty_modification(f, extra, opts))
+        .filter(|f| !is_tree_mode(f.old_mode) && !is_tree_mode(f.new_mode))
+        .collect();
+    let total = pending.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let tmp = ExternalDiffTempDir::new()?;
+
+    for (idx, f) in pending.iter().enumerate() {
+        let old_display = f.old_path.as_deref().unwrap_or(b"");
+        let new_display = f.new_path.as_deref().unwrap_or(b"");
+        let path_bytes = if f.status == DiffStatus::Deleted || new_display.is_empty() {
+            old_display
+        } else {
+            new_display
+        };
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+
+        let old_missing = f.status == DiffStatus::Added
+            || f.old_id.is_none()
+            || old_display.is_empty()
+            || old_display == b"/dev/null";
+        let new_missing = f.status == DiffStatus::Deleted
+            || f.new_id.is_none()
+            || new_display.is_empty()
+            || new_display == b"/dev/null";
+
+        let (old_file, old_hex, old_mode) = if ctx.no_index {
+            if old_missing {
+                ("/dev/null".to_string(), ".".to_string(), ".".to_string())
+            } else {
+                (
+                    String::from_utf8_lossy(old_display).into_owned(),
+                    external_zero_hex(),
+                    external_mode(f.old_mode),
+                )
+            }
+        } else if old_missing {
+            ("/dev/null".to_string(), ".".to_string(), ".".to_string())
+        } else {
+            let data = extra
+                .read_payload(odb, f.old_mode, f.old_id.as_ref())
+                .unwrap_or_default();
+            let file = tmp.write(idx * 2, old_display, &data)?;
+            (
+                file.to_string_lossy().into_owned(),
+                external_id_hex(f.old_id.as_ref()),
+                external_mode(f.old_mode),
+            )
+        };
+
+        let (new_file, new_hex, new_mode) = if ctx.no_index {
+            if new_missing {
+                ("/dev/null".to_string(), ".".to_string(), ".".to_string())
+            } else {
+                (
+                    String::from_utf8_lossy(new_display).into_owned(),
+                    external_zero_hex(),
+                    external_mode(f.new_mode),
+                )
+            }
+        } else if new_missing {
+            ("/dev/null".to_string(), ".".to_string(), ".".to_string())
+        } else {
+            match ctx.new_side {
+                ExternalNewSide::Worktree => (
+                    external_worktree_path(ctx, new_display),
+                    external_zero_hex(),
+                    external_mode(f.new_mode),
+                ),
+                ExternalNewSide::Odb => {
+                    let data = extra
+                        .read_payload(odb, f.new_mode, f.new_id.as_ref())
+                        .unwrap_or_default();
+                    let file = tmp.write(idx * 2 + 1, new_display, &data)?;
+                    (
+                        file.to_string_lossy().into_owned(),
+                        external_id_hex(f.new_id.as_ref()),
+                        external_mode(f.new_mode),
+                    )
+                }
+            }
+        };
+
+        let mut env = ProgramEnv::default();
+        env.with("GIT_PREFIX", ctx.prefix.clone());
+        env.with("GIT_DIFF_PATH_COUNTER", (idx + 1).to_string());
+        env.with("GIT_DIFF_PATH_TOTAL", total.to_string());
+        let args = vec![
+            path.clone(),
+            old_file,
+            old_hex,
+            old_mode,
+            new_file,
+            new_hex,
+            new_mode,
+        ];
+        let (code, stdout) = crate::cmd::exec::run_shell_line_capture(
+            command,
+            &args,
+            Some(&ctx.cwd),
+            &env,
+            ProgramIo::INHERIT,
+        )?;
+        out.write_all(&stdout)?;
+        if code != 0 {
+            return Err(CliError::fatal(format!(
+                "external diff died, stopping at {}",
+                path
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn emit_raw(

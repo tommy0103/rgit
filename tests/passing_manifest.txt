@@ -1,5 +1,6 @@
 # Add newly passing tXXXX IDs here, one per line, sorted ascending.
 # Monotonic Passing Manifest (upstream git-2.39.5 t/ 5-char IDs, e.g. t0001)
+t0001
 t0002
 t0003
 t0004
@@ -27,6 +28,7 @@ t1010
 t1012
 t1014
 t1015
+t1020
 t1060
 t1100
 t1301
@@ -213,12 +215,14 @@ t4039
 t4040
 t4043
 t4044
+t4045
 t4046
 t4047
 t4048
 t4049
 t4050
 t4051
+t4053
 t4054
 t4055
 t4056
