@@ -1547,8 +1547,10 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     // peels each tip to its immediate tree (never its parents), applies the configured
     // `partialclonefilter` inside the shared promisor batch fetch, and returns `true` only
     // when a real fetch ran. Ordinary non-promisor repositories stop at a config lookup.
-    // Emit Git's synthetic `fetch> filter`/`fetch> done` pair only for that real fetch
-    // (`t5300.47`); the filter text is always normalized by the shared filter parser.
+    // Emit Git's synthetic trace pair only for that real fetch (`t5300.47`): the filter line
+    // goes through the shared `PacketTracer::packet_filter` (the same formatter as clone and
+    // fetch, which normalizes through `rgit_transport::filter`), and `fetch> done` is emitted
+    // exactly once for the one real batch prefetch.
     if !dry_run {
         let mut prefetch_tips: Vec<ObjectId> = Vec::new();
         for update in &planned_sources {
@@ -1559,10 +1561,7 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         if prefetch_commit_tree_blobs(&repo, &prefetch_tips)? {
             if let Some(promisor) = discover_repo_promisor(repo.paths())? {
                 if let Some(filter) = promisor.partial_clone_filter.as_ref() {
-                    tracer.packet(
-                        "fetch>",
-                        format!("filter {}\n", filter.normalized()).as_bytes(),
-                    );
+                    tracer.packet_filter(&filter.normalized());
                 }
             }
             tracer.packet("fetch>", b"done\n");

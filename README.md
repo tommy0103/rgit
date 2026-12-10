@@ -60,19 +60,26 @@ The engine is split into deep, independently testable crates:
 - `crates/rgit-cli` — dispatcher, global options, and command wiring. Shared `cli_util`
   prefetch helpers (`prefetch_tree_blobs`, `prefetch_commit_tree_blobs`) consult the
   transport promisor discovery once, walk only a tip's immediate tree (never commit parents
-  or upstream ranges), and lazy-fetch exactly the missing blobs before
-  `checkout_tree_case_aware` materializes a target tree; repositories without a promisor
-  remote return before any object read or network work. `cmd/rebase.rs` calls
-  `prefetch_commit_tree_blobs` before sequencer replay with only the deduplicated explicit
-  `final_upstream_oid`, `final_onto_oid`, and `final_range_base_oid`, so
-  `--reapply-cherry-picks` fetches the merge-base tree while blobs reachable only through
-  skipped upstream commits stay missing. `cmd/push.rs` calls the same helper with the
-  deduplicated planned new tips before the receive fsck preflight / transmission, so a
-  partial clone's push pack contains the omitted blobs in one batch; only a real prefetch
-  emits the synthetic normalized `fetch> filter ...` plus `fetch> done` trace pair, and
-  `cmd_send_pack` never emits one. Local/file `LocalQuickfetch` applies the requested
-  `--filter` when repairing missing objects, so it cannot silently copy blobs that a
-  filtered fetch deliberately omitted.
+  or upstream ranges), and lazy-fetch exactly the missing blobs; repositories without a
+  promisor remote return before any object read or network work. Every narrow prefetch point
+  uses those helpers (or the transport promisor helpers for the `pack-objects` retry):
+  1. target-tree checkout/clone via `checkout_tree_case_aware` (`cmd/checkout.rs`,
+     `cmd/clone.rs`, `cmd/merge.rs`, `cmd/rebase.rs`);
+  2. rebase's deduplicated explicit `final_upstream_oid`, `final_onto_oid`, and
+     `final_range_base_oid` tips before sequencer replay, so `--reapply-cherry-picks` fetches
+     the merge-base tree while blobs reachable only through skipped upstream commits stay
+     missing;
+  3. push's deduplicated planned new tips before the receive fsck preflight / transmission,
+     so a partial clone's push pack contains the omitted blobs in one batch;
+  4. the `pack-objects` positive reachability walk, which retries a missing object through
+     `rgit_transport::lazy_fetch_objects` before reporting it missing.
+  The `GIT_TRACE_PACKET` text `fetch> filter <normalized>` always comes from
+  `rgit_transport::filter`, never a second CLI parser or raw caller string: `blob:limit=1k`
+  traces as `blob:limit=1024`. Local/`file://` clone and fetch trace the in-process exchange
+  without a wire tracer, while push emits exactly one synthetic `fetch> done` for its one
+  real batch prefetch; `cmd_send_pack` never emits either line. Local/file `LocalQuickfetch`
+  applies the requested `--filter` when repairing missing objects, so it cannot silently copy
+  blobs that a filtered fetch deliberately omitted.
 
 ## Extension programs
 
