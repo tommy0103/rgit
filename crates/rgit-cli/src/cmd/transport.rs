@@ -6,7 +6,9 @@
 //! [`BuiltinPackCommand`] and [`with_builtin_pack_command`], [`open_local_transfer_repo`],
 //! [`collect_object_graph`], [`resolve_remote_spec`], and [`list_all_remotes`], together
 //! with the shared repository-discovery / `safe.directory` / protocol / template helpers that
-//! individual commands import. `clone` orchestration lives in
+//! individual commands import (`check_local_clone_safe_directory` and
+//! `check_local_fetch_safe_directory` own the clone/fetch ownership checks). `clone`
+//! orchestration lives in
 //! [`crate::cmd::clone`], `fetch` / `fetch-pack` in [`crate::cmd::fetch`], remote
 //! management and `ls-remote` in [`crate::cmd::remote`], push in
 //! [`crate::cmd::push`], `pull` composition in [`crate::cmd::pull`], bundle v2
@@ -535,22 +537,47 @@ pub(crate) fn check_local_clone_safe_directory(
     for (k, v) in &opts.config_overrides {
         safe_cfg.add_command_override(k, v.as_deref());
     }
+    check_local_safe_directory_with_config(&safe_cfg, abs_git_dir, abs_work_tree)
+}
 
-    let git_dir_err = match crate::repo::check_safe_directory(&safe_cfg, abs_git_dir) {
+/// Enforces `safe.directory` for an in-process local/file fetch source.
+///
+/// The caller has already projected the `--upload-pack` environment through
+/// [`with_builtin_pack_command`], so `GIT_TEST_ASSUME_DIFFERENT_OWNER` and
+/// `GIT_CONFIG_COUNT` overrides reach this check exactly as they would reach an
+/// external upload-pack (t0411 #4). Only trusted system/global/env config is used;
+/// the source repository's own config is never consulted for this decision.
+pub(crate) fn check_local_fetch_safe_directory(
+    abs_git_dir: &Path,
+    abs_work_tree: Option<&Path>,
+) -> Result<(), CliError> {
+    let mut safe_cfg = Config::load_without_repo()?;
+    crate::repo::apply_env_config_parameters(&mut safe_cfg)?;
+    check_local_safe_directory_with_config(&safe_cfg, abs_git_dir, abs_work_tree)
+}
+
+/// Shared body of the local clone/fetch ownership checks: try the Git directory,
+/// then its `.git` parent, then the work tree, mirroring Git's `enter_repo`.
+fn check_local_safe_directory_with_config(
+    safe_cfg: &Config,
+    abs_git_dir: &Path,
+    abs_work_tree: Option<&Path>,
+) -> Result<(), CliError> {
+    let git_dir_err = match crate::repo::check_safe_directory(safe_cfg, abs_git_dir) {
         Ok(()) => return Ok(()),
         Err(err) => err,
     };
 
     if abs_git_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
         if let Some(parent) = abs_git_dir.parent() {
-            if crate::repo::check_safe_directory(&safe_cfg, parent).is_ok() {
+            if crate::repo::check_safe_directory(safe_cfg, parent).is_ok() {
                 return Ok(());
             }
         }
     }
 
     if let Some(wt) = abs_work_tree {
-        if crate::repo::check_safe_directory(&safe_cfg, wt).is_ok() {
+        if crate::repo::check_safe_directory(safe_cfg, wt).is_ok() {
             return Ok(());
         }
     }

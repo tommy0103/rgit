@@ -12,7 +12,9 @@
 //! [`crate::cmd::transport`] and is imported here; nothing in this file is
 //! re-exported for other subcommands. Local/file clone parses `-u`/`--upload-pack`
 //! before creating the destination, so external commands fail without spawning and
-//! corrupt source loose refs abort with Git's null-OID fatal.
+//! corrupt source loose refs abort with Git's null-OID fatal. A promisor source with a
+//! `shallow` marker is rejected as `lazy fetching disabled` before the destination
+//! exists, because rgit never spawns the source's promisor helper (t0411).
 //!
 //! Reference clones are orchestrated here, not in `rgit-transport`: every `--shared`
 //! source and repeated `--reference` / `--reference-if-able` is resolved to a canonical
@@ -29,13 +31,13 @@ use crate::cmd::transport::{
     protocol_from_config, resolve_local_repo_with_worktree, upload_pack_is_strict,
     with_builtin_pack_command, BuiltinPackCommand, PacketTracer,
 };
-use crate::global::GlobalOpts;
+use crate::global::{env_bool, parse_bool_str, GlobalOpts};
 use crate::repo::Repo;
 use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteOptions};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{repack, Odb, RepackOptions};
 use rgit_refs_config::repo::resolve_common_dir;
-use rgit_refs_config::{Head, RefName, RefStore, RefValue, RepoPaths};
+use rgit_refs_config::{Config, Head, RefName, RefStore, RefValue, RepoPaths};
 use rgit_transport::{
     clone, default_clone_dir, parse_url, rewrite_url_with_config, CloneOptions, Url,
 };
@@ -187,6 +189,52 @@ fn validate_local_clone_source_refs(
         name
     };
     Err(CliError::fatal(format!("'{}' has a null OID", dest_name)))
+}
+
+/// Refuses a local clone whose source is a promisor repository while Git's local-copy
+/// shortcut is disabled by a shallow marker.
+///
+/// Git treats a source with `<git-dir>/shallow` as non-local for clone, so the transfer
+/// goes through upload-pack. A source that is itself a partial clone then needs lazy
+/// object fetching; upload-pack disables that by default so configuration/commands from
+/// an untrusted source cannot run (t0411 #6). rgit never spawns the promisor helper, so
+/// the only safe behavior is Git's `lazy fetching disabled` diagnostic.
+fn reject_promisor_local_clone_source(git_dir: &Path) -> Result<(), CliError> {
+    if !git_dir.join("shallow").exists() {
+        return Ok(());
+    }
+    let paths = RepoPaths::from_git_dir(git_dir.to_path_buf(), None)?;
+    let config = Config::load(paths.common_dir())?;
+    let partial_clone = config
+        .get("extensions.partialclone")
+        .filter(|name| !name.is_empty())
+        .is_some()
+        || config.entries().iter().any(|(_, key, value)| {
+            let key = key.to_ascii_lowercase();
+            if !key.starts_with("remote.") {
+                return false;
+            }
+            if key.ends_with(".promisor") {
+                return value
+                    .as_deref()
+                    .and_then(parse_bool_str)
+                    .unwrap_or(true);
+            }
+            key.ends_with(".partialclonefilter")
+                && value
+                    .as_deref()
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+        });
+    if !partial_clone {
+        return Ok(());
+    }
+    if matches!(env_bool("GIT_NO_LAZY_FETCH"), Some(false)) {
+        return Ok(());
+    }
+    Err(CliError::fatal(
+        "lazy fetching disabled; some objects may not be available",
+    ))
 }
 
 pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
@@ -631,6 +679,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                             bare || mirror,
                             &origin_name,
                         )?;
+                        reject_promisor_local_clone_source(&abs_gd)?;
 
                         let abs_raw = absolutize_path(Path::new(path))?;
                         let stored = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
@@ -653,6 +702,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                             bare || mirror,
                             &origin_name,
                         )?;
+                        reject_promisor_local_clone_source(&abs_gd)?;
 
                         let source_str = format!("file://{}", abs_gd.display());
                         Ok((

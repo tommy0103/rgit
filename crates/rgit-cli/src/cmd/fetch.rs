@@ -20,8 +20,11 @@
 //! [`crate::cmd::transport`]: `LegacyRemoteSpec`, `TransferFsckPolicy`,
 //! `PacketTracer`, `BuiltinPackCommand`, `open_local_transfer_repo`,
 //! `collect_object_graph`, `resolve_remote_spec`, and `list_all_remotes` stay there
-//! because push, remote, and wire-server code share them. This file only owns the
-//! fetch-specific orchestration above that foundation. `cmd_pull` reuses
+//! because push, remote, and wire-server code share them. The shared
+//! `check_local_fetch_safe_directory` foundation enforces `safe.directory` on local/file
+//! sources under the projected `--upload-pack` environment, before the first source
+//! read (t0411). This file only owns the fetch-specific orchestration above that
+//! foundation. `cmd_pull` reuses
 //! [`run_single_fetch`] and [`parse_fetch_head_for_merge`] but lives with the other
 //! pull orchestration in [`crate::cmd::pull`].
 //!
@@ -55,10 +58,11 @@ use crate::cli_util::CliError;
 use crate::cmd::bundle::{bundle_path_from_url, materialize_bundle_repo, TempBundleRepo};
 use crate::cmd::pack_idx::{self, CliPackIndex};
 use crate::cmd::transport::{
-    absolutize_path, collect_object_graph, collect_object_issues, config_bool, current_branch_short,
-    default_fetch_remote_name, is_ancestor_in_odb, list_all_remotes, open_local_transfer_repo,
-    protocol_from_config, resolve_local_repo_path, short_ref_display, FsckMode, LegacyRemoteSpec,
-    BuiltinPackCommand, ObjectIssue, PacketTracer, TransferFsckPolicy,
+    absolutize_path, check_local_fetch_safe_directory, collect_object_graph, collect_object_issues,
+    config_bool, current_branch_short, default_fetch_remote_name, is_ancestor_in_odb,
+    list_all_remotes, open_local_transfer_repo, protocol_from_config, resolve_local_repo_path,
+    resolve_local_repo_with_worktree, short_ref_display, with_builtin_pack_command, FsckMode,
+    LegacyRemoteSpec, BuiltinPackCommand, ObjectIssue, PacketTracer, TransferFsckPolicy,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -363,6 +367,29 @@ fn resolve_local_url_if_local(url: &str, strict: bool) -> Result<String, CliErro
         }
         _ => Ok(url.to_string()),
     }
+}
+
+/// Enforces `safe.directory` for an in-process local/file fetch source.
+///
+/// The `--upload-pack` environment is already projected by
+/// [`with_builtin_pack_command`], so a
+/// `GIT_TEST_ASSUME_DIFFERENT_OWNER=true git-upload-pack` prefix reaches the same
+/// ownership check as an external upload-pack (t0411 #4). Bundle files and
+/// unresolvable paths are skipped so their normal transport diagnostics still win.
+fn check_local_fetch_source_safe_directory(url: &str) -> Result<(), CliError> {
+    if bundle_path_from_url(url).is_some() {
+        return Ok(());
+    }
+    let path = match parse_url(url)? {
+        Url::Local { path } | Url::File { path } => PathBuf::from(path),
+        _ => return Ok(()),
+    };
+    let Ok((git_dir, work_tree)) = resolve_local_repo_with_worktree(&path, false) else {
+        return Ok(());
+    };
+    let abs_git_dir = absolutize_path(&git_dir)?;
+    let abs_work_tree = work_tree.as_deref().map(absolutize_path).transpose()?;
+    check_local_fetch_safe_directory(&abs_git_dir, abs_work_tree.as_deref())
 }
 
 /// Opens the local/file source repository backing a fetch URL so the CLI can run the same
@@ -861,6 +888,12 @@ impl FetchSpecPlan {
             named_remote = true;
         }
 
+        // Enforce safe.directory before the first source read, exactly as an
+        // external upload-pack would under the projected `--upload-pack`
+        // environment (t0411 #4). Bundle files and unreachable paths are left to
+        // the ordinary transport error path.
+        check_local_fetch_source_safe_directory(&resolved_url)?;
+
         let configured_raw = Remote::from_config(&config, &target)?
             .map(|remote| remote.fetch)
             .unwrap_or_default();
@@ -1261,7 +1294,45 @@ impl<'a> FetchHeadWriter<'a> {
     }
 }
 
+/// Runs one fetch for a single remote/URL, projecting any `--upload-pack` environment
+/// and `-c` overrides for the duration of the in-process transfer.
+///
+/// The projection is what lets local/file sources observe `GIT_TEST_ASSUME_DIFFERENT_OWNER`
+/// or other server-side environment exactly as an external upload-pack would (t0411).
 pub(crate) fn run_single_fetch(
+    repo: &Repo,
+    remote_name: &str,
+    refspecs: &[String],
+    fopts_base: &FetchOptions,
+    no_tags: bool,
+    refmaps: &[String],
+    prune_tags: bool,
+    append_fetch_head: bool,
+    set_upstream: bool,
+    quiet: bool,
+    verbose: bool,
+    tag_keyword: bool,
+    upload_pack_cmd: Option<&BuiltinPackCommand>,
+) -> Result<(), CliError> {
+    with_builtin_pack_command(upload_pack_cmd, || {
+        run_single_fetch_inner(
+            repo,
+            remote_name,
+            refspecs,
+            fopts_base,
+            no_tags,
+            refmaps,
+            prune_tags,
+            append_fetch_head,
+            set_upstream,
+            quiet,
+            verbose,
+            tag_keyword,
+        )
+    })
+}
+
+fn run_single_fetch_inner(
     repo: &Repo,
     remote_name: &str,
     refspecs: &[String],
@@ -1670,6 +1741,8 @@ struct FetchBatch<'a> {
     append: bool,
     quiet: bool,
     verbose: bool,
+    /// Projected `--upload-pack` environment/config for every member fetch.
+    upload_pack_cmd: Option<&'a BuiltinPackCommand>,
     /// Apply `remote.<name>.skipFetchAll` filtering (`--all` only).
     skip_fetch_all: bool,
     /// Requested worker count; only used for the pre-dispatch trace because member
@@ -1728,6 +1801,7 @@ fn run_fetch_batch(
             batch.quiet,
             batch.verbose,
             false,
+            batch.upload_pack_cmd,
         ) {
             err.print();
             eprintln!(
@@ -1956,7 +2030,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     // Local / `file://` `--upload-pack` values are executed in-process. Route them
     // through the shared `BuiltinPackCommand` parser (also used by clone/push) so an
     // unrecognized external command fails cleanly and is never spawned.
-    let _upload_pack_cmd = match upload_pack_exec.as_deref() {
+    let upload_pack_cmd = match upload_pack_exec.as_deref() {
         Some(cmd) => Some(BuiltinPackCommand::parse(cmd)?),
         None => None,
     };
@@ -2002,6 +2076,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             append,
             quiet,
             verbose,
+            upload_pack_cmd: upload_pack_cmd.as_ref(),
             skip_fetch_all: true,
             jobs,
         };
@@ -2020,6 +2095,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             append,
             quiet,
             verbose,
+            upload_pack_cmd: upload_pack_cmd.as_ref(),
             skip_fetch_all: false,
             jobs,
         };
@@ -2058,6 +2134,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                 append,
                 quiet,
                 verbose,
+                upload_pack_cmd: upload_pack_cmd.as_ref(),
                 skip_fetch_all: false,
                 jobs,
             };
@@ -2140,6 +2217,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         quiet,
         verbose,
         tag_keyword,
+        upload_pack_cmd.as_ref(),
     )?;
 
     Ok(0)

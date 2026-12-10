@@ -1040,6 +1040,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
                 inv.quiet,
                 inv.verbose,
                 false,
+                None,
             )?;
             first = false;
         }
@@ -1057,6 +1058,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
             inv.quiet,
             inv.verbose,
             false,
+            None,
         )?;
     }
 
