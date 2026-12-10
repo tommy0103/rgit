@@ -48,7 +48,15 @@ The engine is split into deep, independently testable crates:
   `--filter` specs (`blob:none`, 1024-based `blob:limit=<n>[kmg]`, `tree:<depth>`,
   `object:type=<t>`) and exposes depth-aware object-omission predicates. Unknown and `combine:`
   specs pass through verbatim without filtering, and the module never performs I/O or spawns a
-  process.
+  process. The `promisor` module discovers the partial clone's source remote
+  (`extensions.partialClone`, then the first `remote.<name>.promisor=true`), exposes Git's two
+  distinct `GIT_NO_LAZY_FETCH` policies (client default *allowed*, server/`upload-pack` default
+  *disabled* unless explicitly `0`), gathers missing blobs reachable from commit/tree roots via
+  the shared filter predicates, and either runs `remote.<name>.uploadpack` through the single
+  `ssh.rs` subprocess boundary or fetches exact OIDs in-process and verifies them with the
+  caller's `Odb` handle. Server-side collection retries after `Error::MissingObject`; when the
+  policy forbids it, `upload-pack` prints
+  `lazy fetching disabled; some objects may not be available`.
 - `crates/rgit-cli` — dispatcher, global options, and command wiring.
 
 ## Extension programs
@@ -64,6 +72,9 @@ child processes rgit ever starts, and they all flow through the single subproces
   always distinct argv entries.
 - `run_shell_capture` — same shell boundary with stdout captured, used by `GIT_EXTERNAL_DIFF`
   so `--output=<file>` still receives the program's output.
+- a configured promisor `remote.<name>.uploadpack` runs directly through `run_program` (or
+  through `run_shell` when the configured value needs shell parsing) with inherited stderr;
+  a non-zero exit is surfaced and no local `git` is spawned.
 - `ProgramEnv` / `ProgramIo` — variable set/remove overrides and inherit/null stdio.
 - `!alias` bodies that are not a pure `git ...` invocation execute through `run_shell` from the
   repository top (or the invocation directory outside a repository). Only `GIT_PREFIX` is added;

@@ -1,5 +1,6 @@
 //! Error type for transport and protocol failures.
 
+use rgit_object::ObjectId;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -29,6 +30,8 @@ pub enum Error {
     ExecFormat(OsString),
     /// The remote hung up or the connection failed.
     Connection(String),
+    /// An object required by a walk is absent and may have to be lazily fetched.
+    MissingObject(ObjectId),
     /// A lower-layer error.
     Other(String),
 }
@@ -54,6 +57,7 @@ impl fmt::Display for Error {
                 write!(f, "cannot execute '{}': exec format error", program.to_string_lossy())
             }
             Error::Connection(msg) => write!(f, "connection failure: {}", msg),
+            Error::MissingObject(oid) => write!(f, "missing object {}", oid.to_hex()),
             Error::Other(msg) => write!(f, "{}", msg),
         }
     }

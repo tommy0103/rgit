@@ -11,6 +11,10 @@ use crate::filter::{parse as parse_filter, ObjectFilter};
 use crate::pktline::{
     strip_pkt_lf, Packet, PktLineReader, PktLineWriter, SidebandWriter, SIDEBAND_SMALL_MAX_LEN,
 };
+use crate::promisor::{
+    discover_repo_promisor, lazy_fetch_objects_with_policy, server_lazy_fetch_allowed,
+    LAZY_FETCH_DISABLED_MESSAGE,
+};
 use crate::protocol::{
     check_unsupported_request_line, parse_ls_refs_args, write_v1_advertisement,
     write_v2_advertisement, write_v2_ls_refs_response, AdvertisedRef, Capabilities,
@@ -37,6 +41,9 @@ const AGENT_STRING: &str = "rgit/0.1";
 
 /// Maximum tag peeling depth to prevent infinite loops on corrupt tag cycles.
 const MAX_TAG_PEEL_DEPTH: usize = 64;
+
+/// Maximum number of missing-object retries for a single upload-pack collection.
+const MAX_LAZY_FETCH_RETRIES: usize = 32;
 
 /// Monotonic counter for unique temporary file/directory names.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -219,7 +226,7 @@ fn peel_tag_if_annotated(odb: &Odb, oid: ObjectId) -> Result<Option<ObjectId>> {
 /// Extracts the `tree` and `parent` links from a commit without validating its identity
 /// headers. Pack generation (like upstream `pack-objects`) must be able to transfer a commit
 /// whose author/committer is structurally bad when the receiving side's fsck policy allows it.
-fn parse_commit_links_lenient(payload: &[u8]) -> (Option<ObjectId>, Vec<ObjectId>) {
+pub(crate) fn parse_commit_links_lenient(payload: &[u8]) -> (Option<ObjectId>, Vec<ObjectId>) {
     let mut tree = None;
     let mut parents = Vec::new();
     for raw_line in payload.split(|&b| b == b'\n') {
@@ -311,7 +318,7 @@ fn mark_reachable_filtered(
                 out.remove(&id);
                 continue;
             }
-            return Err(Error::Other(format!("missing object {}", id.to_hex())));
+            return Err(Error::MissingObject(id));
         };
 
         let kind = obj.kind();
@@ -406,6 +413,60 @@ pub(crate) fn collect_objects_to_send_filtered(
     )?;
 
     Ok(result)
+}
+
+/// Server-side object collection with promisor lazy-fetch retry.
+///
+/// `upload-pack` refuses lazy fetching by default (mirroring Git's internal
+/// `GIT_NO_LAZY_FETCH=1`) unless the caller explicitly re-enabled it with `GIT_NO_LAZY_FETCH=0`.
+/// On [`Error::MissingObject`] a disabled server prints Git's exact diagnostic and fails
+/// without running any configured helper; an enabled server fetches the missing object
+/// through the promisor module and retries the walk.
+pub(crate) fn collect_objects_to_send_lazy(
+    repo: &RepoPaths,
+    odb: &Odb,
+    wants: &[ObjectId],
+    haves: &[ObjectId],
+    filter: Option<&ObjectFilter>,
+) -> Result<Vec<ObjectId>> {
+    collect_objects_to_send_lazy_with_policy(
+        repo,
+        odb,
+        wants,
+        haves,
+        filter,
+        server_lazy_fetch_allowed(),
+    )
+}
+
+/// Policy-parameterized form of [`collect_objects_to_send_lazy`] for deterministic testing.
+pub(crate) fn collect_objects_to_send_lazy_with_policy(
+    repo: &RepoPaths,
+    odb: &Odb,
+    wants: &[ObjectId],
+    haves: &[ObjectId],
+    filter: Option<&ObjectFilter>,
+    allowed: bool,
+) -> Result<Vec<ObjectId>> {
+    for _ in 0..MAX_LAZY_FETCH_RETRIES {
+        match collect_objects_to_send_filtered(odb, wants, haves, filter) {
+            Ok(oids) => return Ok(oids),
+            Err(Error::MissingObject(oid)) => {
+                if discover_repo_promisor(repo)?.is_none() {
+                    return Err(Error::MissingObject(oid));
+                }
+                if !allowed {
+                    eprintln!("{}", LAZY_FETCH_DISABLED_MESSAGE);
+                    return Err(Error::MissingObject(oid));
+                }
+                lazy_fetch_objects_with_policy(repo, odb, &[oid], true)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::Connection(
+        "promisor lazy fetch did not resolve missing objects".into(),
+    ))
 }
 
 /// Builds a canonical Packfile v2 byte stream containing `oids` from `odb`.
@@ -963,7 +1024,7 @@ fn validate_wants(
 
 /// Serves `git-upload-pack` over `input`/`output`.
 pub fn upload_pack<R: BufRead, W: Write>(
-    _repo: &RepoPaths,
+    repo: &RepoPaths,
     odb: &Odb,
     refs: &RefStore,
     input: &mut R,
@@ -971,9 +1032,9 @@ pub fn upload_pack<R: BufRead, W: Write>(
     options: &UploadPackOptions,
 ) -> Result<()> {
     if options.protocol_v2 {
-        upload_pack_v2(odb, refs, input, output, options)
+        upload_pack_v2(repo, odb, refs, input, output, options)
     } else {
-        upload_pack_v1(odb, refs, input, output, options)
+        upload_pack_v1(repo, odb, refs, input, output, options)
     }
 }
 
@@ -1001,6 +1062,7 @@ fn build_v1_upload_pack_caps(options: &UploadPackOptions) -> Capabilities {
 }
 
 fn upload_pack_v1<R: BufRead, W: Write>(
+    repo: &RepoPaths,
     odb: &Odb,
     refs: &RefStore,
     input: &mut R,
@@ -1189,7 +1251,8 @@ fn upload_pack_v1<R: BufRead, W: Write>(
     }
 
     // Phase 3: Compute object closure and stream packfile.
-    let mut oids = collect_objects_to_send_filtered(odb, &wants, &haves, filter_spec.as_ref())?;
+    let mut oids =
+        collect_objects_to_send_lazy(repo, odb, &wants, &haves, filter_spec.as_ref())?;
     if include_tag {
         append_included_tags(odb, refs, &mut oids, &haves)?;
     }
@@ -1304,6 +1367,7 @@ fn build_v2_upload_pack_caps(options: &UploadPackOptions) -> Capabilities {
 }
 
 fn upload_pack_v2<R: BufRead, W: Write>(
+    repo: &RepoPaths,
     odb: &Odb,
     refs: &RefStore,
     input: &mut R,
@@ -1397,7 +1461,7 @@ fn upload_pack_v2<R: BufRead, W: Write>(
                 writer.flush()?;
             }
             "fetch" => {
-                writer = handle_v2_fetch(odb, refs, &args, writer, options)?;
+                writer = handle_v2_fetch(repo, odb, refs, &args, writer, options)?;
             }
             other => {
                 return Err(Error::Protocol(format!(
@@ -1414,6 +1478,7 @@ fn upload_pack_v2<R: BufRead, W: Write>(
 }
 
 fn handle_v2_fetch<W: Write>(
+    repo: &RepoPaths,
     odb: &Odb,
     refs: &RefStore,
     args: &[Vec<u8>],
@@ -1544,7 +1609,8 @@ fn handle_v2_fetch<W: Write>(
         writer.write_delim()?;
     }
 
-    let mut oids = collect_objects_to_send_filtered(odb, &wants, &common_haves, filter_spec.as_ref())?;
+    let mut oids =
+        collect_objects_to_send_lazy(repo, odb, &wants, &common_haves, filter_spec.as_ref())?;
     if include_tag {
         append_included_tags(odb, refs, &mut oids, &common_haves)?;
     }

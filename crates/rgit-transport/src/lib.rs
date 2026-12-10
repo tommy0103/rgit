@@ -20,6 +20,12 @@
 //!   `upload-pack` server share it to negotiate a normalized `filter <spec>`; serving a
 //!   filter is gated by [`UploadPackOptions::allow_filter`](server::UploadPackOptions::allow_filter)
 //!   (`uploadpack.allowFilter`).
+//! - [`promisor`] discovers a partial clone's promisor remote and performs narrow,
+//!   exact-object lazy fetches. It preserves Git's two distinct `GIT_NO_LAZY_FETCH` policies:
+//!   clients default to **allowed** (only truthy disables), while the server-side
+//!   `upload-pack` default is **disabled** unless the variable is explicitly falsey (`0`).
+//!   A configured `remote.<name>.uploadpack` runs through [`ssh`] only; otherwise the exact
+//!   OIDs are fetched in-process and verified with the caller's [`rgit_odb_pack::Odb`] handle.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
@@ -28,6 +34,7 @@ pub mod error;
 pub mod filter;
 pub mod ops;
 pub mod pktline;
+pub mod promisor;
 pub mod protocol;
 pub mod remote;
 pub mod server;
@@ -42,6 +49,11 @@ pub use ops::{
     FetchReport, PushOptions,
 };
 pub use pktline::{Packet, PktLineReader, PktLineWriter, SidebandReader, SidebandWriter};
+pub use promisor::{
+    client_lazy_fetch_allowed, collect_missing_blobs, discover_promisor, discover_repo_promisor,
+    lazy_fetch_objects, lazy_fetch_objects_with_policy, server_lazy_fetch_allowed, PromisorRemote,
+    LAZY_FETCH_DISABLED_MESSAGE,
+};
 pub use protocol::{
     AdvertisedRef, Capabilities, Capability, LsRefsRequest, ProtocolVersion, V1Advertisement,
     V2Advertisement,
