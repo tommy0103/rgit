@@ -841,6 +841,39 @@ pub(crate) fn cmd_branch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             }
             return Err(CliError::fail(format!("No branch named '{}'.", target)));
         }
+        let editor = crate::cmd::exec::resolve_editor(repo.config())?;
+        let desc_key = format!("branch.{}.description", target);
+        let existing = repo.config().get(&desc_key).unwrap_or_default();
+        let comment_char = comment_char_from_config(repo.config());
+        let mut prefill = existing;
+        if !prefill.ends_with('\n') {
+            prefill.push('\n');
+        }
+        prefill.push_str(&format!(
+            "{} Please edit the description for the branch\n{}   {}\n{} Lines starting with '{}' will be stripped.\n",
+            comment_char, comment_char, target, comment_char, comment_char
+        ));
+        let desc_path = repo.paths().git_dir().join("EDIT_DESCRIPTION");
+        let edited = crate::cmd::exec::edit_content_file(
+            &editor,
+            &desc_path,
+            prefill.as_bytes(),
+            Some(&repo),
+            None,
+        )?;
+        let cleaned = crate::cmd::setup::stripspace_bytes(
+            &edited,
+            true,
+            false,
+            comment_char as u8,
+        );
+        let cleaned = String::from_utf8_lossy(&cleaned);
+        let local_cfg = repo.paths().common_dir().join("config");
+        if cleaned.trim().is_empty() {
+            Config::unset_in_file(&local_cfg, &desc_key, true)?;
+        } else {
+            Config::set_in_file(&local_cfg, &desc_key, &cleaned, true)?;
+        }
         return Ok(0);
     }
 
@@ -1807,6 +1840,7 @@ pub(crate) fn cmd_tag(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
     let mut create_reflog = false;
     let mut ignore_case = false;
     let mut omit_empty = false;
+    let mut edit = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -1937,7 +1971,9 @@ pub(crate) fn cmd_tag(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
             "-i" | "--ignore-case" => ignore_case = true,
             "--no-ignore-case" => ignore_case = false,
             "--omit-empty" => omit_empty = true,
-            "--color" | "--no-color" | "--column" | "--no-column" | "-e" | "--edit" => {}
+            "--no-edit" => edit = false,
+            "-e" | "--edit" => edit = true,
+            "--color" | "--no-color" | "--column" | "--no-column" => {}
             s if s.starts_with("--local-user=") || s.starts_with("-u") => {
                 return Err(CliError::fatal("GPG tag signing is not supported"));
             }
@@ -2150,13 +2186,45 @@ pub(crate) fn cmd_tag(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
     let prev_oid = repo.refs().resolve(&full_ref)?;
 
     let is_annotated = annotated || !messages.is_empty();
-    let final_msg = if is_annotated {
+    let mut final_msg = if is_annotated {
         let raw = messages.join("\n\n");
         let mode = merge_cleanup_mode(repo.config(), cleanup.as_deref())?;
         Some(cleanup_message(&raw, mode, comment_char_from_config(repo.config())))
     } else {
         None
     };
+
+    // Annotated tags accept `-e`/`--edit` (and, matching Git, an annotated tag with no
+    // `-m`/`-F` always opens the editor). Lightweight `tag -e` never edits a message.
+    if is_annotated && (edit || messages.is_empty()) {
+        let editor = crate::cmd::exec::resolve_editor(repo.config())?;
+        let comment_char = comment_char_from_config(repo.config());
+        let prefill = if messages.is_empty() {
+            let mut buf = String::from("\n");
+            buf.push_str(&format!(
+                "{} Write a message for tag:\n{}   {}\n{} Lines starting with '{}' will be ignored.\n",
+                comment_char, comment_char, tag_name, comment_char, comment_char
+            ));
+            buf
+        } else {
+            final_msg.clone().unwrap_or_default()
+        };
+        let edit_path = repo.paths().git_dir().join("TAG_EDITMSG");
+        let edited = crate::cmd::exec::edit_content_file(
+            &editor,
+            &edit_path,
+            prefill.as_bytes(),
+            Some(&repo),
+            None,
+        )?;
+        let edited = String::from_utf8_lossy(&edited);
+        let mode = merge_cleanup_mode(repo.config(), cleanup.as_deref())?;
+        let cleaned = cleanup_message(&edited, mode, comment_char);
+        if messages.is_empty() && cleaned.trim().is_empty() {
+            return Err(CliError::fatal("no tag message?"));
+        }
+        final_msg = Some(cleaned);
+    }
 
     let tagger = if is_annotated {
         Some(IdentResolver::new(repo.config()).resolve_tagger(None)?)
