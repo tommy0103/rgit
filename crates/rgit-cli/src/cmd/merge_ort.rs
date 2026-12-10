@@ -11,6 +11,9 @@
 //!   `.gitattributes` -> worktree `.gitattributes` -> `<common_dir>/info/attributes`) so
 //!   `binary` / `-merge` / `merge=union` / `merge=ours` / `conflict-marker-size` apply
 //!   consistently with `-Xours`/`-Xtheirs`.
+//! - External `merge.<name>.driver` execution delegated to `cmd/merge_driver.rs` for both
+//!   originally conflicted and stage-0 3-way candidates; `merge.<name>.recursive` is never
+//!   consulted here (it only selects the virtual-base internal driver).
 //! - Composable directory-rename detection & application delegated to `cmd/merge_dir_rename.rs`
 //!   (`plan_directory_renames` / `apply_directory_rename_post_merge`) honoring
 //!   `merge.directoryRenames` (`false` / `true` / `conflict`).
@@ -30,6 +33,9 @@ use crate::cmd::merge::{flatten_tree_leaves, read_commit, write_tree_from_leaves
 pub use crate::cmd::merge_dir_rename::{
     apply_directory_rename_post_merge, plan_directory_renames, DirRenameApplication,
     DirRenameDiagnostic, DirRenameMode, DirRenamePlan, DirRenameSide,
+};
+use crate::cmd::merge_driver::{
+    configured_external_driver, has_configured_external_driver, run_external_merge_driver,
 };
 use crate::cmd::merge_rename::{
     fix_mixed_empty_blob_renames, plan_merge_renames, MergeRenameConfig, MergeRenamePlan,
@@ -2991,7 +2997,8 @@ fn post_process_merge_result(
     let has_conflicts = !result.conflicts.is_empty() || result.index.has_conflicts();
 
     // Quick path check for whether any non-tree `.gitattributes` might apply.
-    let has_external_attrs_hint = opts.attribute_drivers && has_possible_external_attrs(repo);
+    let has_external_attrs_hint = opts.attribute_drivers
+        && (has_possible_external_attrs(repo) || has_configured_external_driver(repo));
 
     if !has_conflicts
         && !needs_exact_whitespace
@@ -3123,8 +3130,13 @@ fn post_process_merge_result(
         } else {
             BlobMergeAttrs::default()
         };
-        let has_non_default_attr =
-            attr_cfg.driver != MergeDriver::Text || attr_cfg.marker_size.is_some();
+        let external_command = opts
+            .attribute_drivers
+            .then(|| configured_external_driver(repo, &attr_cfg))
+            .flatten();
+        let has_non_default_attr = attr_cfg.driver != MergeDriver::Text
+            || attr_cfg.marker_size.is_some()
+            || external_command.is_some();
 
         if !needs_style_or_label_rewrite
             && !needs_exact_whitespace
@@ -3165,16 +3177,37 @@ fn post_process_merge_result(
                 attr_cfg.marker_size,
             );
 
-        let merged = merge_blobs_cli(
-            &base_bytes,
-            &ours_bytes,
-            &theirs_bytes,
-            opts,
-            Some(&attrs),
-            path,
-            Some((&eff_ours, &eff_base, &eff_theirs)),
-            extra_ms,
-        )?;
+        let merged = if let Some(command) = external_command.as_deref() {
+            let marker_size = attr_cfg
+                .marker_size
+                .unwrap_or(base_ms)
+                .saturating_add(extra_ms);
+            let outcome = run_external_merge_driver(
+                repo,
+                command,
+                path,
+                &base_bytes,
+                &ours_bytes,
+                &theirs_bytes,
+                marker_size,
+            )?;
+            BlobMergeResult {
+                content: outcome.content,
+                conflicts: usize::from(!outcome.clean),
+                binary: false,
+            }
+        } else {
+            merge_blobs_cli(
+                &base_bytes,
+                &ours_bytes,
+                &theirs_bytes,
+                opts,
+                Some(&attrs),
+                path,
+                Some((&eff_ours, &eff_base, &eff_theirs)),
+                extra_ms,
+            )?
+        };
 
         let new_oid = repo.odb().write(ObjectKind::Blob, &merged.content)?;
         if new_oid != existing_oid {
@@ -3206,7 +3239,12 @@ fn post_process_merge_result(
         } else {
             BlobMergeAttrs::default()
         };
-        let has_non_default_driver = attr_cfg.driver != MergeDriver::Text;
+        let external_command = opts
+            .attribute_drivers
+            .then(|| configured_external_driver(repo, &attr_cfg))
+            .flatten();
+        let has_non_default_driver =
+            attr_cfg.driver != MergeDriver::Text || external_command.is_some();
 
         if !needs_exact_whitespace && !needs_non_default_algo && !has_non_default_driver {
             continue;
@@ -3224,16 +3262,34 @@ fn post_process_merge_result(
             .as_deref()
             .unwrap_or(default_base_label);
 
-        let merged = merge_blobs_cli(
-            &base_bytes,
-            &ours_bytes,
-            &theirs_bytes,
-            opts,
-            Some(&attrs),
-            &cand.path,
-            Some((&opts.ours_label, eff_base, &opts.theirs_label)),
-            0,
-        )?;
+        let merged = if let Some(command) = external_command.as_deref() {
+            let marker_size = attr_cfg.marker_size.unwrap_or(base_ms);
+            let outcome = run_external_merge_driver(
+                repo,
+                command,
+                &cand.path,
+                &base_bytes,
+                &ours_bytes,
+                &theirs_bytes,
+                marker_size,
+            )?;
+            BlobMergeResult {
+                content: outcome.content,
+                conflicts: usize::from(!outcome.clean),
+                binary: false,
+            }
+        } else {
+            merge_blobs_cli(
+                &base_bytes,
+                &ours_bytes,
+                &theirs_bytes,
+                opts,
+                Some(&attrs),
+                &cand.path,
+                Some((&opts.ours_label, eff_base, &opts.theirs_label)),
+                0,
+            )?
+        };
 
         let new_oid = repo.odb().write(ObjectKind::Blob, &merged.content)?;
         let old_oid = result_leaves.get(&cand.path).map(|(_, id)| *id);

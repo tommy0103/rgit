@@ -33,6 +33,7 @@ pub mod linked_worktree;
 pub mod ls_files;
 pub mod merge;
 pub mod merge_dir_rename;
+pub mod merge_driver;
 pub mod merge_ort;
 pub mod merge_rename;
 pub mod merge_subtree;

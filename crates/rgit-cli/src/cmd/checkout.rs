@@ -9,6 +9,7 @@ use crate::cli_util::{
 use crate::cmd::apply_ws::{convert_git_to_worktree, convert_worktree_to_git};
 use crate::cmd::index::{clear_reuc_extension, unresolve_paths_from_reuc};
 use crate::cmd::merge::write_tree_from_leaves;
+use crate::cmd::merge_driver::{configured_external_driver, run_external_merge_driver};
 use crate::cmd::merge_ort::{
     load_merged_tree_attrs, renormalize_trees_for_merge, RenormalizedBlobMap,
 };
@@ -2299,17 +2300,31 @@ fn recreate_conflicts_from_index(
                 theirs_bytes = norm;
             }
         }
-        let mut m_opts = BlobMergeOptions::default();
-        if let Some(ref stack) = attrs {
-            m_opts = m_opts.with_attrs(resolve_blob_merge_attrs(stack, &rel));
-        }
+        let attr_cfg = match attrs {
+            Some(ref stack) => resolve_blob_merge_attrs(stack, &rel),
+            None => Default::default(),
+        };
+        let external_command = configured_external_driver(repo, &attr_cfg);
+        let mut m_opts = BlobMergeOptions::default().with_attrs(attr_cfg.clone());
         m_opts.style = conflict_style;
         m_opts.ours_label = "ours".to_string();
         m_opts.base_label = "base".to_string();
         m_opts.theirs_label = "theirs".to_string();
-        let merged = merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?;
-        let out_bytes =
-            convert_git_to_worktree(repo.config(), attrs.as_ref(), &rel, &merged.content);
+        let content = if let Some(command) = external_command {
+            run_external_merge_driver(
+                repo,
+                &command,
+                &rel,
+                &base_bytes,
+                &ours_bytes,
+                &theirs_bytes,
+                m_opts.marker_size,
+            )?
+            .content
+        } else {
+            merge_blobs(&base_bytes, &ours_bytes, &theirs_bytes, &m_opts)?.content
+        };
+        let out_bytes = convert_git_to_worktree(repo.config(), attrs.as_ref(), &rel, &content);
         let dest = join_wt(wt, &rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;

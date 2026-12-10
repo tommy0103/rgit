@@ -191,7 +191,7 @@ pub(crate) fn run_trailer_command(
 ///
 /// `create_dir` (not `create_dir_all`) makes collisions with a stale directory from an earlier
 /// crashed process observable, in which case the next sequence number is tried.
-fn private_temp_dir(prefix: &str) -> Option<PathBuf> {
+pub(crate) fn private_temp_dir(prefix: &str) -> Option<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     for _ in 0..64 {

@@ -462,12 +462,22 @@ pub enum MergeDriver {
 }
 
 /// Resolved `.gitattributes` merge settings for a single path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BlobMergeAttrs {
-    /// Effective merge driver for this path.
+    /// Effective in-process merge driver for this path.
+    ///
+    /// Custom driver names (`merge=<name>`) collapse to [`MergeDriver::Text`]; the raw name is
+    /// preserved in [`Self::custom_driver`] so the CLI can execute a configured
+    /// `merge.<name>.driver` instead of silently using the text merge.
     pub driver: MergeDriver,
     /// Custom `conflict-marker-size=<n>` if explicitly configured and valid (> 0).
     pub marker_size: Option<usize>,
+    /// Raw value of the `merge` attribute when it is a concrete driver name.
+    ///
+    /// This includes the built-in names (`binary`, `union`, `ours`, `text`) because repository
+    /// config may override `union`/`ours` with an external `merge.<name>.driver`. It is `None`
+    /// for an unset attribute (`merge`/`-merge`) and for the `binary` macro fallback.
+    pub custom_driver: Option<String>,
 }
 
 /// Resolves `.gitattributes` merge driver and `conflict-marker-size` for `path`.
@@ -481,20 +491,25 @@ pub struct BlobMergeAttrs {
 ///   - `Value("text")` or `Set` -> [`MergeDriver::Text`]
 /// - If `merge` is `Unspecified`, fall back to `binary`: `Set` -> [`MergeDriver::Binary`].
 /// - `conflict-marker-size=<n>`: positive integer parsed into `marker_size`.
+/// - Any concrete `merge=<name>` is also preserved verbatim in [`BlobMergeAttrs::custom_driver`]
+///   so the CLI can resolve `merge.<name>.driver` without parsing `.gitattributes` again.
 pub fn resolve_blob_merge_attrs(attrs: &AttributeStack, path: &[u8]) -> BlobMergeAttrs {
-    let driver = match attrs.get(path, "merge") {
-        AttributeValue::Unset => MergeDriver::Binary,
-        AttributeValue::Value(v) => match v.as_str() {
-            "binary" => MergeDriver::Binary,
-            "union" => MergeDriver::Union,
-            "ours" => MergeDriver::Ours,
-            "text" => MergeDriver::Text,
-            _ => MergeDriver::Text,
-        },
-        AttributeValue::Set => MergeDriver::Text,
+    let (driver, custom_driver) = match attrs.get(path, "merge") {
+        AttributeValue::Unset => (MergeDriver::Binary, None),
+        AttributeValue::Value(v) => {
+            let driver = match v.as_str() {
+                "binary" => MergeDriver::Binary,
+                "union" => MergeDriver::Union,
+                "ours" => MergeDriver::Ours,
+                "text" => MergeDriver::Text,
+                _ => MergeDriver::Text,
+            };
+            (driver, Some(v))
+        }
+        AttributeValue::Set => (MergeDriver::Text, None),
         AttributeValue::Unspecified => match attrs.get(path, "binary") {
-            AttributeValue::Set => MergeDriver::Binary,
-            _ => MergeDriver::Text,
+            AttributeValue::Set => (MergeDriver::Binary, None),
+            _ => (MergeDriver::Text, None),
         },
     };
 
@@ -506,6 +521,7 @@ pub fn resolve_blob_merge_attrs(attrs: &AttributeStack, path: &[u8]) -> BlobMerg
     BlobMergeAttrs {
         driver,
         marker_size,
+        custom_driver,
     }
 }
 
