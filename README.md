@@ -57,7 +57,12 @@ The engine is split into deep, independently testable crates:
   caller's `Odb` handle. Server-side collection retries after `Error::MissingObject`; when the
   policy forbids it, `upload-pack` prints
   `lazy fetching disabled; some objects may not be available`.
-- `crates/rgit-cli` — dispatcher, global options, and command wiring.
+- `crates/rgit-cli` — dispatcher, global options, and command wiring. Shared `cli_util`
+  prefetch helpers (`prefetch_tree_blobs`, `prefetch_commit_tree_blobs`) consult the
+  transport promisor discovery once, walk only a tip's immediate tree (never commit parents
+  or upstream ranges), and lazy-fetch exactly the missing blobs before
+  `checkout_tree_case_aware` materializes a target tree; repositories without a promisor
+  remote return before any object read or network work.
 
 ## Extension programs
 

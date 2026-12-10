@@ -8,7 +8,8 @@ use rgit_index_worktree::{
     checkout_tree, CheckoutTreeOptions, CheckoutTreeReport, Index, StatData,
 };
 use rgit_object::{
-    hash_object, sanitize_ident_field, FileMode, ObjectId, ObjectKind, Signature, Timestamp, Tree,
+    hash_object, sanitize_ident_field, Commit, FileMode, ObjectId, ObjectKind, Signature, Timestamp,
+    Tree,
 };
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{
@@ -17,6 +18,7 @@ use rgit_refs_config::{
 };
 use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{peel, resolve_single_object, IndexView};
+use rgit_transport::{collect_missing_blobs, discover_repo_promisor, lazy_fetch_objects};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
@@ -3432,6 +3434,13 @@ fn protect_symlink_leading_paths_for_checkout(
 }
 
 /// Case-insensitive-aware wrapper around `rgit_index_worktree::checkout_tree`.
+///
+/// Partial clones deliberately omit blobs, so the target tree cannot be materialized until
+/// those blobs are fetched. Before any preflight/checkout work, [`prefetch_tree_blobs`]
+/// discovers the repository's promisor remote and fetches exactly the blobs reachable from
+/// `new_tree` that are missing locally. Repositories without a promisor remote stop after
+/// the cheap config discovery and do no object reads or network work, keeping ordinary
+/// checkouts on the zero-redundant-read path.
 pub fn checkout_tree_case_aware(
     repo: &Repo,
     index: &mut Index,
@@ -3439,6 +3448,7 @@ pub fn checkout_tree_case_aware(
     new_tree: &ObjectId,
     opts: &CheckoutTreeOptions,
 ) -> Result<CheckoutTreeReport, CliError> {
+    prefetch_tree_blobs(repo, &[*new_tree])?;
     if !opts.force {
         check_assume_unchanged_overwrite(repo, index, new_tree)?;
     }
@@ -3454,6 +3464,79 @@ pub fn checkout_tree_case_aware(
         apply_smudge_filters_to_worktree(repo, index, new_tree, opts.force)?;
     }
     Ok(report)
+}
+
+/// Resolves each tip to its **immediate** tree object, peeling one tag layer if needed.
+///
+/// Commits contribute only their own root tree; their parents are never visited, so callers
+/// such as rebase can prefetch the merge base without pulling in unrelated upstream history.
+/// Missing tips are skipped so a partially available object store cannot abort the walk.
+fn collect_immediate_tree_roots(
+    repo: &Repo,
+    tips: &[ObjectId],
+) -> Result<Vec<ObjectId>, CliError> {
+    let mut tree_roots: Vec<ObjectId> = Vec::new();
+    for &oid in tips {
+        let Some(obj) = repo.odb().read(&oid)? else {
+            continue;
+        };
+        match obj.kind() {
+            ObjectKind::Commit => {
+                tree_roots.push(*Commit::parse(obj.data())?.tree());
+            }
+            ObjectKind::Tree => tree_roots.push(oid),
+            ObjectKind::Tag => {
+                // Peel one tag layer; a tag-of-tag is unusual but harmless to follow once.
+                if let Ok(tag) = rgit_object::Tag::parse(obj.data()) {
+                    if let Ok(Some(target)) = repo.odb().read(tag.object()) {
+                        match target.kind() {
+                            ObjectKind::Tree => tree_roots.push(*tag.object()),
+                            ObjectKind::Commit => {
+                                tree_roots.push(*Commit::parse(target.data())?.tree());
+                            }
+                            ObjectKind::Tag | ObjectKind::Blob => {}
+                        }
+                    }
+                }
+            }
+            ObjectKind::Blob => {}
+        }
+    }
+    tree_roots.sort();
+    tree_roots.dedup();
+    Ok(tree_roots)
+}
+
+/// Prefetches the blobs needed to check out commit/tree tips in a partial clone.
+///
+/// `commits` may name commits, trees, or annotated tags. Only each tip's immediate tree is
+/// walked, never its parents, so the merge base can be fetched without pulling in unrelated
+/// upstream history. Returns `true` only when a fetch actually occurred.
+pub fn prefetch_commit_tree_blobs(
+    repo: &Repo,
+    commits: &[ObjectId],
+) -> Result<bool, CliError> {
+    let tree_roots = collect_immediate_tree_roots(repo, commits)?;
+    prefetch_tree_blobs(repo, &tree_roots)
+}
+
+/// Fetches missing blobs reachable from the supplied tree roots in a partial clone.
+///
+/// The promisor remote is discovered through the shared
+/// [`rgit_transport::discover_repo_promisor`] helper, and the exact missing set is fetched in
+/// one batch through [`rgit_transport::lazy_fetch_objects`] (client `GIT_NO_LAZY_FETCH`
+/// policy). Without a promisor remote this returns `false` before any object read or network
+/// work, so ordinary repositories pay only one config lookup.
+pub fn prefetch_tree_blobs(repo: &Repo, tree_roots: &[ObjectId]) -> Result<bool, CliError> {
+    if tree_roots.is_empty() || discover_repo_promisor(repo.paths())?.is_none() {
+        return Ok(false);
+    }
+    let missing = collect_missing_blobs(repo.odb(), tree_roots, None)?;
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    lazy_fetch_objects(repo.paths(), repo.odb(), &missing)?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -6000,5 +6083,63 @@ mod tests {
             apply_clean_filter(&cfg, Some(&attrs), b"a.bin", b"smudged\n"),
             None
         );
+    }
+
+    #[test]
+    fn prefetch_helpers_select_immediate_trees_and_noop_without_promisor() {
+        use rgit_object::{Commit, FileMode, Tag, Tree, TreeEntry};
+
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-prefetch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let gd = root.join(".git");
+        fs::create_dir_all(gd.join("objects")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+
+        let repo = Repo::open_at(&GlobalOpts::default(), &root).expect("open_at");
+        let blob_id = repo.odb().write(ObjectKind::Blob, b"hello\n").unwrap();
+        let mut tree = Tree::new();
+        tree.insert(TreeEntry::new(
+            FileMode::Regular,
+            b"hello.txt".to_vec(),
+            blob_id,
+        ));
+        let tree_id = repo.odb().write(ObjectKind::Tree, &tree.serialize()).unwrap();
+        let sig = Signature::new("Test", "t@example.com", Timestamp::new(1_700_000_000, 0));
+        let commit = Commit::new(tree_id, vec![], sig.clone(), sig.clone(), vec![], "init\n");
+        let commit_id = repo
+            .odb()
+            .write(ObjectKind::Commit, &commit.serialize())
+            .unwrap();
+        let tag = Tag::new(commit_id, ObjectKind::Commit, "v1", Some(sig), "release\n");
+        let tag_id = repo.odb().write(ObjectKind::Tag, &tag.serialize()).unwrap();
+        let missing = ObjectId::null();
+
+        // Path selection: commit/tree/tag peel to the immediate tree; blobs and absent tips
+        // are skipped, and the result is deduplicated.
+        let roots = collect_immediate_tree_roots(
+            &repo,
+            &[commit_id, tree_id, tag_id, blob_id, missing],
+        )
+        .unwrap();
+        assert_eq!(roots, vec![tree_id]);
+
+        // A repository without `extensions.partialClone` or `remote.*.promisor=true` must
+        // return `false` from the guard before any object read or network work, even when
+        // pointed at a nonexistent root.
+        assert!(!prefetch_tree_blobs(&repo, &[]).unwrap());
+        assert!(!prefetch_tree_blobs(&repo, &[missing]).unwrap());
+        assert!(!prefetch_commit_tree_blobs(&repo, &[]).unwrap());
+        assert!(!prefetch_commit_tree_blobs(&repo, &[commit_id, tree_id, tag_id]).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
