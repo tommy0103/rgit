@@ -14,11 +14,15 @@
 //!   single subprocess boundary: the inline SSH client plus the shared `run_program` /
 //!   `run_shell` primitives used to execute user-configured Git extension programs (hooks,
 //!   editors, `!alias`, external diff / merge drivers). It never spawns a `git` implementation.
+//! - [`filter`] is pure: it parses and canonicalizes object-filter specs (`blob:none`,
+//!   `blob:limit=<n>`, `tree:<depth>`, `object:type=<t>`) and answers object predicates
+//!   without touching the repository, filesystem, or process table.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 pub mod error;
+pub mod filter;
 pub mod ops;
 pub mod pktline;
 pub mod protocol;
@@ -29,6 +33,7 @@ pub mod transports;
 pub mod url;
 
 pub use error::{Error, Result};
+pub use filter::{parse as parse_filter, ObjectFilter};
 pub use ops::{
     clone, fetch, fetch_with_report, ls_remote, push, CloneOptions, FetchHeadEntry, FetchOptions,
     FetchReport, PushOptions,

@@ -43,8 +43,12 @@ The engine is split into deep, independently testable crates:
   commit's real draft (after `-x`/`-s` formatting), persists `options.edit`, and on a
   multi-commit `--continue` edits the conflict-resolved pending commit plus every remaining
   commit; single-commit sessions never persist options and therefore never edit on `--continue`.
-- `crates/rgit-transport` — pkt-line/sideband framing, protocol v1/v2 servers, and local/HTTP/SSH
-  transports.
+- `crates/rgit-transport` — pkt-line/sideband framing, protocol v1/v2 servers, local/HTTP/SSH
+  transports, and the pure `filter` module that parses and canonicalizes partial-clone
+  `--filter` specs (`blob:none`, 1024-based `blob:limit=<n>[kmg]`, `tree:<depth>`,
+  `object:type=<t>`) and exposes depth-aware object-omission predicates. Unknown and `combine:`
+  specs pass through verbatim without filtering, and the module never performs I/O or spawns a
+  process.
 - `crates/rgit-cli` — dispatcher, global options, and command wiring.
 
 ## Extension programs
