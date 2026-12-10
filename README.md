@@ -26,8 +26,19 @@ The engine is split into deep, independently testable crates:
   fast path (notably `rebase --keep-base`). Squash/fixup chains absorb each step's message before
   merging, so a conflict stop already carries the full draft; autosquash directive subjects
   (`fixup!`/`squash!`/`amend!`) are commented out in editor drafts and stripped from clean
-  messages, matching Git 2.39.5 message composition. A pre-step chain snapshot lets `--skip`
-  (and a no-change `--continue`) drop the stopped commit without retaining its message segment.
+  messages, matching Git 2.39.5 message composition. The same draft is committed as the interim
+  `HEAD` and written to `MERGE_MSG`/`message` while a chain is still open; when the chain ends
+  (including after `--skip` or a no-change `--continue`) it is cleaned before the final commit.
+  A pre-step chain snapshot lets `--skip` (and a no-change `--continue`) drop the stopped commit
+  without retaining its message segment.
+  Interactive stops are classified for the CLI: `break`, `edit`, and `reword` are intentional
+  successful pauses (exit 0), while conflicts, failed `exec`, and synthetic `--empty=ask`
+  breaks stay non-zero. Generated `-r`/`--rebase-merges` todos use Git 2.39.5's branch-group
+  layout (`label onto`, a blank line plus `reset` before each group, `label`s from
+  `Merge branch/tag '...'`, and abbreviated `merge -C` ids) so `FAKE_LINES` indexing matches
+  Git. Persisted built-in `-s`/`-X` options are translated into `MergeOptions` on every
+  `pick`/`squash`/`fixup`/`merge` replay via one helper, so `--continue`/`--skip` keep the
+  initial strategy semantics.
   Cherry-pick/revert expose `SequencerCallbacks`/`*_with_callbacks`: `-e` edits each created
   commit's real draft (after `-x`/`-s` formatting), persists `options.edit`, and on a
   multi-commit `--continue` edits the conflict-resolved pending commit plus every remaining

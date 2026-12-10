@@ -5495,9 +5495,8 @@ fn finish_rebase_result(
                         );
                     }
                     RebaseStopReason::Edit { .. } => {
-                        eprintln!(
-                            "You can amend the commit now, with\n\n\tgit commit --amend\n\nOnce you are satisfied with your changes, run\n\n\tgit rebase --continue"
-                        );
+                        // The library already emits Git's single "You can amend..."
+                        // hint when it stops on an `edit` command; do not duplicate it.
                     }
                     RebaseStopReason::Reword { .. } => {
                         eprintln!("Edit the commit message and run \"git rebase --continue\".");
@@ -5514,18 +5513,21 @@ fn finish_rebase_result(
                 }
             }
         }
-        // Git treats an explicit `break` instruction as a successful, intentional pause:
-        // `rebase -i` exits 0 so chained `rebase --continue` invocations run (`t3436.4`).
+        // A `break`, `edit`, or `reword` instruction is an intentional successful pause:
+        // Git's `rebase -i` exits 0 so chained `&&` invocations continue (`t3418.2`, `t3436.4`).
         // A `--empty=ask` rebase also pauses via a synthetic `break` line, but Git reports
         // that as a failure (the apply/empty prompt requires `--skip`/`--continue`).
         // Conflicts and failed `exec` commands remain non-zero as well.
         let synthetic_empty_ask_break = RebaseMergeState::dir(repo.paths().git_dir())
             .join(RGIT_EMPTY_ASK_BREAK_FILE)
             .is_file();
-        if matches!(stop_reason, Some(RebaseStopReason::Break)) && !synthetic_empty_ask_break {
-            return Ok(0);
-        }
-        return Ok(1);
+        return match stop_reason {
+            Some(RebaseStopReason::Break) if synthetic_empty_ask_break => Ok(1),
+            Some(RebaseStopReason::Break)
+            | Some(RebaseStopReason::Edit { .. })
+            | Some(RebaseStopReason::Reword { .. }) => Ok(0),
+            _ => Ok(1),
+        };
     }
 
     emit_rebase_diffstat(repo, orig_head, onto_oid, verbose, show_stat, quiet)?;

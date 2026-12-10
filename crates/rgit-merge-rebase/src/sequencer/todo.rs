@@ -257,6 +257,19 @@ impl TodoItem {
         heads: &str,
         oneline: Option<&str>,
     ) -> Self {
+        Self::merge_display(flag, commit, commit.map(|oid| oid.to_hex()).as_deref(), heads, oneline)
+    }
+
+    /// Like [`TodoItem::merge`], but displays `display` instead of the full commit id.
+    ///
+    /// Git 2.39.5 spells generated `merge -C` commit ids with `%h` just like `pick` lines.
+    pub fn merge_display(
+        flag: Option<TodoFlag>,
+        commit: Option<ObjectId>,
+        display: Option<&str>,
+        heads: &str,
+        oneline: Option<&str>,
+    ) -> Self {
         let heads = heads.trim();
         let oneline = oneline.map(str::trim).filter(|s| !s.is_empty());
         let tail = match oneline {
@@ -268,7 +281,12 @@ impl TodoItem {
                 command: TodoCommand::Merge,
                 commit: Some(oid),
                 argument: Some(format!("{} {}", f.as_str(), tail)),
-                raw: format!("merge {} {} {}", f.as_str(), oid.to_hex(), tail),
+                raw: format!(
+                    "merge {} {} {}",
+                    f.as_str(),
+                    display.unwrap_or(&oid.to_hex()),
+                    tail
+                ),
             },
             _ => TodoItem {
                 command: TodoCommand::Merge,

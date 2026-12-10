@@ -703,6 +703,23 @@ pub fn rebase_continue_with_callbacks(
                 clear_step_state(gd)?;
                 SquashChainState::restore_prev(gd)?;
                 if !next_actionable_is_squash_or_fixup(gd)? {
+                    // The chain is complete: rewrite the interim draft commit message to the
+                    // cleaned combination (`t3437.6` expects `B`, not the editor draft).
+                    if maybe_finalize_squash_chain(
+                        repo,
+                        odb,
+                        refs,
+                        index,
+                        &persisted_opts,
+                        callbacks,
+                        &mut messages,
+                    )? {
+                        return Ok(RebaseResult {
+                            head: refs.read_head()?.id(),
+                            stopped: true,
+                            messages,
+                        });
+                    }
                     SquashChainState::remove(gd)?;
                     RebaseMergeState::remove_message_squash(gd)?;
                 }
@@ -1780,6 +1797,13 @@ fn generate_rebase_merges_todo(
     // Always begin with `label onto`.
     todo.push(TodoItem::label("onto"));
 
+    /// Opens a new Git 2.39.5 rebase-merges branch group: a blank separator line followed
+    /// by the `reset` that positions HEAD for the group (see `make_script_with_merges`).
+    fn push_reset_group(todo: &mut Vec<TodoItem>, label: impl Into<String>) {
+        todo.push(TodoItem::comment(""));
+        todo.push(TodoItem::reset(label));
+    }
+
     // Recursive post-order emission: to emit `cid`, first ensure all 2nd+ parents inside
     // `in_range` are emitted (and labeled), then ensure 1st parent is current HEAD (emitting
     // it if needed, or emitting `reset <label>` / `reset onto` / `reset [new root]`), then
@@ -1845,29 +1869,28 @@ fn generate_rebase_merges_todo(
                 }
                 if *current_pos != Some(Some(p1)) {
                     if let Some(lbl) = label_for_commit.get(&p1) {
-                        todo.push(TodoItem::reset(lbl.clone()));
+                        push_reset_group(todo, lbl.clone());
                         *current_pos = Some(Some(p1));
                     }
                 }
             }
             None => {
-                // Root commit!
+                // Root commit: each Git branch group starts with an explicit reset even when
+                // HEAD is already at that position (verified against Git 2.39.5).
                 if is_root_without_onto {
-                    if *current_pos != Some(None) {
-                        todo.push(TodoItem::reset(NEW_ROOT_LABEL));
-                        *current_pos = Some(None);
-                    }
-                } else if *current_pos != None {
-                    todo.push(TodoItem::reset("onto"));
+                    push_reset_group(todo, NEW_ROOT_LABEL);
+                    *current_pos = Some(None);
+                } else {
+                    push_reset_group(todo, "onto");
                     *current_pos = None;
                 }
             }
             Some(_) => {
                 // First parent is outside `in_range` (i.e. at or below `range_base`) -> `onto`.
-                if *current_pos != None {
-                    todo.push(TodoItem::reset("onto"));
-                    *current_pos = None;
-                }
+                // Git always opens a fresh branch group with `reset onto`, even when the
+                // previous group ended at `onto` (`t3418.8` FAKE_LINES line numbering).
+                push_reset_group(todo, "onto");
+                *current_pos = None;
             }
         }
 
@@ -1893,9 +1916,11 @@ fn generate_rebase_merges_todo(
             let heads_str = heads.join(" ");
             let subj = commit.subject();
             let subj_opt = (!subj.is_empty()).then_some(subj.as_str());
-            todo.push(TodoItem::merge(
+            let display = abbreviate_object(odb, &cid, abbrev_len);
+            todo.push(TodoItem::merge_display(
                 Some(TodoFlag::KeepMessage),
                 Some(cid),
+                Some(&display),
                 &heads_str,
                 subj_opt,
             ));
@@ -1934,20 +1959,24 @@ fn generate_rebase_merges_todo(
 }
 
 fn extract_merge_branch_label(subject: &str) -> String {
-    // Handle standard Git merge subjects like `Merge branch 'side'` or `Merge branch 'side' into main`.
-    if let Some(rest) = subject.strip_prefix("Merge branch '") {
-        if let Some(end) = rest.find('\'') {
-            let name = &rest[..end];
-            if !name.is_empty() {
-                return name.to_string();
+    // Git 2.39.5 `make_script_with_merges`: for any `Merge ...` subject, the label is the
+    // first single-quoted token (`Merge branch 'side'`, `Merge tag 'v1'`, ...). GitHub-style
+    // `Merge pull request #N from user/branch` uses everything after ` from `.
+    if let Some(rest) = subject.strip_prefix("Merge ") {
+        if let Some(open) = rest.find('\'') {
+            if let Some(close) = rest[open + 1..].find('\'') {
+                let name = &rest[open + 1..open + 1 + close];
+                if !name.is_empty() {
+                    return name.to_string();
+                }
             }
         }
-    }
-    if let Some(rest) = subject.strip_prefix("Merge remote-tracking branch '") {
-        if let Some(end) = rest.find('\'') {
-            let name = &rest[..end];
-            if !name.is_empty() {
-                return name.to_string();
+        if let Some(rest) = rest.strip_prefix("pull request ") {
+            if let Some(pos) = rest.find(" from ") {
+                let name = &rest[pos + " from ".len()..];
+                if !name.is_empty() {
+                    return name.to_string();
+                }
             }
         }
     }
@@ -2438,6 +2467,43 @@ struct StepMerge {
     external: bool,
 }
 
+/// Applies persisted built-in `-s`/`-X` options to a replay step's merge options.
+///
+/// Custom strategies already receive the raw `strategy_options` through
+/// [`CustomMergeRequest`]; this helper is the single translation point for the in-process
+/// engines so `--continue`/`--skip` replay the same semantics as the initial run.
+fn apply_persisted_merge_options(opts: &PersistedRebaseOpts, merge_opts: &mut MergeOptions) {
+    if let Some(strategy) = opts.strategy.as_deref() {
+        if matches!(
+            strategy,
+            "ort" | "recursive" | "resolve" | "ours" | "theirs"
+        ) {
+            merge_opts.strategy = strategy.to_string();
+        }
+    }
+    for option in &opts.strategy_options {
+        match option.as_str() {
+            "ours" => merge_opts.favor_ours = true,
+            "theirs" => merge_opts.favor_theirs = true,
+            "ignore-space-change" | "ignore-all-space" | "ignore-space-at-eol"
+            | "ignore-cr-at-eol" => merge_opts.ignore_whitespace = true,
+            "diff3" | "zdiff3" => merge_opts.diff3 = true,
+            "no-renormalize" | "renormalize" => {}
+            s if s.starts_with("conflict-marker-size=") => {
+                if let Ok(size) = s["conflict-marker-size=".len()..].parse::<usize>() {
+                    if size > 0 {
+                        merge_opts.marker_size = size;
+                    }
+                }
+            }
+            s if s.starts_with("diff-algorithm=") => {}
+            // `rename-threshold=`, `subtree=`, and other engine-specific hints are validated
+            // by the CLI or custom helper; the in-process engine ignores them safely.
+            _ => {}
+        }
+    }
+}
+
 /// Runs the persisted strategy for one replay step.
 ///
 /// Built-in strategies (and the default `ort`) use `builtin`, preserving the existing
@@ -2517,9 +2583,10 @@ fn execute_pick_like_step(
 
     // Perform 3-way merge: base = parent_tree, ours = head_tree, theirs = orig_commit.tree().
     let mut merge_opts = MergeOptions::default();
+    apply_persisted_merge_options(opts, &mut merge_opts);
     merge_opts.ours_label = "HEAD".to_string();
     merge_opts.theirs_label = format!("{} ({})", short_oid(&commit_oid), orig_commit.subject());
-    merge_opts.ignore_whitespace = opts.ignore_whitespace;
+    merge_opts.ignore_whitespace |= opts.ignore_whitespace;
     if opts.whitespace.as_deref() == Some("fix") || opts.whitespace.as_deref() == Some("strip") {
         // Whitespace mode is noted; standard ort merge preserves exact lines.
     }
@@ -2797,9 +2864,10 @@ fn execute_squash_like_step(
         None => None,
     };
     let mut merge_opts = MergeOptions::default();
+    apply_persisted_merge_options(opts, &mut merge_opts);
     merge_opts.ours_label = "HEAD".to_string();
     merge_opts.theirs_label = format!("{} ({})", short_oid(&commit_oid), orig_commit.subject());
-    merge_opts.ignore_whitespace = opts.ignore_whitespace;
+    merge_opts.ignore_whitespace |= opts.ignore_whitespace;
 
     let StepMerge {
         result: mut merge_res,
@@ -2826,7 +2894,11 @@ fn execute_squash_like_step(
         }
         *index = merge_res.index.clone();
         let conflict_paths = collect_conflict_paths(&merge_res);
-        let merge_msg = format_conflict_merge_msg(orig_commit.message(), &conflict_paths);
+        // Git commits each cleanly-applied squash/fixup step with the accumulated
+        // combination draft and writes the same draft (now including the conflicted step)
+        // to `.git/MERGE_MSG` / `.git/rebase-merge/message` (`t3418.9`).
+        let squash_draft = sq_state.render_editor_draft();
+        let merge_msg = format_conflict_merge_msg(&squash_draft, &conflict_paths);
         write_merge_msg(gd, &merge_msg)?;
         if let Some(auto_tree) = merge_res.tree {
             write_auto_merge(gd, &auto_tree)?;
@@ -2834,7 +2906,7 @@ fn execute_squash_like_step(
         write_pseudoref(gd, "REBASE_HEAD", &commit_oid)?;
         write_conflict_head(gd, Some(head_oid))?;
         RebaseMergeState::write_stopped_sha(gd, &commit_oid)?;
-        RebaseMergeState::write_message(gd, orig_commit.message())?;
+        RebaseMergeState::write_message(gd, &squash_draft)?;
         RebaseMergeState::write_author_script(
             gd,
             &AuthorScript::from_signature(head_commit.author()),
@@ -2876,7 +2948,10 @@ fn execute_squash_like_step(
     //   is set, i.e., `squash` or `fixup -c`).
     let mut stop_for_reword = false;
     let mut final_msg = if next_is_squash {
-        sq_state.render_clean_message()
+        // Another squash/fixup follows: Git commits the interim HEAD with the combination
+        // draft (headers/commented fixup subjects intact) and only cleans it when the chain
+        // ends or the next step conflicts (`t3418.9`).
+        sq_state.render_editor_draft()
     } else if sq_state.needs_editor {
         let mut draft = sq_state.render_editor_draft();
         if !sq_state.had_squash {
@@ -3017,10 +3092,11 @@ fn execute_merge_step(
 
     for (idx, &theirs_oid) in parent_oids.iter().skip(1).enumerate() {
         let mut merge_opts = MergeOptions::default();
+        apply_persisted_merge_options(opts, &mut merge_opts);
         merge_opts.allow_unrelated = true;
         merge_opts.ours_label = "HEAD".to_string();
         merge_opts.theirs_label = head_specs[idx].to_string();
-        merge_opts.ignore_whitespace = opts.ignore_whitespace;
+        merge_opts.ignore_whitespace |= opts.ignore_whitespace;
 
         let base_oid = merge_base(odb, &head_oid, &theirs_oid)?;
         let StepMerge {
