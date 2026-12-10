@@ -49,6 +49,16 @@ pub fn run(opts: &GlobalOpts, command: &str, args: &[String]) -> Result<i32, Cli
     }
 }
 
+/// Returns true when `oid` is a valid loose object readable through its path even when
+/// the fanout directory or object file is a symlink.
+///
+/// Directory enumeration (`LooseStore::for_each_id`) intentionally does not follow
+/// symlinks, but host Git's `fsck` still resolves objects through symlinked prefixes.
+/// This probe lets `fsck` avoid false `missing object`/`broken ref` diagnostics.
+pub(crate) fn loose_object_visible_through_symlink(odb: &Odb, oid: &ObjectId) -> bool {
+    matches!(odb.loose().read_verified(oid), Ok(Some(_)))
+}
+
 // ============================================================================
 // Raw object helpers (supports `--literally`)
 // ============================================================================

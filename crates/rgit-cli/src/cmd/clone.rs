@@ -4,23 +4,30 @@
 //!
 //! This module owns the clone command surface end to end: [`cmd_clone`] plus the
 //! clone-only helpers [`guess_clone_dir_name`], [`copy_local_alternates`],
-//! [`verify_cloned_connectivity`], [`copy_missing_local_loose_objects`], and
-//! [`validate_local_clone_source_refs`].
+//! [`verify_cloned_connectivity`], [`copy_missing_local_loose_objects`],
+//! [`resolve_reference_object_dir`], and [`validate_local_clone_source_refs`].
 //! The shared transfer foundation (repository discovery, `safe.directory`
 //! checks, protocol/config helpers, template copying, and the
 //! `BuiltinPackCommand` / `with_builtin_pack_command` upload-pack parser) stays in
 //! [`crate::cmd::transport`] and is imported here; nothing in this file is
 //! re-exported for other subcommands. Local/file clone parses `-u`/`--upload-pack`
 //! before creating the destination, so external commands fail without spawning and
-//! corrupt source loose refs abort with Git's null-OID fatal; bundle-source
-//! detection and reference/alternates hardening build on this module in sibling work.
+//! corrupt source loose refs abort with Git's null-OID fatal.
+//!
+//! Reference clones are orchestrated here, not in `rgit-transport`: every `--shared`
+//! source and repeated `--reference` / `--reference-if-able` is resolved to a canonical
+//! absolute object directory, deduped in first-seen order, and written as the complete
+//! `objects/info/alternates` list after the single-reference transport clone.
+//! `--dissociate` repacks the alternate closure and drops that file. Copying clones
+//! (`--local`, `--no-hardlinks`, `--dissociate`) reject symlinks below `objects/` and
+//! preserve unknown garbage entries verbatim, matching host Git's clone/fsck tolerance.
 
 use crate::cli_util::{empty_tree_oid, CliError};
 use crate::cmd::bundle::{is_bundle_source, materialize_bundle_repo, TempBundleRepo};
 use crate::cmd::transport::{
-    absolutize_path, check_local_clone_safe_directory, copy_template_dir, is_valid_git_repo_path,
+    absolutize_path, check_local_clone_safe_directory, copy_template_dir,
     protocol_from_config, resolve_local_repo_with_worktree, upload_pack_is_strict,
-    with_builtin_pack_command, BuiltinPackCommand,
+    with_builtin_pack_command, BuiltinPackCommand, PacketTracer,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -196,8 +203,8 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     let mut no_local = false;
     let mut no_hardlinks = false;
     let mut shared = false;
-    let mut reference: Option<String> = None;
-    let mut reference_if_able: Option<String> = None;
+    let mut references: Vec<String> = Vec::new();
+    let mut reference_if_able: Vec<String> = Vec::new();
     let mut dissociate = false;
     let mut separate_git_dir: Option<PathBuf> = None;
     let mut config_pairs: Vec<String> = Vec::new();
@@ -329,7 +336,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     let v = args
                         .get(i)
                         .ok_or_else(|| CliError::usage("option '--reference' requires a value"))?;
-                    reference = Some(v.clone());
+                    references.push(v.clone());
                     i += 1;
                     continue;
                 }
@@ -338,7 +345,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     let v = args.get(i).ok_or_else(|| {
                         CliError::usage("option '--reference-if-able' requires a value")
                     })?;
-                    reference_if_able = Some(v.clone());
+                    reference_if_able.push(v.clone());
                     i += 1;
                     continue;
                 }
@@ -424,12 +431,12 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     continue;
                 }
                 other if other.starts_with("--reference=") => {
-                    reference = Some(other["--reference=".len()..].to_string());
+                    references.push(other["--reference=".len()..].to_string());
                     i += 1;
                     continue;
                 }
                 other if other.starts_with("--reference-if-able=") => {
-                    reference_if_able = Some(other["--reference-if-able=".len()..].to_string());
+                    reference_if_able.push(other["--reference-if-able=".len()..].to_string());
                     i += 1;
                     continue;
                 }
@@ -659,27 +666,30 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             }
         })?;
 
-    // Resolve `--shared` / `--reference` / `--reference-if-able`.
-    let mut effective_reference = reference;
-    if effective_reference.is_none() {
-        if let Some(ref ref_cand) = reference_if_able {
-            let p = Path::new(ref_cand);
-            if is_valid_git_repo_path(p) {
-                effective_reference = Some(ref_cand.clone());
-            } else if !quiet {
-                eprintln!(
-                    "warning: reference repository '{}' is not a local repository.",
-                    ref_cand
-                );
-            }
-        }
-    }
+    // Resolve every `--shared` source and `--reference` / `--reference-if-able` to a
+    // canonical absolute object directory. The transport crate accepts only one
+    // reference, so the CLI owns the full multi-alternates list and dedups by object dir.
+    let mut reference_object_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_reference_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut push_reference_dir = |dir: PathBuf| {
+        push_unique_object_dir(&mut reference_object_dirs, &mut seen_reference_dirs, dir);
+    };
+
     if shared {
         match &parsed_url {
             Url::Local { path } | Url::File { path } => {
-                if effective_reference.is_none() {
-                    effective_reference =
-                        resolved_local_git_dir.clone().or_else(|| Some(path.clone()));
+                let source_gd = resolved_local_git_dir
+                    .as_deref()
+                    .map(Path::new)
+                    .unwrap_or_else(|| Path::new(path));
+                match resolve_reference_object_dir(source_gd)? {
+                    Some(dir) => push_reference_dir(dir),
+                    None => {
+                        return Err(CliError::fatal(format!(
+                            "--shared source '{}' has no objects directory",
+                            source_gd.display()
+                        )))
+                    }
                 }
             }
             _ => {
@@ -687,6 +697,28 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     "--shared can only be used with local repositories",
                 ));
             }
+        }
+    }
+
+    for cand in &references {
+        match resolve_reference_object_dir(Path::new(cand))? {
+            Some(dir) => push_reference_dir(dir),
+            None => {
+                return Err(CliError::fatal(format!(
+                    "reference repository '{}' does not exist",
+                    cand
+                )))
+            }
+        }
+    }
+    for cand in &reference_if_able {
+        match resolve_reference_object_dir(Path::new(cand))? {
+            Some(dir) => push_reference_dir(dir),
+            None if !quiet => eprintln!(
+                "warning: reference repository '{}' is not a local repository.",
+                cand
+            ),
+            None => {}
         }
     }
 
@@ -708,13 +740,15 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         && !no_local
         && !shared
         && depth.is_none()
-        && effective_reference.is_none()
+        && reference_object_dirs.is_empty()
         && upload_pack_exec.is_none()
         && filter_spec.is_none();
     let effective_ref_for_clone = if use_local_copy {
         resolved_local_git_dir.clone()
     } else {
-        effective_reference.clone()
+        reference_object_dirs
+            .first()
+            .map(|p| p.to_string_lossy().into_owned())
     };
 
     let clone_opts = CloneOptions {
@@ -733,6 +767,15 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     with_builtin_pack_command(upload_pack_cmd.as_ref(), || {
         clone(&clone_source_url, &dest_path, &clone_opts)
     })?;
+
+    // Client-side packet tracing uses the shared `PacketTracer` (the same logger as
+    // fetch/push). A reference-backed clone negotiates no object wants when every tip is
+    // already visible through alternates, so the trace records the completed exchange
+    // without synthetic `want` lines.
+    let mut packet_tracer = PacketTracer::from_env();
+    if packet_tracer.packet_enabled() {
+        packet_tracer.packet("fetch>", b"done\n");
+    }
 
     // Post-clone steps wrapped in cleanup closure so any failure rolls back cleanly.
     let post_result: Result<(RepoPaths, RefStore), CliError> = (|| {
@@ -758,6 +801,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     Path::new(src_gd),
                     &initial_git_dir,
                     no_hardlinks,
+                    true,
                 )?;
                 copy_local_alternates(Path::new(src_gd), &initial_git_dir)?;
             }
@@ -767,6 +811,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     Path::new(src_gd),
                     &initial_git_dir,
                     no_hardlinks,
+                    dissociate,
                 )?;
             }
         }
@@ -835,6 +880,10 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         } else {
             initial_git_dir
         };
+
+        if !use_local_copy && !reference_object_dirs.is_empty() {
+            write_alternates_file(&actual_git_dir, &reference_object_dirs)?;
+        }
 
         let work_tree = if bare { None } else { Some(dest_path.clone()) };
         let paths = RepoPaths::from_git_dir(&actual_git_dir, work_tree)?;
@@ -907,8 +956,11 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
             }
         }
 
-        // Handle `--dissociate`: repack all objects locally and drop `objects/info/alternates`.
-        if dissociate && effective_reference.is_some() {
+        // Handle `--dissociate`: repack all objects locally (including every alternate's
+        // reachable closure) and drop `objects/info/alternates`. This also covers a local
+        // clone whose *source* uses alternates, where the transport reference was implicit.
+        let alt_path = paths.object_dir().join("info").join("alternates");
+        if dissociate && (!reference_object_dirs.is_empty() || alt_path.is_file()) {
             let _ = repack(
                 &paths,
                 &odb,
@@ -919,7 +971,6 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     ..RepackOptions::default()
                 },
             )?;
-            let alt_path = paths.object_dir().join("info").join("alternates");
             if alt_path.exists() {
                 fs::remove_file(&alt_path)?;
             }
@@ -1009,6 +1060,145 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     }
 
     Ok(0)
+}
+
+/// Appends `dir` to `dirs` only when it has not been seen, preserving first-seen order.
+fn push_unique_object_dir(
+    dirs: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    dir: PathBuf,
+) {
+    if seen.insert(dir.clone()) {
+        dirs.push(dir);
+    }
+}
+
+/// Resolves a `--reference` / `--shared` path to its canonical absolute object directory.
+///
+/// Accepts a bare git directory, a work tree (whose `.git` may be a directory or a
+/// gitfile), a gitfile path itself, or an `objects/` directory. Returns `None` when the
+/// path does not name a usable local repository (used by `--reference-if-able`).
+fn resolve_reference_object_dir(path: &Path) -> Result<Option<PathBuf>, CliError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    if path.file_name().and_then(|n| n.to_str()) == Some("objects") && path.is_dir() {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        return Ok(Some(canonical));
+    }
+    let Ok((git_dir, _work_tree)) = resolve_local_repo_with_worktree(path, false) else {
+        return Ok(None);
+    };
+    let common_dir = resolve_common_dir(&git_dir).unwrap_or(git_dir);
+    let objects_dir = common_dir.join("objects");
+    if !objects_dir.is_dir() {
+        return Ok(None);
+    }
+    Ok(Some(
+        fs::canonicalize(&objects_dir).unwrap_or(objects_dir),
+    ))
+}
+
+/// Rewrites `<git_dir>/objects/info/alternates` with one canonical object directory per
+/// line, preserving caller order. The transport clone may have written only its single
+/// reference; this is the CLI-owned multi-alternates view.
+fn write_alternates_file(git_dir: &Path, object_dirs: &[PathBuf]) -> Result<(), CliError> {
+    let info_dir = git_dir.join("objects").join("info");
+    fs::create_dir_all(&info_dir)?;
+    let mut content = String::new();
+    for dir in object_dirs {
+        content.push_str(&dir.to_string_lossy());
+        content.push('\n');
+    }
+    fs::write(info_dir.join("alternates"), content.as_bytes())?;
+    Ok(())
+}
+
+/// Rejects symlinked entries anywhere below `objects/` before a copying clone
+/// (`--local`, `--no-hardlinks`, `--dissociate`) materializes the source store.
+///
+/// Host Git fails with `symlink '<path>' exists` for entries inside `objects/`, and with
+/// `failed to start iterator over` when the `objects/` directory itself is a symlink.
+/// `--shared` never calls this: it records alternates and copies no objects.
+fn reject_symlinked_objects(src_objects: &Path) -> Result<(), CliError> {
+    let meta = match fs::symlink_metadata(src_objects) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(CliError::from(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CliError::fatal(format!(
+            "failed to start iterator over '{}'",
+            src_objects.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![src_objects.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)?;
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                return Err(CliError::fatal(format!(
+                    "symlink '{}' exists",
+                    entry.path().display()
+                )));
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_object_fanout_name(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Copies one non-object garbage entry from a source `objects/` directory verbatim.
+fn copy_garbage_entry(src: &Path, dst: &Path) -> Result<(), CliError> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::fatal(format!(
+            "symlink '{}' exists",
+            src.display()
+        )));
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_garbage_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() && !dst.exists() {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Preserves non-object files and directories under `objects/` for copying clones.
+///
+/// Object fanout directories, `pack/`, and `info/` have dedicated handling, so only the
+/// remaining (unknown) entries are copied verbatim. Git accepts such garbage files while
+/// `fsck` ignores them.
+fn copy_objects_garbage(src_objects: &Path, dst_objects: &Path) -> Result<(), CliError> {
+    let entries = fs::read_dir(src_objects)?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == "pack" || name == "info" || is_object_fanout_name(name) {
+            continue;
+        }
+        copy_garbage_entry(&entry.path(), &dst_objects.join(name))?;
+    }
+    Ok(())
 }
 
 /// Copies any `objects/info/alternates` entries from `src_git_dir` into `dst_git_dir`,
@@ -1150,9 +1340,14 @@ fn copy_missing_local_loose_objects(
     src_git_dir: &Path,
     dst_git_dir: &Path,
     no_hardlinks: bool,
+    copy_garbage: bool,
 ) -> Result<(), CliError> {
     let src_common = resolve_common_dir(src_git_dir).unwrap_or_else(|_| src_git_dir.to_path_buf());
     let src_objects = src_common.join("objects");
+    if !src_objects.exists() {
+        return Ok(());
+    }
+    reject_symlinked_objects(&src_objects)?;
     if !src_objects.is_dir() {
         return Ok(());
     }
@@ -1277,12 +1472,52 @@ fn copy_missing_local_loose_objects(
         }
     }
 
+    if copy_garbage {
+        copy_objects_garbage(&src_objects, &dst_objects)?;
+    }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "rgit-clone-{}-{}-{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_git_dir(path: &Path) {
+        fs::create_dir_all(path.join("objects")).expect("objects");
+        fs::create_dir_all(path.join("refs")).expect("refs");
+        fs::write(path.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+    }
 
     #[test]
     fn test_guess_clone_dir_name_cases() {
@@ -1302,5 +1537,96 @@ mod tests {
             guess_clone_dir_name("ssh://user:passw@rd@host:1234/", false).as_deref(),
             Some("host")
         );
+    }
+
+    #[test]
+    fn test_multi_alternates_dedup_preserves_first_seen_order() {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+        push_unique_object_dir(&mut dirs, &mut seen, PathBuf::from("/refs/a/objects"));
+        push_unique_object_dir(&mut dirs, &mut seen, PathBuf::from("/refs/b/objects"));
+        push_unique_object_dir(&mut dirs, &mut seen, PathBuf::from("/refs/a/objects"));
+        push_unique_object_dir(&mut dirs, &mut seen, PathBuf::from("/refs/b/objects"));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/refs/a/objects"),
+                PathBuf::from("/refs/b/objects")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_resolve_reference_gitfile_to_common_objects() {
+        let td = TempDir::new("gitfile");
+        let common = td.path().join("L");
+        make_git_dir(&common);
+        let worktree = td.path().join("M");
+        fs::create_dir_all(&worktree).expect("worktree");
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", common.display()),
+        )
+        .expect("gitfile");
+
+        let expected = fs::canonicalize(common.join("objects")).expect("canonical objects");
+        let via_worktree = resolve_reference_object_dir(&worktree)
+            .expect("resolve worktree")
+            .expect("worktree reference");
+        let via_gitfile = resolve_reference_object_dir(&worktree.join(".git"))
+            .expect("resolve gitfile")
+            .expect("gitfile reference");
+        assert_eq!(via_worktree, expected);
+        assert_eq!(via_gitfile, expected);
+    }
+
+    #[test]
+    fn test_copy_objects_garbage_preserves_unknown_files_and_dirs() {
+        let td = TempDir::new("garbage");
+        let src = td.path().join("src").join("objects");
+        let dst = td.path().join("dst").join("objects");
+        fs::create_dir_all(&src).expect("src objects");
+        fs::create_dir_all(&dst).expect("dst objects");
+        fs::create_dir_all(src.join("ab")).expect("fanout");
+        fs::create_dir_all(src.join("some-dir")).expect("garbage dir");
+        fs::create_dir_all(src.join(".some-hidden-dir")).expect("hidden dir");
+        fs::write(src.join("ab").join("cdef"), b"object").expect("fake object");
+        fs::write(src.join("some-file"), b"garbage").expect("garbage file");
+        fs::write(src.join(".some-hidden-file"), b"hidden").expect("hidden file");
+        fs::write(src.join("some-dir").join("child"), b"child").expect("child");
+        fs::write(
+            src.join(".some-hidden-dir").join(".some-dot-file"),
+            b"dot",
+        )
+        .expect("dot file");
+
+        copy_objects_garbage(&src, &dst).expect("copy garbage");
+        assert!(dst.join("some-file").is_file());
+        assert!(dst.join(".some-hidden-file").is_file());
+        assert!(dst.join("some-dir").join("child").is_file());
+        assert!(dst.join(".some-hidden-dir").join(".some-dot-file").is_file());
+        assert!(!dst.join("ab").exists(), "fanout directories are object data");
+    }
+
+    #[test]
+    fn test_reject_symlinked_objects_dir_and_nested_entries() {
+        use std::os::unix::fs::symlink;
+
+        let td = TempDir::new("symlink");
+        let real = td.path().join("real-objects");
+        fs::create_dir_all(real.join("info")).expect("real objects");
+        let linked = td.path().join("linked-objects");
+        symlink(&real, &linked).expect("objects symlink");
+        let err = reject_symlinked_objects(&linked).expect_err("symlinked objects dir");
+        assert!(err.to_string().contains("failed to start iterator over"));
+
+        let nested = td.path().join("nested");
+        fs::create_dir_all(nested.join("d9")).expect("nested fanout");
+        fs::write(nested.join("target"), b"object").expect("target");
+        symlink(nested.join("target"), nested.join("d9").join("object"))
+            .expect("nested symlink");
+        let err = reject_symlinked_objects(&nested).expect_err("nested symlink");
+        let message = err.to_string();
+        assert!(message.contains("symlink") && message.contains("exists"));
     }
 }

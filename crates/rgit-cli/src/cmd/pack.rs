@@ -3223,6 +3223,26 @@ fn first_fsck_oid(text: &str) -> Option<ObjectId> {
     None
 }
 
+fn last_fsck_oid(text: &str) -> Option<ObjectId> {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|token| token.len() == 40)
+        .filter_map(|token| ObjectId::from_hex(token).ok())
+        .last()
+}
+
+/// True when a missing-object/broken-ref report targets an object that is actually
+/// readable through a symlinked loose fanout path. Host Git follows such paths during
+/// `fsck`; the directory enumerator deliberately does not.
+fn fsck_problem_targets_symlinked_loose(odb: &Odb, problem: &str) -> bool {
+    if !(problem.contains("does not exist") || problem.contains("missing object")) {
+        return false;
+    }
+    let Some(oid) = last_fsck_oid(problem) else {
+        return false;
+    };
+    crate::cmd::odb::loose_object_visible_through_symlink(odb, &oid)
+}
+
 // ============================================================================
 // `git fsck`
 // ============================================================================
@@ -3506,6 +3526,9 @@ fn fsck_with_streams<W: Write, E: Write>(
         let mut missing_reported: BTreeSet<(String, String)> = BTreeSet::new();
         let mut core_failed = false;
         for prob in &report.problems {
+            if fsck_problem_targets_symlinked_loose(repo.odb(), prob) {
+                continue;
+            }
             if let Some(oid) = first_fsck_oid(prob) {
                 if policy.is_skipped(&oid) {
                     continue;
