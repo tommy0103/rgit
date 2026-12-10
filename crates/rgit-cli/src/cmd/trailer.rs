@@ -2,8 +2,15 @@
 //!
 //! Supports `trailer.separators`, `trailer.where` (`end` | `start` | `after` | `before`),
 //! `trailer.ifexists` (`addIfDifferentNeighbor` | `addIfDifferent` | `add` | `replace` | `doNothing`),
-//! `trailer.ifmissing` (`add` | `doNothing`), and per-token `trailer.<token>.{key,where,ifexists,ifmissing}`
-//! overrides while preserving arbitrary non-UTF-8 bytes in the commit body.
+//! `trailer.ifmissing` (`add` | `doNothing`), and per-token
+//! `trailer.<token>.{key,where,ifexists,ifmissing,command,cmd}` overrides while preserving
+//! arbitrary non-UTF-8 bytes in the commit body.
+//!
+//! [`apply_trailers_bytes`] is the pure in-process API and never runs commands.
+//! [`apply_trailers_with_runner`] additionally executes configured commands through the
+//! caller-supplied runner: `.cmd` wins over the deprecated `.command`, an empty-valued
+//! argument is synthesized for every `.command` rule before explicit `--trailer` arguments
+//! (Git 2.39.5), and a failed command contributes an empty value instead of aborting.
 
 use rgit_refs_config::Config;
 
@@ -32,13 +39,36 @@ pub(crate) enum TrailerIfMissing {
 
 #[derive(Clone, Debug, Default)]
 struct TokenRule {
-    /// Subsection name from `trailer.<name>.*` (lowercased for matching).
+    /// Subsection name from `trailer.<name>.*` exactly as configured (used for auto command tokens).
+    name: String,
+    /// Subsection name lowercased for case-insensitive matching.
     name_lower: String,
     /// Optional explicit `trailer.<name>.key` value (may include separator & space, e.g. `"Bug #"` or `"Acked-by"`).
     key: Option<String>,
+    /// Deprecated `trailer.<name>.command`: the first `$ARG` is replaced with the value.
+    command: Option<String>,
+    /// Preferred `trailer.<name>.cmd`: the value is passed as the first argv entry (`$1`).
+    cmd: Option<String>,
     where_: Option<TrailerWhere>,
     if_exists: Option<TrailerIfExists>,
     if_missing: Option<TrailerIfMissing>,
+}
+
+impl TokenRule {
+    /// Returns the executable command and whether the value must be passed as argv.
+    /// `.cmd` takes precedence over the deprecated `.command`, matching Git 2.39.5.
+    fn command_spec(&self) -> Option<(&str, bool)> {
+        if let Some(ref cmd) = self.cmd {
+            Some((cmd, true))
+        } else {
+            self.command.as_deref().map(|command| (command, false))
+        }
+    }
+
+    /// Token Git uses for an automatically-added command trailer (`key` verbatim, else name).
+    fn command_token(&self) -> &str {
+        self.key.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +136,7 @@ impl TrailerConfig {
                 existing
             } else {
                 cfg.token_rules.push(TokenRule {
+                    name: sub.to_string(),
                     name_lower: sub_lower,
                     ..TokenRule::default()
                 });
@@ -113,6 +144,8 @@ impl TrailerConfig {
             };
             match var.to_ascii_lowercase().as_str() {
                 "key" => rule.key = Some(val.to_string()),
+                "command" => rule.command = Some(val.to_string()),
+                "cmd" => rule.cmd = Some(val.to_string()),
                 "where" => {
                     if let Some(w) = parse_where(val) {
                         rule.where_ = Some(w);
@@ -146,7 +179,11 @@ impl TrailerConfig {
     /// Returns whether `token` (without trailing separator/spaces) matches a configured
     /// `trailer.<name>.*` subsection or its `key`.
     fn is_configured_token(&self, token: &str) -> bool {
-        let lower = token.trim().to_ascii_lowercase();
+        // Also accept a token that already carries the configured key's separator
+        // (auto command items use `token_from_item`, i.e. the key verbatim).
+        let lower = self
+            .strip_key_separator(token.trim())
+            .to_ascii_lowercase();
         for rule in &self.token_rules {
             if rule.name_lower == lower {
                 return true;
@@ -162,7 +199,9 @@ impl TrailerConfig {
     }
 
     fn find_rule(&self, token: &str) -> Option<&TokenRule> {
-        let lower = token.trim().to_ascii_lowercase();
+        let lower = self
+            .strip_key_separator(token.trim())
+            .to_ascii_lowercase();
         // Exact match against subsection name or configured key token.
         for rule in &self.token_rules {
             if rule.name_lower == lower {
@@ -470,13 +509,53 @@ pub(crate) fn append_signoff_bytes(
     out
 }
 
+/// A configured trailer command runner: `(command, value, pass_argument)` -> trimmed stdout.
+///
+/// `pass_argument` is `true` for `trailer.<token>.cmd` (the value is bound as `$1`) and
+/// `false` for the deprecated `trailer.<token>.command` (only the first `$ARG` is replaced).
+/// `None` means the command failed; callers must treat that as Git's empty-string result.
+pub(crate) type TrailerCommandRunner<'a> = dyn Fn(&str, &str, bool) -> Option<String> + 'a;
+
 /// Applies `--trailer <arg>` entries in order to `msg` according to `cfg`.
+///
+/// This is the pure, in-process entry point: configured `trailer.*.command`/`.cmd` values
+/// are ignored entirely (neither executed nor auto-added). Use
+/// [`apply_trailers_with_runner`] when commands are configured.
 pub(crate) fn apply_trailers_bytes(
     msg: &[u8],
     raw_trailers: &[String],
     cfg: &TrailerConfig,
 ) -> Vec<u8> {
-    if raw_trailers.is_empty() {
+    apply_trailers_impl(msg, raw_trailers, cfg, None)
+}
+
+/// Applies trailers with command-backed token rules, matching Git's `interpret-trailers`.
+///
+/// Before the explicit `--trailer` arguments, an empty-valued argument item is synthesized
+/// for every configured `trailer.<token>.command` rule (Git 2.39.5 behavior), causing the
+/// command to run once and its output to become the value. Explicit arguments run the command
+/// again with their value (or the existing trailer value when the argument has none).
+pub(crate) fn apply_trailers_with_runner(
+    msg: &[u8],
+    raw_trailers: &[String],
+    cfg: &TrailerConfig,
+    runner: &TrailerCommandRunner<'_>,
+) -> Vec<u8> {
+    apply_trailers_impl(msg, raw_trailers, cfg, Some(runner))
+}
+
+fn apply_trailers_impl(
+    msg: &[u8],
+    raw_trailers: &[String],
+    cfg: &TrailerConfig,
+    runner: Option<&TrailerCommandRunner<'_>>,
+) -> Vec<u8> {
+    let has_auto_command = runner.is_some()
+        && cfg
+            .token_rules
+            .iter()
+            .any(|rule| rule.command.is_some());
+    if raw_trailers.is_empty() && !has_auto_command {
         return msg.to_vec();
     }
 
@@ -499,8 +578,30 @@ pub(crate) fn apply_trailers_bytes(
         None => (&lines[..end], Vec::new()),
     };
 
+    // Git adds an empty-valued arg item for each configured `.command` (not `.cmd`) before
+    // processing the command line, even when `command`/`cmd` precedence later runs `.cmd`.
+    if runner.is_some() {
+        for rule in &cfg.token_rules {
+            if rule.command.is_some() {
+                apply_trailer_arg(&mut items, rule.command_token(), "", cfg, runner);
+            }
+        }
+    }
+
     for raw in raw_trailers {
-        apply_single_trailer(&mut items, raw, cfg);
+        match split_cli_trailer_arg(raw, cfg) {
+            Some((raw_tok, raw_val)) => {
+                apply_trailer_arg(&mut items, raw_tok, raw_val, cfg, runner);
+            }
+            None => {
+                // Fallback: append literal line at end if no separator found.
+                items.push(ParsedTrailer {
+                    token: String::new(),
+                    value: String::new(),
+                    raw_lines: vec![raw.as_bytes().to_vec()],
+                });
+            }
+        }
     }
 
     // Reassemble message.
@@ -564,19 +665,21 @@ fn split_cli_trailer_arg<'a>(raw: &'a str, cfg: &TrailerConfig) -> Option<(&'a s
     Some((&raw[..idx], &raw[idx + 1..]))
 }
 
-fn apply_single_trailer(items: &mut Vec<ParsedTrailer>, raw: &str, cfg: &TrailerConfig) {
-    let Some((raw_tok, raw_val)) = split_cli_trailer_arg(raw, cfg) else {
-        // Fallback: append literal line at end if no separator found.
-        items.push(ParsedTrailer {
-            token: String::new(),
-            value: String::new(),
-            raw_lines: vec![raw.as_bytes().to_vec()],
-        });
-        return;
-    };
-
+/// Applies one trailer argument (token/value) following Git's `apply_arg_*` state machine.
+///
+/// When the token has a configured command, the command is invoked *before* comparing
+/// against existing trailers: `.cmd` receives the argument as `$1`, `.command` replaces the
+/// first `$ARG`. A failed command behaves like Git's empty-string result, so it never panics
+/// and still participates in `ifexists`/`ifmissing` decisions.
+fn apply_trailer_arg(
+    items: &mut Vec<ParsedTrailer>,
+    raw_tok: &str,
+    raw_val: &str,
+    cfg: &TrailerConfig,
+    runner: Option<&TrailerCommandRunner<'_>>,
+) {
     let rule = cfg.find_rule(raw_tok);
-    let (norm_tok, formatted_line) = cfg.format_trailer(raw_tok, raw_val, rule);
+    let (norm_tok, _) = cfg.format_trailer(raw_tok, "", rule);
     let val_trimmed = raw_val.trim().to_string();
 
     let where_ = rule.and_then(|r| r.where_).unwrap_or(cfg.default_where);
@@ -586,11 +689,15 @@ fn apply_single_trailer(items: &mut Vec<ParsedTrailer>, raw: &str, cfg: &Trailer
     let if_missing = rule
         .and_then(|r| r.if_missing)
         .unwrap_or(cfg.default_if_missing);
+    let command = rule.and_then(TokenRule::command_spec);
 
-    let new_item = ParsedTrailer {
-        token: norm_tok.clone(),
-        value: val_trimmed.clone(),
-        raw_lines: vec![formatted_line.into_bytes()],
+    let run_command = |argument: &str| -> Option<String> {
+        match (runner, command) {
+            (Some(runner), Some((cmd, pass_argument))) => {
+                Some(runner(cmd, argument, pass_argument).unwrap_or_default())
+            }
+            _ => None,
+        }
     };
 
     let matching_indices: Vec<usize> = items
@@ -603,13 +710,42 @@ fn apply_single_trailer(items: &mut Vec<ParsedTrailer>, raw: &str, cfg: &Trailer
     if matching_indices.is_empty() {
         match if_missing {
             TrailerIfMissing::DoNothing => return,
-            TrailerIfMissing::Add => match where_ {
-                TrailerWhere::End | TrailerWhere::After => items.push(new_item),
-                TrailerWhere::Start | TrailerWhere::Before => items.insert(0, new_item),
-            },
+            TrailerIfMissing::Add => {
+                let value = run_command(&val_trimmed).unwrap_or(val_trimmed);
+                let (_, line) = cfg.format_trailer(raw_tok, &value, rule);
+                let new_item = ParsedTrailer {
+                    token: norm_tok,
+                    value,
+                    raw_lines: vec![line.into_bytes()],
+                };
+                match where_ {
+                    TrailerWhere::End | TrailerWhere::After => items.push(new_item),
+                    TrailerWhere::Start | TrailerWhere::Before => items.insert(0, new_item),
+                }
+            }
         }
         return;
     }
+
+    // Git scans backwards for `end`/`after` and forwards for `start`/`before`; the first
+    // matching trailer in that direction supplies the default command argument.
+    let source_idx = match where_ {
+        TrailerWhere::End | TrailerWhere::After => *matching_indices.last().unwrap(),
+        TrailerWhere::Start | TrailerWhere::Before => *matching_indices.first().unwrap(),
+    };
+    let command_arg = if val_trimmed.is_empty() {
+        items[source_idx].value.clone()
+    } else {
+        val_trimmed.clone()
+    };
+    let value = run_command(&command_arg).unwrap_or(val_trimmed);
+    let val_trimmed = value.clone();
+    let (_, line) = cfg.format_trailer(raw_tok, &value, rule);
+    let new_item = ParsedTrailer {
+        token: norm_tok.clone(),
+        value,
+        raw_lines: vec![line.into_bytes()],
+    };
 
     // Token already exists in trailer block.
     match if_exists {
@@ -770,5 +906,92 @@ mod tests {
             cfg_from("[trailer]\n\tseparators = \":=#\"\n[trailer \"bug\"]\n\tkey = \"Bug #\"\n");
         let bug = apply_trailers_bytes(b"I hate bug\n", &["bug = 42".into()], &sep_cfg);
         assert_eq!(String::from_utf8(bug).unwrap(), "I hate bug\n\nBug #42\n");
+    }
+
+    #[test]
+    fn command_trailer_runs_with_arg_and_auto_adds_once() {
+        let cfg = cfg_from(
+            "[trailer \"report\"]\n\tkey = \"Reported-by: \"\n\tifexists = replace\n\tcommand = \"report-cmd\"\n",
+        );
+        let calls = std::cell::RefCell::new(Vec::new());
+        let runner = |command: &str, value: &str, pass_argument: bool| {
+            calls
+                .borrow_mut()
+                .push((command.to_string(), value.to_string(), pass_argument));
+            Some(format!("from:{}", value))
+        };
+        let out = apply_trailers_with_runner(
+            b"hello\n\nReported-by: C3 E3\n",
+            &["report = author".into()],
+            &cfg,
+            &runner,
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "hello\n\nReported-by: from:author\n"
+        );
+        // The synthesized auto item runs first with the existing trailer value, then the
+        // explicit argument reruns it with `author`; `.command` never passes argv.
+        assert_eq!(
+            calls.into_inner(),
+            vec![
+                ("report-cmd".to_string(), "C3 E3".to_string(), false),
+                ("report-cmd".to_string(), "author".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn cmd_takes_precedence_and_binds_value_as_argv() {
+        let cfg = cfg_from(
+            "[trailer \"fix\"]\n\tcmd = \"preferred-cmd\"\n\tcommand = \"deprecated-cmd\"\n",
+        );
+        let calls = std::cell::RefCell::new(Vec::new());
+        let runner = |command: &str, value: &str, pass_argument: bool| {
+            calls
+                .borrow_mut()
+                .push((command.to_string(), value.to_string(), pass_argument));
+            Some(format!("{}:{}", command, value))
+        };
+        // Both knobs are configured, so Git still synthesizes the `.command` auto item; the
+        // point is that every invocation (auto and explicit) executes `.cmd`, never `.command`.
+        let out = apply_trailers_with_runner(b"subject\n", &["fix = HEAD".into()], &cfg, &runner);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("fix: preferred-cmd:HEAD"), "{text}");
+        assert!(!text.contains("deprecated"), "{text}");
+        for (command, _value, pass_argument) in calls.into_inner() {
+            assert_eq!(command, "preferred-cmd");
+            assert!(pass_argument);
+        }
+    }
+
+    #[test]
+    fn failing_command_yields_empty_value_without_panicking() {
+        let cfg = cfg_from(
+            "[trailer \"fix\"]\n\tkey = \"Fixes\"\n\tifexists = replace\n\tcommand = \"false\"\n",
+        );
+        let runner = |_command: &str, _value: &str, _pass_argument: bool| None;
+        let out = apply_trailers_with_runner(
+            b"hello\n\nFixes: Z\n",
+            &["fix = HEAD".into()],
+            &cfg,
+            &runner,
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "hello\n\nFixes:\n");
+    }
+
+    #[test]
+    fn pure_wrapper_ignores_configured_commands() {
+        let cfg = cfg_from("[trailer \"fix\"]\n\tcommand = \"should-not-run\"\n");
+        // No runner: the explicit value is used verbatim and no auto command item is created.
+        assert_eq!(
+            String::from_utf8(apply_trailers_bytes(b"subject\n", &["fix = HEAD".into()], &cfg))
+                .unwrap(),
+            "subject\n\nfix: HEAD\n"
+        );
+        assert_eq!(
+            String::from_utf8(apply_trailers_bytes(b"subject\n", &[], &cfg)).unwrap(),
+            "subject\n"
+        );
     }
 }

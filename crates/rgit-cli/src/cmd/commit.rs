@@ -19,7 +19,7 @@ use crate::cmd::status::{
     apply_staged_renames_and_copies, parse_untracked_mode, resolve_status_rename_config,
     write_status_long, write_status_short, StatusFormat,
 };
-use crate::cmd::trailer::{append_signoff_bytes, apply_trailers_bytes, TrailerConfig};
+use crate::cmd::trailer::{append_signoff_bytes, apply_trailers_with_runner, TrailerConfig};
 use crate::cmd::worktree::{
     commit_subject, flatten_tree, is_missing_err, join_wt, normalize_pathspecs_for_repo,
     parse_pathspec_flag, read_head_commit_oid, read_or_empty_index, resolve_worktree_arg_path,
@@ -1045,9 +1045,17 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         msg_bytes = append_signoff_bytes(&msg_bytes, &sob, &trailer_cfg, signoff_on_empty_editor);
     }
 
-    // 2. Apply `--trailer` entries in order (`t7502` #10..#23).
+    // 2. Apply `--trailer` entries in order (`t7502` #10..#24). Configured
+    //    `trailer.<token>.command`/`.cmd` rules run through the single exec facade.
     if !trailers.is_empty() {
-        msg_bytes = apply_trailers_bytes(&msg_bytes, &trailers, &trailer_cfg);
+        msg_bytes = apply_trailers_with_runner(
+            &msg_bytes,
+            &trailers,
+            &trailer_cfg,
+            &|command, value, pass_argument| {
+                crate::cmd::exec::run_trailer_command(&repo, command, value, pass_argument)
+            },
+        );
     }
 
     // 3. Prepare and write `.git/COMMIT_EDITMSG`.

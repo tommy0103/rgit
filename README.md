@@ -97,6 +97,12 @@ child processes rgit ever starts, and they all flow through the single subproces
   replaces only the first literal `$ARG` for the deprecated `.command` form; it returns `None`
   on a non-zero exit/spawn failure but keeps a successful empty output as `Some("")`, which is
   what the trailer applicator needs for Git-compatible `ifexists` handling.
+- `cmd::trailer::apply_trailers_with_runner` is the single command-aware trailer applicator
+  (`cmd::commit` passes `cmd::exec::run_trailer_command`): `.cmd` takes precedence over
+  `.command`, each `.command` rule contributes one auto-added empty-valued argument before
+  explicit `--trailer` entries, a command failure becomes an empty value rather than an error,
+  and `trailer.<token>.{key,where,ifexists,ifmissing}` still govern placement. The pure
+  `apply_trailers_bytes` wrapper remains command-free for merge/cherry-pick/signoff callers.
 - `cmd::exec::run_filter_command` runs a clean/smudge command with binary input on stdin and
   reads binary output back, using a unique private temp directory (removed on every path)
   because the process facade deliberately exposes no pipe primitive.
