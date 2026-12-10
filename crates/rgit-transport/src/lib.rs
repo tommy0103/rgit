@@ -10,8 +10,10 @@
 //!   error, in both directions.
 //! - `pull` is **not** implemented here: fetching lives in this crate and merging in
 //!   `rgit-merge-rebase`, so the CLI composes `pull`.
-//! - The only place in the workspace allowed to spawn a process is [`ssh`], and it may spawn
-//!   only an SSH client (`GIT_SSH_COMMAND` via `/bin/sh -c`, `GIT_SSH`, or `ssh`).
+//! - The only place in the workspace allowed to spawn a process is [`ssh`], the workspace's
+//!   single subprocess boundary: the inline SSH client plus the shared `run_program` /
+//!   `run_shell` primitives used to execute user-configured Git extension programs (hooks,
+//!   editors, `!alias`, external diff / merge drivers). It never spawns a `git` implementation.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
@@ -44,8 +46,8 @@ pub use server::{
     UploadArchiveOptions, UploadPackOptions,
 };
 pub use ssh::{
-    build_invocation, build_invocation_from_env, posix_single_quote, SshChild, SshCommand,
-    SshInvocation, DEFAULT_SSH,
+    build_invocation, build_invocation_from_env, posix_single_quote, run_program, run_shell,
+    ProgramEnv, ProgramIo, SshChild, SshCommand, SshInvocation, DEFAULT_SSH,
 };
 pub use transports::{
     connect, connect_for_service, HttpTransport, LocalTransport, RemoteRef, Service, SshTransport,

@@ -1,10 +1,25 @@
-//! SSH transport.
+//! SSH transport and the workspace's **single subprocess boundary**.
 //!
-//! This is the **only** module in the workspace permitted to spawn a child process, and it may
-//! spawn only an SSH client: `GIT_SSH_COMMAND` (run through `/bin/sh -c`), `GIT_SSH`, or the
-//! default `ssh` binary. Spawning `git` is forbidden; the remote command is always
-//! `git-upload-pack` / `git-receive-pack` / `git-upload-archive` executed *on the remote host*
-//! by the SSH client.
+//! This is the only module in the workspace permitted to spawn a child process. It hosts:
+//! - the inline SSH client transport (`GIT_SSH_COMMAND` through `/bin/sh -c`, `GIT_SSH`, or
+//!   the default `ssh` binary), and
+//! - the shared [`run_program`] / [`run_shell`] primitives that the CLI uses to execute
+//!   *user-configured* Git extension programs: editors (`GIT_EDITOR`, `core.editor`), hooks
+//!   (`$GIT_DIR/hooks/*`), `!alias` shell commands, `GIT_EXTERNAL_DIFF`, custom merge
+//!   drivers/strategies and `trailer.*.command`.
+//!
+//! It never spawns a `git` implementation to do Git's own work: Git semantics themselves are
+//! implemented in-process across the workspace crates; only the programs a repository owner
+//! explicitly configured (or an upstream test installs) are executed. This keeps the
+//! zero-dependency, no-delegation guarantees intact while preserving drop-in Git behaviour.
+//!
+//! Hidden invariants:
+//! - A local program whose basename is `git` is rejected by [`run_program`].
+//! - Extra arguments passed to [`run_shell`] are bound to `"$@"` by the shell and can never be
+//!   re-split, so paths containing spaces or quotes stay a single argv entry.
+//! - Numeric exit codes are returned verbatim; death by a signal is an error.
+//! - `ENOEXEC` spawn failures surface as [`Error::ExecFormat`] so the CLI can retry through
+//!   `/bin/sh`; every other spawn failure is reported as-is.
 
 use crate::error::{Error, Result};
 use crate::protocol::ProtocolVersion;
@@ -12,12 +27,16 @@ use crate::url::Url;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// Default SSH client executable path on macOS / POSIX systems.
 pub const DEFAULT_SSH: &str = "/usr/bin/ssh";
+
+/// `ENOEXEC` on Linux and macOS (`<errno.h>` value). Used to detect a file the kernel cannot
+/// execute directly so callers can apply Git's `/bin/sh` fallback.
+const ENOEXEC: i32 = 8;
 
 /// Maximum number of stderr bytes retained per SSH child for error diagnostics.
 /// Additional stderr bytes are still drained to EOF so the child never blocks on a full pipe.
@@ -74,6 +93,182 @@ impl SshInvocation {
         out.extend(tail);
         out
     }
+}
+
+/// Standard-stream wiring for a spawned user program.
+///
+/// The default is [`ProgramIo::INHERIT`], which keeps terminal interaction (editors, external
+/// diff, hooks that print progress) behaving like Git. Individual bits can be redirected to
+/// `/dev/null` for hooks that must not consume stdin or for noisy programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramIo {
+    /// Connect stdin to `/dev/null` instead of inheriting it.
+    pub null_stdin: bool,
+    /// Discard stdout instead of inheriting it.
+    pub null_stdout: bool,
+    /// Discard stderr instead of inheriting it.
+    pub null_stderr: bool,
+}
+
+impl ProgramIo {
+    /// Inherit all three standard streams from the parent process.
+    pub const INHERIT: ProgramIo = ProgramIo {
+        null_stdin: false,
+        null_stdout: false,
+        null_stderr: false,
+    };
+
+    /// Inherit stdout/stderr but connect stdin to `/dev/null` (Git hooks use this).
+    pub const NULL_STDIN: ProgramIo = ProgramIo {
+        null_stdin: true,
+        null_stdout: false,
+        null_stderr: false,
+    };
+
+    /// Discard all three standard streams.
+    pub const NULL: ProgramIo = ProgramIo {
+        null_stdin: true,
+        null_stdout: true,
+        null_stderr: true,
+    };
+}
+
+/// Environment overrides for a spawned user program.
+///
+/// The child starts from the parent's environment; entries in [`ProgramEnv::set`] override or
+/// add variables and entries in [`ProgramEnv::remove`] unset them (Git's `git_env_*`
+/// sanitation).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramEnv {
+    /// Variables to set (overriding inherited values).
+    pub set: Vec<(OsString, OsString)>,
+    /// Variables to unset in the child.
+    pub remove: Vec<OsString>,
+}
+
+impl ProgramEnv {
+    /// Adds a `(name, value)` pair to set in the child environment.
+    pub fn with(&mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> &mut Self {
+        self.set.push((name.into(), value.into()));
+        self
+    }
+
+    /// Adds a variable to remove from the child environment.
+    pub fn without(&mut self, name: impl Into<OsString>) -> &mut Self {
+        self.remove.push(name.into());
+        self
+    }
+
+    /// True when no variables are set or removed.
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.remove.is_empty()
+    }
+}
+
+fn configure_command(cmd: &mut Command, cwd: Option<&Path>, env: &ProgramEnv, io: ProgramIo) {
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (name, value) in &env.set {
+        cmd.env(name, value);
+    }
+    for name in &env.remove {
+        cmd.env_remove(name);
+    }
+    cmd.stdin(if io.null_stdin {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    });
+    cmd.stdout(if io.null_stdout {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    });
+    cmd.stderr(if io.null_stderr {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    });
+}
+
+fn wait_status(program: &OsStr, status: ExitStatus) -> Result<i32> {
+    match status.code() {
+        Some(code) => Ok(code),
+        None => Err(Error::Connection(format!(
+            "program {:?} terminated by a signal",
+            program
+        ))),
+    }
+}
+
+/// Runs a user-configured program directly (no shell), returning its numeric exit code.
+///
+/// This is the workspace's single direct-spawn primitive. Standard streams follow `io`, `cwd`
+/// and `env` are applied to the child, and a local program whose basename is `git` is rejected
+/// (Git's own work must stay in-process).
+///
+/// A killed-by-signal status is reported as [`Error::Connection`]. A kernel `ENOEXEC` failure
+/// is reported as [`Error::ExecFormat`] so callers can retry through `/bin/sh` like Git does;
+/// other spawn failures are reported as [`Error::Connection`].
+pub fn run_program(
+    program: &OsStr,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    env: &ProgramEnv,
+    io: ProgramIo,
+) -> Result<i32> {
+    reject_local_git_binary(Path::new(program))?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    configure_command(&mut cmd, cwd, env, io);
+    match cmd.status() {
+        Ok(status) => wait_status(program, status),
+        Err(e) => Err(classify_spawn_error(program, e)),
+    }
+}
+
+/// Maps a spawn failure to [`Error::ExecFormat`] only for `ENOEXEC`; every other OS error keeps
+/// its diagnostic and is reported as a connection failure.
+fn classify_spawn_error(program: &OsStr, err: io::Error) -> Error {
+    if err.raw_os_error() == Some(ENOEXEC) {
+        Error::ExecFormat(program.to_os_string())
+    } else {
+        Error::Connection(format!(
+            "failed to run program {:?}: {}",
+            program, err
+        ))
+    }
+}
+
+/// Runs a shell command line as `<command> "$@"` with `extra_args` bound to `$@`.
+///
+/// This mirrors Git's `prepare_shell_cmd()`: the shell parses the user-configured command line,
+/// while `extra_args` (an editor path, an external-diff path, aliased arguments, ...) always
+/// reach the program as distinct argv entries and can never be re-split by the shell.
+///
+/// The command string is also passed as the shell's `$0`, matching Git so error messages from
+/// `/bin/sh` name the configured command.
+pub fn run_shell(
+    command: &str,
+    extra_args: &[OsString],
+    cwd: Option<&Path>,
+    env: &ProgramEnv,
+    io: ProgramIo,
+) -> Result<i32> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!("{} \"$@\"", command))
+        .arg(command)
+        .args(extra_args);
+    configure_command(&mut cmd, cwd, env, io);
+    let status = cmd.status().map_err(|e| {
+        Error::Connection(format!(
+            "failed to run shell command '{}': {}",
+            command, e
+        ))
+    })?;
+    wait_status(OsStr::new("/bin/sh"), status)
 }
 
 /// POSIX single-quote escapes `value` for safe interpolation into a remote shell command.
@@ -1353,5 +1548,157 @@ cat >/dev/null
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_program_returns_verbatim_exit_code() {
+        let code = run_program(
+            OsStr::new("/bin/sh"),
+            &os_vec(&["-c", "exit 0"]),
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let code = run_program(
+            OsStr::new("/bin/sh"),
+            &os_vec(&["-c", "exit 7"]),
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn run_shell_binds_extra_args_as_distinct_argv() {
+        // The extra arguments are appended as `"$@"` to the configured command, exactly like
+        // Git's `prepare_shell_cmd()`. A helper script observes them as separate argv entries.
+        let dir = temp_test_dir("shell-args");
+        let script = write_executable_script(
+            &dir,
+            "check-args.sh",
+            "#!/bin/sh\ntest \"$#\" = 3 && test \"$1\" = 'a b' && test \"$2\" = '' && test \"$3\" = \"it's\"\n",
+        );
+        let command = posix_single_quote(script.to_str().unwrap());
+        let code = run_shell(
+            &command,
+            &os_vec(&["a b", "", "it's"]),
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_shell_propagates_exit_code() {
+        let code = run_shell(
+            "exit 42",
+            &[],
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn program_env_sets_and_removes_variables() {
+        let mut env = ProgramEnv::default();
+        env.with("RGIT_PROBE", "a b").without("RGIT_REMOVED");
+        assert!(!env.is_empty());
+        // The child starts with the parent environment, so make sure RGIT_REMOVED is absent
+        // regardless of what the test runner exported.
+        let code = run_program(
+            OsStr::new("/bin/sh"),
+            &os_vec(&[
+                "-c",
+                "test \"$RGIT_PROBE\" = 'a b' && test -z \"${RGIT_REMOVED+x}\"",
+            ]),
+            None,
+            &env,
+            ProgramIo::INHERIT,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(ProgramEnv::default().is_empty());
+    }
+
+    #[test]
+    fn run_program_rejects_local_git_binary() {
+        for program in ["git", "/usr/bin/git", "/usr/local/bin/git"] {
+            let err = run_program(
+                OsStr::new(program),
+                &[],
+                None,
+                &ProgramEnv::default(),
+                ProgramIo::INHERIT,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::Unsupported(msg) if msg.contains("forbidden")),
+                "expected forbidden-git rejection for {program}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_error_classifies_enoexec_as_exec_format() {
+        let err = classify_spawn_error(
+            OsStr::new("/tmp/plain-script"),
+            io::Error::from_raw_os_error(ENOEXEC),
+        );
+        assert!(
+            matches!(&err, Error::ExecFormat(p) if p == OsStr::new("/tmp/plain-script")),
+            "expected ExecFormat, got {err:?}"
+        );
+
+        let err = classify_spawn_error(
+            OsStr::new("/tmp/plain-script"),
+            io::Error::from_raw_os_error(13),
+        );
+        assert!(
+            matches!(&err, Error::Connection(msg) if msg.contains("Permission denied")),
+            "expected Connection for EACCES, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn run_program_runs_shebangless_script_via_kernel_spawn_fallback() {
+        let dir = temp_test_dir("enoexec");
+        let script = write_executable_script(&dir, "plain-script", "exit 0\n");
+        let code = run_program(
+            script.as_os_str(),
+            &[],
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::NULL,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_program_signal_death_is_error() {
+        let err = run_program(
+            OsStr::new("/bin/sh"),
+            &os_vec(&["-c", "kill -TERM $$"]),
+            None,
+            &ProgramEnv::default(),
+            ProgramIo::NULL,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Connection(msg) if msg.contains("signal")),
+            "expected signal-death error, got {err:?}"
+        );
     }
 }

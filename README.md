@@ -3,3 +3,41 @@
 Zero-dependency, pure-Rust Git implementation compatible on disk and over the wire with Git 2.39+.
 
 Dual-licensed under `MIT OR Apache-2.0`.
+
+## Workspace layout
+
+The engine is split into deep, independently testable crates:
+
+- `crates/rgit-hash-zlib` — SHA-1 (aarch64 hardware intrinsics + safe scalar fallback), CRC32,
+  streaming RFC 1950/1951 zlib/deflate.
+- `crates/rgit-object` — zero-copy object parsing and canonical serialization (`blob`, `tree`,
+  `commit`, `tag`, identities/timestamps).
+- `crates/rgit-odb-pack` — loose object store, packfile v2 reader/writer, delta chains, and
+  whole-database operations (`repack`, `gc`, `fsck`, `prune`, ...).
+- `crates/rgit-refs-config` — layered `gitconfig`, atomic lock protocol, loose/packed/symbolic
+  refs, reflogs, ignore/attributes/pathspec matching.
+- `crates/rgit-index-worktree` — `.git/index` codec, stat cache, racy-Git handling, worktree
+  operations and linked worktrees.
+- `crates/rgit-revwalk-diff` — revision walk, merge-base, diff engines, rename detection,
+  blame/grep/apply/bisect.
+- `crates/rgit-merge-rebase` — `ort` merge engine, sequencer (cherry-pick/revert/rebase), reset,
+  branch/tag, stash.
+- `crates/rgit-transport` — pkt-line/sideband framing, protocol v1/v2 servers, and local/HTTP/SSH
+  transports.
+- `crates/rgit-cli` — dispatcher, global options, and command wiring.
+
+## Extension programs
+
+Git invokes repository-owner-configured programs at a handful of extension points: editors,
+hooks, `!alias` shell commands, `GIT_EXTERNAL_DIFF`, custom merge drivers/strategies, and
+`trailer.*.command`. These are the only child processes rgit ever starts, and they all flow
+through the single subprocess boundary in `crates/rgit-transport/src/ssh.rs`:
+
+- `run_program` — direct execution; rejects a local program named `git`.
+- `run_shell` — Git `prepare_shell_cmd()` semantics: `<command> "$@"`, so extra arguments are
+  always distinct argv entries.
+- `ProgramEnv` / `ProgramIo` — variable set/remove overrides and inherit/null stdio.
+
+`crates/rgit-cli/src/cmd/exec.rs` is the deep CLI facade on top of that boundary (editor
+resolution, hook lookup/execution, `GIT_PREFIX` propagation, `ENOEXEC` shell fallback). Git
+semantics themselves always run in-process; no `git` binary is ever spawned.

@@ -1,5 +1,6 @@
 //! Error type for transport and protocol failures.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 
@@ -23,6 +24,9 @@ pub enum Error {
     BadRefSpec(String),
     /// An out-of-scope protocol feature (such as shallow or partial clone) was requested.
     Unsupported(String),
+    /// A program exists but the kernel cannot execute its format (`ENOEXEC`). Callers may
+    /// retry through `/bin/sh` exactly like Git's `run-command` fallback.
+    ExecFormat(OsString),
     /// The remote hung up or the connection failed.
     Connection(String),
     /// A lower-layer error.
@@ -46,6 +50,9 @@ impl fmt::Display for Error {
             Error::BadUrl(url) => write!(f, "bad url: {}", url),
             Error::BadRefSpec(spec) => write!(f, "invalid refspec '{}'", spec),
             Error::Unsupported(msg) => write!(f, "unsupported: {}", msg),
+            Error::ExecFormat(program) => {
+                write!(f, "cannot execute '{}': exec format error", program.to_string_lossy())
+            }
             Error::Connection(msg) => write!(f, "connection failure: {}", msg),
             Error::Other(msg) => write!(f, "{}", msg),
         }

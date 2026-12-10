@@ -25,6 +25,7 @@ pub mod diff_opts;
 pub mod diff_rename;
 pub mod diff_userdiff;
 pub mod diff_word;
+pub mod exec;
 pub mod fetch;
 pub mod index;
 pub mod line_log;
