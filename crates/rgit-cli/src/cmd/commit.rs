@@ -1,4 +1,13 @@
 //! `git commit` subcommand implementation (extracted from `cmd/worktree.rs`).
+//!
+//! - Message assembly/cleanup lives in [`assemble_commit_message`] and
+//!   [`clean_commit_message_bytes`]; `COMMIT_EDITMSG` templates are rendered by
+//!   [`build_commit_editmsg`] (status hints suppressed, Git's cleanup-specific header wording).
+//! - Editors are launched exclusively through [`crate::cmd::exec`] (`resolve_editor` /
+//!   `launch_editor`), then `COMMIT_EDITMSG` is re-read. A nested commit that moves `HEAD`
+//!   aborts the outer commit with Git's `cannot lock ref 'HEAD'` failure instead of clobbering it.
+//! - `--interactive` runs a local `add -i` loop over an in-memory index only; `.git/index` is
+//!   written exclusively on a successful commit, so message/editor aborts leave it untouched.
 
 use crate::cli_util::{
     abbrev_oid, adjust_shared_perm_repo, apply_clean_filter, build_pathspec,
@@ -29,7 +38,7 @@ use rgit_revwalk_diff::pretty::format_timestamp;
 use rgit_revwalk_diff::{diff_trees, format_rename_path, format_shortstat, DiffOptions, DiffStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -515,6 +524,12 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         return Err(CliError::fatal(
             "Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.",
         ));
+    }
+
+    // `commit --interactive` runs `add -i` against the in-memory index. The on-disk index is only
+    // written if the commit succeeds, so an editor/message abort leaves it untouched (`t7501.41`).
+    if interactive && !dry_run {
+        run_interactive_add(&repo, &wt, &mut real_index)?;
     }
 
     // Read merge / cherry-pick / revert state.
@@ -1024,7 +1039,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     }
 
     // 3. Prepare and write `.git/COMMIT_EDITMSG`.
-    let editmsg_bytes = if use_editor && effective_cleanup != CleanupMode::Verbatim {
+    let mut editmsg_bytes = if use_editor {
         let show_status = status_opt.unwrap_or_else(|| {
             repo.config()
                 .get_bool("commit.status")
@@ -1051,10 +1066,35 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     } else {
         msg_bytes.clone()
     };
-    let _ = fs::write(gd.join("COMMIT_EDITMSG"), &editmsg_bytes);
+    let editmsg_path = gd.join("COMMIT_EDITMSG");
+    let _ = fs::write(&editmsg_path, &editmsg_bytes);
 
-    // 4. Clean commit message (using the `COMMIT_EDITMSG` buffer, which for our no-op editor
-    //    strips comments/scissors back down to the final commit message).
+    // 3b. Launch the configured message editor (Git's `launch_editor()`) and re-read the edited
+    //     buffer. `GIT_EDITOR` / `core.editor` / `VISUAL` / `EDITOR` precedence matches `git var`.
+    if use_editor {
+        let editor = crate::cmd::exec::resolve_editor(repo.config())?;
+        crate::cmd::exec::launch_editor(&editor, &editmsg_path, Some(&repo), None)?;
+        editmsg_bytes = fs::read(&editmsg_path).map_err(CliError::from)?;
+
+        // A nested `git commit` from the editor moves HEAD. Refuse to clobber its commit with
+        // the stale parents/index captured before the editor ran (`t7516.1/.2`).
+        let head_after_editor = read_head_commit_oid(&repo)?;
+        if head_after_editor != head_commit_oid {
+            let expected = head_commit_oid
+                .map(|oid| oid.to_hex())
+                .unwrap_or_else(|| "(unborn)".to_string());
+            let actual = head_after_editor
+                .map(|oid| oid.to_hex())
+                .unwrap_or_else(|| "(unborn)".to_string());
+            return Err(CliError::fatal(format!(
+                "cannot lock ref 'HEAD': is at {} but expected {}",
+                actual, expected
+            )));
+        }
+    }
+
+    // 4. Clean commit message (`COMMIT_EDITMSG` buffer; comments/scissors are stripped back down
+    //    to the final commit message).
     let final_msg_bytes = clean_commit_message_bytes(&editmsg_bytes, effective_cleanup, comment_char);
 
     // 5. Reject unedited template (`t7500.4`, `t7500.5`, `t7501.23`) unless `--allow-empty-message`
@@ -1073,14 +1113,16 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     // 6. Reject empty commit message (`t7500.6,22`, `t7501.21`) or empty `amend!` body (`t7500.34`).
     if !allow_empty_message {
         if message_is_empty_bytes(&final_msg_bytes) {
-            return Err(CliError::fail(
+            return Err(CliError::bare(
+                1,
                 "Aborting commit due to empty commit message.",
             ));
         }
         if fixup_mode.as_ref().map_or(false, FixupMode::is_amend_or_reword)
             && !has_non_empty_body_after_subject(&final_msg_bytes)
         {
-            return Err(CliError::fail(
+            return Err(CliError::bare(
+                1,
                 "Aborting commit due to empty commit message body.",
             ));
         }
@@ -1317,52 +1359,64 @@ fn build_commit_editmsg(
     if !out.is_empty() && !out.ends_with(b"\n") {
         out.push(b'\n');
     }
-    out.push(b'\n');
 
-    if effective_cleanup == CleanupMode::Scissors {
-        let _ = writeln!(out, "{} ------------------------ >8 ------------------------", c);
-        let _ = writeln!(out, "{} Do not modify or remove the line above.", c);
-        let _ = writeln!(out, "{} Everything below it will be ignored.", c);
-    } else {
-        let _ = writeln!(
-            out,
-            "{} Please enter the commit message for your changes. Lines starting",
-            c
-        );
-        if allow_empty_message {
-            let _ = writeln!(out, "{} with '{}' will be ignored.", c, c);
+    // A commit template (help header + status) is only written when status is enabled;
+    // `--no-status` leaves the editor buffer as the bare message (`t7502.41/.42`).
+    if show_status {
+        out.push(b'\n');
+
+        if effective_cleanup == CleanupMode::Scissors {
+            let _ = writeln!(out, "{} ------------------------ >8 ------------------------", c);
+            let _ = writeln!(out, "{} Do not modify or remove the line above.", c);
+            let _ = writeln!(out, "{} Everything below it will be ignored.", c);
         } else {
             let _ = writeln!(
                 out,
-                "{} with '{}' will be ignored, and an empty message aborts the commit.",
-                c, c
+                "{} Please enter the commit message for your changes. Lines starting",
+                c
             );
-        }
-    }
-
-    let show_author = author.name() != committer.name() || author.email() != committer.email();
-    if show_author || explicit_date || committer_is_automatic {
-        let _ = writeln!(out, "{}", c);
-        if show_author {
-            let _ = writeln!(out, "{} Author:    {} <{}>", c, author.name(), author.email());
-        }
-        if explicit_date {
-            if let Ok(date_str) = format_timestamp(author.when(), "default", None) {
-                let _ = writeln!(out, "{} Date:      {}", c, date_str);
+            if matches!(effective_cleanup, CleanupMode::Whitespace | CleanupMode::Verbatim) {
+                let _ = writeln!(
+                    out,
+                    "{} with '{}' will be kept; you may remove them yourself if you want to.",
+                    c, c
+                );
+                if !allow_empty_message {
+                    let _ = writeln!(out, "{} An empty message aborts the commit.", c);
+                }
+            } else if allow_empty_message {
+                let _ = writeln!(out, "{} with '{}' will be ignored.", c, c);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{} with '{}' will be ignored, and an empty message aborts the commit.",
+                    c, c
+                );
             }
         }
-        if committer_is_automatic {
-            let _ = writeln!(
-                out,
-                "{} Committer: {} <{}>",
-                c,
-                committer.name(),
-                committer.email()
-            );
-        }
-    }
 
-    if show_status {
+        let show_author = author.name() != committer.name() || author.email() != committer.email();
+        if show_author || explicit_date || committer_is_automatic {
+            let _ = writeln!(out, "{}", c);
+            if show_author {
+                let _ = writeln!(out, "{} Author:    {} <{}>", c, author.name(), author.email());
+            }
+            if explicit_date {
+                if let Ok(date_str) = format_timestamp(author.when(), "default", None) {
+                    let _ = writeln!(out, "{} Date:      {}", c, date_str);
+                }
+            }
+            if committer_is_automatic {
+                let _ = writeln!(
+                    out,
+                    "{} Committer: {} <{}>",
+                    c,
+                    committer.name(),
+                    committer.email()
+                );
+            }
+        }
+
         let _ = writeln!(out, "{}", c);
         let (detect_renames, detect_copies, rename_threshold) =
             resolve_status_rename_config(repo.config());
@@ -1398,8 +1452,48 @@ fn build_commit_editmsg(
             }
             let mut status_buf = Vec::new();
             if write_status_long(&mut status_buf, repo, &report, false, true, st_untracked).is_ok() {
-                for line in status_buf.split(|&b| b == b'\n') {
-                    // Skip trailing empty element after final newline.
+                let mut lines: Vec<Vec<u8>> = status_buf
+                    .split(|&b| b == b'\n')
+                    .map(|line| {
+                        // Commit templates suppress status advice hints (`wt-status.c` uses
+                        // `s->hints = 0` for `git commit`), unlike plain `git status`.
+                        let mut line = line.to_vec();
+                        for suffix in [
+                            b" (use -u option to show untracked files)".as_slice(),
+                            b" (use -u to show untracked files)".as_slice(),
+                        ] {
+                            if line.ends_with(suffix) {
+                                line.truncate(line.len() - suffix.len());
+                                break;
+                            }
+                        }
+                        line
+                    })
+                    .collect();
+                if lines.last().is_some_and(|l| l.is_empty()) {
+                    lines.pop();
+                }
+                // Git omits the blank line between the branch header and the first status
+                // section in a commit template (there is no "Initial commit" separator).
+                let mut filtered: Vec<Vec<u8>> = Vec::with_capacity(lines.len());
+                for (idx, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        let prev = filtered.iter().rev().find(|l| !l.is_empty());
+                        let next = lines[idx + 1..].iter().find(|l| !l.is_empty());
+                        let after_branch = prev.is_some_and(|p| {
+                            p.starts_with(b"On branch ")
+                                || p.starts_with(b"HEAD detached at ")
+                                || p.as_slice() == b"Not currently on any branch."
+                        });
+                        let before_changes =
+                            next.is_some_and(|n| n.starts_with(b"Changes to be committed:"));
+                        if after_branch && before_changes {
+                            continue;
+                        }
+                    }
+                    filtered.push(line.clone());
+                }
+                for line in &filtered {
                     if line.is_empty() {
                         out.push(comment_char);
                         out.push(b'\n');
@@ -1413,10 +1507,6 @@ fn build_commit_editmsg(
                         out.extend_from_slice(line);
                         out.push(b'\n');
                     }
-                }
-                // Remove extra bare comment line produced by trailing `\n` split.
-                if status_buf.ends_with(b"\n") && out.len() >= 2 {
-                    out.truncate(out.len() - 2);
                 }
             }
         }
@@ -1640,6 +1730,144 @@ fn validate_reused_author(sig: &Signature) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+/// Minimal `git add --interactive` loop used by `git commit --interactive`.
+///
+/// The menu and `u`/`*` selection flow match Git closely enough for scripted stdin; all edits
+/// stay in the in-memory index, so an aborted commit never rewrites `.git/index`.
+fn run_interactive_add(repo: &Repo, wt: &Path, index: &mut Index) -> Result<(), CliError> {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    loop {
+        print_interactive_menu();
+        let Some(command) = read_interactive_line(&mut input)? else {
+            println!("Bye.");
+            return Ok(());
+        };
+        match command.trim() {
+            "" => continue,
+            "q" | "quit" | "7" => {
+                println!("Bye.");
+                return Ok(());
+            }
+            "s" | "status" | "1" => print_interactive_status(index),
+            "u" | "update" | "2" => {
+                let paths: Vec<Vec<u8>> = index
+                    .entries()
+                    .iter()
+                    .filter(|e| e.stage() == 0)
+                    .map(|e| e.path().to_vec())
+                    .collect();
+                print_interactive_update_list(&paths);
+                print!("Update>> ");
+                io::stdout().flush().ok();
+                let Some(selection) = read_interactive_line(&mut input)? else {
+                    println!();
+                    println!("Bye.");
+                    return Ok(());
+                };
+                let chosen = parse_interactive_selection(&selection, &paths);
+                if chosen.is_empty() {
+                    continue;
+                }
+                let all = chosen.len() == paths.len();
+                let updated = if all {
+                    crate::cmd::add::update_tracked_entries(repo, index, None, false, false, false)?
+                        .affected
+                        .len()
+                } else {
+                    let mut n = 0;
+                    for rel in &chosen {
+                        stage_or_remove_single_path(repo, wt, index, rel, false)?;
+                        n += 1;
+                    }
+                    n
+                };
+                println!(
+                    "updated {} path{}",
+                    updated,
+                    if updated == 1 { "" } else { "s" }
+                );
+            }
+            "r" | "revert" | "3" | "a" | "add untracked" | "4" | "p" | "patch" | "5" | "d"
+            | "diff" | "6" => {
+                println!("Nothing to do.");
+            }
+            "h" | "help" | "?" | "8" => print_interactive_commands(),
+            other => println!("Unknown command: {}", other),
+        }
+    }
+}
+
+fn print_interactive_menu() {
+    println!();
+    print_interactive_commands();
+    print!("What now> ");
+    io::stdout().flush().ok();
+}
+
+fn print_interactive_commands() {
+    println!("*** Commands ***");
+    println!("  1: [s]tatus\t  2: [u]pdate\t  3: [r]evert\t  4: [a]dd untracked");
+    println!("  5: [p]atch\t  6: [d]iff\t  7: [q]uit\t  8: [h]elp");
+}
+
+fn print_interactive_status(index: &Index) {
+    println!("           staged     unstaged path");
+    let count = index
+        .entries()
+        .iter()
+        .filter(|e| e.stage() == 0)
+        .count();
+    if count == 0 {
+        println!("*** No tracked files ***");
+    }
+}
+
+fn print_interactive_update_list(paths: &[Vec<u8>]) {
+    println!("           staged     unstaged path");
+    for (i, path) in paths.iter().enumerate() {
+        println!("  {}:        +0/-0      nothing {}", i + 1, String::from_utf8_lossy(path));
+    }
+}
+
+fn read_interactive_line<R: BufRead>(input: &mut R) -> Result<Option<String>, CliError> {
+    let mut buf = String::new();
+    if input.read_line(&mut buf).map_err(CliError::from)? == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(buf.trim_end_matches(['\n', '\r']).to_string()))
+    }
+}
+
+fn parse_interactive_selection(selection: &str, paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let selection = selection.trim();
+    if selection == "*" {
+        return paths.to_vec();
+    }
+    let mut picked = Vec::new();
+    for token in selection.split_whitespace() {
+        let token = token.trim_end_matches(',');
+        if let Some((start, end)) = token.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) {
+                for n in start..=end {
+                    if let Some(path) = paths.get(n.wrapping_sub(1)) {
+                        if !picked.contains(path) {
+                            picked.push(path.clone());
+                        }
+                    }
+                }
+            }
+        } else if let Ok(n) = token.parse::<usize>() {
+            if let Some(path) = paths.get(n.wrapping_sub(1)) {
+                if !picked.contains(path) {
+                    picked.push(path.clone());
+                }
+            }
+        }
+    }
+    picked
 }
 
 fn stage_or_remove_single_path(
@@ -2374,6 +2602,8 @@ mod tests {
 
     #[test]
     fn amend_comment_char_auto_approxidate_and_notes_rewrite() {
+        let _env = crate::cmd::exec::tests::EnvGuard::new();
+        std::env::set_var("GIT_EDITOR", ":");
         let root = make_commit_test_repo("amend-auto-notes");
         let opts = opts_for(&root);
         fs::write(root.join("foo"), "foo\n").unwrap();

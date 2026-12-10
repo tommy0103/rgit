@@ -6219,6 +6219,8 @@ fixup! first
 
     #[test]
     fn commit_fixup_amend_and_reword_cli_parsing_with_autosquash_fixup_c() {
+        let _env = crate::cmd::exec::tests::EnvGuard::new();
+        std::env::set_var("GIT_EDITOR", ":");
         let (dir, repo) = make_rebase_test_repo("fixup-amend-cli");
         let opts = GlobalOpts {
             git_dir: Some(dir.join(".git")),

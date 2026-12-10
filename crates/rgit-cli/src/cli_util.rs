@@ -38,6 +38,8 @@ pub struct CliError {
     pub message: String,
     /// Process exit code (`1` = normal failure, `128` = fatal, `129` = usage/option error).
     pub code: i32,
+    /// Print the message verbatim, without Git's `fatal:`/`error:` prefix.
+    pub bare: bool,
 }
 
 impl CliError {
@@ -46,6 +48,7 @@ impl CliError {
         CliError {
             message: message.into(),
             code,
+            bare: false,
         }
     }
 
@@ -69,9 +72,25 @@ impl CliError {
         CliError::new(code, String::new())
     }
 
+    /// Exit with `code`, printing `message` verbatim (no `fatal:`/`error:` prefix).
+    ///
+    /// Used for the few Git messages that are written with `fprintf(stderr, ...)` rather than
+    /// `die()`/`error()`, such as `Aborting commit due to empty commit message.`.
+    pub fn bare(code: i32, message: impl Into<String>) -> Self {
+        CliError {
+            message: message.into(),
+            code,
+            bare: true,
+        }
+    }
+
     /// Prints the error message to stderr using Git's standard prefix conventions.
     pub fn print(&self) {
         if self.message.is_empty() {
+            return;
+        }
+        if self.bare {
+            eprintln!("{}", self.message);
             return;
         }
         if self.message.starts_with("fatal:")
