@@ -107,6 +107,11 @@ pub struct RebaseOptions {
     pub fork_point: bool,
     /// Apply whitespace fixes while replaying (`--whitespace`).
     pub whitespace: Option<String>,
+    /// Ignore whitespace changes while replaying (`--ignore-whitespace`).
+    ///
+    /// Persisted in `.git/rebase-merge/rgit-opts` so `--continue`/`--skip`
+    /// replay the remaining picks with the same merge semantics as the start.
+    pub ignore_whitespace: bool,
     /// Sign-off trailers (`--signoff`).
     pub signoff: bool,
     /// Keep empty commits (`--keep-empty`).
@@ -2268,6 +2273,7 @@ fn execute_pick_like_step(
     let mut merge_opts = MergeOptions::default();
     merge_opts.ours_label = "HEAD".to_string();
     merge_opts.theirs_label = format!("{} ({})", short_oid(&commit_oid), orig_commit.subject());
+    merge_opts.ignore_whitespace = opts.ignore_whitespace;
     if opts.whitespace.as_deref() == Some("fix") || opts.whitespace.as_deref() == Some("strip") {
         // Whitespace mode is noted; standard ort merge preserves exact lines.
     }
@@ -2531,6 +2537,7 @@ fn execute_squash_like_step(
     let mut merge_opts = MergeOptions::default();
     merge_opts.ours_label = "HEAD".to_string();
     merge_opts.theirs_label = format!("{} ({})", short_oid(&commit_oid), orig_commit.subject());
+    merge_opts.ignore_whitespace = opts.ignore_whitespace;
 
     let mut merge_res = merge_trees(
         odb,
@@ -2735,6 +2742,7 @@ fn execute_merge_step(
         merge_opts.allow_unrelated = true;
         merge_opts.ours_label = "HEAD".to_string();
         merge_opts.theirs_label = head_specs[idx].to_string();
+        merge_opts.ignore_whitespace = opts.ignore_whitespace;
 
         let merge_res = if idx == 0 {
             merge_commits(odb, &head_oid, &theirs_oid, &merge_opts)?
@@ -3431,6 +3439,7 @@ struct PersistedRebaseOpts {
     keep_empty: bool,
     force: bool,
     whitespace: Option<String>,
+    ignore_whitespace: bool,
 }
 
 impl PersistedRebaseOpts {
@@ -3440,6 +3449,7 @@ impl PersistedRebaseOpts {
             keep_empty: opts.keep_empty,
             force: opts.force,
             whitespace: opts.whitespace.clone(),
+            ignore_whitespace: opts.ignore_whitespace,
         }
     }
 
@@ -3451,6 +3461,10 @@ impl PersistedRebaseOpts {
             if self.keep_empty { 1 } else { 0 }
         ));
         out.push_str(&format!("force={}\n", if self.force { 1 } else { 0 }));
+        out.push_str(&format!(
+            "ignore_whitespace={}\n",
+            if self.ignore_whitespace { 1 } else { 0 }
+        ));
         if let Some(ref ws) = self.whitespace {
             out.push_str(&format!("whitespace={}\n", ws));
         }
@@ -3472,6 +3486,7 @@ impl PersistedRebaseOpts {
                     "signoff" => opts.signoff = v == "1",
                     "keep_empty" => opts.keep_empty = v == "1",
                     "force" => opts.force = v == "1",
+                    "ignore_whitespace" => opts.ignore_whitespace = v == "1",
                     "whitespace" if !v.is_empty() => opts.whitespace = Some(v.to_string()),
                     _ => {}
                 }
@@ -6456,6 +6471,66 @@ mod tests {
         assert_eq!(
             compute_patch_id_from_diff(txt_bin.as_bytes()).unwrap().to_hex(),
             "8ab69051d099b4c242139623a06f0780c7e8d27f"
+        );
+    }
+
+    #[test]
+    fn ignore_whitespace_is_persisted_across_break_and_continue() {
+        let mut r = TestRepo::new("ignore-ws-continue");
+        r.commit_files(&[("file", "line 1\n\tline 2\nline 3\n")], "base");
+
+        // `side` updates the second line; `main` only changes its leading whitespace.
+        r.checkout_new_branch("side");
+        let side = r.commit_files(
+            &[("file", "line 1\nnew line 2\nline 3\n")],
+            "update file",
+        );
+        r.checkout_branch("main");
+        let main = r.commit_files(
+            &[("file", "line 1\n        line 2\nline 3\n")],
+            "main 1",
+        );
+        r.checkout_branch("side");
+
+        let todo = format!("break\npick {}\n", side.to_hex());
+        let mut cb = RebaseCallbacks::new().with_todo_editor(move |_| Ok(todo.clone()));
+        let res = rebase_with_callbacks(
+            &r.repo,
+            &r.odb,
+            &r.refs,
+            &mut r.index,
+            &RebaseOptions {
+                upstream: Some(main),
+                interactive: true,
+                ignore_whitespace: true,
+                ..Default::default()
+            },
+            &mut cb,
+        )
+        .unwrap();
+        assert!(res.stopped);
+        assert_eq!(
+            rebase_stop_reason(&r.repo).unwrap(),
+            Some(RebaseStopReason::Break)
+        );
+        drop(cb);
+
+        // The option must survive in `.git/rebase-merge/rgit-opts` so `--continue` replays
+        // the remaining pick with `-Xignore-space-change` and completes without a conflict.
+        let opts = std::fs::read_to_string(
+            RebaseMergeState::dir(r.repo.git_dir()).join(RGIT_REBASE_OPTS_FILE),
+        )
+        .unwrap();
+        assert!(opts.contains("ignore_whitespace=1\n"), "opts: {opts}");
+
+        let cont = rebase_continue(&r.repo, &r.odb, &r.refs, &mut r.index).unwrap();
+        assert!(!cont.stopped);
+        assert!(!RebaseMergeState::exists(r.repo.git_dir()));
+        assert_eq!(r.read_file("file"), "line 1\nnew line 2\nline 3\n");
+        let tip = cont.head.unwrap();
+        assert_eq!(
+            r.history_subjects(tip),
+            vec!["update file", "main 1", "base"]
         );
     }
 }

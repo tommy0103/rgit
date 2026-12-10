@@ -14,6 +14,12 @@
 //!   (replay range) while the fetched tip stays `upstream` for patch-id deduplication.
 //! - `validate_cli_rebase_clean_worktree` is exposed to pull for its pre-fetch dirty
 //!   rejection.
+//! - `--ignore-whitespace` is forwarded to `RebaseOptions::ignore_whitespace` and persisted in
+//!   `.git/rebase-merge/rgit-opts`, so `--continue`/`--skip` replay the remaining picks with
+//!   the same `-Xignore-space-change` semantics as the start.
+//! - A user-authored `break` stops successfully (exit 0) so chained `rebase --continue` runs;
+//!   a synthetic `break` inserted by `--empty=ask` is marked with `rgit-empty-ask-break` and
+//!   still exits 1 because it requires explicit `--skip`/`--continue`.
 
 use crate::cli_util::{
     abbrev_oid, apply_smudge_filters_to_worktree, checkout_tree_case_aware,
@@ -58,12 +64,14 @@ use rgit_revwalk_diff::{
     diff_trees, fork_point, format_unified, is_ancestor, merge_base_all, DiffOptions,
     Order, RevWalk,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Options passed from [`crate::cmd::pull`]'s `pull --rebase` into [`rebase_after_fetch`].
 #[derive(Clone, Debug, Default)]
@@ -121,6 +129,12 @@ pub fn rebase_after_fetch(
         force: opts.force,
         fork_point: false,
         whitespace: None,
+        ignore_whitespace: opts.strategy_options.iter().any(|o| {
+            matches!(
+                o.as_str(),
+                "ignore-space-change" | "ignore-all-space" | "ignore-whitespace"
+            )
+        }),
         signoff: false,
         keep_empty: false,
         update_refs: config_update_refs,
@@ -1142,6 +1156,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             || reapply_cherry_picks == Some(true),
         fork_point: use_lib_fork_point,
         whitespace,
+        ignore_whitespace,
         signoff,
         keep_empty: keep_became_empty,
         update_refs: eff_update_refs,
@@ -1845,6 +1860,10 @@ fn execute_rebase_start_with_prestash(
 
     let reflog_snap = capture_reflog_snapshot(repo, Some(&head_name_before));
     let mut index = repo.index()?;
+    // Set by the todo preprocessor when it inserts a synthetic `break` for `--empty=ask`.
+    // Written after the library creates `.git/rebase-merge/` so it cannot look like an
+    // already-in-progress rebase to the library's start check.
+    let synthetic_empty_break = Rc::new(Cell::new(false));
     let run_res = {
         let odb = repo.odb();
         let mut callbacks = RebaseCallbacks::new();
@@ -1859,6 +1878,7 @@ fn execute_rebase_start_with_prestash(
             let do_cli_autosquash = ctx.autosquash;
             let explicit_no_autosquash = ctx.explicit_no_autosquash;
             let orig_order_map = orig_order;
+            let synthetic_empty_break = Rc::clone(&synthetic_empty_break);
             callbacks = callbacks.with_todo_editor(move |todo_text| {
                 let mut text = todo_text.to_string();
                 if config_autosquash && (do_cli_autosquash || explicit_no_autosquash) {
@@ -1868,6 +1888,7 @@ fn execute_rebase_start_with_prestash(
                     text = apply_cli_autosquash_todo(odb, &text);
                 }
                 if drop_orig_empty || ask_empty {
+                    let breaks_before = text.lines().filter(|l| l.trim() == "break").count();
                     text = preprocess_rebase_todo(
                         odb,
                         &text,
@@ -1875,6 +1896,12 @@ fn execute_rebase_start_with_prestash(
                         drop_orig_empty,
                         ask_empty,
                     );
+                    let breaks_after = text.lines().filter(|l| l.trim() == "break").count();
+                    // `--empty=ask` pauses via a synthetic `break`; remember that this stop is
+                    // a failure prompt (unlike a user-written `break`, which exits 0).
+                    if breaks_after > breaks_before {
+                        synthetic_empty_break.set(true);
+                    }
                 }
                 if !execs.is_empty() {
                     let mut augmented = String::new();
@@ -1975,6 +2002,9 @@ fn execute_rebase_start_with_prestash(
     if res.stopped {
         let rm_dir = RebaseMergeState::dir(&gd);
         // Persist autostash OID, rerere, reschedule, and date-rewrite flags into `.git/rebase-merge/`.
+        if synthetic_empty_break.get() {
+            let _ = write_file_atomic(&rm_dir.join(RGIT_EMPTY_ASK_BREAK_FILE), b"1\n");
+        }
         if let Some(st) = autostash_oid {
             let _ = write_oid_file(&rm_dir.join("autostash"), &st);
         }
@@ -2065,6 +2095,9 @@ const RGIT_CLI_STRATEGY_OPTS_FILE: &str = "rgit-cli-strategy-opts";
 const RGIT_CLI_SIGNOFF_FILE: &str = "rgit-cli-signoff";
 const RGIT_CLI_KEEP_EMPTY_FILE: &str = "rgit-cli-keep-empty";
 const RGIT_CLI_ASK_EMPTY_FILE: &str = "rgit-cli-ask-empty";
+/// Marker written when `preprocess_rebase_todo` inserts a synthetic `break` for
+/// `--empty=ask` (as opposed to a user-authored `break` instruction).
+const RGIT_EMPTY_ASK_BREAK_FILE: &str = "rgit-empty-ask-break";
 const RGIT_CLI_DROP_ORIG_EMPTY_FILE: &str = "rgit-cli-drop-orig-empty";
 const RGIT_STOP_REASON_FILE: &str = "rgit-stop-reason";
 const RGIT_CONFLICT_HEAD_FILE: &str = "rgit-conflict-head";
@@ -5300,8 +5333,9 @@ fn finish_rebase_result(
     }
 
     if res.stopped {
+        let stop_reason = rebase_stop_reason(repo.paths()).ok().flatten();
         if !quiet {
-            if let Ok(Some(reason)) = rebase_stop_reason(repo.paths()) {
+            if let Some(reason) = stop_reason.as_ref() {
                 match reason {
                     RebaseStopReason::Conflict { .. } => {
                         eprintln!(
@@ -5336,6 +5370,17 @@ fn finish_rebase_result(
                     }
                 }
             }
+        }
+        // Git treats an explicit `break` instruction as a successful, intentional pause:
+        // `rebase -i` exits 0 so chained `rebase --continue` invocations run (`t3436.4`).
+        // A `--empty=ask` rebase also pauses via a synthetic `break` line, but Git reports
+        // that as a failure (the apply/empty prompt requires `--skip`/`--continue`).
+        // Conflicts and failed `exec` commands remain non-zero as well.
+        let synthetic_empty_ask_break = RebaseMergeState::dir(repo.paths().git_dir())
+            .join(RGIT_EMPTY_ASK_BREAK_FILE)
+            .is_file();
+        if matches!(stop_reason, Some(RebaseStopReason::Break)) && !synthetic_empty_ask_break {
+            return Ok(0);
         }
         return Ok(1);
     }
