@@ -95,8 +95,9 @@ pub struct PullRebaseOpts {
 /// Resolves the effective `--autostash` value for `pull --rebase`.
 ///
 /// Explicit `--autostash` / `--no-autostash` always wins; an unset option follows the
-/// `rebase.autostash` configuration (default false).
-fn resolve_pull_rebase_autostash(config: &Config, explicit: Option<bool>) -> bool {
+/// `rebase.autostash` configuration (default false). Shared with `pull` so the
+/// pre-fetch dirty check and the eventual rebase/merge composition use one rule.
+pub(crate) fn resolve_pull_rebase_autostash(config: &Config, explicit: Option<bool>) -> bool {
     explicit.unwrap_or_else(|| config_bool(config, "rebase.autostash", false))
 }
 

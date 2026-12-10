@@ -34,6 +34,15 @@
 //!   a branch created in a void repository and fast-forwards an existing branch
 //!   whose head the fetch advanced (warning + `Cannot fast-forward your working
 //!   tree` on collision), without duplicating checkout/index primitives.
+//! - [`PullRebasePlan`] resolves the pre-fetch upstream tracking ref, captures its
+//!   pre-fetch tip, and asks the shared `rebase::fork_point_from_reflog` helper for
+//!   the rebase replay lower bound. It never walks reflogs itself; when the remote
+//!   is a raw path/URL, the refspec is a wildcard, or no tracking ref exists, the
+//!   plan degrades to "no fork point" and lets rebase fall back to the fetched tip.
+//!   After fetch, a rebase invocation whose `HEAD` is an ancestor of the fetched
+//!   commit delegates to `merge_after_fetch` with `--ff-only` instead of replaying
+//!   commits, which also yields Git's `pull[ <args>]: Fast-forward` reflog and the
+//!   merge path's autostash messages.
 //! - The guard reuses [`checkout_tree`] in safe mode and only adds preflight
 //!   protection for staged collisions and octopus merge heads; worktree
 //!   materialization and index writing remain owned by `rgit-index-worktree`.
@@ -42,14 +51,17 @@ use crate::cli_util::{peel_to_tree, CliError};
 use crate::cmd::fetch::run_single_fetch;
 use crate::cmd::index::flatten_tree;
 use crate::cmd::merge::{merge_after_fetch, PullMergeOpts};
-use crate::cmd::rebase::{rebase_after_fetch, PullRebaseOpts};
+use crate::cmd::rebase::{
+    fork_point_from_reflog, rebase_after_fetch, resolve_pull_rebase_autostash,
+    resolve_refname_for_fork_point, validate_cli_rebase_clean_worktree, PullRebaseOpts,
+};
 use crate::cmd::transport::current_branch_short;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteOptions};
 use rgit_object::ObjectId;
 use rgit_refs_config::{Head, RefName};
-use rgit_transport::{FetchOptions, Remote};
+use rgit_transport::{parse_refspec, FetchOptions, Remote};
 
 /// How `pull` reconciles the fetched commit with the current branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +189,134 @@ impl PullRemotePlan {
             all: false,
         })
     }
+}
+
+/// Pre-fetch plan for the rebase replay range.
+///
+/// `pull --rebase` records the upstream tracking ref *before* fetching so that a
+/// rewritten upstream (force-pushed tracking branch) can still use the old
+/// upstream tip as the replay lower bound. Only [`Self::range_base`] escapes the
+/// module; the selected ref and pre-fetch tip are consumed while resolving the
+/// fork point.
+#[derive(Clone, Debug, Default)]
+struct PullRebasePlan {
+    /// Lower bound for `range_base..HEAD` replay, `None` when no tracking ref or
+    /// fork point is available (rebase then falls back to the fetched tip).
+    range_base: Option<ObjectId>,
+}
+
+impl PullRebasePlan {
+    /// Resolves the pre-fetch upstream ref and its fork point against `head`.
+    ///
+    /// Fork-point candidate collection is delegated to
+    /// [`fork_point_from_reflog`]; this layer only decides which upstream ref
+    /// Git would have used for the current invocation.
+    fn resolve(
+        repo: &Repo,
+        remote_plan: &PullRemotePlan,
+        cur_branch: Option<&str>,
+        head: &ObjectId,
+    ) -> Result<Self, CliError> {
+        let Some(upstream_ref) =
+            select_pull_rebase_upstream_ref(repo, remote_plan, cur_branch)?
+        else {
+            return Ok(Self::default());
+        };
+        let Some(prefetch_tip) = repo.refs().resolve(&upstream_ref)? else {
+            return Ok(Self::default());
+        };
+        let range_base =
+            fork_point_from_reflog(repo, prefetch_tip, Some(&upstream_ref), head)?;
+        Ok(Self { range_base })
+    }
+}
+
+/// Selects the full upstream ref Git uses for `merge-base --fork-point` before a
+/// `pull --rebase` fetch.
+///
+/// Resolution order mirrors Git's `get_remote_branch()`:
+/// - explicit named-remote refspec: prefer `refs/remotes/<remote>/<source-short>`,
+///   falling back to the resolved source ref;
+/// - explicit remote `.`: the resolved local source ref;
+/// - no explicit refspec / `--all`: `branch.<current>.remote` + `.merge`, mapping
+///   `.` to the merge ref and named remotes to `refs/remotes/<remote>/<short>`;
+/// - raw path/URL remotes, wildcard/negative refspecs, and unknown remotes have
+///   no tracking ref, so no fork point is derived.
+fn select_pull_rebase_upstream_ref(
+    repo: &Repo,
+    remote_plan: &PullRemotePlan,
+    cur_branch: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    if remote_plan.refspecs.is_empty() {
+        return configured_rebase_upstream_ref(repo, cur_branch);
+    }
+    if remote_plan.refspecs.len() > 1 {
+        return Ok(None);
+    }
+    explicit_rebase_upstream_ref(
+        repo,
+        &remote_plan.remote_name,
+        &remote_plan.refspecs[0],
+    )
+}
+
+/// Maps the current branch's configured upstream to its tracking ref.
+fn configured_rebase_upstream_ref(
+    repo: &Repo,
+    cur_branch: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    let Some(branch) = cur_branch else {
+        return Ok(None);
+    };
+    let remote = repo
+        .config()
+        .get(&format!("branch.{}.remote", branch));
+    let merge_ref = repo
+        .config()
+        .get(&format!("branch.{}.merge", branch));
+    let (Some(remote), Some(merge_ref)) = (remote, merge_ref) else {
+        return Ok(None);
+    };
+    if remote == "." {
+        return Ok(Some(
+            resolve_refname_for_fork_point(repo, &merge_ref).unwrap_or(merge_ref),
+        ));
+    }
+    if Remote::from_config(repo.config(), &remote)?.is_none() {
+        return Ok(None);
+    }
+    let short = merge_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&merge_ref);
+    Ok(Some(format!("refs/remotes/{}/{}", remote, short)))
+}
+
+/// Maps one explicit pull refspec to the upstream ref used for fork-point lookup.
+fn explicit_rebase_upstream_ref(
+    repo: &Repo,
+    remote: &str,
+    spec: &str,
+) -> Result<Option<String>, CliError> {
+    let parsed = parse_refspec(spec)
+        .map_err(|err| CliError::fatal(format!("invalid refspec '{}': {}", spec, err)))?;
+    if parsed.wildcard || parsed.negative || parsed.src.is_empty() {
+        return Ok(None);
+    }
+    if remote == "." {
+        return Ok(resolve_refname_for_fork_point(repo, &parsed.src));
+    }
+    if Remote::from_config(repo.config(), remote)?.is_none() {
+        return Ok(None);
+    }
+    let short = parsed
+        .src
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&parsed.src);
+    let tracking = format!("refs/remotes/{}/{}", remote, short);
+    if repo.refs().resolve(&tracking)?.is_some() {
+        return Ok(Some(tracking));
+    }
+    Ok(resolve_refname_for_fork_point(repo, &parsed.src))
 }
 
 /// Pre-fetch snapshot of the current branch, used to reconcile fetch-side
@@ -819,6 +959,12 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         ));
     }
 
+    // `pull --rebase` can only replay onto one fetched branch; Git refuses the
+    // invocation before fetching when more than one explicit source is supplied.
+    if rebase_mode != PullRebaseMode::False && inv.positionals.len() > 2 {
+        return Err(CliError::fatal("Cannot rebase onto multiple branches."));
+    }
+
     // Resolve FF policy from CLI > `pull.ff`.
     let pull_ff_cfg = repo.config().get("pull.ff");
     let (ff_only, no_ff) = if inv.ff_only {
@@ -842,6 +988,28 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
 
     // Resolve remote/refspec plus early tracking diagnostics before any transfer.
     let plan = PullRemotePlan::resolve(&repo, &inv, cur_branch.as_deref())?;
+
+    // Resolve the effective rebase autostash once. It decides whether a dirty
+    // worktree may survive until fetch and is forwarded to both the direct
+    // fast-forward merge and the rebase composition.
+    let rebase_autostash = if rebase_mode != PullRebaseMode::False {
+        Some(resolve_pull_rebase_autostash(repo.config(), inv.autostash))
+    } else {
+        None
+    };
+    if rebase_autostash == Some(false) && head_guard.head_oid.is_some() {
+        let mut index = repo.index()?;
+        validate_cli_rebase_clean_worktree(&repo, &mut index)?;
+    }
+
+    // Capture the pre-fetch fork point before the transfer advances the upstream
+    // tracking ref (`t5520` rewritten-upstream cases).
+    let rebase_plan = match (rebase_mode != PullRebaseMode::False, head_guard.head_oid) {
+        (true, Some(head_oid)) => {
+            PullRebasePlan::resolve(&repo, &plan, cur_branch.as_deref(), &head_oid)?
+        }
+        _ => PullRebasePlan::default(),
+    };
 
     // Step 1: Perform fetch.
     let fopts = FetchOptions {
@@ -941,6 +1109,38 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         }
     }
 
+    // `pull --rebase` (all backends) still fast-forwards instead of replaying
+    // commits when the fetched tip descends from HEAD. Delegate to the merge
+    // composition so the reflog and autostash output match Git exactly.
+    if let Some(autostash) = rebase_autostash {
+        if let Some(head_oid) = head_guard.head_oid {
+            let head_commit =
+                rgit_revwalk_diff::peel_to_non_tag(repo.odb(), &head_oid).unwrap_or(head_oid);
+            let fetch_commit =
+                rgit_revwalk_diff::peel_to_non_tag(repo.odb(), &fetch_head_oid)
+                    .unwrap_or(fetch_head_oid);
+            let head_is_ancestor =
+                rgit_revwalk_diff::is_ancestor(repo.odb(), &head_commit, &fetch_commit)
+                    .unwrap_or(false);
+            if head_is_ancestor {
+                let label = if fetch_desc.is_empty() {
+                    fetch_head_oid.to_hex()
+                } else {
+                    fetch_desc.clone()
+                };
+                let mopts = PullMergeOpts {
+                    ff_only: true,
+                    autostash: Some(autostash),
+                    quiet: inv.quiet,
+                    verbose: inv.verbose,
+                    reflog_action: Some(inv.reflog_action.clone()),
+                    ..PullMergeOpts::default()
+                };
+                return merge_after_fetch(&mut repo, &fetch_head_oid, &label, &mopts);
+            }
+        }
+    }
+
     // Step 3: Compose with `rebase_after_fetch` or `merge_after_fetch`.
     match rebase_mode {
         PullRebaseMode::False => {
@@ -972,13 +1172,13 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
             let ropts = PullRebaseOpts {
                 rebase_merges: rebase_mode == PullRebaseMode::Merges,
                 interactive: rebase_mode == PullRebaseMode::Interactive,
-                autostash: inv.autostash,
+                autostash: rebase_autostash,
                 onto: None,
                 quiet: inv.quiet,
                 verbose: inv.verbose,
                 strategy: inv.strategy,
                 strategy_options: inv.strategy_opts,
-                range_base: None,
+                range_base: rebase_plan.range_base,
                 force: inv.force,
             };
             rebase_after_fetch(&mut repo, &fetch_head_oid, &ropts)
@@ -1370,5 +1570,278 @@ mod tests {
         assert!(!dst_root.join(".git/refs/remotes/origin/main").exists());
         assert!(!dst_root.join(".git/index").exists());
         assert!(!dst_root.join("file").exists());
+    }
+
+    // ---------------------------------------------------------------------
+    // PullRebasePlan: pre-fetch upstream-ref selection and fork-point range base
+    // ---------------------------------------------------------------------
+
+    fn append_config(root: &Path, extra: &str) {
+        let path = root.join(".git/config");
+        let mut cfg = fs::read_to_string(&path).unwrap();
+        cfg.push_str(extra);
+        fs::write(path, cfg).unwrap();
+    }
+
+    fn set_ref_with_reflog(
+        repo: &Repo,
+        name: &str,
+        new: &ObjectId,
+        expected: Option<&ObjectId>,
+        message: &str,
+    ) {
+        let refname = RefName::new(name).unwrap();
+        repo.refs()
+            .update_no_deref(&refname, new, expected, Some(message))
+            .unwrap();
+    }
+
+    fn named_me_remote(root: &Path) {
+        append_config(
+            root,
+            "[remote \"me\"]\n\turl = .\n\tfetch = +refs/heads/*:refs/remotes/me/*\n",
+        );
+    }
+
+    /// Builds a repo with original tip `c1`, a rewritten upstream tip on a side
+    /// branch, and a main tip `c2` that descends only from `c1`.
+    fn rewritten_upstream_fixture(tag: &str) -> (TempDir, GlobalOpts, PathBuf, ObjectId, ObjectId, ObjectId) {
+        let (tmp, opts, root) = make_test_repo(tag);
+        let c1 = commit_file(&opts, &root, "file", "one\n", "one");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "side"])).unwrap(),
+            0
+        );
+        let rewritten = commit_file(&opts, &root, "file2", "side\n", "rewritten");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["main"])).unwrap(),
+            0
+        );
+        let c2 = commit_file(&opts, &root, "file3", "main\n", "main-two");
+        (tmp, opts, root, c1, rewritten, c2)
+    }
+
+    #[test]
+    fn pull_rebase_plan_uses_named_remote_tracking_ref_and_reflog_fork_point() {
+        let (_tmp, opts, root, c1, rewritten, c2) =
+            rewritten_upstream_fixture("pull-rebase-plan-named");
+        named_me_remote(&root);
+        let repo = Repo::open(&opts).unwrap();
+        set_ref_with_reflog(
+            &repo,
+            "refs/remotes/me/copy",
+            &c1,
+            None,
+            "fetch: copy",
+        );
+        set_ref_with_reflog(
+            &repo,
+            "refs/remotes/me/copy",
+            &rewritten,
+            Some(&c1),
+            "fetch: copy rewrite",
+        );
+
+        let plan = PullRemotePlan {
+            remote_name: "me".to_string(),
+            refspecs: v(&["copy"]),
+            all: false,
+        };
+        assert_eq!(
+            select_pull_rebase_upstream_ref(&repo, &plan, Some("main")).unwrap(),
+            Some("refs/remotes/me/copy".to_string())
+        );
+        let rebase_plan = PullRebasePlan::resolve(&repo, &plan, Some("main"), &c2).unwrap();
+        assert_eq!(
+            rebase_plan.range_base,
+            Some(c1),
+            "fork point must use the pre-rewrite upstream tip from the tracking reflog"
+        );
+    }
+
+    #[test]
+    fn pull_rebase_plan_uses_dot_remote_local_ref() {
+        let (_tmp, opts, _root, c1, rewritten, c2) =
+            rewritten_upstream_fixture("pull-rebase-plan-dot");
+        let repo = Repo::open(&opts).unwrap();
+        set_ref_with_reflog(&repo, "refs/heads/copy", &c1, None, "branch: copy");
+        set_ref_with_reflog(
+            &repo,
+            "refs/heads/copy",
+            &rewritten,
+            Some(&c1),
+            "branch: copy rewrite",
+        );
+
+        let plan = PullRemotePlan {
+            remote_name: ".".to_string(),
+            refspecs: v(&["copy"]),
+            all: false,
+        };
+        assert_eq!(
+            select_pull_rebase_upstream_ref(&repo, &plan, Some("main")).unwrap(),
+            Some("refs/heads/copy".to_string())
+        );
+        let rebase_plan = PullRebasePlan::resolve(&repo, &plan, Some("main"), &c2).unwrap();
+        assert_eq!(rebase_plan.range_base, Some(c1));
+    }
+
+    #[test]
+    fn pull_rebase_plan_uses_configured_branch_upstream() {
+        let (_tmp, opts, root, c1, rewritten, _c2) =
+            rewritten_upstream_fixture("pull-rebase-plan-configured");
+        named_me_remote(&root);
+        append_config(
+            &root,
+            "[branch \"main\"]\n\tremote = me\n\tmerge = refs/heads/copy\n",
+        );
+        let repo = Repo::open(&opts).unwrap();
+        set_ref_with_reflog(
+            &repo,
+            "refs/remotes/me/copy",
+            &c1,
+            None,
+            "fetch: copy",
+        );
+        set_ref_with_reflog(
+            &repo,
+            "refs/remotes/me/copy",
+            &rewritten,
+            Some(&c1),
+            "fetch: copy rewrite",
+        );
+
+        let plan = PullRemotePlan {
+            remote_name: "me".to_string(),
+            refspecs: Vec::new(),
+            all: false,
+        };
+        assert_eq!(
+            select_pull_rebase_upstream_ref(&repo, &plan, Some("main")).unwrap(),
+            Some("refs/remotes/me/copy".to_string())
+        );
+    }
+
+    #[test]
+    fn pull_rebase_plan_skips_path_remotes_and_wildcards() {
+        let (_tmp, opts, root, c1, _rewritten, c2) =
+            rewritten_upstream_fixture("pull-rebase-plan-skip");
+        named_me_remote(&root);
+        let repo = Repo::open(&opts).unwrap();
+        set_ref_with_reflog(
+            &repo,
+            "refs/remotes/me/copy",
+            &c1,
+            None,
+            "fetch: copy",
+        );
+
+        // Raw path/URL remotes have no tracking ref.
+        let path_plan = PullRemotePlan {
+            remote_name: root.to_string_lossy().into_owned(),
+            refspecs: v(&["copy"]),
+            all: false,
+        };
+        assert_eq!(
+            select_pull_rebase_upstream_ref(&repo, &path_plan, Some("main")).unwrap(),
+            None
+        );
+        assert_eq!(
+            PullRebasePlan::resolve(&repo, &path_plan, Some("main"), &c2)
+                .unwrap()
+                .range_base,
+            None
+        );
+
+        // Wildcard refspecs never name a single fork-point ref.
+        let wildcard_plan = PullRemotePlan {
+            remote_name: "me".to_string(),
+            refspecs: v(&["+refs/heads/*:refs/remotes/me/*"]),
+            all: false,
+        };
+        assert_eq!(
+            select_pull_rebase_upstream_ref(&repo, &wildcard_plan, Some("main")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn pull_rebase_plan_falls_back_to_resolved_source_ref() {
+        let (_tmp, opts, root, c1, _rewritten, _c2) =
+            rewritten_upstream_fixture("pull-rebase-plan-fallback");
+        named_me_remote(&root);
+        let repo = Repo::open(&opts).unwrap();
+        // No `refs/remotes/me/copy`; the explicit source resolves locally.
+        set_ref_with_reflog(&repo, "refs/heads/copy", &c1, None, "branch: copy");
+        let plan = PullRemotePlan {
+            remote_name: "me".to_string(),
+            refspecs: v(&["copy"]),
+            all: false,
+        };
+        assert_eq!(
+            select_pull_rebase_upstream_ref(&repo, &plan, Some("main")).unwrap(),
+            Some("refs/heads/copy".to_string())
+        );
+    }
+
+    #[test]
+    fn pull_rebase_direct_fast_forward_uses_pull_reflog_action() {
+        let (_tmp, opts, root) = make_test_repo("pull-rebase-direct-ff");
+        let base = commit_file(&opts, &root, "file", "one\n", "one");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "ff"])).unwrap(),
+            0
+        );
+        let target = commit_file(&opts, &root, "file", "two\n", "two");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["main"])).unwrap(),
+            0
+        );
+
+        // `Repo::open` uses an explicit git-dir, so the process cwd is not the
+        // test repo; pass the worktree as an absolute path/URL remote.
+        let remote = root.to_string_lossy().into_owned();
+        let args = ["--rebase", remote.as_str(), "ff"];
+        assert_eq!(cmd_pull(&opts, &v(&args)).unwrap(), 0);
+        let repo = Repo::open(&opts).unwrap();
+        assert_eq!(repo.refs().resolve("HEAD").unwrap(), Some(target));
+        assert_ne!(base, target);
+        let log = fs::read_to_string(root.join(".git/logs/HEAD")).unwrap();
+        let last = log.lines().last().unwrap();
+        let expected = format!("pull --rebase {} ff: Fast-forward", remote);
+        assert!(
+            last.ends_with(&expected),
+            "unexpected reflog: {last}"
+        );
+    }
+
+    #[test]
+    fn pull_rebase_direct_fast_forward_applies_autostash() {
+        let (_tmp, opts, root) = make_test_repo("pull-rebase-direct-ff-autostash");
+        commit_file(&opts, &root, "keep", "clean\n", "one");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "ff"])).unwrap(),
+            0
+        );
+        let target = commit_file(&opts, &root, "file", "target\n", "two");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["main"])).unwrap(),
+            0
+        );
+        fs::write(root.join("keep"), "dirty\n").unwrap();
+
+        let remote = root.to_string_lossy().into_owned();
+        let args = ["--rebase", "--autostash", remote.as_str(), "ff"];
+        assert_eq!(cmd_pull(&opts, &v(&args)).unwrap(), 0);
+        let repo = Repo::open(&opts).unwrap();
+        assert_eq!(repo.refs().resolve("HEAD").unwrap(), Some(target));
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "dirty\n");
+        let log = fs::read_to_string(root.join(".git/logs/HEAD")).unwrap();
+        let last = log.lines().last().unwrap();
+        let expected = format!("pull --rebase --autostash {} ff: Fast-forward", remote);
+        assert!(
+            last.ends_with(&expected),
+            "unexpected reflog: {last}"
+        );
     }
 }
