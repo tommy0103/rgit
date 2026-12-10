@@ -30,6 +30,16 @@
 //!   injected; repository-discovery variables inherited from the caller are never rewritten.
 //! - `GIT_EXTERNAL_DIFF` / `diff.external` run through the same shell boundary with Git's
 //!   seven-argument contract and a captured stdout so `--output` still works.
+//! - [`find_program_on_path`] is pure PATH probing for external merge strategies; it never
+//!   spawns anything and refuses a program whose basename is `git` (Git's own work stays
+//!   in-process). Launch still goes through [`run_executable`].
+//! - [`run_trailer_command`] binds `trailer.<token>.cmd` values as real argv (`$1`) and only
+//!   substitutes the first literal `$ARG` in the deprecated `trailer.<token>.command` form.
+//!   A *successful* command may produce an empty value (Git then applies an empty trailer);
+//!   only spawn failures and non-zero exits yield `None`.
+//! - [`run_filter_command`] feeds bytes through a unique private temp directory (stdin/stdout
+//!   redirection) because the process facade exposes no pipe primitive; the directory is
+//!   removed on every path, and output bytes are never decoded or line-split.
 
 use crate::cli_util::CliError;
 use crate::repo::Repo;
@@ -106,6 +116,135 @@ pub(crate) fn run_executable(
 /// Single-quotes a path for a POSIX shell command line.
 pub(crate) fn shell_quote(path: &Path) -> String {
     rgit_transport::ssh::posix_single_quote(&path.to_string_lossy())
+}
+
+/// Cwd for extension programs: the worktree top, or the git directory when bare.
+fn extension_cwd(repo: &Repo) -> PathBuf {
+    repo.paths()
+        .work_tree()
+        .unwrap_or_else(|| repo.paths().git_dir())
+        .to_path_buf()
+}
+
+/// Locates an executable named `name` on `PATH` (Git's `find_program_in_path`).
+///
+/// This is *pure probing*: it never spawns the candidate and never bypasses
+/// [`run_executable`] / [`run_program`], so the workspace keeps one subprocess boundary.
+/// A bare name is searched component-by-component; a name containing `/` is treated as a
+/// path and checked directly. Non-executable files are ignored. A program whose basename is
+/// exactly `git` is never returned, mirroring the spawn-time rejection: custom strategies are
+/// `git-merge-<name>` helpers, never a local Git implementation.
+pub(crate) fn find_program_on_path(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    let is_git = candidate.file_name() == Some(std::ffi::OsStr::new("git"));
+    if name.contains('/') {
+        if is_git {
+            return None;
+        }
+        return is_executable(candidate).then(|| candidate.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return (!is_git).then_some(candidate);
+        }
+    }
+    None
+}
+
+/// Runs a configured trailer command and returns its trimmed stdout.
+///
+/// `trailer.<token>.cmd` receives the trailer value as `$1` (bound as a real argv entry, so
+/// shell metacharacters and spaces are safe). The deprecated
+/// `trailer.<token>.command` form passes nothing and instead replaces the *first* literal
+/// `$ARG` in the command line with the value, exactly like Git. Both run through `/bin/sh`
+/// from the worktree top with `GIT_PREFIX` exported. Non-zero exits and spawn failures yield
+/// `None`; a successful command whose output trims to an empty string still yields `Some("")`
+/// because Git applies an empty trailer value in that case.
+pub(crate) fn run_trailer_command(
+    repo: &Repo,
+    command: &str,
+    value: &str,
+    pass_argument: bool,
+) -> Option<String> {
+    let cwd = extension_cwd(repo);
+    let env = extension_env(repo, &[]);
+    let (cmdline, args) = if pass_argument {
+        (command.to_string(), vec![value.to_string()])
+    } else {
+        let substituted = match command.find("$ARG") {
+            Some(pos) => format!("{}{}{}", &command[..pos], value, &command[pos + 4..]),
+            None => command.to_string(),
+        };
+        (substituted, Vec::new())
+    };
+    let (code, stdout) =
+        run_shell_line_capture(&cmdline, &args, Some(&cwd), &env, ProgramIo::NULL_STDIN).ok()?;
+    if code != 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// Creates a unique private (0700) directory under the system temp directory.
+///
+/// `create_dir` (not `create_dir_all`) makes collisions with a stale directory from an earlier
+/// crashed process observable, in which case the next sequence number is tried.
+fn private_temp_dir(prefix: &str) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rgit-{}-{}-{}", prefix, std::process::id(), seq));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                return Some(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Runs a configured content filter (`filter.<driver>.clean` / `.smudge`) through the shell.
+///
+/// The input bytes are written to `stdin` inside a unique private temp directory and the shell
+/// command's stdin/stdout are redirected to files there; output is read back verbatim, so NUL
+/// bytes and invalid UTF-8 survive. Returns `None` for a non-zero exit or spawn failure so the
+/// caller can apply Git's filter-error policy. The temp directory is removed on every path.
+pub(crate) fn run_filter_command(repo: &Repo, command: &str, input: &[u8]) -> Option<Vec<u8>> {
+    let dir = private_temp_dir("filter")?;
+    let result = (|| {
+        let input_path = dir.join("stdin");
+        let output_path = dir.join("stdout");
+        std::fs::write(&input_path, input).ok()?;
+        // `exec` with only redirections applies them to the shell itself, so every command in
+        // the user's command line (not just the last) reads stdin and writes stdout here.
+        let cmdline = format!(
+            "exec < {} > {}; {}",
+            shell_quote(&input_path),
+            shell_quote(&output_path),
+            command
+        );
+        let cwd = extension_cwd(repo);
+        let env = extension_env(repo, &[]);
+        let (code, _stdout) =
+            run_shell_line_capture(&cmdline, &[], Some(&cwd), &env, ProgramIo::NULL_STDIN).ok()?;
+        if code != 0 {
+            return None;
+        }
+        std::fs::read(&output_path).ok()
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -612,6 +751,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// Prepends a directory to `PATH` for the duration of a test and restores the original value.
+    ///
+    /// When several tests prepend entries concurrently, the ambient `PATH` stays at the tail, so
+    /// unrelated shell lookups (`cat`, `printf`, ...) keep working. The mutex serialises the
+    /// prepend/restore window so entries cannot leak into another test.
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct PathGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        original: Option<OsString>,
+    }
+
+    impl PathGuard {
+        fn prepend(dir: &Path) -> Self {
+            let lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let original = std::env::var_os("PATH");
+            let mut entries = vec![dir.to_path_buf()];
+            if let Some(existing) = &original {
+                entries.extend(std::env::split_paths(existing));
+            }
+            let joined = std::env::join_paths(entries).unwrap();
+            std::env::set_var("PATH", joined);
+            Self {
+                _lock: lock,
+                original,
+            }
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
     #[test]
     fn shell_line_returns_exit_code() {
         assert_eq!(
@@ -651,6 +828,122 @@ pub(crate) mod tests {
     fn shell_quote_roundtrips_specials() {
         let q = shell_quote(Path::new("/tmp/a b'c"));
         assert_eq!(q, "'/tmp/a b'\\''c'");
+    }
+
+    #[test]
+    fn find_program_on_path_probes_without_spawning() {
+        let dir = TempDir::new("path-probe");
+        let bin = dir.join("git-merge-custom");
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let non_exec = dir.join("git-merge-non-exec");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _path = PathGuard::prepend(&dir.path);
+        assert_eq!(find_program_on_path("git-merge-custom"), Some(bin.clone()));
+        assert_eq!(find_program_on_path("git-merge-non-exec"), None);
+        assert_eq!(find_program_on_path("git-merge-absent"), None);
+        assert_eq!(
+            find_program_on_path(bin.to_str().unwrap()),
+            Some(bin.clone())
+        );
+        assert_eq!(find_program_on_path(non_exec.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn find_program_on_path_never_yields_local_git() {
+        let dir = TempDir::new("path-git");
+        let git = dir.join("git");
+        fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _path = PathGuard::prepend(&dir.path);
+        assert_eq!(find_program_on_path("git"), None);
+        assert_eq!(find_program_on_path(git.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn trailer_command_substitutes_first_arg_occurrence() {
+        let tr = TempRepo::new("trailer-arg");
+        let repo = tr.open();
+        let out = run_trailer_command(&repo, "printf 'v=%s\\n' \"$ARG\"", "feature/one two", false);
+        assert_eq!(out.as_deref(), Some("v=feature/one two"));
+
+        // Only the first occurrence is replaced; a later literal `$ARG` is left for the shell
+        // (unset -> empty), matching Git's deprecated `command` contract.
+        let out = run_trailer_command(&repo, "printf '%s|%s\\n' \"$ARG\" \"$ARG\"", "V", false);
+        assert_eq!(out.as_deref(), Some("V|"));
+    }
+
+    #[test]
+    fn trailer_cmd_binds_value_as_argv_not_shell_text() {
+        let tr = TempRepo::new("trailer-cmd");
+        let repo = tr.open();
+        // `; :` absorbs the `"$@"` that the shell runner appends (Git's `sh -c` contract), so
+        // the value is observed only through `$1`.
+        let out = run_trailer_command(
+            &repo,
+            "test \"$1\" = 'a b; echo injected' && printf 'ok\\n'; :",
+            "a b; echo injected",
+            true,
+        );
+        assert_eq!(out.as_deref(), Some("ok"));
+
+        // With `command` form (`pass_argument = false`) the value is substituted, not passed.
+        let out = run_trailer_command(&repo, "printf 'count=%s\\n' \"$#\"", "ignored", false);
+        assert_eq!(out.as_deref(), Some("count=0"));
+    }
+
+    #[test]
+    fn trailer_command_failure_yields_none() {
+        let tr = TempRepo::new("trailer-fail");
+        let repo = tr.open();
+        assert_eq!(run_trailer_command(&repo, "exit 7", "x", true), None);
+        assert_eq!(run_trailer_command(&repo, "false $ARG", "x", false), None);
+    }
+
+    #[test]
+    fn trailer_command_success_may_trim_to_empty_value() {
+        // Git applies an empty trailer when a *successful* command prints nothing; only a
+        // non-zero exit is a failure. Distinguishing `Some("")` from `None` matters to the
+        // trailer applicator (`ifexists=replace` keeps the old value on failure).
+        let tr = TempRepo::new("trailer-empty");
+        let repo = tr.open();
+        assert_eq!(
+            run_trailer_command(&repo, "true", "x", false),
+            Some(String::new())
+        );
+        assert_eq!(
+            run_trailer_command(&repo, "printf '  \\n\\t '", "x", true),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn filter_command_is_binary_safe_on_stdin_and_stdout() {
+        let tr = TempRepo::new("filter-bin");
+        let repo = tr.open();
+        let input: Vec<u8> = vec![0, 1, 2, 0x7f, 0x80, 0xfe, 0xff, b'\n', b'a', b'\0', b'b'];
+
+        assert_eq!(
+            run_filter_command(&repo, "cat", &input).as_deref(),
+            Some(&input[..])
+        );
+
+        let out = run_filter_command(&repo, "printf 'P'; cat", &input).unwrap();
+        let mut expected = b"P".to_vec();
+        expected.extend_from_slice(&input);
+        assert_eq!(out, expected);
+
+        assert_eq!(run_filter_command(&repo, ":", &input), Some(Vec::new()));
+    }
+
+    #[test]
+    fn filter_command_failure_yields_none() {
+        let tr = TempRepo::new("filter-fail");
+        let repo = tr.open();
+        assert_eq!(run_filter_command(&repo, "exit 3", b"payload"), None);
     }
 
     #[test]

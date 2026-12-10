@@ -39,9 +39,10 @@ The engine is split into deep, independently testable crates:
 ## Extension programs
 
 Git invokes repository-owner-configured programs at a handful of extension points: editors,
-hooks, `!alias` shell commands, `GIT_EXTERNAL_DIFF`, custom merge drivers/strategies, and
-`trailer.*.command`. These are the only child processes rgit ever starts, and they all flow
-through the single subprocess boundary in `crates/rgit-transport/src/ssh.rs`:
+hooks, `!alias` shell commands, `GIT_EXTERNAL_DIFF`, custom merge drivers/strategies,
+`filter.<driver>.clean`/`.smudge`, and `trailer.<token>.command`/`.cmd`. These are the only
+child processes rgit ever starts, and they all flow through the single subprocess boundary in
+`crates/rgit-transport/src/ssh.rs`:
 
 - `run_program` — direct execution; rejects a local program named `git`.
 - `run_shell` — Git `prepare_shell_cmd()` semantics: `<command> "$@"`, so extra arguments are
@@ -58,6 +59,16 @@ through the single subprocess boundary in `crates/rgit-transport/src/ssh.rs`:
 - `rebase --exec` runs its shell line through `cmd::exec::run_shell_line` from the worktree top
   with the ambient environment (no injected `GIT_DIR`/`GIT_WORK_TREE`), so pipelines,
   redirections, and variable expansion behave exactly as in Git.
+- `cmd::exec::find_program_on_path` is pure PATH probing for `git-merge-<name>` strategies: it
+  never spawns the candidate and never returns a program whose basename is `git`, so the
+  spawn-time "no local git" invariant cannot be bypassed by lookup.
+- `cmd::exec::run_trailer_command` binds `trailer.<token>.cmd` values as real argv (`$1`) and
+  replaces only the first literal `$ARG` for the deprecated `.command` form; it returns `None`
+  on a non-zero exit/spawn failure but keeps a successful empty output as `Some("")`, which is
+  what the trailer applicator needs for Git-compatible `ifexists` handling.
+- `cmd::exec::run_filter_command` runs a clean/smudge command with binary input on stdin and
+  reads binary output back, using a unique private temp directory (removed on every path)
+  because the process facade deliberately exposes no pipe primitive.
 
 `crates/rgit-cli/src/cmd/exec.rs` is the deep CLI facade on top of that boundary (editor
 resolution, hook lookup/execution, `GIT_PREFIX` propagation, `ENOEXEC` shell fallback). Git
