@@ -12,8 +12,15 @@
 //!   caller's cwd (`""` at the top level), matching Git aliases and hooks.
 //! - Editor invocation follows `prepare_shell_cmd()`: the configured command line is parsed by
 //!   `/bin/sh` and the edited path is appended as `"$@"`, so paths with spaces/quotes are safe.
-//! - `GIT_EDITOR` / `core.editor` win; `VISUAL` is consulted only on a non-dumb terminal;
-//!   `EDITOR` is the last user value; a dumb terminal without any of them resolves to `None`.
+//! - `GIT_EDITOR` / `core.editor` win; `VISUAL` is consulted only on a non-dumb terminal
+//!   (`TERM` unset or `dumb`); `EDITOR` is the last user value; a dumb terminal without any of
+//!   them resolves to `None` and callers must emit "Terminal is dumb, but EDITOR unset".
+//! - Set-but-empty editor values are preserved (they suppress lower-precedence sources); only
+//!   an actually unset variable/config key falls through.
+//! - `resolve_editor`/`resolve_sequence_editor` are the only editor policy in the workspace;
+//!   `git var` and every rebase/sequencer/cherry-pick call site route through them.
+//! - `edit_text`/`edit_content_file` run from the worktree top and export `GIT_PREFIX` when
+//!   given a [`Repo`], so rebase/sequencer editors behave like Git even from a subdirectory.
 //! - Hooks are skipped when missing or not executable, mirroring Git; exec-format failures fall
 //!   back to `/bin/sh <program>` so shebang-less scripts still run like Git on POSIX.
 //! - Non-zero exits are surfaced to the caller with the program's exact code; signal deaths are
@@ -80,50 +87,81 @@ pub(crate) fn shell_quote(path: &Path) -> String {
     rgit_transport::ssh::posix_single_quote(&path.to_string_lossy())
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
-fn non_empty_config(config: &Config, key: &str) -> Option<String> {
-    config.get(key).filter(|v| !v.is_empty())
+fn env_value(name: &str) -> Option<String> {
+    // `getenv()` distinguishes unset from set-but-empty; an explicitly empty editor is still
+    // a user choice and must win over lower-precedence sources (and must not fall back to `vi`).
+    std::env::var(name).ok()
 }
 
 fn terminal_is_dumb() -> bool {
-    std::env::var("TERM").map(|t| t == "dumb").unwrap_or(false)
+    // Mirrors Git's `is_terminal_dumb()`: an unset `TERM` is just as dumb as `TERM=dumb`.
+    match std::env::var_os("TERM") {
+        Some(term) => term == "dumb",
+        None => true,
+    }
 }
 
-/// Resolves the editor command Git would use, following `git_editor()` in `var.c`.
+/// Resolves the editor exactly like Git's `git_editor()` (see `editor.c` / `var.c`).
 ///
 /// Precedence: `GIT_EDITOR`, `core.editor`, `VISUAL` (only when the terminal is not dumb),
 /// `EDITOR`, then `vi`. Returns `None` only when the terminal is dumb and nothing is set, which
-/// is Git's "Terminal is dumb, but EDITOR unset" condition.
-pub(crate) fn resolve_editor(config: &Config) -> Option<String> {
+/// is Git's "Terminal is dumb, but EDITOR unset" condition. Explicitly empty values are kept:
+/// they are set (`getenv` returns `""`), so they suppress every lower-precedence source.
+pub(crate) fn resolve_editor_opt(config: &Config) -> Option<String> {
     let dumb = terminal_is_dumb();
-    non_empty_env("GIT_EDITOR")
-        .or_else(|| non_empty_config(config, "core.editor"))
-        .or_else(|| {
-            if dumb {
-                None
-            } else {
-                non_empty_env("VISUAL")
-            }
-        })
-        .or_else(|| non_empty_env("EDITOR"))
-        .or_else(|| {
-            if dumb {
-                None
-            } else {
-                Some("vi".to_string())
-            }
-        })
+    env_value("GIT_EDITOR")
+        .or_else(|| config.get("core.editor"))
+        .or_else(|| if dumb { None } else { env_value("VISUAL") })
+        .or_else(|| env_value("EDITOR"))
+        .or_else(|| if dumb { None } else { Some("vi".to_string()) })
 }
 
-/// Resolves the sequence editor (`GIT_SEQUENCE_EDITOR`, `sequence.editor`, then the normal
-/// editor).
-pub(crate) fn resolve_sequence_editor(config: &Config) -> Option<String> {
-    non_empty_env("GIT_SEQUENCE_EDITOR")
-        .or_else(|| non_empty_config(config, "sequence.editor"))
-        .or_else(|| resolve_editor(config))
+/// Resolves the editor, surfacing Git's exact dumb-terminal failure when none is configured.
+///
+/// This is the only editor resolver in the workspace; `git var`, commit/merge editors and the
+/// sequencer all go through it (directly or via [`resolve_editor_opt`]).
+pub(crate) fn resolve_editor(config: &Config) -> Result<String, CliError> {
+    resolve_editor_opt(config)
+        .ok_or_else(|| CliError::fatal("Terminal is dumb, but EDITOR unset"))
+}
+
+/// Resolves the sequence editor: `GIT_SEQUENCE_EDITOR`, `sequence.editor`, then the normal
+/// editor (`git_sequence_editor()` in Git). Explicitly empty values are preserved.
+pub(crate) fn resolve_sequence_editor_opt(config: &Config) -> Option<String> {
+    env_value("GIT_SEQUENCE_EDITOR")
+        .or_else(|| config.get("sequence.editor"))
+        .or_else(|| resolve_editor_opt(config))
+}
+
+/// Resolves the sequence editor, surfacing Git's exact dumb-terminal failure when none exists.
+pub(crate) fn resolve_sequence_editor(config: &Config) -> Result<String, CliError> {
+    resolve_sequence_editor_opt(config)
+        .ok_or_else(|| CliError::fatal("Terminal is dumb, but EDITOR unset"))
+}
+
+/// Owned execution context for editor callbacks that outlive a borrow of [`Repo`].
+///
+/// Editors run from the worktree top (matching the rebase/sequencer contract) and always see
+/// `GIT_PREFIX` set to the invocation prefix, even when the callback itself is `'static`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EditorContext {
+    cwd: Option<PathBuf>,
+    env: ProgramEnv,
+}
+
+impl EditorContext {
+    /// Captures the worktree-top cwd and `GIT_PREFIX` for `repo`.
+    pub(crate) fn for_repo(repo: &Repo) -> Self {
+        let cwd = repo.paths().work_tree().map(Path::to_path_buf);
+        let mut env = ProgramEnv::default();
+        env.with("GIT_PREFIX", repo.prefix().to_string());
+        Self { cwd, env }
+    }
+
+    /// Captures the context for an optional repository (defaults to an empty environment).
+    pub(crate) fn optional(repo: Option<&Repo>) -> Self {
+        repo.map(Self::for_repo).unwrap_or_default()
+    }
 }
 
 /// Runs `editor` on `path` from `cwd`, exactly like Git's `launch_editor()`.
@@ -140,12 +178,21 @@ pub(crate) fn launch_editor(
         Some(repo) => extension_env(repo, &[]),
         None => ProgramEnv::default(),
     };
+    launch_editor_in(editor, path, cwd, &env)
+}
+
+fn launch_editor_in(
+    editor: &str,
+    path: &Path,
+    cwd: Option<&Path>,
+    env: &ProgramEnv,
+) -> Result<(), CliError> {
     let file = path.to_string_lossy().into_owned();
     let code = run_shell_line(
         editor,
         std::slice::from_ref(&file),
         cwd,
-        &env,
+        env,
         ProgramIo::INHERIT,
     )?;
     if code != 0 {
@@ -158,6 +205,9 @@ pub(crate) fn launch_editor(
 }
 
 /// Writes `content` to `path`, runs `editor` on it, and returns the edited bytes.
+///
+/// When `cwd` is omitted but `repo` is present, the editor runs from the worktree top with
+/// `GIT_PREFIX` exported, matching Git's rebase/sequencer editor invocations.
 pub(crate) fn edit_content_file(
     editor: &str,
     path: &Path,
@@ -165,11 +215,23 @@ pub(crate) fn edit_content_file(
     repo: Option<&Repo>,
     cwd: Option<&Path>,
 ) -> Result<Vec<u8>, CliError> {
+    let ctx = EditorContext::optional(repo);
+    let effective_cwd = cwd.map(Path::to_path_buf).or_else(|| ctx.cwd.clone());
+    edit_content_file_in(editor, path, content, effective_cwd.as_deref(), &ctx.env)
+}
+
+fn edit_content_file_in(
+    editor: &str,
+    path: &Path,
+    content: &[u8],
+    cwd: Option<&Path>,
+    env: &ProgramEnv,
+) -> Result<Vec<u8>, CliError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(CliError::from)?;
     }
     std::fs::write(path, content).map_err(CliError::from)?;
-    launch_editor(editor, path, repo, cwd)?;
+    launch_editor_in(editor, path, cwd, env)?;
     std::fs::read(path).map_err(CliError::from)
 }
 
@@ -183,9 +245,28 @@ pub(crate) fn edit_text(
     content: &str,
     dir: &Path,
     file_name: &str,
+    repo: Option<&Repo>,
+) -> Result<String, CliError> {
+    let ctx = EditorContext::optional(repo);
+    edit_text_in_context(editor, content, dir, file_name, &ctx)
+}
+
+/// [`edit_text`] using a pre-captured [`EditorContext`] (for `'static` sequencer callbacks).
+pub(crate) fn edit_text_in_context(
+    editor: &str,
+    content: &str,
+    dir: &Path,
+    file_name: &str,
+    ctx: &EditorContext,
 ) -> Result<String, CliError> {
     let path = dir.join(file_name);
-    let edited = edit_content_file(editor, &path, content.as_bytes(), None, None)?;
+    let edited = edit_content_file_in(
+        editor,
+        &path,
+        content.as_bytes(),
+        ctx.cwd.as_deref(),
+        &ctx.env,
+    )?;
     Ok(String::from_utf8_lossy(&edited).into_owned())
 }
 
@@ -366,6 +447,53 @@ mod tests {
         ProgramEnv::default()
     }
 
+    /// Serialises tests that mutate process-wide editor environment variables and restores the
+    /// original values on drop (Rust tests run in parallel in one process).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const EDITOR_ENV_VARS: &[&str] = &[
+        "TERM",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "VISUAL",
+        "EDITOR",
+    ];
+
+    struct EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = EDITOR_ENV_VARS
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            Self {
+                _lock: lock,
+                saved,
+            }
+        }
+
+        fn clear(&self) {
+            for name in EDITOR_ENV_VARS {
+                std::env::remove_var(name);
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
     #[test]
     fn shell_line_returns_exit_code() {
         assert_eq!(
@@ -436,9 +564,171 @@ mod tests {
     fn edit_text_round_trips_through_editor() {
         let dir = TempDir::new("edit-text");
         let editor = "printf 'new content\\n' > \"$1\"";
-        let edited = edit_text(editor, "old content\n", &dir.path, "COMMIT_EDITMSG").unwrap();
+        let edited = edit_text(editor, "old content\n", &dir.path, "COMMIT_EDITMSG", None).unwrap();
         assert_eq!(edited, "new content\n");
         assert!(dir.join("COMMIT_EDITMSG").is_file());
+    }
+
+    #[test]
+    fn editor_precedence_matches_git() {
+        let env = EnvGuard::new();
+        env.clear();
+        std::env::set_var("TERM", "vt100");
+        std::env::set_var("GIT_EDITOR", "env-git-editor");
+        std::env::set_var("VISUAL", "env-visual");
+        std::env::set_var("EDITOR", "env-editor");
+
+        let mut cfg = Config::new();
+        cfg.add_command_override("core.editor", Some("cfg-editor"));
+        assert_eq!(resolve_editor(&cfg).unwrap(), "env-git-editor");
+
+        std::env::remove_var("GIT_EDITOR");
+        assert_eq!(resolve_editor(&cfg).unwrap(), "cfg-editor");
+
+        let empty_cfg = Config::new();
+        assert_eq!(resolve_editor(&empty_cfg).unwrap(), "env-visual");
+        std::env::remove_var("VISUAL");
+        assert_eq!(resolve_editor(&empty_cfg).unwrap(), "env-editor");
+        std::env::remove_var("EDITOR");
+        assert_eq!(resolve_editor(&empty_cfg).unwrap(), "vi");
+    }
+
+    #[test]
+    fn dumb_terminal_ignores_visual_and_vi() {
+        let env = EnvGuard::new();
+        env.clear();
+        let cfg = Config::new();
+
+        // Unset TERM is dumb (`is_terminal_dumb()` in Git).
+        assert_eq!(resolve_editor_opt(&cfg), None);
+        assert_eq!(
+            resolve_editor(&cfg).unwrap_err().message,
+            "Terminal is dumb, but EDITOR unset"
+        );
+        assert_eq!(
+            resolve_sequence_editor(&cfg).unwrap_err().message,
+            "Terminal is dumb, but EDITOR unset"
+        );
+
+        std::env::set_var("TERM", "dumb");
+        assert_eq!(resolve_editor_opt(&cfg), None);
+        std::env::set_var("VISUAL", "env-visual");
+        assert_eq!(resolve_editor_opt(&cfg), None);
+        std::env::set_var("EDITOR", "env-editor");
+        assert_eq!(resolve_editor(&cfg).unwrap(), "env-editor");
+    }
+
+    #[test]
+    fn explicitly_empty_editor_values_are_preserved() {
+        let env = EnvGuard::new();
+        env.clear();
+        std::env::set_var("TERM", "dumb");
+        std::env::set_var("EDITOR", "env-editor");
+
+        std::env::set_var("GIT_EDITOR", "");
+        let cfg = Config::new();
+        assert_eq!(resolve_editor(&cfg).unwrap(), "");
+
+        std::env::remove_var("GIT_EDITOR");
+        let mut cfg = Config::new();
+        cfg.add_command_override("core.editor", Some(""));
+        assert_eq!(resolve_editor(&cfg).unwrap(), "");
+
+        let mut seq_cfg = Config::new();
+        seq_cfg.add_command_override("sequence.editor", Some(""));
+        assert_eq!(resolve_sequence_editor(&seq_cfg).unwrap(), "");
+
+        std::env::set_var("GIT_SEQUENCE_EDITOR", "");
+        assert_eq!(resolve_sequence_editor(&seq_cfg).unwrap(), "");
+    }
+
+    #[test]
+    fn sequence_editor_precedence_matches_git() {
+        let env = EnvGuard::new();
+        env.clear();
+        std::env::set_var("TERM", "vt100");
+        std::env::set_var("GIT_EDITOR", "git-editor");
+        std::env::set_var("VISUAL", "visual-editor");
+        std::env::set_var("EDITOR", "editor");
+
+        let mut cfg = Config::new();
+        cfg.add_command_override("sequence.editor", Some("sequence-editor"));
+        cfg.add_command_override("core.editor", Some("core-editor"));
+        assert_eq!(resolve_sequence_editor(&cfg).unwrap(), "sequence-editor");
+
+        std::env::set_var("GIT_SEQUENCE_EDITOR", "env-sequence-editor");
+        assert_eq!(
+            resolve_sequence_editor(&cfg).unwrap(),
+            "env-sequence-editor"
+        );
+
+        std::env::remove_var("GIT_SEQUENCE_EDITOR");
+        let plain_cfg = Config::new();
+        assert_eq!(resolve_sequence_editor(&plain_cfg).unwrap(), "git-editor");
+    }
+
+    #[test]
+    fn git_var_editor_matches_exec_policy() {
+        let env = EnvGuard::new();
+        env.clear();
+        std::env::set_var("TERM", "vt100");
+
+        let mut cfg = Config::new();
+        cfg.add_command_override("core.editor", Some("cfg-editor"));
+        cfg.add_command_override("sequence.editor", Some("cfg-sequence-editor"));
+        let resolver = crate::cli_util::IdentResolver::new(&cfg);
+        assert_eq!(
+            crate::cmd::setup::resolve_git_var(&cfg, &resolver, "GIT_EDITOR").unwrap(),
+            "cfg-editor"
+        );
+        assert_eq!(
+            crate::cmd::setup::resolve_git_var(&cfg, &resolver, "GIT_SEQUENCE_EDITOR").unwrap(),
+            "cfg-sequence-editor"
+        );
+
+        std::env::set_var("GIT_EDITOR", "env-editor");
+        assert_eq!(
+            crate::cmd::setup::resolve_git_var(&cfg, &resolver, "GIT_EDITOR").unwrap(),
+            "env-editor"
+        );
+
+        env.clear();
+        std::env::set_var("TERM", "dumb");
+        let bare_cfg = Config::new();
+        let bare_resolver = crate::cli_util::IdentResolver::new(&bare_cfg);
+        assert_eq!(
+            crate::cmd::setup::resolve_git_var(&bare_cfg, &bare_resolver, "GIT_EDITOR")
+                .unwrap_err()
+                .message,
+            "Terminal is dumb, but EDITOR unset"
+        );
+        assert_eq!(
+            crate::cmd::setup::resolve_git_var(&bare_cfg, &bare_resolver, "GIT_SEQUENCE_EDITOR")
+                .unwrap_err()
+                .message,
+            "Terminal is dumb, but EDITOR unset"
+        );
+    }
+
+    #[test]
+    fn edit_text_runs_from_worktree_top_with_git_prefix() {
+        let tr = TempRepo::new("editor-prefix");
+        let sub = tr.dir.join("sub/dir");
+        fs::create_dir_all(&sub).unwrap();
+        let repo = Repo::open_at(&tr.opts(), &sub).unwrap();
+        assert_eq!(repo.prefix(), "sub/dir/");
+
+        let editor = "printf '%s\\n%s\\n' \"$PWD\" \"$GIT_PREFIX\" > \"$1\"";
+        let edited = edit_text(editor, "ignored", &tr.dir.join(".git"), "MSG", Some(&repo))
+            .unwrap();
+        let mut lines = edited.lines();
+        let cwd = lines.next().unwrap();
+        let prefix = lines.next().unwrap();
+        assert_eq!(
+            fs::canonicalize(cwd).unwrap(),
+            fs::canonicalize(&tr.dir.path).unwrap()
+        );
+        assert_eq!(prefix, "sub/dir/");
     }
 
     #[test]

@@ -21,7 +21,9 @@ The engine is split into deep, independently testable crates:
 - `crates/rgit-revwalk-diff` — revision walk, merge-base, diff engines, rename detection,
   blame/grep/apply/bisect.
 - `crates/rgit-merge-rebase` — `ort` merge engine, sequencer (cherry-pick/revert/rebase), reset,
-  branch/tag, stash.
+  branch/tag, stash. Rebase reuses the original commit object for an unchanged `pick`/`edit`
+  that lands on its original parent (unless `--force-rebase`), matching Git's identity-preserving
+  fast path (notably `rebase --keep-base`).
 - `crates/rgit-transport` — pkt-line/sideband framing, protocol v1/v2 servers, and local/HTTP/SSH
   transports.
 - `crates/rgit-cli` — dispatcher, global options, and command wiring.
@@ -41,3 +43,19 @@ through the single subprocess boundary in `crates/rgit-transport/src/ssh.rs`:
 `crates/rgit-cli/src/cmd/exec.rs` is the deep CLI facade on top of that boundary (editor
 resolution, hook lookup/execution, `GIT_PREFIX` propagation, `ENOEXEC` shell fallback). Git
 semantics themselves always run in-process; no `git` binary is ever spawned.
+
+### Editor policy
+
+`cmd::exec` is the single owner of Git's editor policy; commit, tag, branch description,
+`rebase -i`, the sequencer (cherry-pick/revert), and `git var GIT_EDITOR`/`GIT_SEQUENCE_EDITOR`
+all delegate to it (no duplicate resolvers):
+
+- Normal editor precedence: `GIT_EDITOR` > `core.editor` > `VISUAL` (only on a non-dumb
+  terminal) > `EDITOR` > `vi`.
+- Sequence editor precedence: `GIT_SEQUENCE_EDITOR` > `sequence.editor` > normal editor.
+- `terminal_is_dumb()` mirrors Git: an unset `TERM` is dumb, as is `TERM=dumb`. Without an
+  editor Git fails with exactly `Terminal is dumb, but EDITOR unset`.
+- Set-but-empty values are preserved (they suppress lower-precedence sources); only unset
+  variables/config keys fall through.
+- `edit_text`/`edit_content_file` run editors from the worktree top and export `GIT_PREFIX`,
+  so rebase/sequencer editors behave like Git even when rgit was invoked in a subdirectory.

@@ -1133,10 +1133,10 @@ fn cmd_var(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         if let Ok(v) = resolver.format_ident_var(IdentKind::Author) {
             println!("GIT_AUTHOR_IDENT={}", v);
         }
-        if let Ok(v) = resolve_editor(&config) {
+        if let Ok(v) = resolve_git_var(&config, &resolver, "GIT_EDITOR") {
             println!("GIT_EDITOR={}", v);
         }
-        if let Ok(v) = resolve_sequence_editor(&config) {
+        if let Ok(v) = resolve_git_var(&config, &resolver, "GIT_SEQUENCE_EDITOR") {
             println!("GIT_SEQUENCE_EDITOR={}", v);
         }
         println!("GIT_PAGER={}", resolve_pager(&config));
@@ -1148,62 +1148,33 @@ fn cmd_var(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     }
 
     let var_name = name.unwrap();
-    let value = match var_name.as_str() {
-        "GIT_AUTHOR_IDENT" => resolver.format_ident_var(IdentKind::Author)?,
-        "GIT_COMMITTER_IDENT" => resolver.format_ident_var(IdentKind::Committer)?,
-        "GIT_EDITOR" => resolve_editor(&config)?,
-        "GIT_SEQUENCE_EDITOR" => resolve_sequence_editor(&config)?,
-        "GIT_PAGER" => resolve_pager(&config),
-        "GIT_DEFAULT_BRANCH" => default_branch_name(&config),
-        "GIT_ATTR_SOURCE" => resolve_attr_source(&config).ok_or_else(|| {
-            CliError::fail("fatal: GIT_ATTR_SOURCE is not set")
-        })?,
-        other => {
-            return Err(CliError::fail(format!("unknown variable '{}'", other)));
-        }
-    };
+    let value = resolve_git_var(&config, &resolver, &var_name)?;
     println!("{}", value);
     Ok(0)
 }
 
-fn resolve_editor(config: &Config) -> Result<String, CliError> {
-    let terminal_is_dumb = env::var("TERM")
-        .map(|t| t == "dumb")
-        .unwrap_or(false);
-    let candidate = env::var("GIT_EDITOR")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| config.get("core.editor").filter(|v| !v.is_empty()))
-        .or_else(|| {
-            if terminal_is_dumb {
-                None
-            } else {
-                env::var("VISUAL").ok().filter(|v| !v.is_empty())
-            }
-        })
-        .or_else(|| env::var("EDITOR").ok().filter(|v| !v.is_empty()));
-
-    match candidate {
-        Some(ed) => Ok(ed),
-        None if terminal_is_dumb => Err(CliError::fatal(
-            "Terminal is dumb, but EDITOR unset",
-        )),
-        None => Ok("vi".to_string()),
+/// Resolves one `git var` variable from the layered config.
+///
+/// Editor variables are delegated to [`crate::cmd::exec`], the single owner of Git's editor
+/// policy, so `git var GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` cannot drift from the editors actually
+/// launched by commit/rebase/sequencer. `GIT_EDITOR` keeps Git's `vi` fallback and exact
+/// "Terminal is dumb, but EDITOR unset" error.
+pub(crate) fn resolve_git_var(
+    config: &Config,
+    resolver: &IdentResolver,
+    var_name: &str,
+) -> Result<String, CliError> {
+    match var_name {
+        "GIT_AUTHOR_IDENT" => resolver.format_ident_var(IdentKind::Author),
+        "GIT_COMMITTER_IDENT" => resolver.format_ident_var(IdentKind::Committer),
+        "GIT_EDITOR" => crate::cmd::exec::resolve_editor(config),
+        "GIT_SEQUENCE_EDITOR" => crate::cmd::exec::resolve_sequence_editor(config),
+        "GIT_PAGER" => Ok(resolve_pager(config)),
+        "GIT_DEFAULT_BRANCH" => Ok(default_branch_name(config)),
+        "GIT_ATTR_SOURCE" => resolve_attr_source(config)
+            .ok_or_else(|| CliError::fail("fatal: GIT_ATTR_SOURCE is not set")),
+        other => Err(CliError::fail(format!("unknown variable '{}'", other))),
     }
-}
-
-fn resolve_sequence_editor(config: &Config) -> Result<String, CliError> {
-    if let Ok(v) = env::var("GIT_SEQUENCE_EDITOR") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    if let Some(v) = config.get("sequence.editor") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    resolve_editor(config)
 }
 
 fn resolve_pager(config: &Config) -> String {

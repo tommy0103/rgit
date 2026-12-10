@@ -24,7 +24,6 @@ use rgit_revwalk_diff::{
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -79,60 +78,6 @@ pub(crate) fn load_commit_obj(odb: &Odb, oid: &ObjectId) -> Result<Commit, CliEr
 
 pub(crate) fn is_rebase_in_progress(git_dir: &Path) -> bool {
     RebaseMergeState::exists(git_dir) || RebaseApplyState::dir(git_dir).join("rebasing").is_file()
-}
-
-pub(crate) fn resolve_editor_value(config: &Config, sequence: bool) -> Option<String> {
-    if sequence {
-        if let Ok(v) = env::var("GIT_SEQUENCE_EDITOR") {
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-        if let Some(v) = config.get("sequence.editor") {
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    if let Ok(v) = env::var("GIT_EDITOR") {
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    if let Some(v) = config.get("core.editor") {
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    if let Ok(v) = env::var("VISUAL") {
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    if let Ok(v) = env::var("EDITOR") {
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    None
-}
-
-/// Pure-Rust editor invocation policy (no subprocess spawning allowed).
-/// Recognizes standard non-interactive editor values (`:`, `true`, `false`, `cat`)
-/// and returns the text unchanged for non-failing editors.
-pub(crate) fn apply_pure_rust_editor(editor_cmd: Option<&str>, content: &str) -> Result<String, CliError> {
-    let Some(raw) = editor_cmd else {
-        return Ok(content.to_string());
-    };
-    let trimmed = raw.trim();
-    if trimmed == "false" || trimmed.starts_with("false ") {
-        return Err(CliError::fail(format!(
-            "There was a problem with the editor '{}'.",
-            trimmed
-        )));
-    }
-    // `:` / `true` / `cat` / default keep text as-is without spawning.
-    Ok(content.to_string())
 }
 
 pub(crate) fn append_signoff_line(message: &str, ident: &Signature) -> String {

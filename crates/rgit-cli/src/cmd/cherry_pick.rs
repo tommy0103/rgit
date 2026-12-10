@@ -5,8 +5,8 @@ use crate::cmd::commit::{
     clean_commit_message_bytes, resolve_cleanup_mode, resolve_comment_char, CleanupMode,
 };
 use crate::cmd::sequencer::{
-    apply_pure_rust_editor, config_bool, expand_dash_rev, find_range_dots, load_commit_obj,
-    map_sequencer_error_with_dir, resolve_editor_value, run_sequencer_with_clean_symlink_retry,
+    config_bool, expand_dash_rev, find_range_dots, load_commit_obj,
+    map_sequencer_error_with_dir, run_sequencer_with_clean_symlink_retry,
 };
 use crate::cmd::trailer::{append_signoff_bytes, find_trailer_block_start, TrailerConfig};
 use crate::global::GlobalOpts;
@@ -798,10 +798,11 @@ pub(crate) fn cmd_cherry_pick_or_revert(
             apply_revert_reference_formatting(&repo, &commits, &res, no_commit, mainline, signoff)?;
         }
 
-        // Handle `-e` / `--edit` pure-Rust editor check (fails if editor is `false`).
+        // `-e` / `--edit` launches the configured editor on the commit message buffer, exactly
+        // like Git; a failing editor (e.g. `false`) aborts the command.
         if edit == Some(true) && res.status == SequencerStatus::Completed && !no_commit {
-            let ed = resolve_editor_value(repo.config(), false);
-            apply_pure_rust_editor(ed.as_deref(), "")?;
+            let ed = crate::cmd::exec::resolve_editor(repo.config())?;
+            crate::cmd::exec::edit_text(&ed, "", &gd, "COMMIT_EDITMSG", Some(&repo))?;
         }
 
         return finish_sequencer_result(&repo, &res, cmd_name, no_commit, strategy.as_deref());
@@ -871,8 +872,8 @@ pub(crate) fn cmd_cherry_pick_or_revert(
     }
 
     if edit == Some(true) && res.status == SequencerStatus::Completed && !no_commit {
-        let ed = resolve_editor_value(repo.config(), false);
-        apply_pure_rust_editor(ed.as_deref(), "")?;
+        let ed = crate::cmd::exec::resolve_editor(repo.config())?;
+        crate::cmd::exec::edit_text(&ed, "", &gd, "COMMIT_EDITMSG", Some(&repo))?;
     }
 
     finish_sequencer_result(&repo, &res, cmd_name, no_commit, strategy.as_deref())

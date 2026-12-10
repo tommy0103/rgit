@@ -24,11 +24,11 @@ use crate::cmd::diff::{render_tree_diff, DiffCliOpts};
 use crate::cmd::merge_ort::{
     apply_merge_to_worktree_cli, merge_trees_cli, parse_cli_merge_opts,
 };
+use crate::cmd::exec::{edit_text, edit_text_in_context, EditorContext};
 use crate::cmd::merge_rename::MergeRenameConfig;
 use crate::cmd::sequencer::{
-    append_signoff_line, apply_pure_rust_editor, config_bool, empty_tree_id, expand_dash_rev,
-    find_range_dots, is_rebase_in_progress, load_commit_obj, map_sequencer_error,
-    resolve_editor_value,
+    append_signoff_line, config_bool, empty_tree_id, expand_dash_rev, find_range_dots,
+    is_rebase_in_progress, load_commit_obj, map_sequencer_error,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -878,6 +878,10 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         && !drop_orig_empty
         && !rebase_merges
         && !eff_autosquash
+        && (!interactive
+            || crate::cmd::exec::resolve_sequence_editor_opt(repo.config())
+                .as_deref()
+                .is_some_and(editor_is_noninteractive_noop))
         && is_strictly_linear_to_root(repo.odb(), &head_id)?
     {
         if !eff_autostash && pre_stash.is_none() {
@@ -885,12 +889,15 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             validate_cli_rebase_clean_worktree(&repo, &mut index)?;
         }
         if interactive {
-            let seq_ed = resolve_editor_value(repo.config(), true);
-            if let Err(err) = apply_pure_rust_editor(seq_ed.as_deref(), "") {
-                if let Some(st) = pre_stash {
-                    let _ = restore_autostash_oid(&repo, &st, quiet);
+            let seq_ed = crate::cmd::exec::resolve_sequence_editor_opt(repo.config());
+            if let Some(ed) = seq_ed.as_deref() {
+                let editor_dir = repo.paths().git_dir().to_path_buf();
+                if let Err(err) = edit_text(ed, "", &editor_dir, "git-rebase-todo", Some(&repo)) {
+                    if let Some(st) = pre_stash {
+                        let _ = restore_autostash_oid(&repo, &st, quiet);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         }
         if let Some(st) = pre_stash {
@@ -1086,6 +1093,9 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         && exec_cmds.is_empty()
         && !drop_orig_empty
         && !rebase_merges
+        && crate::cmd::exec::resolve_sequence_editor_opt(repo.config())
+            .as_deref()
+            .is_some_and(editor_is_noninteractive_noop)
     {
         let eff_up = final_upstream_oid
             .or_else(|| resolve_default_upstream_with_ref(&repo).ok().map(|(id, _)| id));
@@ -1098,13 +1108,6 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 if !eff_autostash && pre_stash.is_none() {
                     let mut index = repo.index()?;
                     validate_cli_rebase_clean_worktree(&repo, &mut index)?;
-                }
-                let seq_ed = resolve_editor_value(repo.config(), true);
-                if let Err(err) = apply_pure_rust_editor(seq_ed.as_deref(), "") {
-                    if let Some(st) = pre_stash {
-                        let _ = restore_autostash_oid(&repo, &st, quiet);
-                    }
-                    return Err(err);
                 }
                 if let Some(st) = pre_stash {
                     restore_autostash_oid(&repo, &st, quiet)?;
@@ -1340,6 +1343,16 @@ pub(crate) fn resolve_refname_for_fork_point(repo: &Repo, spec: &str) -> Option<
         }
     }
     None
+}
+
+/// True for editor command lines that cannot modify the edited file (`:`, `true`).
+///
+/// Git still opens the sequence editor for `rebase -i --root` on a linear history, but the
+/// resulting todo is an unchanged pick list, so fast-forwarding is observationally identical.
+/// A real editor must go through the sequencer so `reword`/`squash`/`fixup` can mutate the todo.
+fn editor_is_noninteractive_noop(editor: &str) -> bool {
+    let trimmed = editor.trim();
+    trimmed == ":" || trimmed == "true"
 }
 
 fn is_strictly_linear_to_root(odb: &Odb, head: &ObjectId) -> Result<bool, CliError> {
@@ -1767,8 +1780,10 @@ fn execute_rebase_start_with_prestash(
             .or_else(|| resolve_default_upstream_with_ref(repo).ok().map(|(id, _)| id))
     };
 
-    let seq_editor = resolve_editor_value(repo.config(), true);
-    let msg_editor = resolve_editor_value(repo.config(), false);
+    let seq_editor = crate::cmd::exec::resolve_sequence_editor_opt(repo.config());
+    let msg_editor = crate::cmd::exec::resolve_editor_opt(repo.config());
+    let editor_ctx = EditorContext::for_repo(repo);
+    let editor_dir = repo.paths().git_dir().to_path_buf();
     let exec_cmds = ctx.exec_cmds.clone();
     let work_tree_for_exec = repo.paths().work_tree().map(Path::to_path_buf);
 
@@ -1836,6 +1851,8 @@ fn execute_rebase_start_with_prestash(
         let mut callbacks = RebaseCallbacks::new();
         if rebase_opts.interactive {
             let seq_ed = seq_editor.clone();
+            let seq_dir = editor_dir.clone();
+            let seq_ctx = editor_ctx.clone();
             let execs = exec_cmds.clone();
             let drop_orig_empty = ctx.drop_orig_empty;
             let ask_empty = ctx.ask_empty;
@@ -1881,8 +1898,17 @@ fn execute_rebase_start_with_prestash(
                     text = augmented;
                 }
                 if explicit_interactive {
-                    apply_pure_rust_editor(seq_ed.as_deref(), &text)
-                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+                    match seq_ed.as_deref() {
+                        Some(ed) => edit_text_in_context(
+                            ed,
+                            &text,
+                            &seq_dir,
+                            "git-rebase-todo",
+                            &seq_ctx,
+                        )
+                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message)),
+                        None => Ok(text),
+                    }
                 } else {
                     Ok(text)
                 }
@@ -1890,10 +1916,21 @@ fn execute_rebase_start_with_prestash(
         }
         {
             let me_owned = msg_editor.clone();
+            let msg_dir = editor_dir.clone();
+            let msg_ctx = editor_ctx.clone();
             callbacks = callbacks.with_message_editor(move |msg_text| {
                 let preprocessed = comment_autosquash_subjects_in_squash_draft(msg_text);
-                apply_pure_rust_editor(me_owned.as_deref(), &preprocessed)
-                    .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+                match me_owned.as_deref() {
+                    Some(ed) => edit_text_in_context(
+                        ed,
+                        &preprocessed,
+                        &msg_dir,
+                        "COMMIT_EDITMSG",
+                        &msg_ctx,
+                    )
+                    .map_err(|e| rgit_merge_rebase::Error::Refused(e.message)),
+                    None => Ok(preprocessed),
+                }
             });
         }
         if let Some(wt) = work_tree_for_exec {
@@ -3046,8 +3083,11 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             let todo_path = rm_dir.join("git-rebase-todo");
             let current = fs::read_to_string(&todo_path)
                 .map_err(|_| CliError::fatal("cannot edit todo list: no git-rebase-todo found"))?;
-            let seq_ed = resolve_editor_value(repo.config(), true);
-            let edited = apply_pure_rust_editor(seq_ed.as_deref(), &current)?;
+            let seq_ed = crate::cmd::exec::resolve_sequence_editor_opt(repo.config());
+            let edited = match seq_ed.as_deref() {
+                Some(ed) => edit_text(ed, &current, &rm_dir, "git-rebase-todo", Some(repo))?,
+                None => current,
+            };
             rebase_edit_todo(repo.paths(), repo.odb(), &edited)
                 .map_err(|e| map_sequencer_error(e, "rebase"))?;
             Ok(0)
@@ -3137,15 +3177,28 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
             } else {
                 (Vec::new(), Vec::new())
             };
-            let msg_editor = resolve_editor_value(repo.config(), false);
+            let msg_editor = crate::cmd::exec::resolve_editor_opt(repo.config());
+            let continue_ctx = EditorContext::for_repo(repo);
+            let continue_dir = repo.paths().git_dir().to_path_buf();
             let work_tree_for_exec = repo.paths().work_tree().map(Path::to_path_buf);
             let mut callbacks = RebaseCallbacks::new();
             {
                 let me_owned = msg_editor.clone();
+                let msg_ctx = continue_ctx.clone();
+                let msg_dir = continue_dir.clone();
                 callbacks = callbacks.with_message_editor(move |msg_text| {
                     let preprocessed = comment_autosquash_subjects_in_squash_draft(msg_text);
-                    apply_pure_rust_editor(me_owned.as_deref(), &preprocessed)
-                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+                    match me_owned.as_deref() {
+                        Some(ed) => edit_text_in_context(
+                            ed,
+                            &preprocessed,
+                            &msg_dir,
+                            "COMMIT_EDITMSG",
+                            &msg_ctx,
+                        )
+                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message)),
+                        None => Ok(preprocessed),
+                    }
                 });
             }
             if let Some(wt) = work_tree_for_exec {

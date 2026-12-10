@@ -2341,16 +2341,34 @@ fn execute_pick_like_step(
         head_oid.into_iter().collect()
     };
 
-    let committer = resolve_committer(repo)?;
-    let new_commit = Commit::new(
-        result_tree,
-        parents,
-        orig_commit.author().clone(),
-        committer,
-        orig_commit.extra_headers().to_vec(),
-        final_msg.clone(),
-    );
-    let new_oid = odb.write(ObjectKind::Commit, &new_commit.serialize())?;
+    // Git 2.39.5 reuses the original commit object when a plain `pick`/`edit` lands back on
+    // its original parent with an identical tree, message, and author (see `do_pick_commit()`
+    // in `sequencer.c`). This keeps `rebase --keep-base HEAD G` byte-identical to `G` instead
+    // of rewriting the same commits with a new committer timestamp. `--force-rebase` disables
+    // the shortcut so every commit is re-created.
+    let can_reuse_original = !at_new_root
+        && !opts.force
+        && item.command != TodoCommand::Reword
+        && parents.len() == 1
+        && orig_commit.parents().len() == 1
+        && head_oid == Some(orig_commit.parents()[0])
+        && result_tree == *orig_commit.tree()
+        && final_msg == orig_commit.message();
+
+    let new_oid = if can_reuse_original {
+        commit_oid
+    } else {
+        let committer = resolve_committer(repo)?;
+        let new_commit = Commit::new(
+            result_tree,
+            parents,
+            orig_commit.author().clone(),
+            committer,
+            orig_commit.extra_headers().to_vec(),
+            final_msg.clone(),
+        );
+        odb.write(ObjectKind::Commit, &new_commit.serialize())?
+    };
     clear_at_new_root(gd)?;
 
     let reflog_verb = match item.command {
@@ -3315,6 +3333,7 @@ fn maybe_finalize_squash_chain(
 struct PersistedRebaseOpts {
     signoff: bool,
     keep_empty: bool,
+    force: bool,
     whitespace: Option<String>,
 }
 
@@ -3323,6 +3342,7 @@ impl PersistedRebaseOpts {
         PersistedRebaseOpts {
             signoff: opts.signoff,
             keep_empty: opts.keep_empty,
+            force: opts.force,
             whitespace: opts.whitespace.clone(),
         }
     }
@@ -3334,6 +3354,7 @@ impl PersistedRebaseOpts {
             "keep_empty={}\n",
             if self.keep_empty { 1 } else { 0 }
         ));
+        out.push_str(&format!("force={}\n", if self.force { 1 } else { 0 }));
         if let Some(ref ws) = self.whitespace {
             out.push_str(&format!("whitespace={}\n", ws));
         }
@@ -3354,6 +3375,7 @@ impl PersistedRebaseOpts {
                 match k {
                     "signoff" => opts.signoff = v == "1",
                     "keep_empty" => opts.keep_empty = v == "1",
+                    "force" => opts.force = v == "1",
                     "whitespace" if !v.is_empty() => opts.whitespace = Some(v.to_string()),
                     _ => {}
                 }
@@ -4526,6 +4548,56 @@ mod tests {
         assert_eq!(r.branch_oid("main"), forced_head);
         assert_eq!(r.read_file("f.txt"), "1\n");
         assert!(res_ff.messages.iter().any(|m| m.contains("Fast-forwarded")));
+    }
+
+    #[test]
+    fn interactive_rebase_reuses_original_commits_unless_forced() {
+        let mut r = TestRepo::new("rebase-reuse");
+        let _base = r.commit_files(&[("a.txt", "0\n")], "base");
+        r.checkout_new_branch("feat");
+        let f1 = r.commit_files(&[("f1.txt", "1\n")], "feat 1");
+        let f2 = r.commit_files(&[("f2.txt", "2\n")], "feat 2");
+
+        // A plain `pick` that lands back on its original parent is identity-preserving:
+        // Git reuses the original commit object instead of minting a new committer timestamp.
+        let mut identity = RebaseCallbacks::new().with_todo_editor(|todo| Ok(todo.to_string()));
+        let res = rebase_with_callbacks(
+            &r.repo,
+            &r.odb,
+            &r.refs,
+            &mut r.index,
+            &RebaseOptions {
+                upstream: Some(f1),
+                interactive: true,
+                ..Default::default()
+            },
+            &mut identity,
+        )
+        .unwrap();
+        assert!(!res.stopped);
+        assert_eq!(res.head, Some(f2));
+        assert_eq!(r.branch_oid("feat"), f2);
+
+        // `--force-rebase` deliberately rewrites even an otherwise unchanged pick.
+        let mut forced = RebaseCallbacks::new().with_todo_editor(|todo| Ok(todo.to_string()));
+        let res_force = rebase_with_callbacks(
+            &r.repo,
+            &r.odb,
+            &r.refs,
+            &mut r.index,
+            &RebaseOptions {
+                upstream: Some(f1),
+                interactive: true,
+                force: true,
+                ..Default::default()
+            },
+            &mut forced,
+        )
+        .unwrap();
+        assert!(!res_force.stopped);
+        let forced_head = res_force.head.unwrap();
+        assert_ne!(forced_head, f2);
+        assert_eq!(r.history_subjects(forced_head), vec!["feat 2", "feat 1", "base"]);
     }
 
     #[test]
