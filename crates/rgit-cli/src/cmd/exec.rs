@@ -359,7 +359,7 @@ pub(crate) fn run_hook_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::global::GlobalOpts;
     use std::fs;
@@ -458,13 +458,13 @@ mod tests {
         "EDITOR",
     ];
 
-    struct EnvGuard {
+    pub(crate) struct EnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         saved: Vec<(&'static str, Option<OsString>)>,
     }
 
     impl EnvGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let saved = EDITOR_ENV_VARS
                 .iter()
@@ -476,7 +476,7 @@ mod tests {
             }
         }
 
-        fn clear(&self) {
+        pub(crate) fn clear(&self) {
             for name in EDITOR_ENV_VARS {
                 std::env::remove_var(name);
             }
