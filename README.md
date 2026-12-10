@@ -106,6 +106,17 @@ child processes rgit ever starts, and they all flow through the single subproces
 - `cmd::exec::run_filter_command` runs a clean/smudge command with binary input on stdin and
   reads binary output back, using a unique private temp directory (removed on every path)
   because the process facade deliberately exposes no pipe primitive.
+- `cli_util::apply_clean_filter_repo` / `apply_smudge_filter_repo` are the repository-aware
+  filter entry points: they first try the in-process `eval_filter_command` fast path
+  (`cat`/`sed`/`tr`) and only fall back to `cmd::exec::run_filter_command` for arbitrary
+  commands. The `config_has_clean_filter` / `config_has_smudge_filter` guards keep repos with
+  no filter drivers at zero extra worktree reads and zero spawns, which is what preserves the
+  clean-`status` zero-I/O invariants. `add`/`commit`, checkout safety comparisons, and the
+  reset/rebase apply-to-worktree path all use these helpers.
+- `checkout-index` resolves both `eol` conversion and `filter=<driver>` from the worktree
+  `.gitattributes` at the root and along the entry's ancestor directories (the untracked
+  `path1/.gitattributes` case in `t2003.9`). Smudge runs before CRLF translation, and both
+  conversions share one ancestor-walk helper instead of separate attribute loaders.
 
 `crates/rgit-cli/src/cmd/exec.rs` is the deep CLI facade on top of that boundary (editor
 resolution, hook lookup/execution, `GIT_PREFIX` propagation, `ENOEXEC` shell fallback). Git

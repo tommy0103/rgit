@@ -2,9 +2,9 @@
 //! `update-index`, `read-tree`, `ls-files`, `checkout-index`.
 
 use crate::cli_util::{
-    adjust_path_for_prefix, adjust_shared_perm_repo, emit_odb_permission_denied, freshen_object,
-    has_symlink_leading_path, is_odb_permission_denied_odb, peel_to_tree, quote_path_for_config,
-    unquote_c_style, CliError,
+    adjust_path_for_prefix, adjust_shared_perm_repo, apply_smudge_filter_repo,
+    emit_odb_permission_denied, freshen_object, has_symlink_leading_path,
+    is_odb_permission_denied_odb, peel_to_tree, quote_path_for_config, unquote_c_style, CliError,
 };
 use crate::cmd::ls_files::{load_repo_attributes, matches_opt_ps};
 use crate::global::GlobalOpts;
@@ -2246,7 +2246,7 @@ fn cmd_checkout_index(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErro
         }
 
         if let Err(err) = write_checkout_entry(
-            repo.odb(),
+            &repo,
             wt,
             &attr_stack,
             &dest_path,
@@ -2381,7 +2381,13 @@ fn prepare_checkout_parents(
     Ok(())
 }
 
-fn checkout_wants_crlf(wt: &Path, base_attrs: &AttributeStack, rel: &[u8]) -> bool {
+/// Builds the checkout attribute stack for `rel`: index/tree/config attributes from
+/// `base_attrs`, then the (possibly untracked) worktree `.gitattributes` at the root and
+/// along every ancestor directory, so deeper files override shallower ones.
+///
+/// The ancestor walk is shared by `eol`/CRLF conversion and clean/smudge filtering; it never
+/// touches files outside `.gitattributes` and is only reached from checkout paths.
+fn checkout_path_attrs(wt: &Path, base_attrs: &AttributeStack, rel: &[u8]) -> AttributeStack {
     let mut stack = base_attrs.clone();
     let root_attr = wt.join(".gitattributes");
     if root_attr.is_file() {
@@ -2399,7 +2405,7 @@ fn checkout_wants_crlf(wt: &Path, base_attrs: &AttributeStack, rel: &[u8]) -> bo
             }
         }
     }
-    matches!(stack.get(rel, "eol"), AttributeValue::Value(ref v) if v == "crlf")
+    stack
 }
 
 fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
@@ -2415,7 +2421,7 @@ fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn write_checkout_entry(
-    odb: &Odb,
+    repo: &Repo,
     wt: &Path,
     base_attrs: &AttributeStack,
     dest: &Path,
@@ -2458,7 +2464,7 @@ fn write_checkout_entry(
         }
     }
 
-    let obj = repo_read_object(odb, entry.id())?;
+    let obj = repo_read_object(repo.odb(), entry.id())?;
     if entry.is_symlink() && symlinks {
         let target = bytes_to_path(obj.data());
         symlink(&target, dest)?;
@@ -2471,14 +2477,24 @@ fn write_checkout_entry(
         .create_new(true)
         .open(dest)?;
     let data = obj.data();
+    // Resolve attributes from the same worktree ancestor stack used for `eol` so untracked
+    // `.gitattributes` files (e.g. `t2003`'s `path1/.gitattributes`) drive both conversion
+    // kinds. Smudge runs before CRLF translation, matching Git's checkout pipeline.
+    let attrs = checkout_path_attrs(wt, base_attrs, entry.path());
+    let smudged = if entry.is_symlink() {
+        None
+    } else {
+        apply_smudge_filter_repo(repo, Some(&attrs), entry.path(), data)
+    };
+    let working = smudged.as_deref().unwrap_or(data);
     if !entry.is_symlink()
-        && !data.contains(&0)
-        && checkout_wants_crlf(wt, base_attrs, entry.path())
+        && !working.contains(&0)
+        && matches!(attrs.get(entry.path(), "eol"), AttributeValue::Value(ref v) if v == "crlf")
     {
-        let converted = lf_to_crlf(data);
+        let converted = lf_to_crlf(working);
         f.write_all(&converted)?;
     } else {
-        f.write_all(data)?;
+        f.write_all(working)?;
     }
     drop(f);
 
@@ -2877,6 +2893,84 @@ mod tests {
         assert_eq!(
             fs::read(root.join("out/sub/doc.txt")).unwrap(),
             b"line1\r\nline2\r\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_index_applies_untracked_subdir_smudge_filter() {
+        // Mirrors `t2003` subtest 9: the filter rule lives in an untracked subdirectory
+        // `.gitattributes`, so it must be resolved from the worktree along the entry path.
+        let root = make_temp_repo("smudge_checkout");
+        let opts = opts_for(&root);
+
+        fs::create_dir_all(root.join("path1")).unwrap();
+        fs::write(root.join("path0"), "frotz\n").unwrap();
+        fs::write(root.join("path1/file1"), "rezrov\n").unwrap();
+        cmd_update_index(
+            &opts,
+            &["--add".into(), "path0".into(), "path1/file1".into()],
+        )
+        .unwrap();
+
+        let mut cfg = OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap();
+        cfg.write_all(
+            b"[filter \"replace-all\"]\n\tsmudge = sed -e s/./,/g\n\tclean = cat\n\trequired = true\n",
+        )
+        .unwrap();
+        fs::write(root.join("path1/.gitattributes"), "file1 filter=replace-all\n").unwrap();
+
+        cmd_checkout_index(
+            &opts,
+            &[
+                format!("--prefix={}/tmp/", root.display()),
+                "-f".into(),
+                "-a".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("tmp/path0")).unwrap(), b"frotz\n");
+        assert_eq!(fs::read(root.join("tmp/path1/file1")).unwrap(), b",,,,,,\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_index_smudge_falls_back_to_arbitrary_command() {
+        // `sh -c ...` is outside the pure-Rust `cat`/`sed`/`tr` fast path, so the subprocess
+        // facade must run it and the checkout must contain its output.
+        let root = make_temp_repo("smudge_arbitrary");
+        let opts = opts_for(&root);
+
+        fs::write(root.join("upper.txt"), "hello world\n").unwrap();
+        cmd_update_index(&opts, &["--add".into(), "upper.txt".into()]).unwrap();
+
+        let mut cfg = OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap();
+        cfg.write_all(
+            b"[filter \"upper\"]\n\tsmudge = sh -c 'tr a-z A-Z'\n\tclean = cat\n",
+        )
+        .unwrap();
+        fs::write(root.join(".gitattributes"), "*.txt filter=upper\n").unwrap();
+
+        cmd_checkout_index(
+            &opts,
+            &[
+                format!("--prefix={}/tmp/", root.display()),
+                "-f".into(),
+                "-a".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("tmp/upper.txt")).unwrap(),
+            b"HELLO WORLD\n"
         );
 
         let _ = fs::remove_dir_all(&root);

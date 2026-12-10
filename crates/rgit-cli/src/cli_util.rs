@@ -4588,6 +4588,24 @@ pub fn eval_filter_command(cmd: &str, input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Resolves the configured command for `filter.<driver>.<kind>` when `attrs` assigns
+/// `filter=<driver>` to `rel_path`. Returns `None` for a missing, non-value or empty command.
+fn resolve_filter_command(
+    config: &Config,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    kind: &str,
+) -> Option<String> {
+    let AttributeValue::Value(driver) = attrs?.get(rel_path, "filter") else {
+        return None;
+    };
+    let cmd = config.get(&format!("filter.{}.{}", driver, kind))?;
+    if cmd.trim().is_empty() {
+        return None;
+    }
+    Some(cmd)
+}
+
 /// Applies the configured `filter.<driver>.clean` command for `rel_path` if `attrs` assigns
 /// `filter=<driver>` and a pure-Rust driver command is configured.
 ///
@@ -4601,13 +4619,7 @@ pub fn apply_clean_filter(
     if !config_has_clean_filter(config) {
         return None;
     }
-    let AttributeValue::Value(driver) = attrs?.get(rel_path, "filter") else {
-        return None;
-    };
-    let cmd = config.get(&format!("filter.{}.clean", driver))?;
-    if cmd.trim().is_empty() {
-        return None;
-    }
+    let cmd = resolve_filter_command(config, attrs, rel_path, "clean")?;
     eval_filter_command(&cmd, data)
 }
 
@@ -4624,14 +4636,48 @@ pub fn apply_smudge_filter(
     if !config_has_smudge_filter(config) {
         return None;
     }
-    let AttributeValue::Value(driver) = attrs?.get(rel_path, "filter") else {
-        return None;
-    };
-    let cmd = config.get(&format!("filter.{}.smudge", driver))?;
-    if cmd.trim().is_empty() {
+    let cmd = resolve_filter_command(config, attrs, rel_path, "smudge")?;
+    eval_filter_command(&cmd, data)
+}
+
+/// Repository-aware variant of [`apply_clean_filter`] that also runs arbitrary configured
+/// commands through the [`crate::cmd::exec::run_filter_command`] subprocess facade.
+///
+/// The pure-Rust `cat`/`sed`/`tr` fast path is tried first; only commands outside that set
+/// spawn a process. The `config_has_clean_filter` guard keeps the no-filter case at zero I/O
+/// and zero spawns, which is what preserves the clean-`status` invariant.
+pub fn apply_clean_filter_repo(
+    repo: &Repo,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    if !config_has_clean_filter(repo.config()) {
         return None;
     }
+    let cmd = resolve_filter_command(repo.config(), attrs, rel_path, "clean")?;
     eval_filter_command(&cmd, data)
+        .or_else(|| crate::cmd::exec::run_filter_command(repo, &cmd, data))
+}
+
+/// Repository-aware variant of [`apply_smudge_filter`] that also runs arbitrary configured
+/// commands through the [`crate::cmd::exec::run_filter_command`] subprocess facade.
+///
+/// The pure-Rust `cat`/`sed`/`tr` fast path is tried first; only commands outside that set
+/// spawn a process. The `config_has_smudge_filter` guard keeps the no-filter case at zero I/O
+/// and zero spawns.
+pub fn apply_smudge_filter_repo(
+    repo: &Repo,
+    attrs: Option<&AttributeStack>,
+    rel_path: &[u8],
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    if !config_has_smudge_filter(repo.config()) {
+        return None;
+    }
+    let cmd = resolve_filter_command(repo.config(), attrs, rel_path, "smudge")?;
+    eval_filter_command(&cmd, data)
+        .or_else(|| crate::cmd::exec::run_filter_command(repo, &cmd, data))
 }
 
 fn collect_gitattributes_from_tree(
@@ -4708,7 +4754,7 @@ pub fn worktree_file_matches_oid_after_clean(
     if !config_has_clean_filter(repo.config()) {
         return false;
     }
-    if let Some(cleaned) = apply_clean_filter(repo.config(), Some(attrs), rel_path, disk_bytes) {
+    if let Some(cleaned) = apply_clean_filter_repo(repo, Some(attrs), rel_path, disk_bytes) {
         return hash_object(ObjectKind::Blob, &cleaned) == *expected_oid;
     }
     false
@@ -4872,7 +4918,7 @@ pub fn apply_smudge_filters_to_worktree(
         };
         let raw_blob = blob.into_data();
         let expected = if has_smudge_attr {
-            apply_smudge_filter(repo.config(), Some(&attrs), entry.path(), &raw_blob)
+            apply_smudge_filter_repo(repo, Some(&attrs), entry.path(), &raw_blob)
                 .unwrap_or_else(|| raw_blob.clone())
         } else {
             raw_blob.clone()
@@ -4887,7 +4933,7 @@ pub fn apply_smudge_filters_to_worktree(
             // Do not clobber local user modifications on non-forced checkout: only rewrite
             // when the on-disk file currently holds the unsmudged raw blob or cleans back to it.
             let safe_to_rewrite = disk_bytes == raw_blob
-                || apply_clean_filter(repo.config(), Some(&attrs), entry.path(), &disk_bytes)
+                || apply_clean_filter_repo(repo, Some(&attrs), entry.path(), &disk_bytes)
                     .as_deref()
                     == Some(raw_blob.as_slice());
             if !safe_to_rewrite {

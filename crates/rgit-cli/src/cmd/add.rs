@@ -2,7 +2,7 @@
 //! tracked-entry updater (`update_tracked_entries`, reused by `git commit -a`).
 
 use crate::cli_util::{
-    adjust_shared_perm_repo, apply_clean_filter, canonicalize_dir_case_for_index,
+    adjust_shared_perm_repo, apply_clean_filter_repo, canonicalize_dir_case_for_index,
     clean_crlf_for_checkin_with_cr_check, config_has_clean_filter, core_ignorecase,
     emit_odb_permission_denied, freshen_object, has_symlink_leading_path,
     is_foreign_nested_git_repo, is_odb_permission_denied_odb, load_repo_ignore_defaults,
@@ -1528,7 +1528,7 @@ fn stage_single_file(
         if config_has_clean_filter(ctx.repo.config()) {
             let attrs = ctx.attrs.get_or_init(|| load_worktree_attrs(ctx.repo));
             if let Some(cleaned) =
-                apply_clean_filter(ctx.repo.config(), attrs.as_ref(), rel, &raw)
+                apply_clean_filter_repo(ctx.repo, attrs.as_ref(), rel, &raw)
             {
                 raw = cleaned;
             }

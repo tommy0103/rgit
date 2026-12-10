@@ -10,7 +10,7 @@
 //!   written exclusively on a successful commit, so message/editor aborts leave it untouched.
 
 use crate::cli_util::{
-    abbrev_oid, adjust_shared_perm_repo, apply_clean_filter, build_pathspec,
+    abbrev_oid, adjust_shared_perm_repo, apply_clean_filter_repo, build_pathspec,
     config_has_clean_filter, emit_odb_permission_denied, freshen_object, freshen_tree_objects,
     is_odb_permission_denied_idx, is_odb_permission_denied_odb, load_worktree_attrs_for_filter,
     parse_git_date_now, peel_to_commit, peel_to_tree, resolve_rev, CliError, IdentResolver,
@@ -1984,7 +1984,7 @@ fn stage_or_remove_single_path(
                 if config_has_clean_filter(repo.config()) {
                     let attrs = load_worktree_attrs_for_filter(repo);
                     if let Some(cleaned) =
-                        apply_clean_filter(repo.config(), Some(&attrs), rel, &raw)
+                        apply_clean_filter_repo(repo, Some(&attrs), rel, &raw)
                     {
                         raw = cleaned;
                     }
