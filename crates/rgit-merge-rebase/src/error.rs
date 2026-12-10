@@ -21,6 +21,8 @@ pub enum Error {
     NoSession,
     /// The requested operation is not possible (e.g. unrelated histories, empty todo).
     Refused(String),
+    /// The caller's editor hook failed (message is already user-facing, including advice).
+    Editor(String),
     /// A lower-layer error.
     Other(String),
 }
@@ -34,6 +36,7 @@ impl fmt::Display for Error {
             Error::InProgress(what) => write!(f, "{} already in progress", what),
             Error::NoSession => write!(f, "no cherry-pick or revert in progress"),
             Error::Refused(msg) => write!(f, "{}", msg),
+            Error::Editor(msg) => write!(f, "{}", msg),
             Error::Other(msg) => write!(f, "{}", msg),
         }
     }

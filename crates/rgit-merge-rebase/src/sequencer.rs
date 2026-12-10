@@ -13,10 +13,12 @@ pub mod state;
 pub mod todo;
 
 pub use cherry_pick::{
-    cherry_pick, cherry_pick_abort, cherry_pick_continue, cherry_pick_quit, cherry_pick_skip,
-    format_revert_message, revert, revert_abort, revert_continue, revert_quit, revert_skip,
-    CherryPickOptions, CherryPickResult, RevertOptions, RevertResult, SequencerResult,
-    SequencerStatus, ABORT_SAFETY_WARNING,
+    cherry_pick, cherry_pick_abort, cherry_pick_continue, cherry_pick_continue_with_callbacks,
+    cherry_pick_quit, cherry_pick_skip, cherry_pick_skip_with_callbacks, cherry_pick_with_callbacks,
+    format_revert_message, revert, revert_abort, revert_continue, revert_continue_with_callbacks,
+    revert_quit, revert_skip, revert_skip_with_callbacks, revert_with_callbacks,
+    CherryPickCallbacks, CherryPickOptions, CherryPickResult, RevertCallbacks, RevertOptions,
+    RevertResult, SequencerCallbacks, SequencerResult, SequencerStatus, ABORT_SAFETY_WARNING,
 };
 
 pub use state::{

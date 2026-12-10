@@ -28,6 +28,10 @@ The engine is split into deep, independently testable crates:
   (`fixup!`/`squash!`/`amend!`) are commented out in editor drafts and stripped from clean
   messages, matching Git 2.39.5 message composition. A pre-step chain snapshot lets `--skip`
   (and a no-change `--continue`) drop the stopped commit without retaining its message segment.
+  Cherry-pick/revert expose `SequencerCallbacks`/`*_with_callbacks`: `-e` edits each created
+  commit's real draft (after `-x`/`-s` formatting), persists `options.edit`, and on a
+  multi-commit `--continue` edits the conflict-resolved pending commit plus every remaining
+  commit; single-commit sessions never persist options and therefore never edit on `--continue`.
 - `crates/rgit-transport` — pkt-line/sideband framing, protocol v1/v2 servers, and local/HTTP/SSH
   transports.
 - `crates/rgit-cli` — dispatcher, global options, and command wiring.
@@ -54,8 +58,8 @@ semantics themselves always run in-process; no `git` binary is ever spawned.
 ### Editor policy
 
 `cmd::exec` is the single owner of Git's editor policy; commit, tag, branch description,
-`rebase -i`, the sequencer (cherry-pick/revert), and `git var GIT_EDITOR`/`GIT_SEQUENCE_EDITOR`
-all delegate to it (no duplicate resolvers):
+`rebase -i`, the sequencer (cherry-pick/revert `SequencerCallbacks::message_editor`), and
+`git var GIT_EDITOR`/`GIT_SEQUENCE_EDITOR` all delegate to it (no duplicate resolvers):
 
 - Normal editor precedence: `GIT_EDITOR` > `core.editor` > `VISUAL` (only on a non-dumb
   terminal) > `EDITOR` > `vi`.

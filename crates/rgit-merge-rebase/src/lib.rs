@@ -48,12 +48,14 @@ pub use rebase::{
 };
 pub use reset::{reset, reset_with_reflog_label, ResetKind, ResetOptions};
 pub use sequencer::{
-    cherry_pick, cherry_pick_abort, cherry_pick_continue, cherry_pick_quit, cherry_pick_skip,
+    cherry_pick, cherry_pick_abort, cherry_pick_continue, cherry_pick_continue_with_callbacks,
+    cherry_pick_quit, cherry_pick_skip, cherry_pick_skip_with_callbacks, cherry_pick_with_callbacks,
     detect_state_dir, detect_state_kind, format_todo, format_todo_item, parse_todo,
     parse_todo_with_odb, parse_todo_with_options, revert, revert_abort, revert_continue,
-    revert_quit, revert_skip, CherryPickOptions, CherryPickResult, RevertOptions, RevertResult,
-    Sequencer, SequencerKind, SequencerResult, SequencerStatus, TodoCommand, TodoFlag, TodoItem,
-    TodoParseOptions,
+    revert_continue_with_callbacks, revert_quit, revert_skip, revert_skip_with_callbacks,
+    revert_with_callbacks, CherryPickCallbacks, CherryPickOptions, CherryPickResult, RevertCallbacks,
+    RevertOptions, RevertResult, Sequencer, SequencerCallbacks, SequencerKind,
+    SequencerResult, SequencerStatus, TodoCommand, TodoFlag, TodoItem, TodoParseOptions,
 };
 pub use stash::{
     stash_apply, stash_branch, stash_clear, stash_drop, stash_list, stash_pop, stash_push,

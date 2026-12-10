@@ -181,7 +181,9 @@ pub(crate) fn map_sequencer_error_with_dir(
             CliError::fatal(msg)
         }
         rgit_merge_rebase::Error::Refused(msg) => {
-            if msg.contains("would be overwritten") || msg.contains("not uptodate") {
+            if msg.starts_with("Aborting commit due to empty commit message") {
+                CliError::bare(1, msg)
+            } else if msg.contains("would be overwritten") || msg.contains("not uptodate") {
                 CliError::fail(msg)
             } else if msg.starts_with("error:") || msg.starts_with("fatal:") {
                 CliError::new(128, msg)
@@ -189,6 +191,7 @@ pub(crate) fn map_sequencer_error_with_dir(
                 CliError::new(128, format!("error: {}", msg))
             }
         }
+        rgit_merge_rebase::Error::Editor(msg) => CliError::fail(msg),
         other => CliError::fatal(other.to_string()),
     }
 }

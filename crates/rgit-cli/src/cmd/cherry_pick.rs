@@ -16,9 +16,11 @@ use rgit_merge_rebase::sequencer::state::{
     write_file_atomic, write_merge_msg, write_oid_file, SequencerState,
 };
 use rgit_merge_rebase::{
-    cherry_pick, cherry_pick_abort, cherry_pick_continue, cherry_pick_quit, cherry_pick_skip,
-    revert, revert_abort, revert_continue, revert_quit, revert_skip, CherryPickOptions,
-    RevertOptions, SequencerResult, SequencerStatus, TodoCommand,
+    cherry_pick_abort, cherry_pick_continue_with_callbacks, cherry_pick_quit,
+    cherry_pick_skip_with_callbacks, cherry_pick_with_callbacks, revert_abort,
+    revert_continue_with_callbacks, revert_quit, revert_skip_with_callbacks, revert_with_callbacks,
+    CherryPickOptions, RevertOptions, SequencerCallbacks, SequencerResult, SequencerStatus,
+    TodoCommand,
 };
 use rgit_object::{Commit, ObjectId, ObjectKind, Timestamp};
 use rgit_refs_config::{Config, Head, RefName};
@@ -53,21 +55,28 @@ fn record_sequencer_stopped_marker(git_dir: &Path, res: &SequencerResult) {
     }
 }
 
-fn persist_sequencer_edit_opt(git_dir: &Path, edit: Option<bool>) {
-    let Some(val) = edit else { return };
-    let opts_path = git_dir.join("sequencer").join("opts");
-    if !opts_path.is_file() {
-        return;
-    }
-    if let Ok(mut content) = fs::read_to_string(&opts_path) {
-        if !content.contains("\tedit =") && !content.contains("edit =") {
-            if !content.ends_with('\n') {
-                content.push('\n');
-            }
-            content.push_str(&format!("\tedit = {}\n", if val { "true" } else { "false" }));
-            let _ = write_file_atomic(&opts_path, content.as_bytes());
-        }
-    }
+/// Builds the sequencer editor callbacks. The editor is resolved lazily only when the engine
+/// actually requests a message (i.e. `options.edit == Some(true)`), so non-editing commands never
+/// fail on a dumb terminal. `cmd::exec` remains the single editor resolver.
+fn sequencer_callbacks<'a>(repo: &Repo, gd: &Path) -> SequencerCallbacks<'a> {
+    let cfg = repo.config().clone();
+    let ctx = crate::cmd::exec::EditorContext::for_repo(repo);
+    let git_dir = gd.to_path_buf();
+    SequencerCallbacks::new().with_message_editor(move |draft| {
+        let ed = crate::cmd::exec::resolve_editor(&cfg).map_err(|e| {
+            rgit_merge_rebase::Error::Editor(format!(
+                "error: {}\nPlease supply the message using either -m or -F option.",
+                e.message
+            ))
+        })?;
+        crate::cmd::exec::edit_text_in_context(&ed, draft, &git_dir, "COMMIT_EDITMSG", &ctx)
+            .map_err(|e| {
+                rgit_merge_rebase::Error::Editor(format!(
+                    "error: {}\nPlease supply the message using either -m or -F option.",
+                    e.message
+                ))
+            })
+    })
 }
 
 fn persist_sequencer_state_on_fatal(
@@ -87,7 +96,6 @@ fn persist_sequencer_state_on_fatal(
 ) {
     let gd = repo.paths().git_dir();
     if SequencerState::exists(gd) {
-        persist_sequencer_edit_opt(gd, edit);
         return;
     }
     if commits.len() <= 1 {
@@ -585,26 +593,43 @@ pub(crate) fn cmd_cherry_pick_or_revert(
         }
 
         let mut index = repo.index()?;
+        let mut callbacks = sequencer_callbacks(&repo, &gd);
         let res = match (is_revert, ctrl) {
-            (false, SeqControl::Continue) => {
-                cherry_pick_continue(repo.paths(), repo.odb(), repo.refs(), &mut index)
-            }
+            (false, SeqControl::Continue) => cherry_pick_continue_with_callbacks(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                &mut index,
+                &mut callbacks,
+            ),
             (false, SeqControl::Abort) => {
                 cherry_pick_abort(repo.paths(), repo.odb(), repo.refs(), &mut index)
             }
-            (false, SeqControl::Skip) => {
-                cherry_pick_skip(repo.paths(), repo.odb(), repo.refs(), &mut index)
-            }
+            (false, SeqControl::Skip) => cherry_pick_skip_with_callbacks(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                &mut index,
+                &mut callbacks,
+            ),
             (false, SeqControl::Quit) => cherry_pick_quit(repo.paths()),
-            (true, SeqControl::Continue) => {
-                revert_continue(repo.paths(), repo.odb(), repo.refs(), &mut index)
-            }
+            (true, SeqControl::Continue) => revert_continue_with_callbacks(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                &mut index,
+                &mut callbacks,
+            ),
             (true, SeqControl::Abort) => {
                 revert_abort(repo.paths(), repo.odb(), repo.refs(), &mut index)
             }
-            (true, SeqControl::Skip) => {
-                revert_skip(repo.paths(), repo.odb(), repo.refs(), &mut index)
-            }
+            (true, SeqControl::Skip) => revert_skip_with_callbacks(
+                repo.paths(),
+                repo.odb(),
+                repo.refs(),
+                &mut index,
+                &mut callbacks,
+            ),
             (true, SeqControl::Quit) => revert_quit(repo.paths()),
         }
         .map_err(|e| map_sequencer_error_with_dir(e, cmd_name, Some(&gd)))?;
@@ -707,6 +732,8 @@ pub(crate) fn cmd_cherry_pick_or_revert(
         }
     }
 
+    let mut callbacks = sequencer_callbacks(&repo, &gd);
+
     // Handle `--empty=drop` on cherry-pick by dropping any commit that results in `Empty`.
     if !is_revert && empty_policy == Some(EmptyPolicy::Drop) {
         let cp_opts = CherryPickOptions {
@@ -717,26 +744,34 @@ pub(crate) fn cmd_cherry_pick_or_revert(
             allow_empty: false,
             allow_empty_message,
             keep_redundant_commits: false,
+            edit,
             fast_forward,
             strategy: strategy.clone(),
             strategy_options: strategy_options.clone(),
         };
         let mut res = run_sequencer_with_clean_symlink_retry(&repo, &mut index, |idx| {
-            cherry_pick(
+            cherry_pick_with_callbacks(
                 repo.paths(),
                 repo.odb(),
                 repo.refs(),
                 idx,
                 &commits,
                 &cp_opts,
+                &mut callbacks,
             )
         })
         .map_err(|e| map_sequencer_error_with_dir(e, cmd_name, Some(&gd)))?;
 
         while res.status == SequencerStatus::Empty {
             if SequencerState::exists(&gd) {
-                res = cherry_pick_skip(repo.paths(), repo.odb(), repo.refs(), &mut index)
-                    .map_err(|e| map_sequencer_error_with_dir(e, cmd_name, Some(&gd)))?;
+                res = cherry_pick_skip_with_callbacks(
+                    repo.paths(),
+                    repo.odb(),
+                    repo.refs(),
+                    &mut index,
+                    &mut callbacks,
+                )
+                .map_err(|e| map_sequencer_error_with_dir(e, cmd_name, Some(&gd)))?;
             } else {
                 clear_operation_pseudorefs(&gd)
                     .map_err(|e| map_sequencer_error_with_dir(e, cmd_name, Some(&gd)))?;
@@ -746,7 +781,6 @@ pub(crate) fn cmd_cherry_pick_or_revert(
                 break;
             }
         }
-        persist_sequencer_edit_opt(&gd, edit);
         return finish_sequencer_result(&repo, &res, cmd_name, no_commit, strategy.as_deref());
     }
 
@@ -757,17 +791,19 @@ pub(crate) fn cmd_cherry_pick_or_revert(
             signoff,
             allow_empty,
             keep_redundant_commits,
+            edit,
             strategy: strategy.clone(),
             strategy_options: strategy_options.clone(),
         };
         let res = match run_sequencer_with_clean_symlink_retry(&repo, &mut index, |idx| {
-            revert(
+            revert_with_callbacks(
                 repo.paths(),
                 repo.odb(),
                 repo.refs(),
                 idx,
                 &commits,
                 &rv_opts,
+                &mut callbacks,
             )
         }) {
             Ok(r) => r,
@@ -790,19 +826,11 @@ pub(crate) fn cmd_cherry_pick_or_revert(
                 return Err(map_sequencer_error_with_dir(e, cmd_name, Some(&gd)));
             }
         };
-        persist_sequencer_edit_opt(&gd, edit);
         record_sequencer_stopped_marker(&gd, &res);
 
         // Apply `--reference` formatting if requested and commit(s) were created or MERGE_MSG written.
         if reference {
             apply_revert_reference_formatting(&repo, &commits, &res, no_commit, mainline, signoff)?;
-        }
-
-        // `-e` / `--edit` launches the configured editor on the commit message buffer, exactly
-        // like Git; a failing editor (e.g. `false`) aborts the command.
-        if edit == Some(true) && res.status == SequencerStatus::Completed && !no_commit {
-            let ed = crate::cmd::exec::resolve_editor(repo.config())?;
-            crate::cmd::exec::edit_text(&ed, "", &gd, "COMMIT_EDITMSG", Some(&repo))?;
         }
 
         return finish_sequencer_result(&repo, &res, cmd_name, no_commit, strategy.as_deref());
@@ -817,18 +845,20 @@ pub(crate) fn cmd_cherry_pick_or_revert(
         allow_empty,
         allow_empty_message,
         keep_redundant_commits,
+        edit,
         fast_forward,
         strategy: strategy.clone(),
         strategy_options: strategy_options.clone(),
     };
     let mut res = match run_sequencer_with_clean_symlink_retry(&repo, &mut index, |idx| {
-        cherry_pick(
+        cherry_pick_with_callbacks(
             repo.paths(),
             repo.odb(),
             repo.refs(),
             idx,
             &commits,
             &cp_opts,
+            &mut callbacks,
         )
     }) {
         Ok(r) => r,
@@ -851,7 +881,6 @@ pub(crate) fn cmd_cherry_pick_or_revert(
             return Err(map_sequencer_error_with_dir(e, cmd_name, Some(&gd)));
         }
     };
-    persist_sequencer_edit_opt(&gd, edit);
     record_sequencer_stopped_marker(&gd, &res);
 
     if record_origin
@@ -869,11 +898,6 @@ pub(crate) fn cmd_cherry_pick_or_revert(
             cleanup_mode,
             edit,
         )?;
-    }
-
-    if edit == Some(true) && res.status == SequencerStatus::Completed && !no_commit {
-        let ed = crate::cmd::exec::resolve_editor(repo.config())?;
-        crate::cmd::exec::edit_text(&ed, "", &gd, "COMMIT_EDITMSG", Some(&repo))?;
     }
 
     finish_sequencer_result(&repo, &res, cmd_name, no_commit, strategy.as_deref())
@@ -1108,7 +1132,9 @@ fn apply_cherry_pick_message_formatting(
 
     // Rewrite any newly created cherry-pick commits whose message differs from the CLI-formatted
     // message (e.g., due to `-c trailer.<name>.*`, `-c commit.cleanup=...`, or `--cleanup=...`).
-    if !res.commits.is_empty() && res.commits.len() <= commits.len() {
+    // When `-e` is active, the engine already committed the editor's text; rewriting here would
+    // discard the user's edit.
+    if edit != Some(true) && !res.commits.is_empty() && res.commits.len() <= commits.len() {
         let mut desired_msgs = Vec::with_capacity(res.commits.len());
         let mut any_changed = false;
         for (orig_oid, created_oid) in commits.iter().zip(res.commits.iter()) {

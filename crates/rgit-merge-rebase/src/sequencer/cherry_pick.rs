@@ -63,6 +63,8 @@ pub struct CherryPickOptions {
     pub allow_empty_message: bool,
     /// Commit even when a non-empty commit becomes redundant on target (`--keep-redundant-commits`).
     pub keep_redundant_commits: bool,
+    /// Edit each created commit message (`-e` / `--edit`, `--no-edit`).
+    pub edit: Option<bool>,
     /// Fast-forward when `HEAD` equals the picked commit's parent (`--ff`).
     pub fast_forward: bool,
     /// Merge strategy (`--strategy=<name>`, defaults to `"ort"`).
@@ -81,7 +83,7 @@ impl CherryPickOptions {
             allow_empty: self.allow_empty,
             allow_empty_message: self.allow_empty_message,
             keep_redundant_commits: self.keep_redundant_commits,
-            edit: None,
+            edit: self.edit,
             fast_forward: self.fast_forward,
             strategy: self.strategy.clone(),
             strategy_options: self.strategy_options.clone(),
@@ -102,6 +104,8 @@ pub struct RevertOptions {
     pub allow_empty: bool,
     /// Keep redundant empty reverts (`--keep-redundant-commits`).
     pub keep_redundant_commits: bool,
+    /// Edit each created commit message (`-e` / `--edit`, `--no-edit`).
+    pub edit: Option<bool>,
     /// Merge strategy (`--strategy=<name>`, defaults to `"ort"`).
     pub strategy: Option<String>,
     /// Merge strategy options (`-X <opt>` / `--strategy-option=<opt>`).
@@ -118,13 +122,48 @@ impl RevertOptions {
             allow_empty: self.allow_empty,
             allow_empty_message: false,
             keep_redundant_commits: self.keep_redundant_commits,
-            edit: None,
+            edit: self.edit,
             fast_forward: false,
             strategy: self.strategy.clone(),
             strategy_options: self.strategy_options.clone(),
         }
     }
 }
+
+/// Optional caller hooks for the sequencer.
+///
+/// `message_editor` receives each commit's draft message (already carrying `-x`/`-s` trailers
+/// and configured cleanup) and returns the edited text. The engine only invokes it when the
+/// effective `options.edit` is `Some(true)`, including for `--continue`/`--skip` sessions whose
+/// `.git/sequencer/opts` record `edit = true`. Single-commit sessions never persist options, so
+/// their `--continue` never opens an editor.
+#[derive(Default)]
+pub struct SequencerCallbacks<'a> {
+    /// Commit message editor hook (`GIT_EDITOR`).
+    pub message_editor: Option<Box<dyn FnMut(&str) -> Result<String> + 'a>>,
+}
+
+impl<'a> SequencerCallbacks<'a> {
+    /// Creates an empty callback bundle (no editor).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the commit message editor callback.
+    pub fn with_message_editor<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&str) -> Result<String> + 'a,
+    {
+        self.message_editor = Some(Box::new(f));
+        self
+    }
+}
+
+/// Cherry-pick callback alias (same editor contract as [`SequencerCallbacks`]).
+pub type CherryPickCallbacks<'a> = SequencerCallbacks<'a>;
+
+/// Revert callback alias (same editor contract as [`SequencerCallbacks`]).
+pub type RevertCallbacks<'a> = SequencerCallbacks<'a>;
 
 /// High-level outcome of a `cherry_pick` / `revert` operation or control command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +250,20 @@ pub fn cherry_pick(
     commits: &[ObjectId],
     options: &CherryPickOptions,
 ) -> Result<CherryPickResult> {
+    let mut callbacks = SequencerCallbacks::default();
+    cherry_pick_with_callbacks(repo, odb, refs, index, commits, options, &mut callbacks)
+}
+
+/// Cherry-picks with caller-provided [`SequencerCallbacks`] (commit message editor).
+pub fn cherry_pick_with_callbacks(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    index: &mut Index,
+    commits: &[ObjectId],
+    options: &CherryPickOptions,
+    callbacks: &mut SequencerCallbacks<'_>,
+) -> Result<CherryPickResult> {
     run_sequence_start(
         repo,
         odb,
@@ -219,6 +272,7 @@ pub fn cherry_pick(
         commits,
         Action::CherryPick,
         &options.to_sequencer_opts(),
+        callbacks,
     )
 }
 
@@ -229,7 +283,19 @@ pub fn cherry_pick_continue(
     refs: &RefStore,
     index: &mut Index,
 ) -> Result<CherryPickResult> {
-    run_continue(repo, odb, refs, index, Action::CherryPick)
+    let mut callbacks = SequencerCallbacks::default();
+    cherry_pick_continue_with_callbacks(repo, odb, refs, index, &mut callbacks)
+}
+
+/// Continues an in-progress cherry-pick with caller-provided editor callbacks.
+pub fn cherry_pick_continue_with_callbacks(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    index: &mut Index,
+    callbacks: &mut SequencerCallbacks<'_>,
+) -> Result<CherryPickResult> {
+    run_continue(repo, odb, refs, index, Action::CherryPick, callbacks)
 }
 
 /// Aborts an in-progress cherry-pick, restoring pre-session `HEAD`/index/worktree via
@@ -257,7 +323,19 @@ pub fn cherry_pick_skip(
     refs: &RefStore,
     index: &mut Index,
 ) -> Result<CherryPickResult> {
-    run_skip(repo, odb, refs, index, Action::CherryPick)
+    let mut callbacks = SequencerCallbacks::default();
+    cherry_pick_skip_with_callbacks(repo, odb, refs, index, &mut callbacks)
+}
+
+/// Skips the stopped cherry-pick commit and edits any remaining commits per persisted options.
+pub fn cherry_pick_skip_with_callbacks(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    index: &mut Index,
+    callbacks: &mut SequencerCallbacks<'_>,
+) -> Result<CherryPickResult> {
+    run_skip(repo, odb, refs, index, Action::CherryPick, callbacks)
 }
 
 // ===========================================================================
@@ -273,6 +351,20 @@ pub fn revert(
     commits: &[ObjectId],
     options: &RevertOptions,
 ) -> Result<RevertResult> {
+    let mut callbacks = SequencerCallbacks::default();
+    revert_with_callbacks(repo, odb, refs, index, commits, options, &mut callbacks)
+}
+
+/// Reverts with caller-provided [`SequencerCallbacks`] (commit message editor).
+pub fn revert_with_callbacks(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    index: &mut Index,
+    commits: &[ObjectId],
+    options: &RevertOptions,
+    callbacks: &mut SequencerCallbacks<'_>,
+) -> Result<RevertResult> {
     run_sequence_start(
         repo,
         odb,
@@ -281,6 +373,7 @@ pub fn revert(
         commits,
         Action::Revert,
         &options.to_sequencer_opts(),
+        callbacks,
     )
 }
 
@@ -291,7 +384,19 @@ pub fn revert_continue(
     refs: &RefStore,
     index: &mut Index,
 ) -> Result<RevertResult> {
-    run_continue(repo, odb, refs, index, Action::Revert)
+    let mut callbacks = SequencerCallbacks::default();
+    revert_continue_with_callbacks(repo, odb, refs, index, &mut callbacks)
+}
+
+/// Continues an in-progress revert with caller-provided editor callbacks.
+pub fn revert_continue_with_callbacks(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    index: &mut Index,
+    callbacks: &mut SequencerCallbacks<'_>,
+) -> Result<RevertResult> {
+    run_continue(repo, odb, refs, index, Action::Revert, callbacks)
 }
 
 /// Aborts an in-progress revert, restoring pre-session `HEAD`/index/worktree via
@@ -319,7 +424,19 @@ pub fn revert_skip(
     refs: &RefStore,
     index: &mut Index,
 ) -> Result<RevertResult> {
-    run_skip(repo, odb, refs, index, Action::Revert)
+    let mut callbacks = SequencerCallbacks::default();
+    revert_skip_with_callbacks(repo, odb, refs, index, &mut callbacks)
+}
+
+/// Skips the stopped revert commit and edits any remaining commits per persisted options.
+pub fn revert_skip_with_callbacks(
+    repo: &RepoPaths,
+    odb: &Odb,
+    refs: &RefStore,
+    index: &mut Index,
+    callbacks: &mut SequencerCallbacks<'_>,
+) -> Result<RevertResult> {
+    run_skip(repo, odb, refs, index, Action::Revert, callbacks)
 }
 
 // ===========================================================================
@@ -334,6 +451,7 @@ fn run_sequence_start(
     commits: &[ObjectId],
     action: Action,
     opts: &SequencerOpts,
+    callbacks: &mut SequencerCallbacks<'_>,
 ) -> Result<SequencerResult> {
     if commits.is_empty() {
         return Err(Error::Refused("no commits specified".to_string()));
@@ -395,6 +513,7 @@ fn run_sequence_start(
         is_multi,
         &mut created_commits,
         &mut all_messages,
+        callbacks,
     )
 }
 
@@ -409,6 +528,7 @@ fn execute_todo_loop(
     persist_sequencer: bool,
     created_commits: &mut Vec<ObjectId>,
     all_messages: &mut Vec<String>,
+    callbacks: &mut SequencerCallbacks<'_>,
 ) -> Result<SequencerResult> {
     let git_dir = repo.git_dir();
 
@@ -427,7 +547,17 @@ fn execute_todo_loop(
 
         let commit_id = resolve_todo_commit(odb, &item)?;
 
-        match apply_single_step(repo, odb, refs, index, commit_id, step_action, opts, persist_sequencer)? {
+        match apply_single_step(
+            repo,
+            odb,
+            refs,
+            index,
+            commit_id,
+            step_action,
+            opts,
+            persist_sequencer,
+            callbacks,
+        )? {
             StepOutcome::Committed(new_oid, msgs) => {
                 created_commits.push(new_oid);
                 all_messages.extend(msgs);
@@ -503,6 +633,7 @@ fn run_continue(
     refs: &RefStore,
     index: &mut Index,
     requested_action: Action,
+    callbacks: &mut SequencerCallbacks<'_>,
 ) -> Result<SequencerResult> {
     require_work_tree(repo)?;
     let git_dir = repo.git_dir();
@@ -580,13 +711,22 @@ fn run_continue(
                 cfg.as_ref(),
             ),
         };
-        let comment_char = resolve_continue_comment_char(cfg.as_ref(), &raw_msg);
-        let final_msg = strip_merge_msg_comments(&raw_msg, comment_char);
-        if final_msg.is_empty() && !opts.allow_empty_message {
-            return Err(Error::Refused(
-                "Aborting commit due to empty commit message.".to_string(),
-            ));
-        }
+        // A multi-commit `-e` session persists `edit = true`; `--continue` then opens the
+        // editor for the conflict-resolved pending commit (single-commit sessions never persist
+        // options, so they take the `None` branch and launch no editor).
+        let final_msg = match maybe_edit_message(callbacks, &opts, cfg.as_ref(), &raw_msg)? {
+            Some(edited) => edited,
+            None => {
+                let comment_char = resolve_continue_comment_char(cfg.as_ref(), &raw_msg);
+                let cleaned = strip_merge_msg_comments(&raw_msg, comment_char);
+                if cleaned.is_empty() && !opts.allow_empty_message {
+                    return Err(Error::Refused(
+                        "Aborting commit due to empty commit message.".to_string(),
+                    ));
+                }
+                cleaned
+            }
+        };
 
         let author = match step_action {
             Action::CherryPick => stopped_commit.author().clone(),
@@ -635,6 +775,7 @@ fn run_continue(
                 true,
                 &mut created_commits,
                 &mut all_messages,
+                callbacks,
             );
         }
 
@@ -692,8 +833,13 @@ fn run_continue(
         let cfg = Config::load(git_dir).ok();
         let committer = resolve_committer_signature(cfg.as_ref());
         let raw_msg = read_merge_msg(git_dir)?.unwrap_or_default();
-        let comment_char = resolve_continue_comment_char(cfg.as_ref(), &raw_msg);
-        let final_msg = strip_merge_msg_comments(&raw_msg, comment_char);
+        let final_msg = match maybe_edit_message(callbacks, &opts, cfg.as_ref(), &raw_msg)? {
+            Some(edited) => edited,
+            None => {
+                let comment_char = resolve_continue_comment_char(cfg.as_ref(), &raw_msg);
+                strip_merge_msg_comments(&raw_msg, comment_char)
+            }
+        };
         let author = resolve_revert_author_signature(cfg.as_ref(), &committer);
         let parents = current_head.into_iter().collect();
         let new_commit = Commit::new(staged_tree, parents, author, committer, Vec::new(), final_msg);
@@ -721,6 +867,7 @@ fn run_continue(
         true,
         &mut created_commits,
         &mut all_messages,
+        callbacks,
     )
 }
 
@@ -843,6 +990,7 @@ fn run_skip(
     refs: &RefStore,
     index: &mut Index,
     action: Action,
+    callbacks: &mut SequencerCallbacks<'_>,
 ) -> Result<SequencerResult> {
     require_work_tree(repo)?;
     let git_dir = repo.git_dir();
@@ -952,6 +1100,7 @@ fn run_skip(
         true,
         &mut created_commits,
         &mut all_messages,
+        callbacks,
     )
 }
 
@@ -976,6 +1125,7 @@ fn apply_single_step(
     action: Action,
     opts: &SequencerOpts,
     _is_multi: bool,
+    callbacks: &mut SequencerCallbacks<'_>,
 ) -> Result<StepOutcome> {
     let git_dir = repo.git_dir();
     let work_tree = require_work_tree(repo)?;
@@ -1166,6 +1316,15 @@ fn apply_single_step(
         }
     }
 
+    // `-e` / `--edit`: launch the caller's editor on the real draft (after `-x`/`-s` trailer
+    // formatting and configured cleanup) and commit the edited message. A failing editor or an
+    // empty result aborts before any commit object is written (the index/worktree stay staged,
+    // matching Git).
+    let commit_message = match maybe_edit_message(callbacks, opts, cfg.as_ref(), &commit_message)? {
+        Some(edited) => edited,
+        None => commit_message,
+    };
+
     // Ensure the empty tree exists in ODB if the resulting commit has an empty tree
     // (e.g. reverting a root commit).
     if result_tree_id == empty_tree_id() && !odb.exists(&result_tree_id)? {
@@ -1198,6 +1357,84 @@ fn apply_single_step(
     refs.update(&head_ref, &new_oid, head_oid.as_ref(), Some(&reflog_msg))?;
 
     Ok(StepOutcome::Committed(new_oid, merge_result.messages))
+}
+
+// ===========================================================================
+// Commit message editing (`-e` / `--edit`)
+// ===========================================================================
+
+/// Invokes the caller's [`SequencerCallbacks::message_editor`] when `opts.edit == Some(true)`.
+///
+/// Returns `Ok(None)` when editing is disabled (or `--no-commit`, which never creates a commit).
+/// The edited text is cleaned with Git's default editor cleanup (strip comments, trim trailing
+/// whitespace, collapse leading/trailing/multiple blank lines) unless `commit.cleanup` selects
+/// `whitespace`/`verbatim`. An empty cleaned message aborts (`--allow-empty-message` overrides).
+fn maybe_edit_message(
+    callbacks: &mut SequencerCallbacks<'_>,
+    opts: &SequencerOpts,
+    cfg: Option<&Config>,
+    draft: &str,
+) -> Result<Option<String>> {
+    if opts.edit != Some(true) || opts.no_commit {
+        return Ok(None);
+    }
+    let Some(editor) = callbacks.message_editor.as_mut() else {
+        return Err(Error::Other(
+            "commit message editor callback was not provided".to_string(),
+        ));
+    };
+    let edited = editor(draft).map_err(|e| match e {
+        Error::Editor(msg) => Error::Editor(msg),
+        other => Error::Editor(other.to_string()),
+    })?;
+    let cleaned = cleanup_edited_message(&edited, cfg);
+    if cleaned.trim().is_empty() && !opts.allow_empty_message {
+        return Err(Error::Refused(
+            "Aborting commit due to empty commit message.".to_string(),
+        ));
+    }
+    Ok(Some(cleaned))
+}
+
+/// Git's commit-message cleanup for an editor round-trip (`-e` implies `strip` by default).
+fn cleanup_edited_message(message: &str, cfg: Option<&Config>) -> String {
+    let cleanup = cfg
+        .and_then(|c| c.get("commit.cleanup"))
+        .unwrap_or_else(|| "strip".to_string());
+    if cleanup.eq_ignore_ascii_case("verbatim") {
+        return message.to_string();
+    }
+    let strip_comments = !cleanup.eq_ignore_ascii_case("whitespace");
+    let comment_char = config_comment_char(cfg);
+
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut prev_blank = true; // suppresses leading blank lines
+    for raw_line in message.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if strip_comments && line.starts_with(comment_char) {
+            continue;
+        }
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            if !prev_blank {
+                out_lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            out_lines.push(trimmed);
+            prev_blank = false;
+        }
+    }
+    while out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
+    if out_lines.is_empty() {
+        String::new()
+    } else {
+        let mut s = out_lines.join("\n");
+        s.push('\n');
+        s
+    }
 }
 
 // ===========================================================================
@@ -2408,6 +2645,8 @@ mod tests {
     use super::*;
     use crate::sequencer::state::{read_auto_merge, read_merge_msg};
     use rgit_object::TreeEntry;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4258,5 +4497,218 @@ mod tests {
             t.read_commit(&res.commits[0]).message(),
             format!("subj\n\nbody\n\n{}\n", sob)
         );
+    }
+
+    #[test]
+    fn cherry_pick_edit_round_trips_single_commit_message() {
+        let mut t = TestRepo::new("edit-single");
+        let base = t.commit(vec![], &[("a.txt", b"1\n")], "base");
+        let c1 = t.commit(vec![base], &[("a.txt", b"2\n")], "side commit");
+        t.checkout_commit(base);
+
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen_cb = Rc::clone(&seen);
+        let mut callbacks = SequencerCallbacks::new().with_message_editor(move |draft| {
+            seen_cb.borrow_mut().push(draft.to_string());
+            Ok("EDITED MESSAGE\n\nbody here\n".to_string())
+        });
+        let res = cherry_pick_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &[c1],
+            &CherryPickOptions {
+                edit: Some(true),
+                ..Default::default()
+            },
+            &mut callbacks,
+        )
+        .unwrap();
+
+        assert_eq!(res.status, SequencerStatus::Completed);
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("side commit\n"));
+        assert_eq!(
+            t.read_commit(&res.commits[0]).message(),
+            "EDITED MESSAGE\n\nbody here\n"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_edit_invokes_editor_once_per_created_commit() {
+        let mut t = TestRepo::new("edit-multi");
+        let base = t.commit(vec![], &[("a.txt", b"1\n")], "base");
+        let c1 = t.commit(vec![base], &[("a.txt", b"2\n")], "side one");
+        let c2 = t.commit(vec![c1], &[("a.txt", b"3\n")], "side two");
+        t.checkout_commit(base);
+
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_cb = Rc::clone(&calls);
+        let mut callbacks = SequencerCallbacks::new().with_message_editor(move |draft| {
+            calls_cb.set(calls_cb.get() + 1);
+            Ok(format!("EDITED {}\n", draft.lines().next().unwrap_or_default()))
+        });
+        let res = cherry_pick_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &[c1, c2],
+            &CherryPickOptions {
+                edit: Some(true),
+                ..Default::default()
+            },
+            &mut callbacks,
+        )
+        .unwrap();
+
+        assert_eq!(res.status, SequencerStatus::Completed);
+        assert_eq!(res.commits.len(), 2);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(t.read_commit(&res.commits[0]).subject(), "EDITED side one");
+        assert_eq!(t.read_commit(&res.commits[1]).subject(), "EDITED side two");
+    }
+
+    #[test]
+    fn cherry_pick_edit_failure_aborts_without_commit() {
+        let mut t = TestRepo::new("edit-fail");
+        let base = t.commit(vec![], &[("a.txt", b"1\n")], "base");
+        let c1 = t.commit(vec![base], &[("a.txt", b"2\n")], "side commit");
+        t.checkout_commit(base);
+        let head_before = t.head_oid();
+
+        let mut callbacks = SequencerCallbacks::new().with_message_editor(|_| {
+            Err(Error::Editor(
+                "error: There was a problem with the editor 'false'.".to_string(),
+            ))
+        });
+        let err = cherry_pick_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &[c1],
+            &CherryPickOptions {
+                edit: Some(true),
+                ..Default::default()
+            },
+            &mut callbacks,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::Editor(_)));
+        assert_eq!(t.head_oid(), head_before);
+        assert_eq!(t.read_commit(&head_before.unwrap()).subject(), "base");
+        // Changes stay staged, but no commit object/ref update was written.
+        assert!(t.git_dir().join("CHERRY_PICK_HEAD").is_file() == false);
+    }
+
+    #[test]
+    fn cherry_pick_edit_persisted_opts_drive_continue_for_multi_commit() {
+        let mut t = TestRepo::new("edit-continue-multi");
+        let base = t.commit(vec![], &[("f", b"base\n")], "base");
+        let c1 = t.commit(vec![base], &[("f", b"side one\n")], "side one");
+        let c2 = t.commit(vec![c1], &[("f", b"side one\n"), ("g", b"gg\n")], "side two");
+        let main = t.commit(vec![base], &[("f", b"main\n")], "main change");
+        t.checkout_commit(main);
+
+        let initial_calls = Rc::new(Cell::new(0usize));
+        let initial_calls_cb = Rc::clone(&initial_calls);
+        let mut callbacks = SequencerCallbacks::new().with_message_editor(move |_| {
+            initial_calls_cb.set(initial_calls_cb.get() + 1);
+            Ok("SHOULD NOT RUN ON CONFLICT\n".to_string())
+        });
+        let res = cherry_pick_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &[c1, c2],
+            &CherryPickOptions {
+                edit: Some(true),
+                ..Default::default()
+            },
+            &mut callbacks,
+        )
+        .unwrap();
+        assert_eq!(res.status, SequencerStatus::Conflicts);
+        assert_eq!(initial_calls.get(), 0);
+        assert_eq!(
+            SequencerState::read_opts(t.git_dir()).unwrap().edit,
+            Some(true)
+        );
+
+        // Resolve the first pick, then continue: the persisted `edit = true` opens the editor
+        // for the pending commit and for the remaining commit (two calls).
+        t.stage_file("f", "resolved\n");
+        let drafts = Rc::new(RefCell::new(Vec::<String>::new()));
+        let drafts_cb = Rc::clone(&drafts);
+        let mut callbacks = SequencerCallbacks::new().with_message_editor(move |draft| {
+            let mut d = drafts_cb.borrow_mut();
+            d.push(draft.to_string());
+            Ok(format!("EDITED {}\n", d.len()))
+        });
+        let res = cherry_pick_continue_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &mut callbacks,
+        )
+        .unwrap();
+
+        assert_eq!(res.status, SequencerStatus::Completed);
+        let drafts = drafts.borrow();
+        assert_eq!(drafts.len(), 2);
+        assert!(drafts[0].starts_with("side one\n"));
+        assert!(drafts[1].starts_with("side two\n"));
+        assert_eq!(res.commits.len(), 2);
+        assert_eq!(t.read_commit(&res.commits[0]).subject(), "EDITED 1");
+        assert_eq!(t.read_commit(&res.commits[1]).subject(), "EDITED 2");
+    }
+
+    #[test]
+    fn cherry_pick_edit_single_commit_conflict_continue_skips_editor() {
+        let mut t = TestRepo::new("edit-continue-single");
+        let base = t.commit(vec![], &[("f", b"base\n")], "base");
+        let c1 = t.commit(vec![base], &[("f", b"side one\n")], "side one");
+        let main = t.commit(vec![base], &[("f", b"main\n")], "main change");
+        t.checkout_commit(main);
+
+        let mut res = cherry_pick_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &[c1],
+            &CherryPickOptions {
+                edit: Some(true),
+                ..Default::default()
+            },
+            &mut SequencerCallbacks::new(),
+        )
+        .unwrap();
+        assert_eq!(res.status, SequencerStatus::Conflicts);
+        assert!(!SequencerState::exists(t.git_dir()));
+
+        t.stage_file("f", "resolved\n");
+        let mut callbacks = SequencerCallbacks::new().with_message_editor(|_| {
+            Err(Error::Editor(
+                "editor must not run for a single-commit conflict continue".to_string(),
+            ))
+        });
+        res = cherry_pick_continue_with_callbacks(
+            &t.repo,
+            &t.odb,
+            &t.refs,
+            &mut t.index,
+            &mut callbacks,
+        )
+        .unwrap();
+
+        assert_eq!(res.status, SequencerStatus::Completed);
+        assert_eq!(t.read_commit(&res.commits[0]).subject(), "side one");
     }
 }
