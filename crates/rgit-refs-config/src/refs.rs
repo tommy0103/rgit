@@ -9,6 +9,9 @@
 //!   rename). Stale locks are never silently stolen.
 //! - Directory/file (D/F) conflicts between e.g. `refs/heads/a` and `refs/heads/a/b` are
 //!   detected and rejected cleanly before modifying refs.
+//! - `list()` tolerates malformed loose refs by skipping them (Git enumeration behavior);
+//!   callers that must reject a corrupt source (local clone's direct-copy path) use the
+//!   strict `find_corrupt_loose_ref()` probe instead of a hand-rolled ref scan.
 //! - Per-worktree refs (`HEAD`, `refs/bisect/*`, `refs/worktree/*`, `refs/rewritten/*`, and
 //!   top-level pseudorefs like `ORIG_HEAD`, `MERGE_HEAD`) live under `git_dir`; shared refs
 //!   (`refs/heads/*`, `refs/tags/*`, `refs/remotes/*`, etc.) live under `common_dir`.
@@ -372,6 +375,22 @@ impl RefStore {
             .into_iter()
             .map(|(name, (value, peeled))| RefEntry::new(RefName::from_raw(name), value, peeled))
             .collect())
+    }
+
+    /// Returns the name of the first loose ref under `prefix` whose file contents
+    /// cannot be parsed as either a 40-hex object id or a `ref: <target>` symref.
+    ///
+    /// Unlike [`RefStore::list`], which silently skips malformed loose refs (Git's
+    /// tolerant enumeration behavior), this strict probe exists for operations that
+    /// must reject a corrupt source *before* publishing its refs, notably local
+    /// clone's direct-copy path. The caller decides how to report the name; Git
+    /// converts the null oid into `'<destination-ref>' has a null OID`.
+    pub fn find_corrupt_loose_ref(&self, prefix: &str) -> Result<Option<String>> {
+        let refs_root = self.common_dir.join("refs");
+        if !refs_root.is_dir() {
+            return Ok(None);
+        }
+        find_corrupt_loose_dir(&refs_root, "refs", prefix)
     }
 
     fn collect_loose_refs(
@@ -1013,6 +1032,53 @@ fn default_reflog_signature() -> Signature {
     Signature::new(name, email, Timestamp::new(secs, 0))
 }
 
+/// Strict recursive companion to [`collect_loose_dir`]: returns the first
+/// unparseable loose ref instead of silently dropping it.
+fn find_corrupt_loose_dir(
+    dir: &Path,
+    cur_ref_prefix: &str,
+    filter_prefix: &str,
+) -> Result<Option<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    for ent in entries {
+        let ent = ent?;
+        let fname = ent.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        if fname_str.ends_with(".lock") {
+            continue;
+        }
+        let child_ref = format!("{}/{}", cur_ref_prefix, fname_str);
+        let ft = ent.file_type()?;
+        if ft.is_dir() {
+            let child_dir_prefix = format!("{}/", child_ref);
+            if filter_prefix.is_empty()
+                || child_dir_prefix.starts_with(filter_prefix)
+                || filter_prefix.starts_with(&child_dir_prefix)
+            {
+                if let Some(corrupt) =
+                    find_corrupt_loose_dir(&ent.path(), &child_ref, filter_prefix)?
+                {
+                    return Ok(Some(corrupt));
+                }
+            }
+        } else if ft.is_file() || ft.is_symlink() {
+            if child_ref.starts_with(filter_prefix) {
+                let bytes = fs::read(ent.path())?;
+                if parse_loose_ref_bytes(&bytes, &child_ref).is_err() {
+                    return Ok(Some(child_ref));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn collect_loose_dir(
     dir: &Path,
     cur_ref_prefix: &str,
@@ -1628,6 +1694,38 @@ mod tests {
         assert_eq!(*head_log[1].old(), id1);
         assert_eq!(*head_log[1].new_id(), id2);
         assert_eq!(head_log[1].message(), "commit: second");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_probe_reports_corrupt_loose_refs_that_list_skips() {
+        let (dir, _paths, store) = temp_repo("corrupt_loose");
+        let valid = oid(0x61);
+        store
+            .update(&RefName::new("refs/heads/main").expect("ref"), &valid, None, None)
+            .expect("valid ref");
+        fs::write(
+            store.common_dir().join("refs/heads/topic"),
+            b"a\n",
+        )
+        .expect("corrupt ref");
+
+        // Tolerant listing omits the unparseable ref...
+        let listed = store.list("refs/").expect("list");
+        assert!(listed.iter().all(|e| e.name().as_str() != "refs/heads/topic"));
+        // ...while the strict probe identifies it for clone validation.
+        assert_eq!(
+            store.find_corrupt_loose_ref("refs/").expect("probe"),
+            Some("refs/heads/topic".to_string())
+        );
+        // Restoring valid contents clears the finding.
+        fs::write(
+            store.common_dir().join("refs/heads/topic"),
+            format!("{}\n", valid.to_hex()),
+        )
+        .expect("restore ref");
+        assert_eq!(store.find_corrupt_loose_ref("refs/").expect("probe"), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

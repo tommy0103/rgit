@@ -58,7 +58,7 @@ use crate::cmd::transport::{
     absolutize_path, collect_object_graph, collect_object_issues, config_bool, current_branch_short,
     default_fetch_remote_name, is_ancestor_in_odb, list_all_remotes, open_local_transfer_repo,
     protocol_from_config, resolve_local_repo_path, short_ref_display, FsckMode, LegacyRemoteSpec,
-    ObjectIssue, PacketTracer, TransferFsckPolicy,
+    BuiltinPackCommand, ObjectIssue, PacketTracer, TransferFsckPolicy,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -1760,7 +1760,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     let mut dry_run = false;
     let mut quiet = false;
     let mut verbose = false;
-    let mut _upload_pack_exec: Option<String> = None;
+    let mut upload_pack_exec: Option<String> = None;
     let mut set_upstream = false;
     let mut write_fetch_head = true;
     let mut update_head_ok = false;
@@ -1895,7 +1895,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     let v = args.get(i).ok_or_else(|| {
                         CliError::usage("option '--upload-pack' requires a value")
                     })?;
-                    _upload_pack_exec = Some(v.clone());
+                    upload_pack_exec = Some(v.clone());
                     i += 1;
                     continue;
                 }
@@ -1928,7 +1928,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     continue;
                 }
                 other if other.starts_with("--upload-pack=") => {
-                    _upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
+                    upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
                     i += 1;
                     continue;
                 }
@@ -1952,6 +1952,14 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         positional.push(arg.to_string());
         i += 1;
     }
+
+    // Local / `file://` `--upload-pack` values are executed in-process. Route them
+    // through the shared `BuiltinPackCommand` parser (also used by clone/push) so an
+    // unrecognized external command fails cleanly and is never spawned.
+    let _upload_pack_cmd = match upload_pack_exec.as_deref() {
+        Some(cmd) => Some(BuiltinPackCommand::parse(cmd)?),
+        None => None,
+    };
 
     let fopts = FetchOptions {
         refspecs: Vec::new(),

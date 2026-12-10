@@ -3,9 +3,9 @@
 //!
 //! This module owns only the transfer primitives shared by every client/server
 //! command: [`LegacyRemoteSpec`], [`TransferFsckPolicy`], [`PacketTracer`],
-//! [`BuiltinPackCommand`], [`open_local_transfer_repo`], [`collect_object_graph`],
-//! [`resolve_remote_spec`], and [`list_all_remotes`], together with the shared
-//! repository-discovery / `safe.directory` / protocol / template helpers that
+//! [`BuiltinPackCommand`] and [`with_builtin_pack_command`], [`open_local_transfer_repo`],
+//! [`collect_object_graph`], [`resolve_remote_spec`], and [`list_all_remotes`], together
+//! with the shared repository-discovery / `safe.directory` / protocol / template helpers that
 //! individual commands import. `clone` orchestration lives in
 //! [`crate::cmd::clone`], `fetch` / `fetch-pack` in [`crate::cmd::fetch`], remote
 //! management and `ls-remote` in [`crate::cmd::remote`], push in
@@ -2530,6 +2530,68 @@ impl BuiltinPackCommand {
         parsed.args = tokens[idx..].to_vec();
         Ok(parsed)
     }
+}
+
+/// Applies the environment / `-c` overrides carried by a builtin pack command
+/// (`--upload-pack` / `--receive-pack`) for the duration of one in-process local
+/// transfer, restoring the previous environment afterwards.
+///
+/// This is the single owner of the `ENV=VAL` / `git -c k=v <service>` command
+/// semantics: the shell-prefixed command is never spawned, only its environment
+/// and config entries are projected onto the current process so the in-process
+/// local transport sees exactly what an external server would have seen
+/// (`GIT_CONFIG_COUNT` is how `-c` reaches the server config loader).
+pub(crate) fn with_builtin_pack_command<T>(
+    cmd: Option<&BuiltinPackCommand>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let Some(cmd) = cmd else {
+        return f();
+    };
+    let mut saved: Vec<(String, Option<std::ffi::OsString>)> = Vec::new();
+
+    let mut set_var = |key: String, value: Option<String>| {
+        saved.push((key.clone(), std::env::var_os(&key)));
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    };
+
+    for (key, value) in &cmd.env {
+        set_var(key.clone(), value.clone());
+    }
+
+    if !cmd.config.is_empty() {
+        let base_count = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        for (offset, entry) in cmd.config.iter().enumerate() {
+            let (key, value) = entry.split_once('=').unwrap_or((entry.as_str(), "true"));
+            set_var(
+                format!("GIT_CONFIG_KEY_{}", base_count + offset),
+                Some(key.to_string()),
+            );
+            set_var(
+                format!("GIT_CONFIG_VALUE_{}", base_count + offset),
+                Some(value.to_string()),
+            );
+        }
+        set_var(
+            "GIT_CONFIG_COUNT".to_string(),
+            Some((base_count + cmd.config.len()).to_string()),
+        );
+    }
+
+    let result = f();
+    for (key, value) in saved.into_iter().rev() {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+    result
 }
 
 #[cfg(test)]

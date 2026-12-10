@@ -7,8 +7,8 @@ use crate::cli_util::{resolve_rev, CliError};
 use crate::cmd::transport::{
     config_bool, current_branch_short, default_fetch_remote_name, default_push_remote_name,
     is_ancestor_in_odb, open_local_transfer_repo, preflight_receive_objects, protocol_from_config,
-    short_ref_display, BuiltinPackCommand, FsckMode, FsckSeverity, LocalTransferRepo, ObjectGraph,
-    PacketTracer, TransferFsckPolicy,
+    short_ref_display, with_builtin_pack_command, BuiltinPackCommand, FsckMode, FsckSeverity,
+    LocalTransferRepo, ObjectGraph, PacketTracer, TransferFsckPolicy,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -493,60 +493,6 @@ fn combined_local_overrides(
         }
     }
     out
-}
-
-/// Applies the environment / `-c` overrides carried by a builtin `--receive-pack=`
-/// command for the duration of one local push. The in-process local transport loads
-/// its server config from `GIT_CONFIG_COUNT`, so this is how `git -c ... receive-pack`
-/// reaches the receiving side without spawning a process.
-fn with_receive_pack_command<T>(cmd: Option<&BuiltinPackCommand>, f: impl FnOnce() -> T) -> T {
-    let Some(cmd) = cmd else {
-        return f();
-    };
-    let mut saved: Vec<(String, Option<std::ffi::OsString>)> = Vec::new();
-
-    let mut set_var = |key: String, value: Option<String>| {
-        saved.push((key.clone(), std::env::var_os(&key)));
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    };
-
-    for (key, value) in &cmd.env {
-        set_var(key.clone(), value.clone());
-    }
-
-    if !cmd.config.is_empty() {
-        let base_count = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        for (offset, entry) in cmd.config.iter().enumerate() {
-            let (key, value) = entry.split_once('=').unwrap_or((entry.as_str(), "true"));
-            set_var(
-                format!("GIT_CONFIG_KEY_{}", base_count + offset),
-                Some(key.to_string()),
-            );
-            set_var(
-                format!("GIT_CONFIG_VALUE_{}", base_count + offset),
-                Some(value.to_string()),
-            );
-        }
-        set_var(
-            "GIT_CONFIG_COUNT".to_string(),
-            Some((base_count + cmd.config.len()).to_string()),
-        );
-    }
-
-    let result = f();
-    for (key, value) in saved.into_iter().rev() {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-    result
 }
 
 fn tracking_oid_for(
@@ -1714,7 +1660,7 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     let statuses = if wire_refspecs.is_empty() && !delegate_mirror {
         Vec::new()
     } else {
-        match with_receive_pack_command(receive_override, || {
+        match with_builtin_pack_command(receive_override, || {
             push(
                 repo.paths(),
                 repo.odb(),
@@ -2106,7 +2052,7 @@ pub(crate) fn cmd_send_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32, C
     } else {
         None
     };
-    let statuses = with_receive_pack_command(receive_override, || {
+    let statuses = with_builtin_pack_command(receive_override, || {
         push(
             repo.paths(),
             repo.odb(),

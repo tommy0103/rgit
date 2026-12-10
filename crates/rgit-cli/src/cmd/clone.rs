@@ -4,18 +4,23 @@
 //!
 //! This module owns the clone command surface end to end: [`cmd_clone`] plus the
 //! clone-only helpers [`guess_clone_dir_name`], [`copy_local_alternates`],
-//! [`verify_cloned_connectivity`], and [`copy_missing_local_loose_objects`].
+//! [`verify_cloned_connectivity`], [`copy_missing_local_loose_objects`], and
+//! [`validate_local_clone_source_refs`].
 //! The shared transfer foundation (repository discovery, `safe.directory`
-//! checks, protocol/config helpers, template copying) stays in
+//! checks, protocol/config helpers, template copying, and the
+//! `BuiltinPackCommand` / `with_builtin_pack_command` upload-pack parser) stays in
 //! [`crate::cmd::transport`] and is imported here; nothing in this file is
-//! re-exported for other subcommands. Bundle-source detection and
-//! reference/alternates hardening build on this module in sibling work.
+//! re-exported for other subcommands. Local/file clone parses `-u`/`--upload-pack`
+//! before creating the destination, so external commands fail without spawning and
+//! corrupt source loose refs abort with Git's null-OID fatal; bundle-source
+//! detection and reference/alternates hardening build on this module in sibling work.
 
 use crate::cli_util::{empty_tree_oid, CliError};
 use crate::cmd::bundle::{is_bundle_source, materialize_bundle_repo, TempBundleRepo};
 use crate::cmd::transport::{
     absolutize_path, check_local_clone_safe_directory, copy_template_dir, is_valid_git_repo_path,
     protocol_from_config, resolve_local_repo_with_worktree, upload_pack_is_strict,
+    with_builtin_pack_command, BuiltinPackCommand,
 };
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
@@ -147,6 +152,34 @@ fn extract_host_from_authority(authority: &str) -> String {
     } else {
         host_port.to_string()
     }
+}
+
+/// Rejects a local clone source that has an unparseable loose ref.
+///
+/// Git's ref enumeration tolerates malformed loose refs by skipping them, but its
+/// clone ref-update step turns them into a null-oid error. We detect the corruption
+/// up front (before creating the destination) and report the same
+/// `'<destination-ref>' has a null OID` fatal message, mapping source branch names
+/// to their remote-tracking destination names for non-bare clones.
+fn validate_local_clone_source_refs(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    dest_is_bare: bool,
+    origin: &str,
+) -> Result<(), CliError> {
+    let paths = RepoPaths::from_git_dir(git_dir.to_path_buf(), work_tree.map(Path::to_path_buf))?;
+    let refs = RefStore::open(&paths)?;
+    let Some(name) = refs.find_corrupt_loose_ref("refs/")? else {
+        return Ok(());
+    };
+    let dest_name = if dest_is_bare {
+        name
+    } else if let Some(rest) = name.strip_prefix("refs/heads/") {
+        format!("refs/remotes/{}/{}", origin, rest)
+    } else {
+        name
+    };
+    Err(CliError::fatal(format!("'{}' has a null OID", dest_name)))
 }
 
 pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
@@ -506,6 +539,20 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         _ => None,
     };
 
+    let origin_name = origin.clone().unwrap_or_else(|| "origin".to_string());
+
+    // Local / `file://` upload-pack commands are interpreted in-process, never spawned.
+    // Validate the shell prefix through the shared `BuiltinPackCommand` parser before any
+    // destination exists so external commands (`false`, shell functions, ...) fail with
+    // full cleanup. The same parse also feeds `ENV=VAL` / `git -c k=v` prefixes to the
+    // local source validation below (e.g. `GIT_TEST_ASSUME_DIFFERENT_OWNER=true`).
+    let upload_pack_cmd = match (&parsed_url, upload_pack_exec.as_deref()) {
+        (Url::Local { .. } | Url::File { .. }, Some(cmd)) if bundle_path.is_none() => {
+            Some(BuiltinPackCommand::parse(cmd)?)
+        }
+        _ => None,
+    };
+
     let dest_str = if let Some(d) = positional.get(1) {
         d.clone()
     } else {
@@ -554,47 +601,63 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         None => None,
     };
     let (clone_source_url, desired_stored_url, resolved_local_git_dir) =
-        if let Some(ref bsrc) = bundle_source {
-            let temp_str = bsrc.path().to_string_lossy().into_owned();
-            let stored = bundle_path
-                .as_deref()
-                .map(absolutize_path)
-                .transpose()?
-                .map(|p| p.to_string_lossy().into_owned());
-            (temp_str.clone(), stored, Some(temp_str))
-        } else {
-            match &parsed_url {
-        Url::Local { path } => {
-            let (gd, wt) = resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
-            let abs_gd = absolutize_path(&gd)?;
-            let abs_wt = wt.as_deref().map(absolutize_path).transpose()?;
-            check_local_clone_safe_directory(opts, &abs_gd, abs_wt.as_deref())?;
+        with_builtin_pack_command(upload_pack_cmd.as_ref(), || -> Result<_, CliError> {
+            if let Some(ref bsrc) = bundle_source {
+                let temp_str = bsrc.path().to_string_lossy().into_owned();
+                let stored = bundle_path
+                    .as_deref()
+                    .map(absolutize_path)
+                    .transpose()?
+                    .map(|p| p.to_string_lossy().into_owned());
+                Ok((temp_str.clone(), stored, Some(temp_str)))
+            } else {
+                match &parsed_url {
+                    Url::Local { path } => {
+                        let (gd, wt) =
+                            resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
+                        let abs_gd = absolutize_path(&gd)?;
+                        let abs_wt = wt.as_deref().map(absolutize_path).transpose()?;
+                        check_local_clone_safe_directory(opts, &abs_gd, abs_wt.as_deref())?;
+                        validate_local_clone_source_refs(
+                            &abs_gd,
+                            abs_wt.as_deref(),
+                            bare || mirror,
+                            &origin_name,
+                        )?;
 
-            let abs_raw = absolutize_path(Path::new(path))?;
-            let stored = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
-            let source_str = abs_gd.to_string_lossy().into_owned();
-            (
-                source_str.clone(),
-                Some(stored.to_string_lossy().into_owned()),
-                Some(source_str),
-            )
-        }
-        Url::File { path } => {
-            let (gd, wt) = resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
-            let abs_gd = absolutize_path(&gd)?;
-            let abs_wt = wt.as_deref().map(absolutize_path).transpose()?;
-            check_local_clone_safe_directory(opts, &abs_gd, abs_wt.as_deref())?;
+                        let abs_raw = absolutize_path(Path::new(path))?;
+                        let stored = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
+                        let source_str = abs_gd.to_string_lossy().into_owned();
+                        Ok((
+                            source_str.clone(),
+                            Some(stored.to_string_lossy().into_owned()),
+                            Some(source_str),
+                        ))
+                    }
+                    Url::File { path } => {
+                        let (gd, wt) =
+                            resolve_local_repo_with_worktree(Path::new(path), strict_upload_pack)?;
+                        let abs_gd = absolutize_path(&gd)?;
+                        let abs_wt = wt.as_deref().map(absolutize_path).transpose()?;
+                        check_local_clone_safe_directory(opts, &abs_gd, abs_wt.as_deref())?;
+                        validate_local_clone_source_refs(
+                            &abs_gd,
+                            abs_wt.as_deref(),
+                            bare || mirror,
+                            &origin_name,
+                        )?;
 
-            let source_str = format!("file://{}", abs_gd.display());
-            (
-                source_str,
-                Some(raw_url.to_string()),
-                Some(abs_gd.to_string_lossy().into_owned()),
-            )
-        }
-        _ => (raw_url.to_string(), None, None),
+                        let source_str = format!("file://{}", abs_gd.display());
+                        Ok((
+                            source_str,
+                            Some(raw_url.to_string()),
+                            Some(abs_gd.to_string_lossy().into_owned()),
+                        ))
+                    }
+                    _ => Ok((raw_url.to_string(), None, None)),
+                }
             }
-        };
+        })?;
 
     // Resolve `--shared` / `--reference` / `--reference-if-able`.
     let mut effective_reference = reference;
@@ -636,7 +699,6 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         }
     }
 
-    let origin_name = origin.clone().unwrap_or_else(|| "origin".to_string());
     // Upstream `git clone <local-path>` (without `--no-local`, `--shared`, `--depth`,
     // `--reference`, `--upload-pack`, or `--filter`) copies/hardlinks source objects directly
     // instead of repacking through upload-pack. Point `rgit_transport::clone` temporarily at
@@ -668,7 +730,9 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         protocol: protocol_from_config(&cfg),
     };
 
-    clone(&clone_source_url, &dest_path, &clone_opts)?;
+    with_builtin_pack_command(upload_pack_cmd.as_ref(), || {
+        clone(&clone_source_url, &dest_path, &clone_opts)
+    })?;
 
     // Post-clone steps wrapped in cleanup closure so any failure rolls back cleanly.
     let post_result: Result<(RepoPaths, RefStore), CliError> = (|| {
