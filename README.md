@@ -176,3 +176,32 @@ semantics themselves always run in-process; no `git` binary is ever spawned.
   variables/config keys fall through.
 - `edit_text`/`edit_content_file` run editors from the worktree top and export `GIT_PREFIX`,
   so rebase/sequencer editors behave like Git even when rgit was invoked in a subdirectory.
+
+## Closure verification
+
+The upstream suite manifest is `tests/passing_manifest.txt`: one sorted, unique
+`git-2.39.5` `t/` ID per line. It currently locks all **436** modern-core scripts
+(8,805 active assertions), and no suite is unlocked between closure runs.
+
+```
+HARNESS=/Users/tomiya/Code/loongtree/benchmarks/rust-git/eval-harness.mjs
+RUSTFLAGS="-D warnings" cargo test --workspace
+node "$HARNESS" --gate
+node "$HARNESS" --all
+node "$HARNESS" --perf
+```
+
+`--gate` replays every locked script (436/436) and `--all` additionally runs the
+6-layer I/O/performance audit, Smart HTTP and SSH interop, and the Loongtree
+self-hosting gate. Structural invariants checked at closure time:
+
+- Every crate dependency is an internal `{ path = "..." }`; there is no `build.rs`.
+- `Command::new` appears only in `crates/rgit-transport/src/ssh.rs`. `run_program` and
+  the SSH invocation validator reject a local program whose basename is `git`; the SSH
+  command resolves only `GIT_SSH_COMMAND`, `GIT_SSH`, or `/usr/bin/ssh`.
+- Every crate root except `rgit-hash-zlib` declares `#![forbid(unsafe_code)]`; the hash
+  crate alone uses `std::arch::aarch64` intrinsics with a safe scalar fallback.
+- `Odb::unique_abbrev` is the only unique-prefix growth loop; `cli_util::abbrev_oid` and
+  rebase todo/autosquash/`merge -C` generation delegate to it.
+- `cmd::exec` is the sole editor/hook/process facade; `cmd::merge_driver` and
+  `cmd::merge_strategy` are the only external merge driver/strategy dispatchers.
