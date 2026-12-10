@@ -2,8 +2,14 @@
 //! compare-and-swap (`--force-with-lease` / `--force-if-includes`), receive-pack command
 //! overrides (config/env applied in-process), local `receive.denyDeleteCurrent` preflight,
 //! minimal post-push auto-gc, and push-side packet tracing.
+//!
+//! Before transmission, `cmd_push` reuses `cli_util::prefetch_commit_tree_blobs` to batch
+//! any blobs a partial-clone client omitted from the planned new tips' immediate trees.
+//! Only a real fetch emits the synthetic `fetch> filter <normalized>` / `fetch> done`
+//! trace pair; ordinary non-promisor pushes stay config-only no-ops. `cmd_send_pack`
+//! deliberately has no prefetch or `fetch> done` of its own.
 
-use crate::cli_util::{resolve_rev, CliError};
+use crate::cli_util::{prefetch_commit_tree_blobs, resolve_rev, CliError};
 use crate::cmd::transport::{
     config_bool, current_branch_short, default_fetch_remote_name, default_push_remote_name,
     is_ancestor_in_odb, open_local_transfer_repo, preflight_receive_objects, protocol_from_config,
@@ -16,8 +22,9 @@ use rgit_object::{ObjectId, ObjectKind};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Head, RefName, RefValue};
 use rgit_transport::{
-    connect_for_service, is_excluded_by_negative, map_ref_with_specs, parse_refspec, parse_url,
-    push, rewrite_url_with_config, PushOptions, RefSpec, Remote, Service, Url,
+    connect_for_service, discover_repo_promisor, is_excluded_by_negative, map_ref_with_specs,
+    parse_refspec, parse_url, push, rewrite_url_with_config, PushOptions, RefSpec, Remote, Service,
+    Url,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
@@ -1533,6 +1540,34 @@ pub(crate) fn cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
             new_oid: update.new_oid,
         })
         .collect();
+
+    // A partial-clone client may have omitted blobs that the push pack must contain. Prefetch
+    // every missing blob reachable from the planned new tips in one batch before transmission
+    // so the outgoing pack is complete. `prefetch_commit_tree_blobs` owns promisor discovery,
+    // peels each tip to its immediate tree (never its parents), applies the configured
+    // `partialclonefilter` inside the shared promisor batch fetch, and returns `true` only
+    // when a real fetch ran. Ordinary non-promisor repositories stop at a config lookup.
+    // Emit Git's synthetic `fetch> filter`/`fetch> done` pair only for that real fetch
+    // (`t5300.47`); the filter text is always normalized by the shared filter parser.
+    if !dry_run {
+        let mut prefetch_tips: Vec<ObjectId> = Vec::new();
+        for update in &planned_sources {
+            if !prefetch_tips.contains(&update.new_oid) {
+                prefetch_tips.push(update.new_oid);
+            }
+        }
+        if prefetch_commit_tree_blobs(&repo, &prefetch_tips)? {
+            if let Some(promisor) = discover_repo_promisor(repo.paths())? {
+                if let Some(filter) = promisor.partial_clone_filter.as_ref() {
+                    tracer.packet(
+                        "fetch>",
+                        format!("filter {}\n", filter.normalized()).as_bytes(),
+                    );
+                }
+            }
+            tracer.packet("fetch>", b"done\n");
+        }
+    }
 
     // Local pushes bypass `cmd_receive_pack`, so load the destination's receive fsck policy
     // here before the library push and reject policy errors without touching destination refs.

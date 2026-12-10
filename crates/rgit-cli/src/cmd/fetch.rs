@@ -43,7 +43,10 @@
 //! no pack at all even though a reachable blob is missing. After transport's ref
 //! updates it walks the source ODB from every selected fetch root (deduplicated by
 //! object id) and copies only objects genuinely absent from this repository,
-//! skipping anything already visible through `objects/info/alternates`.
+//! skipping anything already visible through `objects/info/alternates`. When the fetch
+//! requested a `--filter`, the same shared filter predicate also keeps deliberately
+//! omitted objects out of the destination, so a local quickfetch cannot defeat
+//! `blob:none` and later promisor prefetching.
 //!
 //! `--filter` values are parsed into [`FetchOptions::filter`] and normalized once by the
 //! shared `rgit_transport::filter` parser inside transport. When `GIT_TRACE_PACKET` is
@@ -78,8 +81,8 @@ use rgit_odb_pack::{
 use rgit_refs_config::{Config, RefName, RefStore, RefValue};
 use rgit_transport::{
     connect_for_service, fetch_with_report, is_excluded_by_negative, ls_remote, map_ref_with_specs,
-    parse_refspec, parse_url, rewrite_url_with_config, FetchOptions, ProtocolVersion, RefSpec,
-    Remote, RemoteRef, Service, Url,
+    parse_refspec, parse_url, rewrite_url_with_config, FetchOptions, ObjectFilter, ProtocolVersion,
+    RefSpec, Remote, RemoteRef, Service, Url,
 };
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -420,6 +423,10 @@ struct LocalQuickfetch {
     source: Odb,
     destination: Odb,
     roots: Vec<ObjectId>,
+    /// Object filter requested for this fetch (`--filter`); omitted objects are never copied
+    /// locally, otherwise a local/file quickfetch would silently defeat `blob:none` and later
+    /// push prefetching. Always built through the shared `rgit_transport::filter` parser.
+    filter: Option<ObjectFilter>,
 }
 
 impl LocalQuickfetch {
@@ -440,8 +447,15 @@ impl LocalQuickfetch {
         destination: &Odb,
         source_url: &str,
         roots: Vec<ObjectId>,
+        filter: Option<ObjectFilter>,
     ) -> Result<Option<Self>, CliError> {
         if roots.is_empty() {
+            return Ok(None);
+        }
+        // `tree:<n>` needs path-aware depth during traversal, not the stateless predicate
+        // used for local repair. Leave such filtered fetches entirely to the promisor
+        // lazy-fetch path instead of copying objects the depth filter would omit.
+        if filter.as_ref().is_some_and(|f| f.tree_depth().is_some()) {
             return Ok(None);
         }
         let Some(source) = open_local_fetch_source(source_url)? else {
@@ -452,10 +466,13 @@ impl LocalQuickfetch {
             source,
             destination,
             roots,
+            filter,
         }))
     }
 
     /// Runs the source connectivity preflight, then repairs only genuinely missing objects.
+    /// Objects omitted by the configured filter stay missing, matching a real filtered
+    /// transfer and leaving promisor callers to fetch them lazily when needed.
     fn run(&self) -> Result<(), CliError> {
         // Reproduce upload-pack's reachable hash/connectivity check before touching the
         // destination. Structural ident issues stay with the fetch fsck policy below.
@@ -480,6 +497,12 @@ impl LocalQuickfetch {
             let Some((object, source)) = self.source.read_with_source(oid)? else {
                 continue;
             };
+            // Never materialize objects the requested filter deliberately omits.
+            if let Some(filter) = self.filter.as_ref() {
+                if filter.omits_object(object.kind(), object.data()) {
+                    continue;
+                }
+            }
             // A source object that only lives in *its* alternate store is already shared;
             // copying it would duplicate an alternate.
             if source == ObjectSource::Alternate {
@@ -1481,10 +1504,12 @@ fn run_single_fetch_inner(
         // only missing objects from a local/file source; a failed source preflight
         // rolls back the ref and FETCH_HEAD updates transport just made.
         let quickfetch_roots = LocalQuickfetch::selected_roots(&report.head_entries);
+        let quickfetch_filter = fopts.filter.as_deref().map(ObjectFilter::parse);
         if let Some(quickfetch) = LocalQuickfetch::open(
             repo.odb(),
             &local_source_url,
             quickfetch_roots,
+            quickfetch_filter,
         )? {
             if let Err(err) = quickfetch.run() {
                 rollback_failed_fetch(

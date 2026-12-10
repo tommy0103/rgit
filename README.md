@@ -66,7 +66,13 @@ The engine is split into deep, independently testable crates:
   `prefetch_commit_tree_blobs` before sequencer replay with only the deduplicated explicit
   `final_upstream_oid`, `final_onto_oid`, and `final_range_base_oid`, so
   `--reapply-cherry-picks` fetches the merge-base tree while blobs reachable only through
-  skipped upstream commits stay missing.
+  skipped upstream commits stay missing. `cmd/push.rs` calls the same helper with the
+  deduplicated planned new tips before the receive fsck preflight / transmission, so a
+  partial clone's push pack contains the omitted blobs in one batch; only a real prefetch
+  emits the synthetic normalized `fetch> filter ...` plus `fetch> done` trace pair, and
+  `cmd_send_pack` never emits one. Local/file `LocalQuickfetch` applies the requested
+  `--filter` when repairing missing objects, so it cannot silently copy blobs that a
+  filtered fetch deliberately omitted.
 
 ## Extension programs
 
