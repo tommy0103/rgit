@@ -62,6 +62,12 @@ child processes rgit ever starts, and they all flow through the single subproces
 - `cmd::exec::find_program_on_path` is pure PATH probing for `git-merge-<name>` strategies: it
   never spawns the candidate and never returns a program whose basename is `git`, so the
   spawn-time "no local git" invariant cannot be bypassed by lookup.
+- `cmd::merge_strategy` is the single deep module for external strategies: it resolves
+  `git-merge-<name>` from `PATH` (anchoring relative entries like `.`), passes
+  `[--<option>]... <merge-base>... -- HEAD <remote>...` with `GIT_PREFIX` and
+  `GITHEAD_<oid>=<refname>`, runs from the worktree top, adopts the helper-owned index tree,
+  and returns the helper's exact exit code. `cmd::merge` and the rebase pipelines use it
+  instead of duplicating argv/env/index handling.
 - `cmd::exec::run_trailer_command` binds `trailer.<token>.cmd` values as real argv (`$1`) and
   replaces only the first literal `$ARG` for the deprecated `.command` form; it returns `None`
   on a non-zero exit/spawn failure but keeps a successful empty output as `Some("")`, which is

@@ -603,16 +603,16 @@ impl Drop for SshChild {
         self.stdin.take();
         self.stdout.take();
 
+        // Give a well-behaved child a short, wall-clock-bounded window to observe stdin EOF
+        // and exit on its own, then kill anything still alive. The deadline (rather than a
+        // fixed iteration count) keeps Drop bounded even when the test machine is loaded and
+        // `sleep(1ms)` overshoots.
+        let deadline = Duration::from_millis(250);
+        let started = std::time::Instant::now();
         let mut exited = matches!(self.child.try_wait(), Ok(Some(_)));
-        if !exited {
-            for attempt in 0..29 {
-                let wait_ms = if attempt < 10 { 1 } else { 10 };
-                thread::sleep(Duration::from_millis(wait_ms));
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    exited = true;
-                    break;
-                }
-            }
+        while !exited && started.elapsed() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            exited = matches!(self.child.try_wait(), Ok(Some(_)));
         }
         if !exited {
             let _ = self.child.kill();
@@ -1580,13 +1580,13 @@ cat >/dev/null
             DEFAULT_SSH,
         )
         .unwrap();
+        let mut child = SshChild::spawn(&inv_stuck, None).unwrap();
+        let mut line = String::new();
+        child.reader_mut().unwrap().read_line(&mut line).unwrap();
+        assert_eq!(line, "STUCK\n");
+        // Measure only the Drop itself: spawn latency is not part of the reaping contract.
         let start = std::time::Instant::now();
-        {
-            let mut child = SshChild::spawn(&inv_stuck, None).unwrap();
-            let mut line = String::new();
-            child.reader_mut().unwrap().read_line(&mut line).unwrap();
-            assert_eq!(line, "STUCK\n");
-        }
+        drop(child);
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "Drop took too long to reap unresponsive child: {:?}",

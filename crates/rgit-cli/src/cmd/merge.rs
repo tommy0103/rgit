@@ -13,6 +13,10 @@
 //! - `Signed-off-by:` trailers are produced only by
 //!   [`crate::cmd::trailer::append_signoff_bytes`], so merge/pull bytes match
 //!   `git commit --signoff` exactly.
+//! - Strategy names outside `ort`/`recursive`/`resolve`/`octopus`/`ours`/`subtree`
+//!   run through [`crate::cmd::merge_strategy`] as `git-merge-<name>`; that helper owns the
+//!   worktree/index, and [`finish_clean_merge`] shares squash/no-commit/hook/commit wiring
+//!   without re-applying an in-process merge.
 
 use crate::cli_util::{
     abbrev_oid, build_pathspec, checkout_tree_case_aware, peel_to_commit, resolve_rev, CliError,
@@ -42,7 +46,9 @@ use rgit_object::{
 };
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, IgnoreStack, RefName};
-use rgit_revwalk_diff::{is_ancestor, merge_base_octopus, DiffAlgorithm, RevWalk};
+use rgit_revwalk_diff::{
+    is_ancestor, merge_base_octopus, merge_bases_many, DiffAlgorithm, RevWalk,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -1182,16 +1188,21 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         return execute_octopus_merge(repo, &head_oid, &head_tree, req, show_stat, use_autostash);
     }
 
-    // Standard 2-parent merge (`ort`, `recursive`, `resolve`, `subtree`).
-    match effective_strategy {
-        "ort" | "recursive" | "resolve" | "subtree" => {}
-        other => {
-            return Err(CliError::fatal(format!(
-                "Could not find merge strategy '{}'.",
-                other
-            )));
-        }
+    // Any name outside the built-in set is an external `git-merge-<name>` strategy.
+    if !crate::cmd::merge_strategy::is_builtin_strategy(effective_strategy) {
+        return execute_custom_strategy_merge(
+            repo,
+            &head_oid,
+            &head_tree,
+            req,
+            effective_strategy,
+            heads_for_merge,
+            show_stat,
+            use_autostash,
+        );
     }
+
+    // Standard 2-parent merge (`ort`, `recursive`, `resolve`, `subtree`).
 
     let (remote_oid, ref remote_label, _) = heads_for_merge[0];
     let cli_merge_opts = parse_cli_merge_opts(
@@ -1279,6 +1290,121 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         .tree
         .ok_or_else(|| CliError::fatal("clean merge produced no tree"))?;
 
+    finish_clean_merge(
+        repo,
+        req,
+        head_oid,
+        head_tree,
+        res_tree,
+        &result,
+        msg,
+        vec![head_oid, remote_oid],
+        vec![remote_oid],
+        remote_label,
+        strat_display,
+        show_stat,
+        use_autostash,
+    )
+}
+
+/// Executes an external `git-merge-<name>` strategy for the merge pipeline (`t7606`).
+///
+/// The strategy itself owns the worktree/index: rgit only computes the merge bases, builds
+/// Git's argv/GITHEAD environment, then adopts whatever staged tree the helper produced.
+/// A non-zero exit (or a helper that left conflict stages) is reported as a bare exit-2
+/// failure without touching the helper's state, matching Git.
+#[allow(clippy::too_many_arguments)]
+fn execute_custom_strategy_merge(
+    repo: &mut Repo,
+    head_oid: &ObjectId,
+    head_tree: &ObjectId,
+    req: &MergeRequest,
+    strategy: &str,
+    heads_for_merge: &[(ObjectId, String, Option<String>)],
+    show_stat: bool,
+    use_autostash: bool,
+) -> Result<i32, CliError> {
+    let remote_oids: Vec<ObjectId> = heads_for_merge.iter().map(|(id, _, _)| *id).collect();
+    let bases = merge_bases_many(repo.odb(), head_oid, &remote_oids)?;
+    let remotes: Vec<(ObjectId, String)> = heads_for_merge
+        .iter()
+        .map(|(id, label, _)| (*id, label.clone()))
+        .collect();
+
+    let code = crate::cmd::merge_strategy::run_custom_strategy(
+        repo,
+        strategy,
+        &req.strategy_opts,
+        &bases,
+        "HEAD",
+        &remotes,
+    )?;
+    if code != 0 {
+        return Err(custom_strategy_failure(strategy));
+    }
+
+    let result = crate::cmd::merge_strategy::adopt_strategy_index(repo)?;
+    let res_tree = match result.status {
+        MergeStatus::Clean => result
+            .tree
+            .ok_or_else(|| custom_strategy_failure(strategy))?,
+        _ => return Err(custom_strategy_failure(strategy)),
+    };
+
+    let msg = build_merge_commit_message(repo, head_oid, req)?;
+    let parents: Vec<ObjectId> = std::iter::once(*head_oid)
+        .chain(remote_oids.iter().copied())
+        .collect();
+    let label = heads_for_merge
+        .iter()
+        .map(|(_, label, _)| label.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    finish_clean_merge(
+        repo,
+        req,
+        *head_oid,
+        *head_tree,
+        res_tree,
+        &result,
+        msg,
+        parents,
+        remote_oids,
+        &label,
+        strategy,
+        show_stat,
+        use_autostash,
+    )
+}
+
+fn custom_strategy_failure(strategy: &str) -> CliError {
+    CliError::bare(2, format!("Merge with strategy '{}' failed.", strategy))
+}
+
+/// Completes a clean two-parent or external-strategy merge.
+///
+/// Squash, `--no-commit`, hook ordering, merge-state persistence, commit construction,
+/// reflog wording, post-merge hook, stat output, and autostash restoration all live here so
+/// the in-process and external-strategy paths cannot drift. The caller must already have
+/// materialized `res_tree` in the worktree/index when it came from an in-process merge; a
+/// custom strategy has done so itself and this function never re-applies it.
+#[allow(clippy::too_many_arguments)]
+fn finish_clean_merge(
+    repo: &mut Repo,
+    req: &MergeRequest,
+    head_oid: ObjectId,
+    head_tree: ObjectId,
+    res_tree: ObjectId,
+    result: &MergeResult,
+    msg: String,
+    parents: Vec<ObjectId>,
+    merge_heads: Vec<ObjectId>,
+    reflog_label: &str,
+    strategy_display: &str,
+    show_stat: bool,
+    use_autostash: bool,
+) -> Result<i32, CliError> {
     if req.squash {
         let squash_msg = build_squash_message(repo, &head_oid, &req.heads)?;
         write_file_atomic(
@@ -1299,14 +1425,26 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    if req.no_commit {
-        let state = MergeState::from_merge_result(
+    let state = if merge_heads.len() == 1 {
+        MergeState::from_merge_result(
             Some(head_oid),
-            remote_oid,
-            msg,
+            merge_heads[0],
+            msg.clone(),
             req.ff_mode == FfMode::Never,
-            &result,
-        );
+            result,
+        )
+    } else {
+        MergeState {
+            merge_heads: merge_heads.clone(),
+            orig_head: Some(head_oid),
+            message: msg.clone(),
+            no_ff: req.ff_mode == FfMode::Never,
+            auto_merge: result.tree,
+            conflict_paths: Vec::new(),
+        }
+    };
+
+    if req.no_commit {
         write_merge_state(repo.paths(), &state)?;
         if !req.quiet {
             println!("Automatic merge went well; stopped before committing as requested");
@@ -1322,30 +1460,23 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
 
     // Persist the merge state before running hooks so a hook failure leaves a resumable
     // in-progress merge (MERGE_HEAD/MERGE_MSG), exactly like Git.
-    let state = MergeState::from_merge_result(
-        Some(head_oid),
-        remote_oid,
-        msg.clone(),
-        req.ff_mode == FfMode::Never,
-        &result,
-    );
     write_merge_state(repo.paths(), &state)?;
     let final_msg = run_merge_commit_hooks(repo, req, msg)?;
-    let commit_oid = create_commit_object(repo, res_tree, vec![head_oid, remote_oid], &final_msg)?;
+    let commit_oid = create_commit_object(repo, res_tree, parents, &final_msg)?;
     update_head_to_commit(
         repo,
         &commit_oid,
         &format!(
             "{}: Merge made by the '{}' strategy.",
-            req.reflog_action_for(remote_label),
-            strat_display
+            req.reflog_action_for(reflog_label),
+            strategy_display
         ),
         true,
     )?;
     clear_merge_state(repo.paths())?;
     crate::cmd::exec::run_post_merge_hook(repo, false);
     if !req.quiet {
-        println!("Merge made by the '{}' strategy.", strat_display);
+        println!("Merge made by the '{}' strategy.", strategy_display);
     }
     if show_stat && !req.quiet {
         render_merge_stat(repo, Some(&head_tree), &res_tree)?;
