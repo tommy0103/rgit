@@ -62,17 +62,26 @@ child processes rgit ever starts, and they all flow through the single subproces
 - `cmd::exec::find_program_on_path` is pure PATH probing for `git-merge-<name>` strategies: it
   never spawns the candidate and never returns a program whose basename is `git`, so the
   spawn-time "no local git" invariant cannot be bypassed by lookup.
+- Custom merge strategies are dispatched by name: the built-in set is owned by
+  `rgit_merge_rebase::is_builtin_merge_strategy`, and every other `-s <name>` resolves to an
+  external `git-merge-<name>` program. `cmd::merge_strategy::is_builtin_strategy` delegates to
+  that single predicate, so there is no second built-in literal list.
 - `cmd::merge_strategy` is the single deep module for external strategies: it resolves
   `git-merge-<name>` from `PATH` (anchoring relative entries like `.`), passes
   `[--<option>]... <merge-base>... -- HEAD <remote>...` with `GIT_PREFIX` and
   `GITHEAD_<oid>=<refname>`, runs from the worktree top, adopts the helper-owned index tree,
-  and returns the helper's exact exit code. `cmd::merge` and the rebase pipelines use it
-  instead of duplicating argv/env/index handling.
-- `rebase -s <external>` reuses that helper across the CLI merge-rebase loop: the strategy and
-  its `-X` options are persisted in `.git/rebase-merge/`, each pick passes its original parent
-  before `--` plus `HEAD` and the pick OID, the helper's staged tree is committed directly,
-  and a conflict leaves the helper-owned worktree/index untouched while writing only rebase
-  stop metadata for `--continue`.
+  and returns the helper's exact exit code. `cmd::merge`, the CLI merge-rebase loop, and the
+  library interactive/`-r` rebase all use this one spawn rule instead of duplicating
+  argv/env/index handling; none of them re-runs an in-process merge or overwrites the helper
+  result after a successful exit.
+- `rebase -s <external>` (including `-i`/`-r`) persists the strategy and its `-X` options for
+  `--continue`/`--skip`: the CLI merge-rebase loop writes
+  `.git/rebase-merge/rgit-cli-strategy` and `.git/rebase-merge/rgit-cli-strategy-opts`, while
+  the library path records `strategy=` / `strategy_option=` in
+  `.git/rebase-merge/rgit-opts`. Each pick passes its original parent before `--` plus `HEAD`
+  and the pick OID, commits the helper-owned staged tree directly, and on a conflict leaves
+  the helper-owned worktree/index untouched while writing only rebase stop metadata for
+  `--continue`.
 - `cmd::exec::run_trailer_command` binds `trailer.<token>.cmd` values as real argv (`$1`) and
   replaces only the first literal `$ARG` for the deprecated `.command` form; it returns `None`
   on a non-zero exit/spawn failure but keeps a successful empty output as `Some("")`, which is
