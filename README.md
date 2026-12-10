@@ -68,6 +68,11 @@ child processes rgit ever starts, and they all flow through the single subproces
   `GITHEAD_<oid>=<refname>`, runs from the worktree top, adopts the helper-owned index tree,
   and returns the helper's exact exit code. `cmd::merge` and the rebase pipelines use it
   instead of duplicating argv/env/index handling.
+- `rebase -s <external>` reuses that helper across the CLI merge-rebase loop: the strategy and
+  its `-X` options are persisted in `.git/rebase-merge/`, each pick passes its original parent
+  before `--` plus `HEAD` and the pick OID, the helper's staged tree is committed directly,
+  and a conflict leaves the helper-owned worktree/index untouched while writing only rebase
+  stop metadata for `--continue`.
 - `cmd::exec::run_trailer_command` binds `trailer.<token>.cmd` values as real argv (`$1`) and
   replaces only the first literal `$ARG` for the deprecated `.command` form; it returns `None`
   on a non-zero exit/spawn failure but keeps a successful empty output as `Some("")`, which is

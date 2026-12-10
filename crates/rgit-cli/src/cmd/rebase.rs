@@ -20,6 +20,12 @@
 //! - A user-authored `break` stops successfully (exit 0) so chained `rebase --continue` runs;
 //!   a synthetic `break` inserted by `--empty=ask` is marked with `rgit-empty-ask-break` and
 //!   still exits 1 because it requires explicit `--skip`/`--continue`.
+//! - External `-s <name>` strategies are resolved via [`crate::cmd::merge_strategy`] before
+//!   any autostash or `.git/rebase-merge/` state is written. The CLI merge-rebase loop passes
+//!   `[<original-parent>] -- HEAD <pick-oid>` and adopts the helper-owned index/tree directly;
+//!   on a non-zero/conflicted result it never re-applies a merge and writes only stop metadata.
+//! - `rgit-cli-strategy` / `rgit-cli-strategy-opts` persist the external strategy and `-X`
+//!   options so `--continue`/`--skip` replay the remaining picks through the same helper.
 
 use crate::cli_util::{
     abbrev_oid, apply_smudge_filters_to_worktree, checkout_tree_case_aware,
@@ -53,8 +59,9 @@ use rgit_merge_rebase::{
     apply_merge_to_worktree, compute_commit_patch_id, format_todo, merge_blobs, merge_trees,
     rebase_abort, rebase_continue_with_callbacks, rebase_edit_todo, rebase_quit,
     rebase_skip_with_callbacks, rebase_stop_reason, rebase_with_callbacks, stash_apply,
-    stash_drop, stash_push_with_options, stash_store, BlobMergeOptions, MergeOptions, MergeStatus,
-    RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason, StashPushOptions, TodoItem,
+    stash_drop, stash_push_with_options, stash_store, BlobMergeOptions, MergeOptions, MergeResult,
+    MergeStatus, RebaseCallbacks, RebaseOptions, RebaseResult, RebaseStopReason, StashPushOptions,
+    TodoItem,
 };
 use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tree};
 use rgit_odb_pack::Odb;
@@ -860,6 +867,13 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     // If `--autostash` is enabled and we need to switch to `<branch>`, stash BEFORE checkout!
     let mut pre_stash: Option<ObjectId> = None;
     if eff_autostash && branch_spec.is_some() {
+        // Resolve an external strategy before the pre-checkout stash so a missing
+        // `git-merge-<name>` helper cannot leave an autostash (or a conflicted pop) behind.
+        if let Some(ref name) = strategy {
+            if !crate::cmd::merge_strategy::is_builtin_strategy(name) {
+                crate::cmd::merge_strategy::require_strategy_program(name)?;
+            }
+        }
         pre_stash = maybe_create_autostash(&repo, quiet)?;
     }
 
@@ -1660,14 +1674,6 @@ fn execute_rebase_start_with_prestash(
             return Err(err);
         }
     }
-    let autostash_oid = if let Some(st) = pre_stash {
-        Some(st)
-    } else if ctx.autostash {
-        maybe_create_autostash(repo, ctx.quiet)?
-    } else {
-        None
-    };
-
     // Route non-interactive linear merge-rebase through `merge_trees_cli` +
     // `apply_merge_to_worktree_cli` whenever non-default `MergeRenameConfig`
     // (`merge.renameLimit`, `merge.renames`, `diff.renameLimit`, `diff.renames`),
@@ -1684,35 +1690,45 @@ fn execute_rebase_start_with_prestash(
         || has_filter_drivers
         || ctx.strategy.is_some()
         || !ctx.strategy_options.is_empty();
+    let eff_strategy = ctx.strategy.as_deref().unwrap_or("ort");
+    let strategy_is_builtin = crate::cmd::merge_strategy::is_builtin_strategy(eff_strategy);
+
+    // Resolve the strategy program and validate built-in options before creating an
+    // autostash or any `.git/rebase-merge/` state, so a missing helper cannot leave
+    // worktree/index mutations behind (`t3418.6`, `t3402.11`).
     if has_custom_merge_opts {
-        let eff_strategy = ctx.strategy.as_deref().unwrap_or("ort");
-        if !matches!(
-            eff_strategy,
-            "ort" | "recursive" | "resolve" | "ours" | "subtree"
-        ) {
-            if let Some(st) = autostash_oid {
-                let _ = restore_autostash_oid(repo, &st, ctx.quiet);
-            }
-            return Err(CliError::fatal(format!(
-                "Could not find merge strategy '{}'.",
-                eff_strategy
-            )));
-        }
-        if eff_strategy != "ours" {
-            if let Err(err) = parse_cli_merge_opts(
+        let validation = if !strategy_is_builtin {
+            crate::cmd::merge_strategy::require_strategy_program(eff_strategy).map(|_| ())
+        } else if eff_strategy != "ours" {
+            parse_cli_merge_opts(
                 repo.config(),
                 eff_strategy,
                 &ctx.strategy_options,
                 false,
                 "HEAD",
                 "",
-            ) {
-                if let Some(st) = autostash_oid {
-                    let _ = restore_autostash_oid(repo, &st, ctx.quiet);
-                }
-                return Err(err);
+            )
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(err) = validation {
+            if let Some(st) = pre_stash {
+                let _ = restore_autostash_oid(repo, &st, ctx.quiet);
             }
+            return Err(err);
         }
+    }
+
+    let autostash_oid = if let Some(st) = pre_stash {
+        Some(st)
+    } else if ctx.autostash {
+        maybe_create_autostash(repo, ctx.quiet)?
+    } else {
+        None
+    };
+
+    if has_custom_merge_opts {
         let eff_up_for_check = if rebase_opts.root {
             None
         } else {
@@ -2789,6 +2805,82 @@ fn stop_cli_merge_rebase_empty(
     })
 }
 
+/// Collects the paths that a rebase merge step left conflicted.
+fn collect_cli_rebase_conflict_paths(merge_res: &MergeResult) -> Vec<String> {
+    let mut conflict_paths: Vec<String> = Vec::new();
+    for c in &merge_res.conflicts {
+        let s = String::from_utf8_lossy(&c.path).into_owned();
+        if !conflict_paths.contains(&s) {
+            conflict_paths.push(s);
+        }
+    }
+    for p in merge_res.index.unmerged_paths() {
+        let s = String::from_utf8_lossy(&p).into_owned();
+        if !conflict_paths.contains(&s) {
+            conflict_paths.push(s);
+        }
+    }
+    conflict_paths.sort();
+    conflict_paths
+}
+
+/// Persists the stopped-rebase state shared by built-in and external strategy conflicts.
+///
+/// The caller must already have conflict state in the worktree/index (for built-in merges
+/// via `apply_merge_to_worktree_cli`); an external strategy owns that state itself, so this
+/// function only writes sequencer metadata and never re-applies a merge.
+#[allow(clippy::too_many_arguments)]
+fn stop_cli_merge_rebase_conflict(
+    repo: &Repo,
+    gd: &Path,
+    rm_dir: &Path,
+    head_oid: ObjectId,
+    commit_oid: ObjectId,
+    orig_commit: &Commit,
+    conflict_paths: &[String],
+    auto_tree: Option<ObjectId>,
+    messages: &mut Vec<String>,
+) -> Result<RebaseResult, CliError> {
+    let short = abbrev_oid(repo.odb(), repo.config(), &commit_oid, None);
+    let merge_msg = format_conflict_merge_msg(orig_commit.message(), conflict_paths);
+    write_merge_msg(gd, &merge_msg).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    if let Some(auto_tree) = auto_tree {
+        write_auto_merge(gd, &auto_tree).map_err(|e| map_sequencer_error(e, "rebase"))?;
+    }
+    write_pseudoref(gd, "REBASE_HEAD", &commit_oid)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    write_oid_file(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE), &head_oid)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    RebaseMergeState::write_stopped_sha(gd, &commit_oid)
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    RebaseMergeState::write_message(gd, orig_commit.message())
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+    RebaseMergeState::write_author_script(gd, &AuthorScript::from_signature(orig_commit.author()))
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+    let mut stop_text = format!("conflict {}\n", commit_oid.to_hex());
+    for p in conflict_paths {
+        stop_text.push_str(p);
+        stop_text.push('\n');
+    }
+    write_file_atomic(&rm_dir.join(RGIT_STOP_REASON_FILE), stop_text.as_bytes())
+        .map_err(|e| map_sequencer_error(e, "rebase"))?;
+
+    let autoupdate = resolve_rerere_autoupdate(repo.config(), rm_dir, None);
+    crate::cmd::merge::run_rerere_auto(repo, autoupdate)?;
+
+    messages.push(format!(
+        "error: could not apply {}... {}",
+        short,
+        orig_commit.subject()
+    ));
+    Ok(RebaseResult {
+        head: Some(head_oid),
+        stopped: true,
+        messages: std::mem::take(messages),
+    })
+}
+
 fn run_cli_merge_rebase_loop(
     repo: &mut Repo,
     strategy: &str,
@@ -2839,6 +2931,63 @@ fn run_cli_merge_rebase_loop(
 
         let result_tree = if strategy == "ours" {
             head_tree
+        } else if !crate::cmd::merge_strategy::is_builtin_strategy(strategy) {
+            let short = abbrev_oid(repo.odb(), repo.config(), &commit_oid, None);
+            let theirs_label = format!("{} ({})", short, orig_commit.subject());
+            let bases: Vec<ObjectId> = orig_commit
+                .parents()
+                .first()
+                .copied()
+                .into_iter()
+                .collect();
+            let mut custom_res = crate::cmd::merge_strategy::run_replay_strategy(
+                repo,
+                strategy,
+                strategy_opts,
+                &bases,
+                &[(commit_oid, theirs_label)],
+            )?;
+            if custom_res.status == MergeStatus::Conflicts {
+                let conflict_paths = collect_cli_rebase_conflict_paths(&custom_res);
+                messages.extend(std::mem::take(&mut custom_res.messages));
+                return stop_cli_merge_rebase_conflict(
+                    repo,
+                    &gd,
+                    &rm_dir,
+                    head_oid,
+                    commit_oid,
+                    &orig_commit,
+                    &conflict_paths,
+                    custom_res.tree,
+                    &mut messages,
+                );
+            }
+            let tree = custom_res.tree.ok_or_else(|| {
+                CliError::fatal("custom merge strategy returned clean status without tree")
+            })?;
+            let became_empty = tree == head_tree;
+            if became_empty && !orig_was_empty && !keep_empty {
+                if ask_empty {
+                    return stop_cli_merge_rebase_empty(
+                        repo,
+                        &gd,
+                        &rm_dir,
+                        head_oid,
+                        commit_oid,
+                        &orig_commit,
+                        messages,
+                    );
+                }
+                messages.push(format!(
+                    "dropping {} {} -- patch contents already upstream",
+                    commit_oid.to_hex(),
+                    orig_commit.subject()
+                ));
+                continue;
+            }
+            // The helper owns the worktree/index; adopt its staged tree directly and do
+            // not re-run an in-process merge or smudge filters here.
+            tree
         } else {
             let short = abbrev_oid(repo.odb(), repo.config(), &commit_oid, None);
             let theirs_label = format!("{} ({})", short, orig_commit.subject());
@@ -2862,63 +3011,19 @@ fn run_cli_merge_rebase_loop(
             if merge_res.status == MergeStatus::Conflicts {
                 apply_merge_to_worktree_cli(repo, &mut merge_res)?;
 
-                let mut conflict_paths: Vec<String> = Vec::new();
-                for c in &merge_res.conflicts {
-                    let s = String::from_utf8_lossy(&c.path).into_owned();
-                    if !conflict_paths.contains(&s) {
-                        conflict_paths.push(s);
-                    }
-                }
-                for p in merge_res.index.unmerged_paths() {
-                    let s = String::from_utf8_lossy(&p).into_owned();
-                    if !conflict_paths.contains(&s) {
-                        conflict_paths.push(s);
-                    }
-                }
-                conflict_paths.sort();
-
-                let merge_msg = format_conflict_merge_msg(orig_commit.message(), &conflict_paths);
-                write_merge_msg(&gd, &merge_msg).map_err(|e| map_sequencer_error(e, "rebase"))?;
-                if let Some(auto_tree) = merge_res.tree {
-                    write_auto_merge(&gd, &auto_tree)
-                        .map_err(|e| map_sequencer_error(e, "rebase"))?;
-                }
-                write_pseudoref(&gd, "REBASE_HEAD", &commit_oid)
-                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
-                write_oid_file(&rm_dir.join(RGIT_CONFLICT_HEAD_FILE), &head_oid)
-                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
-                RebaseMergeState::write_stopped_sha(&gd, &commit_oid)
-                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
-                RebaseMergeState::write_message(&gd, orig_commit.message())
-                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
-                RebaseMergeState::write_author_script(
+                let conflict_paths = collect_cli_rebase_conflict_paths(&merge_res);
+                messages.extend(std::mem::take(&mut merge_res.messages));
+                return stop_cli_merge_rebase_conflict(
+                    repo,
                     &gd,
-                    &AuthorScript::from_signature(orig_commit.author()),
-                )
-                .map_err(|e| map_sequencer_error(e, "rebase"))?;
-
-                let mut stop_text = format!("conflict {}\n", commit_oid.to_hex());
-                for p in &conflict_paths {
-                    stop_text.push_str(p);
-                    stop_text.push('\n');
-                }
-                write_file_atomic(&rm_dir.join(RGIT_STOP_REASON_FILE), stop_text.as_bytes())
-                    .map_err(|e| map_sequencer_error(e, "rebase"))?;
-
-                let autoupdate = resolve_rerere_autoupdate(repo.config(), &rm_dir, None);
-                crate::cmd::merge::run_rerere_auto(repo, autoupdate)?;
-
-                messages.extend(merge_res.messages);
-                messages.push(format!(
-                    "error: could not apply {}... {}",
-                    short,
-                    orig_commit.subject()
-                ));
-                return Ok(RebaseResult {
-                    head: Some(head_oid),
-                    stopped: true,
-                    messages,
-                });
+                    &rm_dir,
+                    head_oid,
+                    commit_oid,
+                    &orig_commit,
+                    &conflict_paths,
+                    merge_res.tree,
+                    &mut messages,
+                );
             }
 
             let tree = merge_res.tree.ok_or_else(|| {
