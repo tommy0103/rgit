@@ -11,6 +11,10 @@
 //! - Normalized diff `patch-id` computation matches `git patch-id --stable` (per-file SHA-1
 //!   over whitespace-stripped diff lines excluding `index`/`@@` headers, summed with
 //!   little-endian byte carry across files) so commits already applied upstream are skipped.
+//! - Squash/fixup chains absorb each step's message before merging so a conflict stop already
+//!   carries the full draft; `.git/rebase-merge/rgit-squash-prev` snapshots the pre-step chain so
+//!   `--skip` and a no-change `--continue` roll the dropped step (message segment and flags) back
+//!   out before finalizing.
 //! - `TodoCommand::Exec` NEVER spawns a subprocess (`Command::new` is forbidden). It invokes
 //!   the caller-provided `exec_hook` callback when present, or stops cleanly with
 //!   [`RebaseStopReason::Exec`] so the CLI/caller can run the command and resume with
@@ -68,6 +72,11 @@ const RGIT_STOP_REASON_FILE: &str = "rgit-stop-reason";
 
 /// Internal file under `.git/rebase-merge/` persisting active squash/fixup chain state.
 const RGIT_SQUASH_STATE_FILE: &str = "rgit-squash-state";
+
+/// Internal file under `.git/rebase-merge/` holding the squash chain snapshot taken before the
+/// currently stopped squash/fixup step was absorbed. `git rebase --skip` restores it so the
+/// skipped commit is rolled back out of the accumulated message draft.
+const RGIT_SQUASH_PREV_FILE: &str = "rgit-squash-prev";
 
 /// Internal marker file indicating we are currently positioned at an unborn root (`--root`
 /// without `--onto` or `reset [new root]`) before the first root commit is created.
@@ -631,22 +640,27 @@ pub fn rebase_continue_with_callbacks(
             );
             let is_merge_cmd = matches!(last_cmd, Some(TodoCommand::Merge));
 
-            if is_squash_or_fixup && (!head_already_moved || has_staged_changes) {
+            if is_squash_or_fixup && !head_already_moved && !has_staged_changes {
+                // `git reset --hard` (or an empty fixup) discarded the step's changes; Git drops
+                // the fixup/squash without touching HEAD or its message (`t3437.6`) and without
+                // retaining the dropped commit in the accumulated squash draft.
+                clear_step_state(gd)?;
+                SquashChainState::restore_prev(gd)?;
+                if !next_actionable_is_squash_or_fixup(gd)? {
+                    SquashChainState::remove(gd)?;
+                    RebaseMergeState::remove_message_squash(gd)?;
+                }
+            } else if is_squash_or_fixup && (!head_already_moved || has_staged_changes) {
                 // Fold resolved index into HEAD (amend HEAD) and continue/finalize squash chain.
                 let cur_head = head_oid.ok_or_else(|| {
                     Error::Refused("cannot squash without a previous commit".to_string())
                 })?;
                 let cur_commit = load_commit(odb, &cur_head)?;
                 let mut sq_state = SquashChainState::read(gd)?.unwrap_or_default();
-                let picked_commit = match stopped_sha {
-                    Some(oid) => Some(load_commit(odb, &oid)?),
-                    None => None,
-                };
-                if let Some(ref item) = last_done {
-                    if let Some(ref pc) = picked_commit {
-                        sq_state.absorb_step(item, pc);
-                        sq_state.write(gd)?;
-                    }
+                // A `fixup -C` interrupted by a conflict opens the message editor when the
+                // rebase resumes (Git 2.39.5 `t3437.5`).
+                if last_cmd == Some(TodoCommand::FixupC) {
+                    sq_state.needs_editor = true;
                 }
                 let next_is_squash = next_actionable_is_squash_or_fixup(gd)?;
                 let mut stop_for_reword = false;
@@ -675,6 +689,7 @@ pub fn rebase_continue_with_callbacks(
                     RebaseMergeState::append_rewritten(gd, &orig, &new_oid)?;
                 }
                 clear_step_state(gd)?;
+                SquashChainState::remove_prev(gd)?;
                 if !next_is_squash {
                     SquashChainState::remove(gd)?;
                     if !stop_for_reword {
@@ -709,6 +724,7 @@ pub fn rebase_continue_with_callbacks(
                     RebaseMergeState::append_rewritten(gd, &orig, &cur_h)?;
                 }
                 clear_step_state(gd)?;
+                SquashChainState::remove_prev(gd)?;
                 if !next_actionable_is_squash_or_fixup(gd)? {
                     SquashChainState::remove(gd)?;
                     RebaseMergeState::remove_message_squash(gd)?;
@@ -980,6 +996,12 @@ pub fn rebase_skip_with_callbacks(
     // Clear conflict/step markers for the skipped commit.
     crate::merge::clear_merge_state(repo)?;
     clear_step_state(gd)?;
+
+    // Roll the skipped step back out of the squash chain. `execute_squash_like_step` absorbs
+    // each step into the chain *before* attempting the merge so a conflict stop already has the
+    // full draft; skipping the step must restore the pre-step snapshot (message segments and
+    // `needs_editor`/`had_squash` flags), exactly like dropping it from the todo list.
+    SquashChainState::restore_prev(gd)?;
 
     // If we were in a squash chain and the next command is NOT another squash/fixup,
     // finalize the squash message if needed before resuming.
@@ -2291,6 +2313,9 @@ fn execute_pick_like_step(
         return Ok(StepOutcome { stopped: true });
     }
 
+    // The step merged cleanly; its snapshot is no longer needed by `--skip`/`--continue`.
+    SquashChainState::remove_prev(gd)?;
+
     let result_tree = merge_res
         .tree
         .ok_or_else(|| Error::Other("merge_trees returned clean status without tree".to_string()))?;
@@ -2478,8 +2503,25 @@ fn execute_squash_like_step(
     // Initialize squash chain state if not already started (e.g. edited todo starting after a pick).
     let mut sq_state = match SquashChainState::read(gd)? {
         Some(s) => s,
-        None => SquashChainState::start_with_message(head_commit.message()),
+        None => {
+            let base = maybe_apply_signoff(head_commit.message(), opts.signoff, repo)?;
+            SquashChainState::start_with_message(&base)
+        }
     };
+
+    // Record this step's message before merging so a conflict stop already has the full
+    // squash draft (`fixup -C` replaces the message, and `--signoff` is applied to the
+    // replacement message exactly like Git 2.39.5).
+    let prepared_msg = if item.command == TodoCommand::FixupC && !sq_state.had_squash {
+        maybe_apply_signoff(orig_commit.message(), opts.signoff, repo)?
+    } else {
+        orig_commit.message().to_string()
+    };
+    // Persist the pre-step chain so a conflict stop can be recovered by `--skip` (or a
+    // continue that drops the step) without retaining the skipped commit's message.
+    sq_state.write_prev(gd)?;
+    sq_state.absorb_step(item, &prepared_msg);
+    sq_state.write(gd)?;
 
     // 3-way merge of `orig_commit` onto `head_commit`.
     let parent_tree = match orig_commit.parents().first() {
@@ -2501,7 +2543,6 @@ fn execute_squash_like_step(
     if merge_res.status == MergeStatus::Conflicts {
         apply_merge_to_worktree(repo, odb, &mut merge_res)?;
         *index = merge_res.index.clone();
-        sq_state.write(gd)?;
         let conflict_paths = collect_conflict_paths(&merge_res);
         let merge_msg = format_conflict_merge_msg(orig_commit.message(), &conflict_paths);
         write_merge_msg(gd, &merge_msg)?;
@@ -2539,9 +2580,8 @@ fn execute_squash_like_step(
     apply_merge_to_worktree(repo, odb, &mut merge_res)?;
     *index = merge_res.index;
 
-    // Absorb this step into the squash chain state.
-    sq_state.absorb_step(item, &orig_commit);
-    sq_state.write(gd)?;
+    // The step merged cleanly; its pre-step snapshot is no longer needed by `--skip`.
+    SquashChainState::remove_prev(gd)?;
 
     let next_is_squash = next_actionable_is_squash_or_fixup(gd)?;
 
@@ -2554,7 +2594,13 @@ fn execute_squash_like_step(
     let mut final_msg = if next_is_squash {
         sq_state.render_clean_message()
     } else if sq_state.needs_editor {
-        let draft = sq_state.render_editor_draft();
+        let mut draft = sq_state.render_editor_draft();
+        if !sq_state.had_squash {
+            // Without an earlier `squash`, Git edits the message through the normal commit
+            // template, which leaves a blank line before its trailing comment block. Keeping
+            // that blank preserves the exact paragraph separation on strip (`t3437.3`, `.5`, `.9`).
+            draft.push('\n');
+        }
         RebaseMergeState::write_message_squash(gd, &draft)?;
         if let Some(ref mut editor) = callbacks.message_editor {
             let edited = editor(&draft)?;
@@ -3049,8 +3095,8 @@ impl SquashChainState {
         }
     }
 
-    fn absorb_step(&mut self, item: &TodoItem, commit: &Commit) {
-        let raw_msg = commit.message();
+    fn absorb_step(&mut self, item: &TodoItem, prepared_msg: &str) {
+        let raw_msg = prepared_msg;
         match item.command {
             TodoCommand::Squash => {
                 self.segments.push((false, normalize_msg_body(raw_msg)));
@@ -3061,15 +3107,16 @@ impl SquashChainState {
                 self.segments.push((true, normalize_msg_body(raw_msg)));
             }
             TodoCommand::FixupC => {
-                // Git 2.39.5 strips `amend! <subject>\n\n` header if present on fixup -C / -c!
-                let body = strip_amend_subject_line(raw_msg);
                 if !self.had_squash {
                     // Comment out all previously uncommented segments so this message replaces them.
                     for seg in &mut self.segments {
                         seg.0 = true;
                     }
                 }
-                self.segments.push((false, normalize_msg_body(&body)));
+                // The `amend! <subject>` line is retained in the editor draft but commented out
+                // (Git 2.39.5); [`Self::render_editor_draft`] / [`Self::render_clean_message`]
+                // handle that per segment.
+                self.segments.push((false, normalize_msg_body(raw_msg)));
                 if item.is_reword_flag() {
                     self.needs_editor = true;
                     self.has_fixup_c_reword = true;
@@ -3100,16 +3147,24 @@ impl SquashChainState {
             }
             if *commented {
                 for line in text.lines() {
-                    out.push_str("# ");
+                    if line.is_empty() {
+                        out.push('#');
+                    } else {
+                        out.push_str("# ");
+                        out.push_str(line);
+                    }
+                    out.push('\n');
+                }
+            } else {
+                for (line_idx, line) in text.lines().enumerate() {
+                    if line_idx == 0 && is_autosquash_subject_line(line) {
+                        out.push_str("# ");
+                    }
                     out.push_str(line);
                     out.push('\n');
                 }
-                out.push('\n');
-            } else {
-                out.push_str(text);
-                if !text.ends_with('\n') {
-                    out.push('\n');
-                }
+            }
+            if idx + 1 != count {
                 out.push('\n');
             }
         }
@@ -3119,13 +3174,14 @@ impl SquashChainState {
     /// Renders the final uncommented commit message (equivalent to stripping comments from
     /// [`render_editor_draft`]).
     fn render_clean_message(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         for (commented, text) in &self.segments {
-            if !*commented {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed);
-                }
+            if *commented {
+                continue;
+            }
+            let cleaned = clean_squash_segment_text(text);
+            if !cleaned.is_empty() {
+                parts.push(cleaned);
             }
         }
         if parts.is_empty() {
@@ -3138,7 +3194,39 @@ impl SquashChainState {
     }
 
     fn write(&self, git_dir: &Path) -> Result<()> {
-        let path = RebaseMergeState::dir(git_dir).join(RGIT_SQUASH_STATE_FILE);
+        self.write_to_path(&Self::state_path(git_dir))
+    }
+
+    fn state_path(git_dir: &Path) -> std::path::PathBuf {
+        RebaseMergeState::dir(git_dir).join(RGIT_SQUASH_STATE_FILE)
+    }
+
+    fn prev_path(git_dir: &Path) -> std::path::PathBuf {
+        RebaseMergeState::dir(git_dir).join(RGIT_SQUASH_PREV_FILE)
+    }
+
+    /// Persists this state as the snapshot of the chain *before* the current step is absorbed.
+    fn write_prev(&self, git_dir: &Path) -> Result<()> {
+        self.write_to_path(&Self::prev_path(git_dir))
+    }
+
+    /// Restores the pre-step snapshot (if any) and consumes it. Called by `--skip` and by
+    /// continue paths that drop the stopped step without committing it.
+    fn restore_prev(git_dir: &Path) -> Result<()> {
+        let path = Self::prev_path(git_dir);
+        if let Some(prev) = Self::read_from_path(&path)? {
+            prev.write(git_dir)?;
+        }
+        remove_file_if_exists(&path)?;
+        Ok(())
+    }
+
+    fn remove_prev(git_dir: &Path) -> Result<()> {
+        remove_file_if_exists(&Self::prev_path(git_dir))?;
+        Ok(())
+    }
+
+    fn write_to_path(&self, path: &Path) -> Result<()> {
         let mut out = format!(
             "{} {} {}\n",
             if self.needs_editor { 1 } else { 0 },
@@ -3159,8 +3247,11 @@ impl SquashChainState {
     }
 
     fn read(git_dir: &Path) -> Result<Option<Self>> {
-        let path = RebaseMergeState::dir(git_dir).join(RGIT_SQUASH_STATE_FILE);
-        let Some(text) = read_optional_string(&path)? else {
+        Self::read_from_path(&Self::state_path(git_dir))
+    }
+
+    fn read_from_path(path: &Path) -> Result<Option<Self>> {
+        let Some(text) = read_optional_string(path)? else {
             return Ok(None);
         };
         let bytes = text.as_bytes();
@@ -3204,32 +3295,34 @@ impl SquashChainState {
     }
 
     fn remove(git_dir: &Path) -> Result<()> {
-        remove_file_if_exists(&RebaseMergeState::dir(git_dir).join(RGIT_SQUASH_STATE_FILE))?;
+        remove_file_if_exists(&Self::state_path(git_dir))?;
         Ok(())
     }
 }
 
-/// Strips a leading `amend! <subject>` line + separating blank lines if present (matching
-/// Git 2.39.5 `fixup -C` / `amend!` commit message handling verified in Probes 5, 6, 7).
-fn strip_amend_subject_line(msg: &str) -> String {
-    let mut lines = msg.lines();
-    let Some(first) = lines.next() else {
-        return String::new();
-    };
-    if !first.starts_with("amend! ") {
-        return msg.to_string();
+/// True for a commit subject line Git marks as an autosquash directive
+/// (`fixup!`, `squash!`, `amend!`).
+fn is_autosquash_subject_line(line: &str) -> bool {
+    line.starts_with("fixup! ") || line.starts_with("squash! ") || line.starts_with("amend! ")
+}
+
+/// Strips comment-marked autosquash subject lines and surrounding blank lines from one
+/// squash-chain segment when producing the final (non-editor) message.
+fn clean_squash_segment_text(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines
+        .first()
+        .is_some_and(|line| is_autosquash_subject_line(line))
+    {
+        lines.remove(0);
     }
-    let rest: Vec<&str> = lines.collect();
-    let start = rest
-        .iter()
-        .position(|l| !l.trim().is_empty())
-        .unwrap_or(rest.len());
-    if start >= rest.len() {
-        return String::new();
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
     }
-    let mut out = rest[start..].join("\n");
-    out.push('\n');
-    out
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 fn normalize_msg_body(msg: &str) -> String {
@@ -3252,7 +3345,10 @@ fn finalize_squash_message(
     callbacks: &mut RebaseCallbacks<'_>,
 ) -> Result<(String, bool)> {
     if sq_state.needs_editor {
-        let draft = sq_state.render_editor_draft();
+        let mut draft = sq_state.render_editor_draft();
+        if !sq_state.had_squash {
+            draft.push('\n');
+        }
         RebaseMergeState::write_message_squash(git_dir, &draft)?;
         if let Some(ref mut editor) = callbacks.message_editor {
             let edited = editor(&draft)?;
@@ -5012,12 +5108,14 @@ mod tests {
         let c6 = r.commit_files(&[("b.txt", "2\n")], "squash! second");
 
         let mut captured_todo = String::new();
+        let mut captured_draft = String::new();
         let mut cb = RebaseCallbacks::new()
             .with_todo_editor(|todo| {
                 captured_todo = todo.to_string();
                 Ok(todo.to_string())
             })
             .with_message_editor(|draft| {
+                captured_draft = draft.to_string();
                 // Keep clean combined message for squash! second.
                 Ok(strip_merge_msg_comments(draft, '#'))
             });
@@ -5056,10 +5154,54 @@ mod tests {
         let new_c1 = load_commit(&r.odb, &new_c2.parents()[0]).unwrap();
         assert_eq!(new_c1.parents(), &[base]);
         assert_eq!(new_c1.message(), "first feature amended\n\nDetailed body\n");
-        assert!(new_c2.message().contains("second feature"));
-        assert!(new_c2.message().contains("squash! second"));
+        // Git comments out the `squash! <subject>` directive in the editor draft and drops it
+        // from the clean message, leaving only the target pick's message (`t3437`).
+        assert!(captured_draft.contains("# squash! second"));
+        assert_eq!(new_c2.message(), "second feature\n");
         assert_eq!(r.read_file("a.txt"), "4\n");
         assert_eq!(r.read_file("b.txt"), "2\n");
+    }
+
+    #[test]
+    fn skip_conflicting_squash_rolls_back_absorbed_message() {
+        let mut r = TestRepo::new("skip-squash");
+        let _base = r.commit_files(&[("f.txt", "base\n")], "base");
+        r.checkout_new_branch("feat");
+        let c1 = r.commit_files(&[("a.txt", "1\n")], "feat 1");
+        let c2 = r.commit_files(&[("f.txt", "feat2\n")], "feat 2");
+        r.checkout_branch("main");
+        let m1 = r.commit_files(&[("f.txt", "main1\n")], "main 1");
+        r.checkout_branch("feat");
+
+        let todo = format!("pick {}\nsquash {}\n", c1.to_hex(), c2.to_hex());
+        let mut cb = RebaseCallbacks::new().with_todo_editor(move |_| Ok(todo.clone()));
+        let res = rebase_with_callbacks(
+            &r.repo,
+            &r.odb,
+            &r.refs,
+            &mut r.index,
+            &RebaseOptions {
+                upstream: Some(m1),
+                interactive: true,
+                ..Default::default()
+            },
+            &mut cb,
+        )
+        .unwrap();
+        assert!(res.stopped);
+        drop(cb);
+
+        // `--skip` must roll the absorbed squash segment back out of the chain and must not
+        // invoke the message editor (Git 2.39.5 completes with the preceding pick's message).
+        let mut skip_cb = RebaseCallbacks::new()
+            .with_message_editor(|_| Err(Error::Refused("editor must not run".to_string())));
+        let skipped =
+            rebase_skip_with_callbacks(&r.repo, &r.odb, &r.refs, &mut r.index, &mut skip_cb)
+                .unwrap();
+        assert!(!skipped.stopped);
+        let tip = skipped.head.unwrap();
+        assert_eq!(r.history_subjects(tip), vec!["feat 1", "main 1", "base"]);
+        assert_eq!(load_commit(&r.odb, &tip).unwrap().message(), "feat 1\n");
     }
 
     #[test]

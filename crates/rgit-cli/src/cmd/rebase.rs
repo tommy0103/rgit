@@ -24,7 +24,7 @@ use crate::cmd::diff::{render_tree_diff, DiffCliOpts};
 use crate::cmd::merge_ort::{
     apply_merge_to_worktree_cli, merge_trees_cli, parse_cli_merge_opts,
 };
-use crate::cmd::exec::{edit_text, edit_text_in_context, EditorContext};
+use crate::cmd::exec::{edit_text, edit_text_in_context, run_shell_line, EditorContext};
 use crate::cmd::merge_rename::MergeRenameConfig;
 use crate::cmd::sequencer::{
     append_signoff_line, config_bool, empty_tree_id, expand_dash_rev, find_range_dots,
@@ -53,6 +53,7 @@ use rgit_merge_rebase::{
 use rgit_object::{Commit, ObjectId, ObjectKind, Signature, Tree};
 use rgit_odb_pack::Odb;
 use rgit_refs_config::{Config, Head, IgnoreStack, RefName};
+use rgit_transport::{ProgramEnv, ProgramIo};
 use rgit_revwalk_diff::{
     diff_trees, fork_point, format_unified, is_ancestor, merge_base_all, DiffOptions,
     Order, RevWalk,
@@ -63,8 +64,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::thread;
-use std::time::Duration;
 
 /// Options passed from [`crate::cmd::pull`]'s `pull --rebase` into [`rebase_after_fetch`].
 #[derive(Clone, Debug, Default)]
@@ -1934,7 +1933,10 @@ fn execute_rebase_start_with_prestash(
             });
         }
         if let Some(wt) = work_tree_for_exec {
-            callbacks = callbacks.with_exec_hook(move |cmd| Ok(run_builtin_exec_cmd(&wt, cmd)));
+            callbacks = callbacks.with_exec_hook(move |cmd| {
+                run_rebase_exec_command(&wt, cmd)
+                    .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+            });
         }
 
         rebase_with_callbacks(
@@ -3202,7 +3204,10 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
                 });
             }
             if let Some(wt) = work_tree_for_exec {
-                callbacks = callbacks.with_exec_hook(move |cmd| Ok(run_builtin_exec_cmd(&wt, cmd)));
+                callbacks = callbacks.with_exec_hook(move |cmd| {
+                    run_rebase_exec_command(&wt, cmd)
+                        .map_err(|e| rgit_merge_rebase::Error::Refused(e.message))
+                });
             }
             let mut index = repo.index()?;
             if ctrl == RebaseControl::Continue {
@@ -3281,99 +3286,25 @@ fn handle_rebase_control(repo: &mut Repo, ctrl: RebaseControl) -> Result<i32, Cl
     }
 }
 
-/// Pure-Rust handler for common built-in `rebase --exec <cmd>` commands without spawning subprocesses.
-fn run_builtin_exec_cmd(work_tree: &Path, raw_cmd: &str) -> bool {
-    let trimmed = raw_cmd.trim();
-    if trimmed.is_empty() || trimmed == "true" || trimmed == ":" {
-        return true;
+/// Runs a `rebase --exec <cmd>` shell line from the worktree top.
+///
+/// Git runs exec commands with the caller's environment, but never injects `GIT_DIR` or
+/// `GIT_WORK_TREE` (they stay absent unless the user set them, matching `t3409`). The shell
+/// line is parsed by `/bin/sh`, so pipelines, redirections and variable expansion behave
+/// exactly as in Git.
+fn run_rebase_exec_command(work_tree: &Path, raw_cmd: &str) -> Result<bool, CliError> {
+    if raw_cmd.trim().is_empty() {
+        return Ok(true);
     }
-    if trimmed == "false" {
-        return false;
-    }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.is_empty() {
-        return true;
-    }
-    match parts[0] {
-        "true" | ":" => true,
-        "false" => false,
-        "sleep" => {
-            if let Some(secs_s) = parts.get(1) {
-                if let Ok(secs) = secs_s.parse::<f64>() {
-                    if secs >= 0.0 && secs <= 30.0 {
-                        thread::sleep(Duration::from_secs_f64(secs));
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        "touch" => {
-            let mut ok = true;
-            for arg in &parts[1..] {
-                if arg.starts_with('-') {
-                    continue;
-                }
-                let path = work_tree.join(arg);
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&path)
-                    .is_err()
-                {
-                    ok = false;
-                }
-            }
-            ok
-        }
-        "rm" => {
-            let mut force = false;
-            let mut ok = true;
-            for arg in &parts[1..] {
-                if *arg == "-f" || *arg == "-rf" || *arg == "-fr" {
-                    force = true;
-                    continue;
-                }
-                if arg.starts_with('-') {
-                    continue;
-                }
-                let path = work_tree.join(arg);
-                let res = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                if res.is_err() && !force {
-                    ok = false;
-                }
-            }
-            ok
-        }
-        "mkdir" => {
-            let mut ok = true;
-            for arg in &parts[1..] {
-                if arg.starts_with('-') {
-                    continue;
-                }
-                if fs::create_dir_all(work_tree.join(arg)).is_err() {
-                    ok = false;
-                }
-            }
-            ok
-        }
-        "test" => match parts.as_slice() {
-            ["test", "-f", p] => work_tree.join(p).is_file(),
-            ["test", "-d", p] => work_tree.join(p).is_dir(),
-            ["test", "-e", p] => work_tree.join(p).exists(),
-            ["test", "!", "-f", p] => !work_tree.join(p).is_file(),
-            ["test", "!", "-e", p] => !work_tree.join(p).exists(),
-            _ => false,
-        },
-        _ => false,
-    }
+    eprintln!("Executing: {}", raw_cmd);
+    let code = run_shell_line(
+        raw_cmd,
+        &[],
+        Some(work_tree),
+        &ProgramEnv::default(),
+        ProgramIo::INHERIT,
+    )?;
+    Ok(code == 0)
 }
 
 /// Validates `.git/rebase-merge/author-script` before `rebase --continue` (`t3438`):

@@ -23,7 +23,11 @@ The engine is split into deep, independently testable crates:
 - `crates/rgit-merge-rebase` — `ort` merge engine, sequencer (cherry-pick/revert/rebase), reset,
   branch/tag, stash. Rebase reuses the original commit object for an unchanged `pick`/`edit`
   that lands on its original parent (unless `--force-rebase`), matching Git's identity-preserving
-  fast path (notably `rebase --keep-base`).
+  fast path (notably `rebase --keep-base`). Squash/fixup chains absorb each step's message before
+  merging, so a conflict stop already carries the full draft; autosquash directive subjects
+  (`fixup!`/`squash!`/`amend!`) are commented out in editor drafts and stripped from clean
+  messages, matching Git 2.39.5 message composition. A pre-step chain snapshot lets `--skip`
+  (and a no-change `--continue`) drop the stopped commit without retaining its message segment.
 - `crates/rgit-transport` — pkt-line/sideband framing, protocol v1/v2 servers, and local/HTTP/SSH
   transports.
 - `crates/rgit-cli` — dispatcher, global options, and command wiring.
@@ -39,6 +43,9 @@ through the single subprocess boundary in `crates/rgit-transport/src/ssh.rs`:
 - `run_shell` — Git `prepare_shell_cmd()` semantics: `<command> "$@"`, so extra arguments are
   always distinct argv entries.
 - `ProgramEnv` / `ProgramIo` — variable set/remove overrides and inherit/null stdio.
+- `rebase --exec` runs its shell line through `cmd::exec::run_shell_line` from the worktree top
+  with the ambient environment (no injected `GIT_DIR`/`GIT_WORK_TREE`), so pipelines,
+  redirections, and variable expansion behave exactly as in Git.
 
 `crates/rgit-cli/src/cmd/exec.rs` is the deep CLI facade on top of that boundary (editor
 resolution, hook lookup/execution, `GIT_PREFIX` propagation, `ENOEXEC` shell fallback). Git

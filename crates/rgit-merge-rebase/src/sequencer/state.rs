@@ -237,19 +237,30 @@ pub fn format_conflict_merge_msg<S: AsRef<str>>(message: &str, conflict_paths: &
     out
 }
 
-/// Strips comment lines (starting with `comment_char`) and trailing blank lines from a commit
+/// Strips comment lines (starting with `comment_char`) and surrounding blank lines from a commit
 /// message (e.g. cleaning `MERGE_MSG` on `--continue`), preserving a single trailing `\n` when
 /// non-empty.
+///
+/// Matches Git's `strbuf_stripspace`: runs of blank lines collapse to a single blank paragraph
+/// separator, which is required for Git-exact squash-chain messages where the comment headers
+/// contribute extra blank lines between segments.
 pub fn strip_merge_msg_comments(message: &str, comment_char: char) -> String {
-    let mut kept: Vec<&str> = message
-        .lines()
-        .filter(|line| !line.starts_with(comment_char))
-        .collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for line in message.lines() {
+        if line.starts_with(comment_char) {
+            continue;
+        }
+        if line.trim().is_empty() {
+            if kept.is_empty() || kept.last().is_some_and(|l| l.trim().is_empty()) {
+                continue;
+            }
+            kept.push("");
+        } else {
+            kept.push(line);
+        }
+    }
     while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
-    }
-    while kept.first().is_some_and(|l| l.trim().is_empty()) {
-        kept.remove(0);
     }
     if kept.is_empty() {
         String::new()
