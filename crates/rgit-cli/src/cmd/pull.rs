@@ -18,15 +18,30 @@
 //!   instead of duplicating commit or worktree logic here.
 //! - [`crate::cmd::transport`] keeps the shared transfer foundation and only
 //!   delegates the `"pull"` command name to [`cmd_pull`].
+//!
+//! ## Pull-only safety layers
+//! - [`PullRemotePlan`] resolves the remote/refspec pair and emits Git's early
+//!   diagnostics (detached HEAD, missing tracking config, explicit non-default
+//!   remote without a branch, `--all --dry-run`) before any transfer.
+//! - [`PullHeadGuard`] snapshots `HEAD` (oid, refname, unborn) before fetch and
+//!   reconciles what the fetch did to the current branch: it safely materializes
+//!   a branch created in a void repository and fast-forwards an existing branch
+//!   whose head the fetch advanced (warning + `Cannot fast-forward your working
+//!   tree` on collision), without duplicating checkout/index primitives.
+//! - The guard reuses [`checkout_tree`] in safe mode and only adds preflight
+//!   protection for staged collisions and octopus merge heads; worktree
+//!   materialization and index writing remain owned by `rgit-index-worktree`.
 
-use crate::cli_util::CliError;
+use crate::cli_util::{peel_to_tree, CliError};
 use crate::cmd::fetch::run_single_fetch;
+use crate::cmd::index::flatten_tree;
 use crate::cmd::merge::{merge_after_fetch, PullMergeOpts};
 use crate::cmd::rebase::{rebase_after_fetch, PullRebaseOpts};
 use crate::cmd::transport::current_branch_short;
 use crate::global::GlobalOpts;
 use crate::repo::Repo;
 use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteOptions};
+use rgit_object::ObjectId;
 use rgit_refs_config::{Head, RefName};
 use rgit_transport::{FetchOptions, Remote};
 
@@ -53,6 +68,298 @@ fn parse_rebase_mode(val: &str) -> Result<PullRebaseMode, CliError> {
             "Invalid value for pull.rebase: {}",
             other
         ))),
+    }
+}
+
+fn no_tracking_error() -> CliError {
+    CliError::new(
+        1,
+        "There is no tracking information for the current branch.\nPlease specify which branch you want to merge with.",
+    )
+}
+
+fn not_on_branch_error() -> CliError {
+    CliError::fatal(
+        "You are not currently on a branch.\nPlease specify which branch you want to merge with.",
+    )
+}
+
+/// Resolved remote/refspec pair plus the early Git diagnostics that depend on
+/// the current branch's tracking configuration.
+///
+/// This layer deliberately stops at *choosing* the fetch source: the actual
+/// fetch planning, refspec expansion, `FETCH_HEAD` writing, and transfer stay in
+/// [`crate::cmd::fetch`].
+#[derive(Clone, Debug)]
+struct PullRemotePlan {
+    /// Named remote or legacy path/URL passed to [`run_single_fetch`].
+    remote_name: String,
+    /// Explicit merge refspecs from the command line (empty for configured upstream).
+    refspecs: Vec<String>,
+    /// `pull --all` fetches every remote and then merges the configured upstream.
+    all: bool,
+}
+
+impl PullRemotePlan {
+    fn resolve(
+        repo: &Repo,
+        inv: &PullInvocation,
+        cur_branch: Option<&str>,
+    ) -> Result<Self, CliError> {
+        if inv.all {
+            // `--all --dry-run` short-circuits before merge, so Git does not
+            // require tracking information for the current branch.
+            if inv.dry_run {
+                let remote_name = cur_branch
+                    .and_then(|br| repo.config().get(&format!("branch.{}.remote", br)))
+                    .unwrap_or_default();
+                return Ok(PullRemotePlan {
+                    remote_name,
+                    refspecs: Vec::new(),
+                    all: true,
+                });
+            }
+            let Some(br) = cur_branch else {
+                return Err(not_on_branch_error());
+            };
+            let branch_remote = repo.config().get(&format!("branch.{}.remote", br));
+            let branch_merge = repo.config().get(&format!("branch.{}.merge", br));
+            let (Some(remote), Some(_)) = (branch_remote, branch_merge) else {
+                return Err(no_tracking_error());
+            };
+            return Ok(PullRemotePlan {
+                remote_name: remote,
+                refspecs: Vec::new(),
+                all: true,
+            });
+        }
+
+        if let Some(first) = inv.positionals.first() {
+            let refspecs = inv.positionals[1..].to_vec();
+            // A bare named remote with no branch and no tracking relationship to
+            // the current branch is ambiguous; Git refuses before merging.
+            if refspecs.is_empty() && Remote::from_config(repo.config(), first)?.is_some() {
+                let branch_remote = cur_branch
+                    .and_then(|br| repo.config().get(&format!("branch.{}.remote", br)));
+                let branch_merge = cur_branch
+                    .and_then(|br| repo.config().get(&format!("branch.{}.merge", br)));
+                if branch_remote.as_deref() != Some(first.as_str()) || branch_merge.is_none() {
+                    return Err(CliError::fatal(format!(
+                        "You asked to pull from the remote '{}', but did not specify\na branch. Because this is not the default configured remote\nfor your current branch, you must specify a branch on the command line.",
+                        first
+                    )));
+                }
+            }
+            return Ok(PullRemotePlan {
+                remote_name: first.clone(),
+                refspecs,
+                all: false,
+            });
+        }
+
+        let Some(br) = cur_branch else {
+            return Err(not_on_branch_error());
+        };
+        let branch_remote = repo.config().get(&format!("branch.{}.remote", br));
+        let branch_merge = repo.config().get(&format!("branch.{}.merge", br));
+        let (Some(remote), Some(_)) = (branch_remote, branch_merge) else {
+            return Err(no_tracking_error());
+        };
+        Ok(PullRemotePlan {
+            remote_name: remote,
+            refspecs: Vec::new(),
+            all: false,
+        })
+    }
+}
+
+/// Pre-fetch snapshot of the current branch, used to reconcile fetch-side
+/// branch updates with the index/worktree afterwards.
+#[derive(Clone, Debug)]
+struct PullHeadGuard {
+    head_oid: Option<ObjectId>,
+    head_refname: Option<String>,
+    unborn: bool,
+}
+
+impl PullHeadGuard {
+    fn capture(repo: &Repo) -> Result<Self, CliError> {
+        let head = repo.refs().read_head()?;
+        Ok(match head {
+            Head::Unborn { refname } => PullHeadGuard {
+                head_oid: None,
+                head_refname: Some(refname),
+                unborn: true,
+            },
+            Head::Attached { refname, id } => PullHeadGuard {
+                head_oid: Some(id),
+                head_refname: Some(refname),
+                unborn: false,
+            },
+            Head::Detached { id } => PullHeadGuard {
+                head_oid: Some(id),
+                head_refname: None,
+                unborn: false,
+            },
+        })
+    }
+
+    /// Reconciles `HEAD` after fetch.
+    ///
+    /// Returns `Some(exit_code)` when the fetch itself already advanced the
+    /// current branch (or created it in a void repository) and the working tree
+    /// has been materialized here. Returns `None` when normal merge/rebase
+    /// composition must continue.
+    fn reconcile_after_fetch(
+        &self,
+        repo: &Repo,
+        merge_entries: &[(ObjectId, String)],
+        reflog_action: &str,
+    ) -> Result<Option<i32>, CliError> {
+        let post = PullHeadGuard::capture(repo)?;
+
+        if self.unborn {
+            // Git refuses octopus pulls into a void repository before touching
+            // the worktree, even when the fetch itself succeeded.
+            if merge_entries.len() > 1 {
+                return Err(CliError::fatal(
+                    "Cannot merge multiple branches into empty head.",
+                ));
+            }
+            if let Some(target) = post.head_oid {
+                // `pull . main:main` lets the fetch create the branch; there is
+                // no pre-fetch tree to protect against, only staged collisions.
+                void_materialize(repo, &target, self.head_refname.as_deref(), None)?;
+                return Ok(Some(0));
+            }
+            let Some((target, _)) = merge_entries.first() else {
+                return Ok(None);
+            };
+            void_materialize(
+                repo,
+                target,
+                self.head_refname.as_deref(),
+                Some(reflog_action),
+            )?;
+            return Ok(Some(0));
+        }
+
+        let (Some(old), Some(new)) = (self.head_oid, post.head_oid) else {
+            return Ok(None);
+        };
+        if old == new || self.head_refname != post.head_refname {
+            return Ok(None);
+        }
+
+        // The fetch moved the branch HEAD out from under us. Git warns, then
+        // fast-forwards the index/worktree from the old commit to the new one.
+        eprintln!("warning: fetch updated the current branch head.");
+        eprintln!("fast-forwarding your working tree from");
+        eprintln!("commit {}.", old.to_hex());
+        let mut index = repo.index()?;
+        let opts = CheckoutTreeOptions::safe();
+        match checkout_tree(repo.paths(), repo.odb(), &mut index, Some(&old), &new, &opts) {
+            Ok(_) => {
+                index.write(repo.index_path(), &IndexWriteOptions::default())?;
+                Ok(Some(0))
+            }
+            Err(err) => Err(CliError::fatal(format!(
+                "Cannot fast-forward your working tree.\nAfter making sure that you saved anything precious from\n$ git diff {}\noutput, run\n$ git reset --hard\nto recover.\n{}",
+                old.to_hex(),
+                err
+            ))),
+        }
+    }
+}
+
+/// Rejects staged paths that the would-be checkout target would overwrite.
+///
+/// Pure staged additions are preserved by [`checkout_tree`]'s safe/unborn path;
+/// only entries whose blob or mode differs from the target tree are collisions.
+fn staged_void_collisions(
+    repo: &Repo,
+    index: &Index,
+    target: &ObjectId,
+) -> Result<Vec<String>, CliError> {
+    let target_tree = peel_to_tree(repo.odb(), target)?;
+    let target_map = flatten_tree(repo.odb(), &target_tree)?;
+    let mut collisions = Vec::new();
+    for entry in index.entries() {
+        if entry.stage() != 0 {
+            continue;
+        }
+        if let Some((mode, oid)) = target_map.get(entry.path()) {
+            if *mode != entry.mode() || *oid != *entry.id() {
+                collisions.push(String::from_utf8_lossy(entry.path()).into_owned());
+            }
+        }
+    }
+    Ok(collisions)
+}
+
+fn staged_collision_error(paths: &[String]) -> CliError {
+    let mut message =
+        String::from("error: Your local changes to the following files would be overwritten by merge:\n");
+    for path in paths {
+        message.push_str(&format!("\t{}\n", path));
+    }
+    message.push_str("Please commit your changes or stash them before you merge.\nAborting");
+    CliError::fatal(message)
+}
+
+/// Safely materializes `target` into an unborn worktree while preserving staged
+/// additions and refusing staged collisions/untracked overwrites.
+///
+/// When `reflog_action` is `Some`, the still-unborn branch is created after the
+/// safe checkout succeeds; when it is `None` the fetch already created it.
+fn void_materialize(
+    repo: &Repo,
+    target: &ObjectId,
+    head_refname: Option<&str>,
+    reflog_action: Option<&str>,
+) -> Result<(), CliError> {
+    let index = repo.index()?;
+    let collisions = staged_void_collisions(repo, &index, target)?;
+    if !collisions.is_empty() {
+        return Err(staged_collision_error(&collisions));
+    }
+
+    let mut next_index = index;
+    let opts = CheckoutTreeOptions::safe();
+    checkout_tree(
+        repo.paths(),
+        repo.odb(),
+        &mut next_index,
+        None,
+        target,
+        &opts,
+    )
+    .map_err(|err| CliError::fatal(err.to_string()))?;
+
+    if let (Some(action), Some(refname)) = (reflog_action, head_refname) {
+        let refname = RefName::new(refname)?;
+        repo.refs().update_no_deref(
+            &refname,
+            target,
+            None,
+            Some(&format!("{}: Fast-forward", action)),
+        )?;
+    }
+    next_index.write(repo.index_path(), &IndexWriteOptions::default())?;
+    Ok(())
+}
+
+fn no_merge_candidate_error(refspecs: &[String]) -> CliError {
+    if refspecs.iter().any(|spec| spec.contains('*')) {
+        CliError::new(
+            1,
+            "There are no candidates for merging among the refs that you just fetched.\nGenerally this means that you provided a wildcard refspec which had no\nmatches on the remote end.",
+        )
+    } else {
+        CliError::new(
+            1,
+            "Your configuration specifies to merge with a ref from the remote, but no such ref was fetched.",
+        )
     }
 }
 
@@ -453,13 +760,6 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         return Err(CliError::fatal("this operation must be run in a work tree"));
     }
 
-    // Refuse pull if an unfinished merge or cherry-pick is active.
-    if repo.paths().git_dir().join("MERGE_HEAD").exists() {
-        return Err(CliError::fatal(
-            "You have not concluded your merge (MERGE_HEAD exists).",
-        ));
-    }
-
     let inv = PullInvocation::parse(args)?;
 
     // Resolve rebase mode from CLI > `branch.<cur>.rebase` > `pull.rebase` > False.
@@ -487,6 +787,32 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         }
     }
 
+    // Preflight the index before the MERGE_HEAD guard so unresolved conflicts
+    // report Git's "Pulling is not possible" message first (t5520 #17).
+    let preflight_index = repo.index()?;
+    if preflight_index.has_conflicts() {
+        return Err(CliError::fatal(
+            "Pulling is not possible because you have unmerged files.\nFix them up in the work tree, and then use 'git add/rm <file>'\nas appropriate to mark resolution and make a commit.",
+        ));
+    }
+    if repo.paths().git_dir().join("MERGE_HEAD").exists() {
+        return Err(CliError::fatal(
+            "You have not concluded your merge (MERGE_HEAD exists).",
+        ));
+    }
+
+    let head_guard = PullHeadGuard::capture(&repo)?;
+    // A rebase cannot start from an unborn branch that already has staged
+    // content; Git refuses before fetching so the index stays untouched.
+    if head_guard.unborn
+        && rebase_mode != PullRebaseMode::False
+        && !preflight_index.entries().is_empty()
+    {
+        return Err(CliError::fatal(
+            "Updating an unborn branch with changes added to the index.",
+        ));
+    }
+
     // Resolve FF policy from CLI > `pull.ff`.
     let pull_ff_cfg = repo.config().get("pull.ff");
     let (ff_only, no_ff) = if inv.ff_only {
@@ -508,27 +834,8 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         || inv.ff.is_some()
         || pull_ff_cfg.is_some();
 
-    // Determine remote & fetch refspecs.
-    let (remote_name, refspecs): (String, Vec<String>) = if let Some(first) = inv.positionals.first() {
-        (first.clone(), inv.positionals[1..].to_vec())
-    } else {
-        let Some(ref br) = cur_branch else {
-            return Err(CliError::fatal(
-                "You are not currently on a branch.\nPlease specify which branch you want to merge with.",
-            ));
-        };
-        let branch_remote = repo.config().get(&format!("branch.{}.remote", br));
-        let branch_merge = repo.config().get(&format!("branch.{}.merge", br));
-        if branch_remote.is_none() || branch_merge.is_none() {
-            return Err(CliError::new(
-                1,
-                format!(
-                    "There is no tracking information for the current branch.\nPlease specify which branch you want to merge with."
-                ),
-            ));
-        }
-        (branch_remote.unwrap(), Vec::new())
-    };
+    // Resolve remote/refspec plus early tracking diagnostics before any transfer.
+    let plan = PullRemotePlan::resolve(&repo, &inv, cur_branch.as_deref())?;
 
     // Step 1: Perform fetch.
     let fopts = FetchOptions {
@@ -542,7 +849,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         protocol: crate::cmd::transport::protocol_from_config(repo.config()),
     };
 
-    if inv.all {
+    if plan.all {
         let remotes = Remote::list_all(repo.config())?;
         let mut first = true;
         for rem in remotes {
@@ -565,8 +872,8 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     } else {
         run_single_fetch(
             &repo,
-            &remote_name,
-            &refspecs,
+            &plan.remote_name,
+            &plan.refspecs,
             &fopts,
             inv.no_tags,
             &[],
@@ -590,34 +897,19 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
     // Step 2: Determine merge target from FETCH_HEAD.
     let merge_entries =
         crate::cmd::fetch::parse_fetch_head_for_merge(repo.paths().git_dir())?;
-    let Some((fetch_head_oid, fetch_desc)) = merge_entries.first().cloned() else {
-        return Err(CliError::new(
-            1,
-            "Your configuration specifies to merge with a ref from the remote, but no such ref was fetched.",
-        ));
-    };
 
-    // Special case: Unborn HEAD (pulling into an empty repository) fast-forwards directly.
-    if let Head::Unborn { refname } = repo.refs().read_head()? {
-        let r = RefName::new(&refname)?;
-        repo.refs().update_no_deref(
-            &r,
-            &fetch_head_oid,
-            None,
-            Some(&format!("{}: Fast-forward", inv.reflog_action)),
-        )?;
-        let mut index = Index::new();
-        checkout_tree(
-            repo.paths(),
-            repo.odb(),
-            &mut index,
-            None,
-            &fetch_head_oid,
-            &CheckoutTreeOptions::forced(),
-        )?;
-        index.write(repo.index_path(), &IndexWriteOptions::default())?;
-        return Ok(0);
+    // A fetch that moves the current branch (explicit `src:dst` refspec, including
+    // `main:main` into a void repository) has already advanced HEAD. Reconcile the
+    // index/worktree safely before normal merge composition.
+    if let Some(code) =
+        head_guard.reconcile_after_fetch(&repo, &merge_entries, &inv.reflog_action)?
+    {
+        return Ok(code);
     }
+
+    let Some((fetch_head_oid, fetch_desc)) = merge_entries.first().cloned() else {
+        return Err(no_merge_candidate_error(&plan.refspecs));
+    };
 
     // Git 2.39.5 requires an explicit reconcile mode (`--rebase`/`--no-rebase`/`--ff`/
     // `--no-ff`/`--ff-only`/`pull.rebase`/`branch.<cur>.rebase`/`pull.ff`) whenever `HEAD`
@@ -761,5 +1053,310 @@ mod tests {
 
         let rebase = PullInvocation::parse(&s(&["--rebase", ".", "ff"])).unwrap();
         assert_eq!(rebase.reflog_action, "pull --rebase . ff");
+    }
+
+    // ---------------------------------------------------------------------
+    // Pull safety-layer integration tests (temp repositories, no process spawn)
+    // ---------------------------------------------------------------------
+
+    use rgit_index_worktree::{EntryFlags, IndexEntry, StatData};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_repo(tag: &str) -> (TempDir, GlobalOpts, PathBuf) {
+        let n = TEST_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rgit-cli-pull-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let gd = root.join(".git");
+        fs::create_dir_all(gd.join("objects/pack")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[user]\n\tname = Test User\n\temail = test@example.com\n",
+        )
+        .unwrap();
+        let opts = GlobalOpts {
+            git_dir: Some(gd),
+            work_tree: Some(root.clone()),
+            ..GlobalOpts::default()
+        };
+        (TempDir(root.clone()), opts, root)
+    }
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn commit_file(opts: &GlobalOpts, root: &Path, path: &str, content: &str, msg: &str) -> ObjectId {
+        let full = root.join(path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, content).unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(opts, "add", &v(&[path])).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::cmd::worktree::run(opts, "commit", &v(&["-m", msg])).unwrap(),
+            0
+        );
+        Repo::open(opts)
+            .unwrap()
+            .refs()
+            .resolve("HEAD")
+            .unwrap()
+            .unwrap()
+    }
+
+    fn reset_to_unborn(root: &Path) {
+        for path in [
+            ".git/refs/heads/main",
+            ".git/index",
+            ".git/FETCH_HEAD",
+        ] {
+            let _ = fs::remove_file(root.join(path));
+        }
+        for path in ["file", "newfile"] {
+            let _ = fs::remove_file(root.join(path));
+        }
+    }
+
+    #[test]
+    fn void_checkout_preserves_new_staged_files() {
+        let (_tmp, opts, root) = make_test_repo("void-staged-new");
+        let target = commit_file(&opts, &root, "file", "target\n", "target");
+        reset_to_unborn(&root);
+
+        fs::write(root.join("newfile"), "staged new\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["newfile"])).unwrap(),
+            0
+        );
+
+        let repo = Repo::open(&opts).unwrap();
+        void_materialize(&repo, &target, Some("refs/heads/main"), Some("pull")).unwrap();
+
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "target\n");
+        assert_eq!(
+            fs::read_to_string(root.join("newfile")).unwrap(),
+            "staged new\n"
+        );
+        let repo = Repo::open(&opts).unwrap();
+        let index = repo.index().unwrap();
+        assert!(index.get(b"newfile", 0).is_some());
+        assert!(index.get(b"file", 0).is_some());
+        assert_eq!(repo.refs().resolve("HEAD").unwrap(), Some(target));
+    }
+
+    #[test]
+    fn void_checkout_rejects_staged_collision_and_untracked_overwrite() {
+        let (_tmp, opts, root) = make_test_repo("void-collision");
+        let target = commit_file(&opts, &root, "file", "target\n", "target");
+
+        // Staged collision: the index blob differs from the fetched tree.
+        reset_to_unborn(&root);
+        fs::write(root.join("file"), "alternate\n").unwrap();
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "add", &v(&["file"])).unwrap(),
+            0
+        );
+        let repo = Repo::open(&opts).unwrap();
+        let err =
+            void_materialize(&repo, &target, Some("refs/heads/main"), Some("pull")).unwrap_err();
+        assert!(err.message.contains("overwritten by merge"), "{}", err.message);
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "alternate\n");
+        assert_eq!(repo.refs().read_head().unwrap().id(), None);
+        let index = repo.index().unwrap();
+        assert_eq!(index.get(b"file", 0).unwrap().id(), &{
+            repo.odb()
+                .write(rgit_object::ObjectKind::Blob, b"alternate\n")
+                .unwrap()
+        });
+
+        // Untracked overwrite: safe checkout refuses and leaves the file alone.
+        reset_to_unborn(&root);
+        fs::write(root.join("file"), "untracked\n").unwrap();
+        let repo = Repo::open(&opts).unwrap();
+        let err =
+            void_materialize(&repo, &target, Some("refs/heads/main"), Some("pull")).unwrap_err();
+        assert!(
+            err.message.contains("untracked working tree file"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "untracked\n");
+        assert_eq!(repo.refs().read_head().unwrap().id(), None);
+    }
+
+    #[test]
+    fn fetch_updated_branch_fast_forwards_worktree() {
+        let (_tmp, opts, root) = make_test_repo("fetch-updated-clean");
+        let old = commit_file(&opts, &root, "file", "one\n", "one");
+        let repo = Repo::open(&opts).unwrap();
+        let guard = PullHeadGuard::capture(&repo).unwrap();
+
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "side"])).unwrap(),
+            0
+        );
+        let new = commit_file(&opts, &root, "file", "two\n", "two");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["main"])).unwrap(),
+            0
+        );
+
+        // Simulate transport's ref update while index/worktree still hold `old`.
+        let repo = Repo::open(&opts).unwrap();
+        let refname = RefName::new("refs/heads/main").unwrap();
+        repo.refs().update_no_deref(&refname, &new, None, None).unwrap();
+        let code = guard
+            .reconcile_after_fetch(&repo, &[(new, String::new())], "pull . side:main")
+            .unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "two\n");
+        let index = Repo::open(&opts).unwrap().index().unwrap();
+        assert_ne!(index.get(b"file", 0).unwrap().id(), &old);
+        assert_eq!(
+            Repo::open(&opts).unwrap().refs().resolve("HEAD").unwrap(),
+            Some(new)
+        );
+    }
+
+    #[test]
+    fn fetch_updated_branch_refuses_dirty_worktree() {
+        let (_tmp, opts, root) = make_test_repo("fetch-updated-dirty");
+        let _old = commit_file(&opts, &root, "file", "one\n", "one");
+        let repo = Repo::open(&opts).unwrap();
+        let guard = PullHeadGuard::capture(&repo).unwrap();
+
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["-b", "side"])).unwrap(),
+            0
+        );
+        let new = commit_file(&opts, &root, "file", "two\n", "two");
+        assert_eq!(
+            crate::cmd::worktree::run(&opts, "checkout", &v(&["main"])).unwrap(),
+            0
+        );
+        fs::write(root.join("file"), "conflict\n").unwrap();
+
+        let repo = Repo::open(&opts).unwrap();
+        let refname = RefName::new("refs/heads/main").unwrap();
+        repo.refs().update_no_deref(&refname, &new, None, None).unwrap();
+        let err = guard
+            .reconcile_after_fetch(&repo, &[(new, String::new())], "pull . side:main")
+            .unwrap_err();
+        assert!(
+            err.message.contains("Cannot fast-forward your working tree"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "conflict\n");
+        // Git leaves the fetch-updated ref in place even when materialization fails.
+        assert_eq!(
+            Repo::open(&opts).unwrap().refs().resolve("HEAD").unwrap(),
+            Some(new)
+        );
+    }
+
+    #[test]
+    fn unmerged_preflight_precedes_merge_head_guard() {
+        let (_tmp, opts, root) = make_test_repo("preflight-order");
+        let repo = Repo::open(&opts).unwrap();
+        let ours = repo
+            .odb()
+            .write(rgit_object::ObjectKind::Blob, b"ours\n")
+            .unwrap();
+        let theirs = repo
+            .odb()
+            .write(rgit_object::ObjectKind::Blob, b"theirs\n")
+            .unwrap();
+        let mut index = Index::new();
+        for (stage, oid) in [(1u8, ours), (2, ours), (3, theirs)] {
+            index.insert(IndexEntry::new(
+                StatData::default(),
+                0o100644,
+                oid,
+                stage,
+                b"file",
+                EntryFlags::new(),
+            ));
+        }
+        index
+            .write(repo.index_path(), &IndexWriteOptions::default())
+            .unwrap();
+        fs::write(
+            root.join(".git/MERGE_HEAD"),
+            format!("{}\n", ours.to_hex()),
+        )
+        .unwrap();
+
+        let err = cmd_pull(&opts, &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains("Pulling is not possible because you have unmerged files."),
+            "{}",
+            err.message
+        );
+
+        // Resolving the index leaves MERGE_HEAD as the next guard.
+        let mut resolved = Index::new();
+        resolved.insert(IndexEntry::new(
+            StatData::default(),
+            0o100644,
+            ours,
+            0,
+            b"file",
+            EntryFlags::new(),
+        ));
+        resolved
+            .write(repo.index_path(), &IndexWriteOptions::default())
+            .unwrap();
+        let err = cmd_pull(&opts, &[]).unwrap_err();
+        assert!(
+            err.message.contains("You have not concluded your merge"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn all_dry_run_leaves_no_fetch_head_ref_index_or_worktree() {
+        let (_src_tmp, src_opts, src_root) = make_test_repo("dry-run-src");
+        let _target_commit =
+            commit_file(&src_opts, &src_root, "file", "source\n", "source");
+
+        let (_dst_tmp, dst_opts, dst_root) = make_test_repo("dry-run-dst");
+        let mut config = fs::read_to_string(dst_root.join(".git/config")).unwrap();
+        config.push_str(&format!(
+            "[remote \"origin\"]\n\turl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+            src_root.display()
+        ));
+        fs::write(dst_root.join(".git/config"), config).unwrap();
+
+        let code = cmd_pull(&dst_opts, &v(&["--all", "--dry-run"])).unwrap();
+        assert_eq!(code, 0);
+        assert!(!dst_root.join(".git/FETCH_HEAD").exists());
+        assert!(!dst_root.join(".git/refs/remotes/origin/main").exists());
+        assert!(!dst_root.join(".git/index").exists());
+        assert!(!dst_root.join("file").exists());
     }
 }
