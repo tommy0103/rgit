@@ -10,6 +10,10 @@
 //!   `format_todo` round-trips interactive todo lists without losing short aliases,
 //!   inline comments, or formatting. When `raw` is empty, `format_todo` synthesizes the
 //!   canonical Git 2.39.5 spelling from `(command, commit, argument)`.
+//! - Generated commit lines display `%h` spellings: callers that know the resolved
+//!   [`ObjectId`] pass an abbreviated, unambiguous hex prefix to `with_commit_display` /
+//!   `fixup_with_flag_display`, while `with_commit` keeps the full-40 form for callers that
+//!   need it. Parsed lines keep their original abbreviation byte-for-byte through `raw`.
 //! - Comment lines (starting with `comment_char`, default `#`, after optional leading
 //!   horizontal whitespace) and blank lines are skipped by default in `parse_todo`, or
 //!   preserved as `TodoCommand::Comment` entries when `TodoParseOptions::preserve_comments`
@@ -186,12 +190,26 @@ impl TodoItem {
     }
 
     /// Constructs a commit-taking todo item (`pick`, `reword`, `edit`, `squash`, `fixup`,
-    /// `drop`, `revert`) with canonical `raw`.
+    /// `drop`, `revert`) with canonical `raw` using the full 40-hex commit id.
     pub fn with_commit(command: TodoCommand, commit: ObjectId, subject: Option<&str>) -> Self {
+        Self::with_commit_display(command, commit, &commit.to_hex(), subject)
+    }
+
+    /// Like [`TodoItem::with_commit`], but displays `display` instead of the full hex id.
+    ///
+    /// Git 2.39.5 rebase todo generators spell commit ids with `%h` (abbreviated and
+    /// unambiguous), so callers pass the abbreviated string here while keeping the full
+    /// [`ObjectId`] resolved for execution.
+    pub fn with_commit_display(
+        command: TodoCommand,
+        commit: ObjectId,
+        display: &str,
+        subject: Option<&str>,
+    ) -> Self {
         let cleaned = subject.map(str::trim).filter(|s| !s.is_empty());
         let raw = match cleaned {
-            Some(s) => format!("{} {} {}", command.as_str(), commit.to_hex(), s),
-            None => format!("{} {}", command.as_str(), commit.to_hex()),
+            Some(s) => format!("{} {} {}", command.as_str(), display, s),
+            None => format!("{} {}", command.as_str(), display),
         };
         TodoItem {
             command,
@@ -203,15 +221,25 @@ impl TodoItem {
 
     /// Constructs a `fixup -c` or `fixup -C` item with canonical `raw`.
     pub fn fixup_with_flag(flag: TodoFlag, commit: ObjectId, subject: Option<&str>) -> Self {
+        Self::fixup_with_flag_display(flag, commit, &commit.to_hex(), subject)
+    }
+
+    /// Like [`TodoItem::fixup_with_flag`], displaying `display` instead of the full hex id.
+    pub fn fixup_with_flag_display(
+        flag: TodoFlag,
+        commit: ObjectId,
+        display: &str,
+        subject: Option<&str>,
+    ) -> Self {
         let cleaned = subject.map(str::trim).filter(|s| !s.is_empty());
         let (argument, raw) = match cleaned {
             Some(s) => (
                 Some(format!("{} {}", flag.as_str(), s)),
-                format!("fixup {} {} {}", flag.as_str(), commit.to_hex(), s),
+                format!("fixup {} {} {}", flag.as_str(), display, s),
             ),
             None => (
                 Some(flag.as_str().to_string()),
-                format!("fixup {} {}", flag.as_str(), commit.to_hex()),
+                format!("fixup {} {}", flag.as_str(), display),
             ),
         };
         TodoItem {
