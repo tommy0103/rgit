@@ -3436,11 +3436,12 @@ fn protect_symlink_leading_paths_for_checkout(
 /// Case-insensitive-aware wrapper around `rgit_index_worktree::checkout_tree`.
 ///
 /// Partial clones deliberately omit blobs, so the target tree cannot be materialized until
-/// those blobs are fetched. Before any preflight/checkout work, [`prefetch_tree_blobs`]
-/// discovers the repository's promisor remote and fetches exactly the blobs reachable from
-/// `new_tree` that are missing locally. Repositories without a promisor remote stop after
-/// the cheap config discovery and do no object reads or network work, keeping ordinary
-/// checkouts on the zero-redundant-read path.
+/// those blobs are fetched. Before any preflight/checkout work, [`prefetch_commit_tree_blobs`]
+/// resolves `new_tree` to its **immediate** tree (peeling commits/tags) and fetches exactly the
+/// blobs reachable from that tree that are missing locally. Commit parents are never visited,
+/// so checking out a commit fetches only the worktree it materializes, not its history.
+/// Repositories without a promisor remote stop after the cheap config discovery and do no
+/// object reads or network work, keeping ordinary checkouts on the zero-redundant-read path.
 pub fn checkout_tree_case_aware(
     repo: &Repo,
     index: &mut Index,
@@ -3448,7 +3449,7 @@ pub fn checkout_tree_case_aware(
     new_tree: &ObjectId,
     opts: &CheckoutTreeOptions,
 ) -> Result<CheckoutTreeReport, CliError> {
-    prefetch_tree_blobs(repo, &[*new_tree])?;
+    prefetch_commit_tree_blobs(repo, &[*new_tree])?;
     if !opts.force {
         check_assume_unchanged_overwrite(repo, index, new_tree)?;
     }
@@ -3511,13 +3512,18 @@ fn collect_immediate_tree_roots(
 ///
 /// `commits` may name commits, trees, or annotated tags. Only each tip's immediate tree is
 /// walked, never its parents, so the merge base can be fetched without pulling in unrelated
-/// upstream history. Returns `true` only when a fetch actually occurred.
+/// upstream history. The promisor guard runs before any tip object is read, so ordinary
+/// repositories without a promisor remote perform only a config lookup. Returns `true` only
+/// when a fetch actually occurred.
 pub fn prefetch_commit_tree_blobs(
     repo: &Repo,
     commits: &[ObjectId],
 ) -> Result<bool, CliError> {
+    if commits.is_empty() || discover_repo_promisor(repo.paths())?.is_none() {
+        return Ok(false);
+    }
     let tree_roots = collect_immediate_tree_roots(repo, commits)?;
-    prefetch_tree_blobs(repo, &tree_roots)
+    prefetch_tree_blobs_known_promisor(repo, &tree_roots)
 }
 
 /// Fetches missing blobs reachable from the supplied tree roots in a partial clone.
@@ -3529,6 +3535,17 @@ pub fn prefetch_commit_tree_blobs(
 /// work, so ordinary repositories pay only one config lookup.
 pub fn prefetch_tree_blobs(repo: &Repo, tree_roots: &[ObjectId]) -> Result<bool, CliError> {
     if tree_roots.is_empty() || discover_repo_promisor(repo.paths())?.is_none() {
+        return Ok(false);
+    }
+    prefetch_tree_blobs_known_promisor(repo, tree_roots)
+}
+
+/// Shared fetch tail used after the promisor remote is known to exist.
+fn prefetch_tree_blobs_known_promisor(
+    repo: &Repo,
+    tree_roots: &[ObjectId],
+) -> Result<bool, CliError> {
+    if tree_roots.is_empty() {
         return Ok(false);
     }
     let missing = collect_missing_blobs(repo.odb(), tree_roots, None)?;
@@ -6114,7 +6131,39 @@ mod tests {
         ));
         let tree_id = repo.odb().write(ObjectKind::Tree, &tree.serialize()).unwrap();
         let sig = Signature::new("Test", "t@example.com", Timestamp::new(1_700_000_000, 0));
-        let commit = Commit::new(tree_id, vec![], sig.clone(), sig.clone(), vec![], "init\n");
+        // A parent commit carries a different tree. Immediate-tree resolution must ignore it,
+        // because prefetch/checkout only ever materialize the tip tree, never its history.
+        let parent_blob = repo.odb().write(ObjectKind::Blob, b"parent\n").unwrap();
+        let mut parent_tree = Tree::new();
+        parent_tree.insert(TreeEntry::new(
+            FileMode::Regular,
+            b"parent.txt".to_vec(),
+            parent_blob,
+        ));
+        let parent_tree_id = repo
+            .odb()
+            .write(ObjectKind::Tree, &parent_tree.serialize())
+            .unwrap();
+        let parent = Commit::new(
+            parent_tree_id,
+            vec![],
+            sig.clone(),
+            sig.clone(),
+            vec![],
+            "parent\n",
+        );
+        let parent_id = repo
+            .odb()
+            .write(ObjectKind::Commit, &parent.serialize())
+            .unwrap();
+        let commit = Commit::new(
+            tree_id,
+            vec![parent_id],
+            sig.clone(),
+            sig.clone(),
+            vec![],
+            "init\n",
+        );
         let commit_id = repo
             .odb()
             .write(ObjectKind::Commit, &commit.serialize())
@@ -6139,6 +6188,7 @@ mod tests {
         assert!(!prefetch_tree_blobs(&repo, &[missing]).unwrap());
         assert!(!prefetch_commit_tree_blobs(&repo, &[]).unwrap());
         assert!(!prefetch_commit_tree_blobs(&repo, &[commit_id, tree_id, tag_id]).unwrap());
+        assert!(!prefetch_commit_tree_blobs(&repo, &[missing]).unwrap());
 
         let _ = fs::remove_dir_all(&root);
     }

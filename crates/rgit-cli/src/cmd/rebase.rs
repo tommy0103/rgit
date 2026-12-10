@@ -33,7 +33,8 @@
 use crate::cli_util::{
     abbrev_oid, apply_smudge_filters_to_worktree, checkout_tree_case_aware,
     config_has_clean_filter, config_has_filter_drivers, load_worktree_attrs_for_filter,
-    peel_to_commit, resolve_rev, worktree_file_matches_oid_after_clean, CliError, IdentResolver,
+    peel_to_commit, prefetch_commit_tree_blobs, resolve_rev,
+    worktree_file_matches_oid_after_clean, CliError, IdentResolver,
 };
 use crate::cmd::diff::{render_tree_diff, DiffCliOpts};
 use crate::cmd::merge_ort::{
@@ -1038,6 +1039,22 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     } else {
         root
     };
+
+    // Partial clones may not have the blobs needed to replay onto the target. Prefetch only
+    // the immediate trees of the explicit merge-base / final-upstream (and explicit onto)
+    // commits, never their parent history: `--reapply-cherry-picks` must fetch the merge-base
+    // blob while leaving blobs reachable only through skipped upstream commits missing
+    // (`t3402.14`). Without a promisor remote this is a cheap config-only no-op.
+    let mut prefetch_tips: Vec<ObjectId> = Vec::new();
+    for oid in [final_upstream_oid, final_onto_oid, final_range_base_oid]
+        .into_iter()
+        .flatten()
+    {
+        if !prefetch_tips.contains(&oid) {
+            prefetch_tips.push(oid);
+        }
+    }
+    prefetch_commit_tree_blobs(&repo, &prefetch_tips)?;
 
     // Determine user-facing `onto_name` label for `Fast-forwarded <head> to <onto_name>.`
     // and `${GIT_REFLOG_ACTION:-rebase} (start): checkout <onto_name>` reflog entries (`t3406`).

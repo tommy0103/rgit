@@ -62,7 +62,11 @@ The engine is split into deep, independently testable crates:
   transport promisor discovery once, walk only a tip's immediate tree (never commit parents
   or upstream ranges), and lazy-fetch exactly the missing blobs before
   `checkout_tree_case_aware` materializes a target tree; repositories without a promisor
-  remote return before any object read or network work.
+  remote return before any object read or network work. `cmd/rebase.rs` calls
+  `prefetch_commit_tree_blobs` before sequencer replay with only the deduplicated explicit
+  `final_upstream_oid`, `final_onto_oid`, and `final_range_base_oid`, so
+  `--reapply-cherry-picks` fetches the merge-base tree while blobs reachable only through
+  skipped upstream commits stay missing.
 
 ## Extension programs
 
