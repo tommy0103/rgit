@@ -104,6 +104,12 @@ pub struct RebaseOptions {
     pub keep_empty: bool,
     /// Update refs that point into the rebased range (`--update-refs`).
     pub update_refs: bool,
+    /// Explicit lower bound for the replay range (`range_base..orig_head`).
+    ///
+    /// When `Some`, overrides the default upstream range base and `--fork-point`
+    /// reflog resolution; `upstream` is still used for patch-id deduplication.
+    /// `None` preserves the historical upstream/`--fork-point` behavior.
+    pub range_base: Option<ObjectId>,
 }
 
 /// Result of a rebase run.
@@ -1076,8 +1082,12 @@ fn resolve_rebase_plan(
         None => upstream_oid,
     };
 
-    // Determine effective range base (applying `--fork-point` when requested).
-    let range_base = if options.fork_point {
+    // Determine effective range base. An explicit `range_base` (e.g. resolved by the
+    // CLI from the upstream reflog) takes precedence; otherwise apply `--fork-point`
+    // or fall back to the upstream.
+    let range_base = if let Some(base) = options.range_base {
+        Some(peel_to_commit_id(odb, &base)?)
+    } else if options.fork_point {
         let reflog_oids = collect_upstream_reflog_oids(refs, upstream_oid, upstream_ref_name.as_deref())?;
         match fork_point(odb, &reflog_oids, &orig_head)? {
             Some(fp) => Some(fp),

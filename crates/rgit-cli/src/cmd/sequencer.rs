@@ -2628,7 +2628,7 @@ mod tests {
         let pull_opts = PullRebaseOpts {
             rebase_merges: false,
             interactive: false,
-            autostash: true,
+            autostash: Some(true),
             onto: None,
             quiet: true,
             verbose: false,

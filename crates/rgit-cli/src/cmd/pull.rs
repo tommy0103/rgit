@@ -972,7 +972,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
             let ropts = PullRebaseOpts {
                 rebase_merges: rebase_mode == PullRebaseMode::Merges,
                 interactive: rebase_mode == PullRebaseMode::Interactive,
-                autostash: inv.autostash.unwrap_or(false),
+                autostash: inv.autostash,
                 onto: None,
                 quiet: inv.quiet,
                 verbose: inv.verbose,

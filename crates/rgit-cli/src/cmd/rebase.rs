@@ -1,5 +1,19 @@
 //! `rebase` CLI subcommand (merge + apply backends) and the `rebase_after_fetch`
 //! composition hook for `pull --rebase`.
+//!
+//! ## Shared composition primitives
+//! - `fork_point_from_reflog` is the single CLI-side collector of `--fork-point`
+//!   reflog candidates; it delegates to `rgit_revwalk_diff::fork_point` so the
+//!   selection algorithm exists exactly once.
+//! - `resolve_refname_for_fork_point` is reused by pull to map a user refspec to
+//!   the full reflog ref, avoiding a parallel ref-resolution rule.
+//! - `PullRebaseOpts::autostash` is tri-state: `None` follows `rebase.autostash`,
+//!   while `Some(false)` / `Some(true)` override it.
+//! - `PullRebaseOpts::range_base` is forwarded to both
+//!   `RebaseOptions::range_base` (plan resolution) and `RebaseRunContext::range_base`
+//!   (replay range) while the fetched tip stays `upstream` for patch-id deduplication.
+//! - `validate_cli_rebase_clean_worktree` is exposed to pull for its pre-fetch dirty
+//!   rejection.
 
 use crate::cli_util::{
     abbrev_oid, apply_smudge_filters_to_worktree, checkout_tree_case_aware,
@@ -59,8 +73,9 @@ pub struct PullRebaseOpts {
     pub rebase_merges: bool,
     /// Interactive rebase (`--rebase=interactive`).
     pub interactive: bool,
-    /// Automatically stash/unstash dirty worktree (`--autostash`).
-    pub autostash: bool,
+    /// Tri-state autostash: unset follows `rebase.autostash`, `Some(false)` overrides it,
+    /// and `Some(true)` forces stashing (`--autostash` / `--no-autostash`).
+    pub autostash: Option<bool>,
     /// Optional explicit `--onto` target.
     pub onto: Option<ObjectId>,
     /// Quiet output (`-q`).
@@ -77,14 +92,21 @@ pub struct PullRebaseOpts {
     pub force: bool,
 }
 
+/// Resolves the effective `--autostash` value for `pull --rebase`.
+///
+/// Explicit `--autostash` / `--no-autostash` always wins; an unset option follows the
+/// `rebase.autostash` configuration (default false).
+fn resolve_pull_rebase_autostash(config: &Config, explicit: Option<bool>) -> bool {
+    explicit.unwrap_or_else(|| config_bool(config, "rebase.autostash", false))
+}
+
 /// Rebases the current branch onto `upstream` after a fetch (called by `git pull --rebase`).
 pub fn rebase_after_fetch(
     repo: &mut Repo,
     upstream: &ObjectId,
     opts: &PullRebaseOpts,
 ) -> Result<i32, CliError> {
-    let config_autostash = config_bool(repo.config(), "rebase.autostash", false);
-    let autostash = opts.autostash || config_autostash;
+    let autostash = resolve_pull_rebase_autostash(repo.config(), opts.autostash);
     let config_autosquash = config_bool(repo.config(), "rebase.autosquash", false);
     let config_update_refs = config_bool(repo.config(), "rebase.updaterefs", false);
     let config_stat = config_bool(repo.config(), "rebase.stat", false);
@@ -102,6 +124,7 @@ pub fn rebase_after_fetch(
         signoff: false,
         keep_empty: false,
         update_refs: config_update_refs,
+        range_base: opts.range_base,
     };
 
     let onto_name = opts.onto.unwrap_or(*upstream).to_hex();
@@ -918,20 +941,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 Some(spec) => resolve_refname_for_fork_point(&repo, expand_dash_rev(spec)),
                 None => resolve_default_upstream_with_ref(&repo).ok().map(|(_, r)| r),
             };
-            let mut reflog_oids = vec![up_oid];
-            if let Some(ref rname) = up_ref {
-                if let Ok(entries) = repo.refs().reflog(rname) {
-                    for ent in entries.iter().rev() {
-                        if *ent.new_id() != ObjectId::null() && !reflog_oids.contains(ent.new_id()) {
-                            reflog_oids.push(*ent.new_id());
-                        }
-                        if *ent.old() != ObjectId::null() && !reflog_oids.contains(ent.old()) {
-                            reflog_oids.push(*ent.old());
-                        }
-                    }
-                }
-            }
-            let fp = fork_point(repo.odb(), &reflog_oids, &head_id)?;
+            let fp = fork_point_from_reflog(&repo, up_oid, up_ref.as_deref(), &head_id)?;
             final_upstream_oid = Some(fp.unwrap_or(if eff_reapply { mb } else { up_oid }));
         } else if eff_reapply {
             // Setting upstream == merge-base prevents skipping patch-id-equivalent commits.
@@ -947,21 +957,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                 (oid, Some(refname))
             }
         };
-        let mut reflog_oids = Vec::new();
-        reflog_oids.push(up_oid);
-        if let Some(ref rname) = up_ref {
-            if let Ok(entries) = repo.refs().reflog(rname) {
-                for ent in entries.iter().rev() {
-                    if *ent.new_id() != ObjectId::null() && !reflog_oids.contains(ent.new_id()) {
-                        reflog_oids.push(*ent.new_id());
-                    }
-                    if *ent.old() != ObjectId::null() && !reflog_oids.contains(ent.old()) {
-                        reflog_oids.push(*ent.old());
-                    }
-                }
-            }
-        }
-        let fp = fork_point(repo.odb(), &reflog_oids, &head_id)?;
+        let fp = fork_point_from_reflog(&repo, up_oid, up_ref.as_deref(), &head_id)?;
         let eff_onto = final_onto_oid.unwrap_or(up_oid);
         let range_base = fp.unwrap_or(up_oid);
         final_onto_oid = Some(eff_onto);
@@ -1146,6 +1142,7 @@ pub(crate) fn cmd_rebase(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         signoff,
         keep_empty: keep_became_empty,
         update_refs: eff_update_refs,
+        range_base: None,
     };
 
     let cli_ctx = RebaseRunContext {
@@ -1306,7 +1303,32 @@ fn check_ambiguous_fork_point_ref(repo: &Repo, spec: &str) -> Result<(), CliErro
     Ok(())
 }
 
-fn resolve_refname_for_fork_point(repo: &Repo, spec: &str) -> Option<String> {
+/// Collects `--fork-point` reflog candidates (upstream tip plus the reflog ref's old/new
+/// ids, newest-first, deduped, null-skipping) and delegates to the single fork-point
+/// algorithm in [`rgit_revwalk_diff::fork_point`].
+pub(crate) fn fork_point_from_reflog(
+    repo: &Repo,
+    upstream_oid: ObjectId,
+    reflog_ref: Option<&str>,
+    head: &ObjectId,
+) -> Result<Option<ObjectId>, CliError> {
+    let mut reflog_oids = vec![upstream_oid];
+    if let Some(rname) = reflog_ref {
+        if let Ok(entries) = repo.refs().reflog(rname) {
+            for ent in entries.iter().rev() {
+                if *ent.new_id() != ObjectId::null() && !reflog_oids.contains(ent.new_id()) {
+                    reflog_oids.push(*ent.new_id());
+                }
+                if *ent.old() != ObjectId::null() && !reflog_oids.contains(ent.old()) {
+                    reflog_oids.push(*ent.old());
+                }
+            }
+        }
+    }
+    Ok(fork_point(repo.odb(), &reflog_oids, head)?)
+}
+
+pub(crate) fn resolve_refname_for_fork_point(repo: &Repo, spec: &str) -> Option<String> {
     if spec.starts_with("refs/") {
         return Some(spec.to_string());
     }
@@ -2010,7 +2032,7 @@ const ALLOW_RERERE_AUTOUPDATE_FILE: &str = "allow_rerere_autoupdate";
 const RESCHEDULE_FAILED_EXEC_FILE: &str = "reschedule-failed-exec";
 const IGNORE_WHITESPACE_FILE: &str = "ignore-whitespace";
 
-fn validate_cli_rebase_clean_worktree(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
+pub(crate) fn validate_cli_rebase_clean_worktree(repo: &Repo, index: &mut Index) -> Result<(), CliError> {
     if index.has_conflicts() {
         return Err(CliError::fatal("cannot rebase: you have unmerged paths"));
     }
@@ -6190,6 +6212,91 @@ fixup! first
         assert!(lines[1].starts_with(&format!("fixup -C {}", amend_oid.to_hex())));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fork_point_from_reflog_selects_rewritten_upstream_base() {
+        let (dir, repo) = make_rebase_test_repo("fork-point-reflog");
+        let sig = Signature::new(
+            "A U Thor",
+            "author@example.com",
+            rgit_object::Timestamp::new(1_112_911_993, 0),
+        );
+        let base = write_test_commit(
+            repo.odb(),
+            vec![],
+            sig.clone(),
+            sig.clone(),
+            "base\n",
+        );
+        let old_u = write_test_commit(
+            repo.odb(),
+            vec![base],
+            sig.clone(),
+            sig.clone(),
+            "upstream old\n",
+        );
+        let new_u = write_test_commit(
+            repo.odb(),
+            vec![base],
+            sig.clone(),
+            sig.clone(),
+            "upstream rewritten\n",
+        );
+        let head = write_test_commit(
+            repo.odb(),
+            vec![old_u],
+            sig.clone(),
+            sig.clone(),
+            "local work\n",
+        );
+
+        let upstream_ref = "refs/remotes/origin/main";
+        repo.refs()
+            .append_reflog(upstream_ref, &base, &old_u, &sig, "fetch: old")
+            .unwrap();
+        repo.refs()
+            .append_reflog(upstream_ref, &old_u, &new_u, &sig, "fetch: rewritten")
+            .unwrap();
+
+        // The newest reflog candidate is `new_u`, but the unique merge base is the
+        // pre-rewrite `old_u` that `head` actually descends from.
+        let fp = fork_point_from_reflog(&repo, new_u, Some(upstream_ref), &head).unwrap();
+        assert_eq!(fp, Some(old_u));
+
+        // No reflog ref or a ref with no history: clean `None` fallback (the shared
+        // merge base is not itself a reflog candidate).
+        assert_eq!(
+            fork_point_from_reflog(&repo, new_u, None, &head).unwrap(),
+            None
+        );
+        assert_eq!(
+            fork_point_from_reflog(
+                &repo,
+                new_u,
+                Some("refs/remotes/origin/missing"),
+                &head
+            )
+            .unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_rebase_autostash_tristate_precedence() {
+        let cfg_true = Config::parse("[rebase]\n\tautostash = true\n").unwrap();
+        let cfg_default = Config::parse("[rebase]\n").unwrap();
+
+        // Explicit `--no-autostash` beats `rebase.autostash=true`.
+        assert!(!resolve_pull_rebase_autostash(&cfg_true, Some(false)));
+        // Unset follows configuration (true and the default false).
+        assert!(resolve_pull_rebase_autostash(&cfg_true, None));
+        assert!(!resolve_pull_rebase_autostash(&cfg_default, None));
+        // Explicit `--autostash` forces stashing regardless of configuration.
+        assert!(resolve_pull_rebase_autostash(&cfg_true, Some(true)));
+        assert!(resolve_pull_rebase_autostash(&cfg_default, Some(true)));
     }
 }
 
