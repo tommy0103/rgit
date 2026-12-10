@@ -83,6 +83,8 @@ pub struct PullMergeOpts {
     pub signoff: bool,
     /// Commit message cleanup mode (`--cleanup[=<mode>]`).
     pub cleanup: Option<String>,
+    /// Tri-state hook verification: `Some(false)` is `--no-verify`, `Some(true)` is `--verify`.
+    pub verify: Option<bool>,
     /// Reflog action prefix for pull (`pull <args>`); `None` keeps `merge <label>`.
     pub reflog_action: Option<String>,
 }
@@ -123,6 +125,7 @@ pub fn merge_after_fetch(
         log_count: opts.log_count,
         overwrite_ignore: true,
         cleanup: opts.cleanup.clone(),
+        verify: opts.verify,
         autostash: opts.autostash,
         rerere_autoupdate: None,
         into_name: None,
@@ -562,6 +565,7 @@ struct MergeRequest {
     log_count: Option<usize>,
     overwrite_ignore: bool,
     cleanup: Option<String>,
+    verify: Option<bool>,
     autostash: Option<bool>,
     rerere_autoupdate: Option<bool>,
     into_name: Option<String>,
@@ -602,6 +606,7 @@ fn cmd_merge(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
     let mut log_count: Option<usize> = None;
     let mut overwrite_ignore = true;
     let mut cleanup: Option<String> = None;
+    let mut verify: Option<bool> = None;
     let mut autostash: Option<bool> = None;
     let mut rerere_autoupdate: Option<bool> = None;
     let mut into_name: Option<String> = None;
@@ -673,8 +678,9 @@ fn cmd_merge(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             "--no-autostash" => autostash = Some(false),
             "--rerere-autoupdate" => rerere_autoupdate = Some(true),
             "--no-rerere-autoupdate" => rerere_autoupdate = Some(false),
-            "--progress" | "--no-progress" | "--verify" | "--no-verify"
-            | "--no-verify-signatures" | "--no-gpg-sign" => {}
+            "--progress" | "--no-progress" | "--no-verify-signatures" | "--no-gpg-sign" => {}
+            "--verify" => verify = Some(true),
+            "--no-verify" => verify = Some(false),
             "--verify-signatures" | "-S" | "--gpg-sign" => {
                 return Err(CliError::fatal("GPG signing/verification is not supported"));
             }
@@ -856,6 +862,7 @@ fn cmd_merge(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         log_count,
         overwrite_ignore,
         cleanup,
+        verify,
         autostash,
         rerere_autoupdate,
         into_name,
@@ -965,6 +972,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                 &format!("{}: initial", req.reflog_action_for(target_label)),
                 false,
             )?;
+            crate::cmd::exec::run_post_merge_hook(repo, false);
         }
         if use_autostash {
             restore_merge_autostash(repo)?;
@@ -1052,6 +1060,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                         &repo.paths().git_dir().join("SQUASH_MSG"),
                         squash_msg.as_bytes(),
                     )?;
+                    crate::cmd::exec::run_post_merge_hook(repo, true);
                     if !req.quiet {
                         println!("Squash commit -- not updating HEAD");
                     }
@@ -1065,6 +1074,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                         ),
                         true,
                     )?;
+                    crate::cmd::exec::run_post_merge_hook(repo, false);
                 }
                 if show_stat && !req.quiet {
                     render_merge_stat(repo, Some(&head_tree), remote_commit.tree())?;
@@ -1111,6 +1121,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         let msg = build_merge_commit_message(repo, &head_oid, req)?;
         if req.squash {
             write_file_atomic(&repo.paths().git_dir().join("SQUASH_MSG"), msg.as_bytes())?;
+            crate::cmd::exec::run_post_merge_hook(repo, true);
             if !req.quiet {
                 println!("Squash commit -- not updating HEAD");
             }
@@ -1128,7 +1139,17 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                 println!("Automatic merge went well; stopped before committing as requested");
             }
         } else {
-            let commit_oid = create_commit_object(repo, head_tree, parents, &msg)?;
+            let state = MergeState {
+                merge_heads: req.heads.iter().map(|(id, _, _)| *id).collect(),
+                orig_head: Some(head_oid),
+                message: msg.clone(),
+                no_ff: req.ff_mode == FfMode::Never,
+                auto_merge: Some(head_tree),
+                conflict_paths: Vec::new(),
+            };
+            write_merge_state(repo.paths(), &state)?;
+            let final_msg = run_merge_commit_hooks(repo, req, msg)?;
+            let commit_oid = create_commit_object(repo, head_tree, parents, &final_msg)?;
             let label = req
                 .heads
                 .iter()
@@ -1145,6 +1166,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
                 true,
             )?;
             clear_merge_state(repo.paths())?;
+            crate::cmd::exec::run_post_merge_hook(repo, false);
             if !req.quiet {
                 println!("Merge made by the 'ours' strategy.");
             }
@@ -1263,6 +1285,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
             &repo.paths().git_dir().join("SQUASH_MSG"),
             squash_msg.as_bytes(),
         )?;
+        crate::cmd::exec::run_post_merge_hook(repo, true);
         if !req.quiet {
             println!("Squash commit -- not updating HEAD");
             println!("Automatic squash went well; stopped before committing as requested");
@@ -1297,7 +1320,18 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    let commit_oid = create_commit_object(repo, res_tree, vec![head_oid, remote_oid], &msg)?;
+    // Persist the merge state before running hooks so a hook failure leaves a resumable
+    // in-progress merge (MERGE_HEAD/MERGE_MSG), exactly like Git.
+    let state = MergeState::from_merge_result(
+        Some(head_oid),
+        remote_oid,
+        msg.clone(),
+        req.ff_mode == FfMode::Never,
+        &result,
+    );
+    write_merge_state(repo.paths(), &state)?;
+    let final_msg = run_merge_commit_hooks(repo, req, msg)?;
+    let commit_oid = create_commit_object(repo, res_tree, vec![head_oid, remote_oid], &final_msg)?;
     update_head_to_commit(
         repo,
         &commit_oid,
@@ -1309,6 +1343,7 @@ fn execute_merge(repo: &mut Repo, req: &MergeRequest) -> Result<i32, CliError> {
         true,
     )?;
     clear_merge_state(repo.paths())?;
+    crate::cmd::exec::run_post_merge_hook(repo, false);
     if !req.quiet {
         println!("Merge made by the '{}' strategy.", strat_display);
     }
@@ -1409,6 +1444,7 @@ fn execute_octopus_merge(
             &repo.paths().git_dir().join("SQUASH_MSG"),
             squash_msg.as_bytes(),
         )?;
+        crate::cmd::exec::run_post_merge_hook(repo, true);
         if !req.quiet {
             println!("Squash commit -- not updating HEAD");
         }
@@ -1426,7 +1462,17 @@ fn execute_octopus_merge(
             println!("Automatic merge went well; stopped before committing as requested");
         }
     } else {
-        let commit_oid = create_commit_object(repo, current_tree, accumulated_tips, &msg)?;
+        let state = MergeState {
+            merge_heads: req.heads.iter().map(|(id, _, _)| *id).collect(),
+            orig_head: Some(*head_oid),
+            message: msg.clone(),
+            no_ff: req.ff_mode == FfMode::Never,
+            auto_merge: Some(current_tree),
+            conflict_paths: Vec::new(),
+        };
+        write_merge_state(repo.paths(), &state)?;
+        let final_msg = run_merge_commit_hooks(repo, req, msg)?;
+        let commit_oid = create_commit_object(repo, current_tree, accumulated_tips, &final_msg)?;
         let label = req
             .heads
             .iter()
@@ -1443,6 +1489,7 @@ fn execute_octopus_merge(
             true,
         )?;
         clear_merge_state(repo.paths())?;
+        crate::cmd::exec::run_post_merge_hook(repo, false);
         if !req.quiet {
             println!("Merge made by the 'octopus' strategy.");
         }
@@ -1491,7 +1538,19 @@ fn finish_merge_continue(
         }
     }
 
-    let raw_msg = fs::read_to_string(gd.join("MERGE_MSG")).unwrap_or_else(|_| "Merge\n".to_string());
+    let msg_path = gd.join("MERGE_MSG");
+    let hook_env: [(&str, String); 0] = [];
+    crate::cmd::exec::run_pre_commit_hook(repo, false, false, &hook_env)?;
+    crate::cmd::exec::run_prepare_commit_msg_hook(
+        repo,
+        &msg_path,
+        Some("merge"),
+        None,
+        false,
+        &hook_env,
+    )?;
+    crate::cmd::exec::run_commit_msg_hook(repo, &msg_path, false, false, &hook_env)?;
+    let raw_msg = fs::read_to_string(&msg_path).unwrap_or_else(|_| "Merge\n".to_string());
     let mode = merge_cleanup_mode(repo.config(), cleanup_arg)?;
     let mut msg = cleanup_message(&raw_msg, mode, comment_char_from_config(repo.config()));
     if msg.is_empty() {
@@ -1506,6 +1565,7 @@ fn finish_merge_continue(
     let subject = msg.lines().next().unwrap_or("Merge");
     update_head_to_commit(repo, &commit_oid, &format!("commit (merge): {}", subject), false)?;
     clear_merge_state(repo.paths())?;
+    crate::cmd::exec::run_post_merge_hook(repo, false);
     let _ = run_rerere_auto(repo, false);
 
     if !quiet {
@@ -1622,6 +1682,41 @@ fn ensure_unborn_worktree_safe(
         }
     }
     Ok(())
+}
+
+/// Runs the merge commit-message hook chain on `msg` and returns the final message.
+///
+/// Git stores the proposed message in `.git/MERGE_MSG`, runs `pre-merge-commit` (unless
+/// `--no-verify`), then `prepare-commit-msg <file> merge` (never suppressed), then
+/// `commit-msg <file>` (unless `--no-verify`), and only afterwards cleans the edited buffer.
+/// Reusing the same file also means a failing hook leaves the merge resumable via `MERGE_MSG`.
+fn run_merge_commit_hooks(
+    repo: &Repo,
+    req: &MergeRequest,
+    msg: String,
+) -> Result<String, CliError> {
+    let msg_path = repo.paths().git_dir().join("MERGE_MSG");
+    write_file_atomic(&msg_path, msg.as_bytes())?;
+    let no_verify = req.verify == Some(false);
+    let hook_env: [(&str, String); 0] = [];
+    crate::cmd::exec::run_pre_merge_commit_hook(repo, no_verify, &hook_env)?;
+    crate::cmd::exec::run_prepare_commit_msg_hook(
+        repo,
+        &msg_path,
+        Some("merge"),
+        None,
+        false,
+        &hook_env,
+    )?;
+    crate::cmd::exec::run_commit_msg_hook(repo, &msg_path, no_verify, false, &hook_env)?;
+    let edited = fs::read(&msg_path)?;
+    let text = String::from_utf8_lossy(&edited);
+    let mode = merge_cleanup_mode(repo.config(), req.cleanup.as_deref())?;
+    Ok(cleanup_message(
+        &text,
+        mode,
+        comment_char_from_config(repo.config()),
+    ))
 }
 
 fn build_merge_commit_message(
@@ -3346,6 +3441,7 @@ mod tests {
             log_count,
             overwrite_ignore: false,
             cleanup: None,
+            verify: None,
             autostash: None,
             rerere_autoupdate: None,
             into_name: None,

@@ -335,6 +335,103 @@ pub(crate) fn run_hook(
     Ok(())
 }
 
+/// Environment additions for the commit-hook family.
+///
+/// Git exports `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` for commit hooks (including a
+/// command-line `--author`) and uses `GIT_EDITOR=:` to tell hooks that no editor will run.
+fn commit_hook_env<'a>(
+    editor_used: bool,
+    extra_env: &'a [(&'a str, String)],
+) -> Vec<(&'a str, String)> {
+    let mut env = extra_env.to_vec();
+    if !editor_used {
+        env.push(("GIT_EDITOR", ":".to_string()));
+    }
+    env
+}
+
+/// Runs `pre-commit` unless `--no-verify` was requested.
+pub(crate) fn run_pre_commit_hook(
+    repo: &Repo,
+    no_verify: bool,
+    editor_used: bool,
+    extra_env: &[(&str, String)],
+) -> Result<(), CliError> {
+    if no_verify {
+        return Ok(());
+    }
+    let env = commit_hook_env(editor_used, extra_env);
+    run_hook(repo, "pre-commit", &[], &env, ProgramIo::INHERIT)
+}
+
+/// Runs `prepare-commit-msg` (never suppressed by `--no-verify`).
+///
+/// `source` is Git's second argument (`message`, `template`, `merge`, `squash`, or `commit`);
+/// `detail` is the optional third argument carrying the original commit for `commit`.
+pub(crate) fn run_prepare_commit_msg_hook(
+    repo: &Repo,
+    message_path: &Path,
+    source: Option<&str>,
+    detail: Option<&str>,
+    editor_used: bool,
+    extra_env: &[(&str, String)],
+) -> Result<(), CliError> {
+    let mut args = vec![message_path.to_string_lossy().into_owned()];
+    if let Some(source) = source {
+        args.push(source.to_string());
+        if let Some(detail) = detail {
+            args.push(detail.to_string());
+        }
+    }
+    let env = commit_hook_env(editor_used, extra_env);
+    run_hook(repo, "prepare-commit-msg", &args, &env, ProgramIo::INHERIT)
+}
+
+/// Runs `commit-msg` unless `--no-verify` was requested. The hook may edit `message_path`.
+pub(crate) fn run_commit_msg_hook(
+    repo: &Repo,
+    message_path: &Path,
+    no_verify: bool,
+    editor_used: bool,
+    extra_env: &[(&str, String)],
+) -> Result<(), CliError> {
+    if no_verify {
+        return Ok(());
+    }
+    let args = vec![message_path.to_string_lossy().into_owned()];
+    let env = commit_hook_env(editor_used, extra_env);
+    run_hook(repo, "commit-msg", &args, &env, ProgramIo::INHERIT)
+}
+
+/// Runs `post-commit`; failures are ignored because the hook cannot affect the commit.
+pub(crate) fn run_post_commit_hook(
+    repo: &Repo,
+    editor_used: bool,
+    extra_env: &[(&str, String)],
+) {
+    let env = commit_hook_env(editor_used, extra_env);
+    let _ = run_hook(repo, "post-commit", &[], &env, ProgramIo::INHERIT);
+}
+
+/// Runs `pre-merge-commit` unless `--no-verify` was requested.
+pub(crate) fn run_pre_merge_commit_hook(
+    repo: &Repo,
+    no_verify: bool,
+    extra_env: &[(&str, String)],
+) -> Result<(), CliError> {
+    if no_verify {
+        return Ok(());
+    }
+    let env = commit_hook_env(false, extra_env);
+    run_hook(repo, "pre-merge-commit", &[], &env, ProgramIo::INHERIT)
+}
+
+/// Runs `post-merge`; failures are ignored because the hook cannot affect the merge.
+pub(crate) fn run_post_merge_hook(repo: &Repo, squash: bool) {
+    let flag = if squash { "1" } else { "0" };
+    let _ = run_hook(repo, "post-merge", &[flag.to_string()], &[], ProgramIo::INHERIT);
+}
+
 /// Runs a hook program given its absolute path (used where the hook lives outside a [`Repo`]
 /// value, e.g. transport `receive-pack` worktrees).
 pub(crate) fn run_hook_file(
@@ -833,6 +930,62 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(hook.is_file());
+    }
+
+    #[test]
+    fn prepare_commit_msg_hook_receives_source_detail_and_editor_env() {
+        let tr = TempRepo::new("prepare-msg-args");
+        tr.write_executable(
+            ".git/hooks/prepare-commit-msg",
+            "#!/bin/sh\n{ echo \"count=$#\"; for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; echo \"editor=${GIT_EDITOR-}\"; } > hook.out\n",
+        );
+        let repo = tr.open();
+        let msg = tr.dir.join(".git/COMMIT_EDITMSG");
+        fs::write(&msg, "subject\n").unwrap();
+        run_prepare_commit_msg_hook(
+            &repo,
+            &msg,
+            Some("commit"),
+            Some("deadbeef"),
+            false,
+            &[],
+        )
+        .unwrap();
+        let out = fs::read_to_string(tr.dir.join("hook.out")).unwrap();
+        assert!(out.contains("count=3"), "{out}");
+        assert!(out.contains("arg="), "{out}");
+        assert!(out.contains("arg=commit"), "{out}");
+        assert!(out.contains("arg=deadbeef"), "{out}");
+        assert!(out.contains("editor=:"), "{out}");
+    }
+
+    #[test]
+    fn no_verify_disables_pre_and_commit_msg_but_not_prepare() {
+        let tr = TempRepo::new("hook-no-verify");
+        tr.write_executable(".git/hooks/pre-commit", "#!/bin/sh\necho pre >> hook.log\n");
+        tr.write_executable(
+            ".git/hooks/prepare-commit-msg",
+            "#!/bin/sh\necho prepare >> hook.log\n",
+        );
+        tr.write_executable(".git/hooks/commit-msg", "#!/bin/sh\necho commit >> hook.log\n");
+        let repo = tr.open();
+        let msg = tr.dir.join(".git/COMMIT_EDITMSG");
+        fs::write(&msg, "subject\n").unwrap();
+
+        run_pre_commit_hook(&repo, true, false, &[]).unwrap();
+        run_prepare_commit_msg_hook(&repo, &msg, Some("message"), None, false, &[]).unwrap();
+        run_commit_msg_hook(&repo, &msg, true, false, &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(tr.dir.join("hook.log")).unwrap(),
+            "prepare\n"
+        );
+
+        run_pre_commit_hook(&repo, false, false, &[]).unwrap();
+        run_commit_msg_hook(&repo, &msg, false, false, &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(tr.dir.join("hook.log")).unwrap(),
+            "prepare\npre\ncommit\n"
+        );
     }
 
     #[test]

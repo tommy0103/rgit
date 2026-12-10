@@ -1166,6 +1166,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
                 log_count: inv.log_count,
                 signoff: inv.signoff.unwrap_or(false),
                 cleanup: inv.cleanup,
+                verify: inv.verify,
                 reflog_action: Some(inv.reflog_action),
             };
             merge_after_fetch(&mut repo, &fetch_head_oid, &label, &mopts)

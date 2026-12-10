@@ -109,6 +109,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let mut dry_format: Option<StatusFormat> = None;
     let mut nul_terminated = false;
     let mut show_branch = false;
+    let mut verify: Option<bool> = None;
     let mut template_arg: Option<String> = None;
     let mut quiet = false;
     let mut _verbose_count: usize = 0;
@@ -284,7 +285,9 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             }
             "-q" | "--quiet" => quiet = true,
             "-v" | "--verbose" => _verbose_count += 1,
-            "-n" | "--no-verify" | "--verify" | "--no-post-rewrite" | "--no-gpg-sign" => {}
+            "-n" | "--no-verify" => verify = Some(false),
+            "--verify" => verify = Some(true),
+            "--no-post-rewrite" | "--no-gpg-sign" => {}
             "-u" | "--untracked-files" => untracked_opt = Some(Some(1)),
             s if s.starts_with("--untracked-files=") => {
                 untracked_opt = Some(parse_untracked_mode(&s["--untracked-files=".len()..])?);
@@ -312,7 +315,7 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
                         's' => signoff = true,
                         'q' => quiet = true,
                         'v' => _verbose_count += 1,
-                        'n' => {}
+                        'n' => verify = Some(false),
                         'e' => edit_flag = Some(true),
                         'o' => only_paths = true,
                         'i' => include_paths = true,
@@ -975,6 +978,15 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         Some(false) => false,
         None => !has_non_editor_source,
     };
+    let no_verify = verify == Some(false);
+    let hook_env = [
+        ("GIT_AUTHOR_NAME", author.name().to_string()),
+        ("GIT_AUTHOR_EMAIL", author.email().to_string()),
+    ];
+
+    // `pre-commit` runs before the message/editor path and is the only commit hook that
+    // `--no-verify` disables besides `commit-msg`.
+    crate::cmd::exec::run_pre_commit_hook(&repo, no_verify, use_editor, &hook_env)?;
 
     // Assemble raw commit message bytes (preserving non-UTF-8 bytes verbatim).
     let assembled = assemble_commit_message(
@@ -1069,12 +1081,31 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     let editmsg_path = gd.join("COMMIT_EDITMSG");
     let _ = fs::write(&editmsg_path, &editmsg_bytes);
 
+    // 3a. `prepare-commit-msg <file> <source> [<commit>]` sees the message before the editor
+    //     and is not suppressed by `--no-verify`. Re-read the file because the hook may edit it.
+    let (prepare_source, prepare_detail) = prepare_commit_msg_source(
+        &repo,
+        amend,
+        head_commit_oid,
+        reused_commit_pair.as_ref(),
+        !messages.is_empty() || file_arg.is_some(),
+        template_arg.is_some(),
+        fixup_mode.is_some() || squash_arg.is_some(),
+    );
+    crate::cmd::exec::run_prepare_commit_msg_hook(
+        &repo,
+        &editmsg_path,
+        prepare_source,
+        prepare_detail.as_deref(),
+        use_editor,
+        &hook_env,
+    )?;
+
     // 3b. Launch the configured message editor (Git's `launch_editor()`) and re-read the edited
     //     buffer. `GIT_EDITOR` / `core.editor` / `VISUAL` / `EDITOR` precedence matches `git var`.
     if use_editor {
         let editor = crate::cmd::exec::resolve_editor(repo.config())?;
         crate::cmd::exec::launch_editor(&editor, &editmsg_path, Some(&repo), None)?;
-        editmsg_bytes = fs::read(&editmsg_path).map_err(CliError::from)?;
 
         // A nested `git commit` from the editor moves HEAD. Refuse to clobber its commit with
         // the stale parents/index captured before the editor ran (`t7516.1/.2`).
@@ -1092,6 +1123,17 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
             )));
         }
     }
+
+    // 3c. `commit-msg <file>` runs on the editor buffer (before cleanup), may edit it in place,
+    //     and is disabled by `--no-verify`. Re-read so its edits become the final message.
+    crate::cmd::exec::run_commit_msg_hook(
+        &repo,
+        &editmsg_path,
+        no_verify,
+        use_editor,
+        &hook_env,
+    )?;
+    editmsg_bytes = fs::read(&editmsg_path).map_err(CliError::from)?;
 
     // 4. Clean commit message (`COMMIT_EDITMSG` buffer; comments/scissors are stripped back down
     //    to the final commit message).
@@ -1216,6 +1258,10 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
         )?;
     }
 
+    // `post-commit` runs after HEAD and the worktree/index state are final; like Git, its exit
+    // status cannot change the successful commit.
+    crate::cmd::exec::run_post_commit_hook(&repo, use_editor, &hook_env);
+
     // Copy notes when amending if `notes.rewrite.amend` / `notes.rewriteRef` are configured (`t7501.65`).
     if amend {
         if let Some(prev_oid) = head_commit_oid {
@@ -1273,6 +1319,42 @@ pub(crate) fn cmd_commit(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliE
     }
 
     Ok(0)
+}
+
+/// Git's `prepare-commit-msg` source argument and optional commit detail.
+///
+/// Priority matches `builtin/commit.c`: an explicit reuse/amend source (`commit <oid>`), then
+/// merge/squash state, then an explicit or configured template, then `-m`/`-F` (`message`),
+/// and finally no second argument when only the editor supplies the message.
+fn prepare_commit_msg_source(
+    repo: &Repo,
+    amend: bool,
+    head_commit_oid: Option<ObjectId>,
+    reused: Option<&(ObjectId, Commit)>,
+    has_explicit_message: bool,
+    has_template_arg: bool,
+    has_internal_message: bool,
+) -> (Option<&'static str>, Option<String>) {
+    if let Some((cid, _)) = reused {
+        return (Some("commit"), Some(cid.to_hex()));
+    }
+    if amend {
+        return (Some("commit"), head_commit_oid.map(|oid| oid.to_hex()));
+    }
+    let gd = repo.paths().git_dir();
+    if gd.join("MERGE_MSG").exists() || gd.join("MERGE_HEAD").exists() {
+        return (Some("merge"), None);
+    }
+    if gd.join("SQUASH_MSG").exists() {
+        return (Some("squash"), None);
+    }
+    if has_template_arg || repo.config().get("commit.template").is_some() {
+        return (Some("template"), None);
+    }
+    if has_explicit_message || has_internal_message {
+        return (Some("message"), None);
+    }
+    (None, None)
 }
 
 fn build_index_from_head_tree(odb: &Odb, head_commit: Option<&Commit>) -> Result<Index, CliError> {
