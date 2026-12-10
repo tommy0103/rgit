@@ -3010,51 +3010,44 @@ mod tests {
 
     #[test]
     fn optional_real_repo_pack_bounded_read_and_verify() {
-        // Optional env-gated test against real-world cpython / ffmpeg fixtures when present.
-        let candidates = [
-            std::env::var("RGIT_TEST_REAL_PACK").ok().map(PathBuf::from),
-            Some(PathBuf::from(
-                "/Users/tomiya/Code/loongtree/benchmarks/rust-git/fixtures/real-repos/cpython/.git/objects/pack",
-            )),
-            Some(PathBuf::from(
-                "/Users/tomiya/Code/loongtree/benchmarks/rust-git/fixtures/real-repos/ffmpeg/.git/objects/pack",
-            )),
-        ];
+        // Optional env-gated test against a real-world pack when `RGIT_TEST_REAL_PACK` is set.
+        // The value may point at a `.pack` file or at a directory containing one (e.g. the
+        // `objects/pack` directory of a real clone). Without the variable the test skips cleanly;
+        // no external paths are embedded in the source.
+        let Ok(pack_env) = std::env::var("RGIT_TEST_REAL_PACK") else {
+            return;
+        };
+        let maybe_path = PathBuf::from(pack_env);
 
-        for maybe_path in candidates.into_iter().flatten() {
-            let pack_path = if maybe_path.is_file() {
-                maybe_path
-            } else if maybe_path.is_dir() {
-                let Some(found) = fs::read_dir(&maybe_path)
-                    .ok()
-                    .and_then(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .map(|e| e.path())
-                            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("pack"))
-                    })
-                else {
-                    continue;
-                };
-                found
-            } else {
-                continue;
+        let pack_path = if maybe_path.is_file() {
+            maybe_path
+        } else if maybe_path.is_dir() {
+            let Some(found) = fs::read_dir(&maybe_path).ok().and_then(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("pack"))
+            }) else {
+                return;
             };
+            found
+        } else {
+            return;
+        };
 
-            let pf = PackFile::open(&pack_path).expect("open real pack");
-            let count = pf.object_count();
-            if count == 0 {
-                continue;
-            }
-            pf.reset_bytes_read();
-            let sample_id = pf.index().id_at(count / 2).unwrap();
-            let (kind, data) = pf.read(&sample_id).unwrap().expect("read real object");
-            assert_eq!(rgit_object::hash_object(kind, &data), sample_id);
-            assert!(
-                pf.bytes_read() <= 4 * 1024 * 1024,
-                "single-object read on {} read {} bytes (> 4 MiB)",
-                pack_path.display(),
-                pf.bytes_read()
-            );
+        let pf = PackFile::open(&pack_path).expect("open real pack");
+        let count = pf.object_count();
+        if count == 0 {
+            return;
         }
+        pf.reset_bytes_read();
+        let sample_id = pf.index().id_at(count / 2).unwrap();
+        let (kind, data) = pf.read(&sample_id).unwrap().expect("read real object");
+        assert_eq!(rgit_object::hash_object(kind, &data), sample_id);
+        assert!(
+            pf.bytes_read() <= 4 * 1024 * 1024,
+            "single-object read on {} read {} bytes (> 4 MiB)",
+            pack_path.display(),
+            pf.bytes_read()
+        );
     }
 }
