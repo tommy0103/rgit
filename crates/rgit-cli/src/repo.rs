@@ -89,6 +89,26 @@ impl Repo {
     /// Discovers and opens a repository starting at `start` without mutating the process cwd.
     /// Applies `opts.chdirs` relative to `start`.
     pub fn open_at(opts: &GlobalOpts, start: &Path) -> Result<Repo, CliError> {
+        Self::open_at_with_safety(opts, start, true)
+    }
+
+    /// Opens a repository that the current process just created, skipping the
+    /// `safe.directory` ownership check.
+    ///
+    /// Clone creates the destination itself and then needs the normal [`Repo`] facade only to
+    /// run checkout/prefetch. Refusing that fresh directory because of an ambient ownership
+    /// policy (or `GIT_TEST_ASSUME_DIFFERENT_OWNER`) would make a local clone fail after the
+    /// repository was already initialised (t0033). Callers must never use this for a directory
+    /// supplied by the user as an existing repository.
+    pub fn open_at_created(opts: &GlobalOpts, start: &Path) -> Result<Repo, CliError> {
+        Self::open_at_with_safety(opts, start, false)
+    }
+
+    fn open_at_with_safety(
+        opts: &GlobalOpts,
+        start: &Path,
+        enforce_safe_directory: bool,
+    ) -> Result<Repo, CliError> {
         let mut cur = start.to_path_buf();
         for dir in &opts.chdirs {
             if dir.as_os_str().is_empty() {
@@ -106,7 +126,7 @@ impl Repo {
                 )));
             }
         }
-        Self::open_from_dir(opts, &cur)
+        Self::open_from_dir_with_safety(opts, &cur, enforce_safe_directory)
     }
 
     /// Applies `-C`, then attempts repository discovery without failing if not inside a Git
@@ -122,7 +142,7 @@ impl Repo {
         let explicit_git_dir = overrides.git_dir.is_some();
 
         match discover_repo_layout(opts, &cwd, &overrides) {
-            Ok(layout) => Ok(Some(Self::finish_open(opts, layout, cwd, true)?)),
+            Ok(layout) => Ok(Some(Self::finish_open(opts, layout, cwd, true, true)?)),
             Err(DiscoverError::NotFound(msg)) => {
                 if explicit_git_dir || opts.bare {
                     Err(CliError::fatal(msg))
@@ -247,12 +267,26 @@ impl Repo {
     }
 
     fn open_from_dir(opts: &GlobalOpts, cwd: &Path) -> Result<Repo, CliError> {
+        Self::open_from_dir_with_safety(opts, cwd, true)
+    }
+
+    fn open_from_dir_with_safety(
+        opts: &GlobalOpts,
+        cwd: &Path,
+        enforce_safe_directory: bool,
+    ) -> Result<Repo, CliError> {
         let overrides = Self::overrides(opts);
         let layout = discover_repo_layout(opts, cwd, &overrides).map_err(|e| match e {
             DiscoverError::NotFound(msg) => CliError::fatal(msg),
             DiscoverError::Fatal(err) => err,
         })?;
-        Self::finish_open(opts, layout, cwd.to_path_buf(), true)
+        Self::finish_open(
+            opts,
+            layout,
+            cwd.to_path_buf(),
+            true,
+            enforce_safe_directory,
+        )
     }
 
     fn finish_open(
@@ -260,6 +294,7 @@ impl Repo {
         layout: DiscoveredLayout,
         cwd: PathBuf,
         emit_trace: bool,
+        enforce_safe_directory: bool,
     ) -> Result<Repo, CliError> {
         let paths = layout.paths;
         let explicit_git_dir = layout.explicit_git_dir_raw.is_some();
@@ -272,8 +307,10 @@ impl Repo {
             pre_config.add_command_override(key, value.as_deref());
         }
         let repo_root_for_safe = paths.work_tree().unwrap_or_else(|| paths.git_dir());
-        check_safe_directory(&pre_config, repo_root_for_safe)?;
-        check_safe_bare_repository(&pre_config, &paths, explicit_git_dir)?;
+        if enforce_safe_directory {
+            check_safe_directory(&pre_config, repo_root_for_safe)?;
+            check_safe_bare_repository(&pre_config, &paths, explicit_git_dir)?;
+        }
 
         let ctx = build_include_context(paths.git_dir(), opts);
         let mut config =

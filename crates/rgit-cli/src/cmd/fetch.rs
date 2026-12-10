@@ -45,6 +45,11 @@
 //! object id) and copies only objects genuinely absent from this repository,
 //! skipping anything already visible through `objects/info/alternates`.
 //!
+//! `--filter` values are parsed into [`FetchOptions::filter`] and normalized once by the
+//! shared `rgit_transport::filter` parser inside transport. When `GIT_TRACE_PACKET` is
+//! enabled, the CLI also emits the matching one-line `fetch> filter <normalized>` request
+//! through `PacketTracer::packet_filter`, so no second filter normalizer exists here.
+//!
 //! Client-side packet tracing is a projection over the same roots: when
 //! `GIT_TRACE_PACKET` is enabled, [`PacketTracer`] reports the `want` lines Git would
 //! put on the wire without opening another connection. Tip wants come from transport's
@@ -1427,6 +1432,9 @@ fn run_single_fetch_inner(
     // Capture tracing state before transport installs packs/refs so the projection
     // reports the wants Git would have sent for this fetch (`t5503`).
     let mut packet_tracer = PacketTracer::from_env();
+    if let Some(ref spec) = fopts.filter {
+        packet_tracer.packet_filter(spec);
+    }
     let trace_presence = if packet_tracer.packet_enabled() {
         Some(FetchTracePresence::capture(repo, &plan.remote_refs)?)
     } else {
@@ -1830,6 +1838,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     let mut prune_tags = false;
     let mut tags = false;
     let mut no_tags = false;
+    let mut filter_spec: Option<String> = None;
     let mut refmaps: Vec<String> = Vec::new();
     let mut dry_run = false;
     let mut quiet = false;
@@ -1973,6 +1982,15 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                     i += 1;
                     continue;
                 }
+                "--filter" => {
+                    i += 1;
+                    let value = args.get(i).ok_or_else(|| {
+                        CliError::usage("option '--filter' requires a value")
+                    })?;
+                    filter_spec = Some(value.clone());
+                    i += 1;
+                    continue;
+                }
                 "-j" | "--jobs" => {
                     i += 1;
                     let value = args.get(i).ok_or_else(|| {
@@ -2003,6 +2021,11 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                 }
                 other if other.starts_with("--upload-pack=") => {
                     upload_pack_exec = Some(other["--upload-pack=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--filter=") => {
+                    filter_spec = Some(other["--filter=".len()..].to_string());
                     i += 1;
                     continue;
                 }
@@ -2044,7 +2067,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         no_write_fetch_head: !write_fetch_head,
         merge_heads: Vec::new(),
         protocol: protocol_from_config(repo.config()),
-        filter: None,
+        filter: filter_spec,
     };
 
     let jobs = match jobs {

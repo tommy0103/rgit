@@ -6,6 +6,8 @@
 //! - [`crate::cmd::fetch`] owns fetch planning, refspec resolution, `FETCH_HEAD`
 //!   writing, and the transfer call itself; `pull` only chooses the remote /
 //!   refspec arguments and asks [`crate::cmd::fetch::run_single_fetch`] to run.
+//!   `--filter` is parsed here and forwarded verbatim through
+//!   [`rgit_transport::FetchOptions::filter`].
 //! - [`crate::cmd::merge`] owns `merge_after_fetch` and the `pull`-specific
 //!   [`crate::cmd::merge::PullMergeOpts`] transport (ff policy, shortlog,
 //!   signoff, cleanup, autostash, reflog action).
@@ -542,6 +544,8 @@ struct PullInvocation {
     verbose: bool,
     set_upstream: bool,
     dry_run: bool,
+    /// Partial-clone object filter forwarded verbatim to the fetch options.
+    filter: Option<String>,
     /// `--log` (`Some(20)`), `--log=<n>`, or `--no-log` (`Some(0)`).
     log_count: Option<usize>,
     /// Tri-state signoff: unset keeps the existing merge default.
@@ -588,6 +592,7 @@ impl PullInvocation {
             verbose: false,
             set_upstream: false,
             dry_run: false,
+            filter: None,
             log_count: None,
             signoff: None,
             cleanup: None,
@@ -725,6 +730,15 @@ impl PullInvocation {
                         i += 1;
                         continue;
                     }
+                    "--filter" => {
+                        i += 1;
+                        let v = args.get(i).ok_or_else(|| {
+                            CliError::usage("option '--filter' requires a value")
+                        })?;
+                        inv.filter = Some(v.clone());
+                        i += 1;
+                        continue;
+                    }
                     "--log" => {
                         inv.log_count = Some(20);
                         i += 1;
@@ -858,6 +872,11 @@ impl PullInvocation {
                         let raw = &other["--cleanup=".len()..];
                         validate_cleanup_mode(raw)?;
                         inv.cleanup = Some(raw.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    other if other.starts_with("--filter=") => {
+                        inv.filter = Some(other["--filter=".len()..].to_string());
                         i += 1;
                         continue;
                     }
@@ -1021,7 +1040,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         no_write_fetch_head: false,
         merge_heads: Vec::new(),
         protocol: crate::cmd::transport::protocol_from_config(repo.config()),
-        filter: None,
+        filter: inv.filter.clone(),
     };
 
     if plan.all {

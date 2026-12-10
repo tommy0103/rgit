@@ -2,6 +2,11 @@
 //! `pack-objects`, `index-pack`, `unpack-objects`, `verify-pack`, `show-index`,
 //! `fsck`, `update-server-info` (with `repack`, `prune`, `prune-packed`, `gc`
 //! routed to `cmd::prune_repack`).
+//!
+//! The `pack-objects` positive reachability walk reads through
+//! [`PackObjectSource::read_reachable_object`]: on the healthy `Repo` path a missing object
+//! is handed once to `rgit_transport::lazy_fetch_objects` (client `GIT_NO_LAZY_FETCH`
+//! policy) and retried, while the tolerant `.idx` v1 fallback remains a pure local read.
 
 use crate::cli_util::{adjust_shared_perm, resolve_rev, CliError};
 use crate::cmd::pack_idx::{self, CliPackIndex, IdxEntry, IndexVersionSpec, TolerantPackStore};
@@ -170,6 +175,28 @@ impl PackObjectSource {
             Self::Normal(r) => Ok(r.odb().read(oid)?.map(|o| (o.kind(), o.into_data()))),
             Self::Tolerant { store, .. } => store.read(oid),
         }
+    }
+
+    /// Reads an object for the positive `pack-objects` reachability walk, lazily fetching a
+    /// missing object through the client promisor policy before retrying.
+    ///
+    /// Only the healthy [`Repo`] path participates. The tolerant `.idx` v1 fallback keeps its
+    /// pure local read semantics. The promisor helper owns `GIT_NO_LAZY_FETCH` and prints its
+    /// own diagnostics; a helper failure is propagated, while a successful fetch that still
+    /// cannot supply the object returns `None` so the caller keeps the plain missing-object
+    /// fatal.
+    fn read_reachable_object(
+        &self,
+        oid: &ObjectId,
+    ) -> Result<Option<(ObjectKind, Vec<u8>)>, CliError> {
+        if let Some(obj) = self.read_object(oid)? {
+            return Ok(Some(obj));
+        }
+        let Self::Normal(repo) = self else {
+            return Ok(None);
+        };
+        rgit_transport::lazy_fetch_objects(repo.paths(), repo.odb(), &[*oid])?;
+        self.read_object(oid)
     }
 
     fn loose_exists(&self, oid: &ObjectId) -> bool {
@@ -394,7 +421,7 @@ fn collect_reachable_objects_excluding(
     }
 
     while let Some((id, hint)) = stack.pop() {
-        let Some((kind, data)) = source.read_object(&id)? else {
+        let Some((kind, data)) = source.read_reachable_object(&id)? else {
             return Err(CliError::fatal(format!("missing object {}", id)));
         };
         if let Some(h) = hint {

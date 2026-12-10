@@ -2442,6 +2442,17 @@ impl PacketTracer {
         target.write(&format!("packet:          {} {}\n", direction, text));
     }
 
+    /// Emits the client's `filter <normalized-spec>` request line when packet tracing is
+    /// active. Normalization always goes through the single shared `rgit_transport::filter`
+    /// parser, so `blob:limit=1k` is traced as `blob:limit=1024` (`t6112.54`).
+    pub(crate) fn packet_filter(&mut self, spec: &str) {
+        if !self.packet_enabled() {
+            return;
+        }
+        let normalized = rgit_transport::filter::parse(spec).normalized();
+        self.packet("fetch>", format!("filter {}\n", normalized).as_bytes());
+    }
+
     /// Traces one flush/delim/response-end marker.
     pub(crate) fn packet_marker(&mut self, direction: &str, marker: &str) {
         let Some(target) = self.packet.as_mut() else {

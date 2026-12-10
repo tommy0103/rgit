@@ -12,9 +12,10 @@
 //! [`crate::cmd::transport`] and is imported here; nothing in this file is
 //! re-exported for other subcommands. Local/file clone parses `-u`/`--upload-pack`
 //! before creating the destination, so external commands fail without spawning and
-//! corrupt source loose refs abort with Git's null-OID fatal. A promisor source with a
-//! `shallow` marker is rejected as `lazy fetching disabled` before the destination
-//! exists, because rgit never spawns the source's promisor helper (t0411).
+//! corrupt source loose refs abort with Git's null-OID fatal. A local source with a
+//! `shallow` marker or promisor configuration is treated as non-local: the transfer
+//! runs through in-process `upload-pack` so its `GIT_NO_LAZY_FETCH` policy decides
+//! whether a lazy fetch may run (t0411).
 //!
 //! Reference clones are orchestrated here, not in `rgit-transport`: every `--shared`
 //! source and repeated `--reference` / `--reference-if-able` is resolved to a canonical
@@ -24,16 +25,16 @@
 //! (`--local`, `--no-hardlinks`, `--dissociate`) reject symlinks below `objects/` and
 //! preserve unknown garbage entries verbatim, matching host Git's clone/fsck tolerance.
 
-use crate::cli_util::{empty_tree_oid, CliError};
+use crate::cli_util::{checkout_tree_case_aware, empty_tree_oid, CliError};
 use crate::cmd::bundle::{is_bundle_source, materialize_bundle_repo, TempBundleRepo};
 use crate::cmd::transport::{
     absolutize_path, check_local_clone_safe_directory, copy_template_dir,
     protocol_from_config, resolve_local_repo_with_worktree, upload_pack_is_strict,
     with_builtin_pack_command, BuiltinPackCommand, PacketTracer,
 };
-use crate::global::{env_bool, parse_bool_str, GlobalOpts};
+use crate::global::{parse_bool_str, GlobalOpts};
 use crate::repo::Repo;
-use rgit_index_worktree::{checkout_tree, CheckoutTreeOptions, Index, IndexWriteOptions};
+use rgit_index_worktree::{CheckoutTreeOptions, Index, IndexWriteOptions};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
 use rgit_odb_pack::{repack, Odb, RepackOptions};
 use rgit_refs_config::repo::resolve_common_dir;
@@ -191,50 +192,43 @@ fn validate_local_clone_source_refs(
     Err(CliError::fatal(format!("'{}' has a null OID", dest_name)))
 }
 
-/// Refuses a local clone whose source is a promisor repository while Git's local-copy
-/// shortcut is disabled by a shallow marker.
+/// True when a local clone source must go through `upload-pack` instead of the direct
+/// local-copy shortcut.
 ///
-/// Git treats a source with `<git-dir>/shallow` as non-local for clone, so the transfer
-/// goes through upload-pack. A source that is itself a partial clone then needs lazy
-/// object fetching; upload-pack disables that by default so configuration/commands from
-/// an untrusted source cannot run (t0411 #6). rgit never spawns the promisor helper, so
-/// the only safe behavior is Git's `lazy fetching disabled` diagnostic.
-fn reject_promisor_local_clone_source(git_dir: &Path) -> Result<(), CliError> {
-    if !git_dir.join("shallow").exists() {
-        return Ok(());
+/// Git disables the local optimisation when the source has a `<git-dir>/shallow` marker, and
+/// partial-clone sources must be treated the same way because their reachable object closure
+/// may only be completed by the source's server-side lazy-fetch policy. This predicate only
+/// decides *how* to transfer; the client `GIT_NO_LAZY_FETCH` policy belongs to the
+/// upload-pack server, which is why it is deliberately not consulted here.
+fn source_requires_remote_transfer(git_dir: &Path) -> Result<bool, CliError> {
+    if git_dir.join("shallow").exists() {
+        return Ok(true);
     }
     let paths = RepoPaths::from_git_dir(git_dir.to_path_buf(), None)?;
     let config = Config::load(paths.common_dir())?;
-    let partial_clone = config
+    if config
         .get("extensions.partialclone")
-        .filter(|name| !name.is_empty())
-        .is_some()
-        || config.entries().iter().any(|(_, key, value)| {
-            let key = key.to_ascii_lowercase();
-            if !key.starts_with("remote.") {
-                return false;
-            }
-            if key.ends_with(".promisor") {
-                return value
-                    .as_deref()
-                    .and_then(parse_bool_str)
-                    .unwrap_or(true);
-            }
-            key.ends_with(".partialclonefilter")
-                && value
-                    .as_deref()
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false)
-        });
-    if !partial_clone {
-        return Ok(());
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        return Ok(true);
     }
-    if matches!(env_bool("GIT_NO_LAZY_FETCH"), Some(false)) {
-        return Ok(());
-    }
-    Err(CliError::fatal(
-        "lazy fetching disabled; some objects may not be available",
-    ))
+    Ok(config.entries().iter().any(|(_, key, value)| {
+        let key = key.to_ascii_lowercase();
+        if !key.starts_with("remote.") {
+            return false;
+        }
+        if key.ends_with(".promisor") {
+            return value
+                .as_deref()
+                .and_then(parse_bool_str)
+                .unwrap_or(true);
+        }
+        key.ends_with(".partialclonefilter")
+            && value
+                .as_deref()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+    }))
 }
 
 pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
@@ -655,6 +649,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         Some(bp) => Some(materialize_bundle_repo(bp, &default_branch, None)?),
         None => None,
     };
+    let mut source_forces_remote = false;
     let (clone_source_url, desired_stored_url, resolved_local_git_dir) =
         with_builtin_pack_command(upload_pack_cmd.as_ref(), || -> Result<_, CliError> {
             if let Some(ref bsrc) = bundle_source {
@@ -679,7 +674,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                             bare || mirror,
                             &origin_name,
                         )?;
-                        reject_promisor_local_clone_source(&abs_gd)?;
+                        source_forces_remote = source_requires_remote_transfer(&abs_gd)?;
 
                         let abs_raw = absolutize_path(Path::new(path))?;
                         let stored = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
@@ -702,7 +697,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
                             bare || mirror,
                             &origin_name,
                         )?;
-                        reject_promisor_local_clone_source(&abs_gd)?;
+                        source_forces_remote = source_requires_remote_transfer(&abs_gd)?;
 
                         let source_str = format!("file://{}", abs_gd.display());
                         Ok((
@@ -788,6 +783,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     // hardlinked/copied objects in `post_result` and remove the temporary alternate.
     let use_local_copy = matches!(parsed_url, Url::Local { .. })
         && !no_local
+        && !source_forces_remote
         && !shared
         && depth.is_none()
         && reference_object_dirs.is_empty()
@@ -825,6 +821,9 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     // without synthetic `want` lines.
     let mut packet_tracer = PacketTracer::from_env();
     if packet_tracer.packet_enabled() {
+        if let Some(ref spec) = filter_spec {
+            packet_tracer.packet_filter(spec);
+        }
         packet_tracer.packet("fetch>", b"done\n");
     }
 
@@ -1054,7 +1053,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         Ok((paths, refs))
     })();
 
-    let (paths, refs) = match post_result {
+    let (_paths, refs) = match post_result {
         Ok(res) => res,
         Err(err) => {
             if !dest_existed {
@@ -1086,24 +1085,31 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     // Matches upstream Git's `JUNK_LEAVE_REPO`: once repository cloning has succeeded,
     // an error during post-clone checkout leaves `<dest>/.git` intact (`t1060.12`).
     //
-    // A filtered / partial clone intentionally omits blobs server-side; materializing the
-    // worktree therefore needs promisor lazy-fetch (a later child issue). Until then skip
-    // checkout so `git clone --filter=...` still succeeds and leaves a usable repository.
+    // A filtered / partial clone omits blobs server-side; `checkout_tree_case_aware`
+    // prefetches exactly the target tree's missing blobs before materializing it, so
+    // `git clone --filter=...` still produces a usable worktree.
     if !bare {
         match refs.read_head()? {
             Head::Attached { id: oid, .. } | Head::Detached { id: oid } => {
-                if !no_checkout && filter_spec.is_none() {
-                    let fresh_odb = Odb::open_repo(&paths)?;
+                if !no_checkout {
+                    let mut checkout_opts = opts.clone();
+                    checkout_opts.chdirs.clear();
+                    checkout_opts.git_dir = None;
+                    checkout_opts.work_tree = None;
+                    checkout_opts.bare = false;
+                    let checkout_repo = Repo::open_at_created(&checkout_opts, &dest_path)?;
                     let mut index = Index::new();
-                    checkout_tree(
-                        &paths,
-                        &fresh_odb,
+                    checkout_tree_case_aware(
+                        &checkout_repo,
                         &mut index,
                         None,
                         &oid,
                         &CheckoutTreeOptions::forced(),
                     )?;
-                    index.write(&paths.index_path(), &IndexWriteOptions::default())?;
+                    index.write(
+                        &checkout_repo.paths().index_path(),
+                        &IndexWriteOptions::default(),
+                    )?;
                 }
             }
             Head::Unborn { .. } => {
