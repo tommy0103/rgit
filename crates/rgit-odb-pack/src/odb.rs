@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::loose::LooseStore;
 use crate::pack::PackFile;
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
-use rgit_refs_config::RepoPaths;
+use rgit_refs_config::{Config, RepoPaths};
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs;
@@ -73,6 +73,40 @@ impl ObjectData {
     /// True when the payload is empty.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
+    }
+}
+
+/// Default abbreviated object id length (`core.abbrev=auto` / unset / garbage).
+pub const DEFAULT_ABBREV_LEN: usize = 7;
+
+/// Minimum abbreviated object id length honored by Git's `core.abbrev` policy.
+pub const MIN_ABBREV_LEN: usize = 4;
+
+/// Maximum abbreviation length: the full SHA-1 hex hash.
+pub const MAX_ABBREV_LEN: usize = 40;
+
+/// Resolves the starting abbreviation length once for every `core.abbrev` consumer.
+///
+/// Returns `None` for "full hash" (`core.abbrev=no`/`false`, or an explicit `requested_len`
+/// of `Some(0)`); otherwise returns the clamped `4..=40` starting prefix length. `auto`,
+/// an unset/empty key, and unparseable values all use [`DEFAULT_ABBREV_LEN`].
+pub fn core_abbrev_len(config: &Config, requested_len: Option<usize>) -> Option<usize> {
+    if let Some(n) = requested_len {
+        return if n == 0 {
+            None
+        } else {
+            Some(n.clamp(MIN_ABBREV_LEN, MAX_ABBREV_LEN))
+        };
+    }
+    match config.get("core.abbrev").as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false") => None,
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("auto") => Some(DEFAULT_ABBREV_LEN),
+        Some(v) => v
+            .parse::<usize>()
+            .map(|n| n.clamp(MIN_ABBREV_LEN, MAX_ABBREV_LEN))
+            .ok()
+            .or(Some(DEFAULT_ABBREV_LEN)),
+        None => Some(DEFAULT_ABBREV_LEN),
     }
 }
 
@@ -417,6 +451,42 @@ impl Odb {
         let mut matches = BTreeSet::new();
         self.collect_prefix_matches(&lower, &mut matches)?;
         Ok(matches.into_iter().collect())
+    }
+
+    /// Returns the canonical short hex spelling of `id`, growing the prefix until it is unique
+    /// in this object database (or until the full 40-hex hash is reached).
+    ///
+    /// This is the workspace's only `core.abbrev`/unique-prefix policy. The starting length is
+    /// resolved by [`core_abbrev_len`]:
+    /// - `requested_len = Some(0)` or `core.abbrev = no`/`false` -> the full 40-hex hash;
+    /// - an explicit `requested_len` is clamped to `4..=40`;
+    /// - an integer `core.abbrev` is clamped to `4..=40`;
+    /// - `auto`/unset/empty/garbage falls back to the 7-character default.
+    ///
+    /// If [`Odb::resolve_prefix`] itself fails (an I/O or pack-index error), the current
+    /// candidate prefix is returned rather than the full hash; this keeps formatting callers
+    /// deterministic and mirrors the CLI's long-standing behavior.
+    pub fn unique_abbrev(
+        &self,
+        config: &Config,
+        id: &ObjectId,
+        requested_len: Option<usize>,
+    ) -> String {
+        let Some(start) = core_abbrev_len(config, requested_len) else {
+            return id.to_hex();
+        };
+        let full = id.to_hex();
+        let mut len = start;
+        while len < MAX_ABBREV_LEN {
+            match self.resolve_prefix(&full[..len]) {
+                Ok(matches) if matches.len() <= 1 && matches.iter().all(|m| m == id) => {
+                    return full[..len].to_string();
+                }
+                Ok(_) => len += 1,
+                Err(_) => return full[..len].to_string(),
+            }
+        }
+        full
     }
 
     fn collect_prefix_matches(
@@ -999,4 +1069,122 @@ mod tests {
         assert_eq!(obj.kind(), ObjectKind::Blob);
         assert_eq!(obj.data(), blob.as_slice());
     }
+    fn config_with_abbrev(value: &str) -> Config {
+        Config::parse(&format!("[core]\n\tabbrev = {}\n", value)).expect("valid config")
+    }
+
+    #[test]
+    fn core_abbrev_len_policy_matrix() {
+        let unset = Config::new();
+        assert_eq!(core_abbrev_len(&unset, None), Some(DEFAULT_ABBREV_LEN));
+        assert_eq!(core_abbrev_len(&unset, Some(0)), None);
+        assert_eq!(core_abbrev_len(&unset, Some(2)), Some(MIN_ABBREV_LEN));
+        assert_eq!(core_abbrev_len(&unset, Some(41)), Some(MAX_ABBREV_LEN));
+
+        for value in ["no", "false", "NO", "FALSE"] {
+            assert_eq!(
+                core_abbrev_len(&config_with_abbrev(value), None),
+                None,
+                "core.abbrev={value} must mean full hash"
+            );
+        }
+        for value in ["auto", "", "   ", "garbage", "3.5"] {
+            assert_eq!(
+                core_abbrev_len(&config_with_abbrev(value), None),
+                Some(DEFAULT_ABBREV_LEN),
+                "core.abbrev={value:?} must use the default length"
+            );
+        }
+        assert_eq!(
+            core_abbrev_len(&config_with_abbrev("12"), None),
+            Some(12)
+        );
+        assert_eq!(
+            core_abbrev_len(&config_with_abbrev("2"), None),
+            Some(MIN_ABBREV_LEN)
+        );
+        assert_eq!(
+            core_abbrev_len(&config_with_abbrev("100"), None),
+            Some(MAX_ABBREV_LEN)
+        );
+        // An explicit request wins over `core.abbrev`, and `Some(0)` still means full hash.
+        assert_eq!(
+            core_abbrev_len(&config_with_abbrev("no"), Some(8)),
+            Some(8)
+        );
+        assert_eq!(core_abbrev_len(&config_with_abbrev("no"), Some(0)), None);
+    }
+
+    #[test]
+    fn unique_abbrev_honors_full_hash_clamping_and_requested_length() {
+        let tmp = TempDir::new("odb_unique_abbrev_policy");
+        let objects_dir = tmp.path.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let odb = Odb::open(&objects_dir).expect("open odb");
+        let id = odb
+            .write(ObjectKind::Blob, b"unique abbrev policy\n")
+            .expect("write blob");
+        let full = id.to_hex();
+
+        assert_eq!(odb.unique_abbrev(&config_with_abbrev("no"), &id, None), full);
+        assert_eq!(odb.unique_abbrev(&Config::new(), &id, Some(0)), full);
+        assert_eq!(odb.unique_abbrev(&Config::new(), &id, Some(41)), full);
+
+        let short = odb.unique_abbrev(&config_with_abbrev("12"), &id, None);
+        assert_eq!(short, full[..12]);
+        let clamped = odb.unique_abbrev(&Config::new(), &id, Some(2));
+        assert_eq!(clamped, full[..MIN_ABBREV_LEN]);
+        let requested = odb.unique_abbrev(&config_with_abbrev("no"), &id, Some(9));
+        assert_eq!(requested, full[..9]);
+    }
+
+    #[test]
+    fn unique_abbrev_grows_past_ambiguous_prefix() {
+        use std::collections::HashMap;
+
+        let tmp = TempDir::new("odb_unique_abbrev_collision");
+        let objects_dir = tmp.path.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let odb = Odb::open(&objects_dir).expect("open odb");
+
+        // Find two distinct blob contents sharing the same 4-hex prefix (~16-bit birthday
+        // search), then materialize only those two objects.
+        let mut buckets: HashMap<String, (Vec<u8>, ObjectId)> = HashMap::new();
+        let mut pair = None;
+        for i in 0..200_000u32 {
+            let payload = format!("collision-fixture-{i}\n").into_bytes();
+            let id = rgit_object::hash_object(ObjectKind::Blob, &payload);
+            let prefix = id.to_hex()[..MIN_ABBREV_LEN].to_string();
+            if let Some((prev_payload, prev_id)) = buckets.get(&prefix) {
+                if *prev_id != id {
+                    pair = Some((prev_payload.clone(), *prev_id, payload, id));
+                    break;
+                }
+            } else {
+                buckets.insert(prefix, (payload, id));
+            }
+        }
+        let (first_payload, first_id, second_payload, second_id) =
+            pair.expect("expected a 4-hex collision within 200k blobs");
+        assert_eq!(
+            &first_id.to_hex()[..MIN_ABBREV_LEN],
+            &second_id.to_hex()[..MIN_ABBREV_LEN]
+        );
+
+        assert_eq!(odb.write(ObjectKind::Blob, &first_payload).unwrap(), first_id);
+        assert_eq!(
+            odb.write(ObjectKind::Blob, &second_payload).unwrap(),
+            second_id
+        );
+
+        let short = odb.unique_abbrev(&Config::new(), &first_id, Some(MIN_ABBREV_LEN));
+        assert!(
+            short.len() > MIN_ABBREV_LEN,
+            "ambiguous {MIN_ABBREV_LEN}-hex prefix must grow: {short}"
+        );
+        assert_eq!(short, first_id.to_hex()[..short.len()]);
+        assert_eq!(odb.resolve_prefix(&short).unwrap(), vec![first_id]);
+        assert_ne!(&second_id.to_hex()[..short.len()], short);
+    }
+
 }

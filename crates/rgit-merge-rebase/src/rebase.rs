@@ -25,9 +25,10 @@
 //!   worktree/index, so the library adopts its result and never replays an in-process merge
 //!   or worktree application over it.
 //! - Generated todo lines spell commit ids with an unambiguous `%h` abbreviation honoring
-//!   `core.abbrev` (default 7), and append ` # empty` to pick/squash/fixup lines whose tree
-//!   equals the first parent's tree (including `--allow-empty` commits). `--autosquash`
-//!   rewrites preserve that spelling and annotation.
+//!   `core.abbrev` (default 7) through the shared `rgit_odb_pack::Odb::unique_abbrev` policy, and
+//!   append ` # empty` to pick/squash/fixup lines whose tree equals the first parent's tree
+//!   (including `--allow-empty` commits). `--autosquash` rewrites preserve that spelling and
+//!   annotation.
 //! - `--update-refs` records new target OIDs in `.git/rebase-merge/update-refs` as `update-ref`
 //!   instructions execute, and updates those refs only upon successful completion (never on
 //!   `--abort` or mid-rebase stop).
@@ -388,7 +389,8 @@ pub fn rebase_with_callbacks(
     let do_autosquash = options.autosquash
         || (options.interactive && config_bool(repo, "rebase.autosquash", false));
     if do_autosquash {
-        todo_items = apply_autosquash_with_abbrev(odb, todo_items, rebase_abbrev_len(repo))?;
+        let abbrev_config = Config::load(repo.git_dir()).unwrap_or_else(|_| Config::new());
+        todo_items = apply_autosquash_with_config(odb, todo_items, &abbrev_config, None)?;
     }
 
     // Build initial todo text (with `noop` if empty in interactive mode, matching Git 2.39.5).
@@ -1460,47 +1462,6 @@ fn collect_upstream_patch_ids(
 // Todo List Generation (Linear, --rebase-merges, --update-refs)
 // ===========================================================================
 
-/// Default abbreviated object id length (`core.abbrev=auto` / unset).
-const DEFAULT_ABBREV_LEN: usize = 7;
-
-/// Minimum abbreviated object id length accepted by Git (`core.abbrev` floor).
-const MIN_ABBREV_LEN: usize = 4;
-
-/// Resolves the configured abbreviation length for generated todo commit ids.
-fn rebase_abbrev_len(repo: &RepoPaths) -> usize {
-    let Ok(cfg) = Config::load(repo.git_dir()) else {
-        return DEFAULT_ABBREV_LEN;
-    };
-    match cfg.get("core.abbrev").as_deref().map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false") => 40,
-        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("auto") => DEFAULT_ABBREV_LEN,
-        Some(v) => v
-            .parse::<usize>()
-            .map(|n| n.clamp(MIN_ABBREV_LEN, 40))
-            .unwrap_or(DEFAULT_ABBREV_LEN),
-        None => DEFAULT_ABBREV_LEN,
-    }
-}
-
-/// Returns the shortest unique hex prefix of `oid` (starting at `min_len`, growing to 40).
-fn abbreviate_object(odb: &Odb, oid: &ObjectId, min_len: usize) -> String {
-    let full = oid.to_hex();
-    let mut len = min_len.clamp(MIN_ABBREV_LEN, 40);
-    if len >= 40 {
-        return full;
-    }
-    while len < 40 {
-        match odb.resolve_prefix(&full[..len]) {
-            Ok(matches) if matches.len() <= 1 && matches.iter().all(|m| m == oid) => {
-                return full[..len].to_string();
-            }
-            Ok(_) => len += 1,
-            Err(_) => return full,
-        }
-    }
-    full
-}
-
 /// True when `oid`'s tree is identical to its first parent's tree (or the empty tree for a
 /// root commit), i.e. the commit introduces no changes (`--allow-empty`).
 fn commit_is_empty(odb: &Odb, oid: &ObjectId) -> Result<bool> {
@@ -1520,7 +1481,7 @@ fn todo_pick_item(
     odb: &Odb,
     oid: ObjectId,
     subject: &str,
-    abbrev_len: usize,
+    config: &Config,
     empty: bool,
 ) -> TodoItem {
     let mut display_subject = subject.trim().to_string();
@@ -1531,7 +1492,7 @@ fn todo_pick_item(
             display_subject.push_str(" # empty");
         }
     }
-    let display = abbreviate_object(odb, &oid, abbrev_len);
+    let display = odb.unique_abbrev(config, &oid, None);
     let subject_opt = (!display_subject.is_empty()).then_some(display_subject.as_str());
     TodoItem::with_commit_display(TodoCommand::Pick, oid, &display, subject_opt)
 }
@@ -1547,8 +1508,17 @@ fn generate_todo_list(
     plan: &RebasePlan,
     options: &RebaseOptions,
 ) -> Result<(Vec<TodoItem>, Vec<UpdateRefEntry>, Vec<String>)> {
+    let abbrev_config = Config::load(repo.git_dir()).unwrap_or_else(|_| Config::new());
     if options.rebase_merges {
-        return generate_rebase_merges_todo(repo, odb, refs, head_name, orig_head, plan, options);
+        return generate_rebase_merges_todo(
+            odb,
+            refs,
+            head_name,
+            orig_head,
+            plan,
+            options,
+            &abbrev_config,
+        );
     }
 
     // Standard linear todo: walk `range_base..orig_head` in oldest-first topological order,
@@ -1581,7 +1551,6 @@ fn generate_todo_list(
 
     let mut todo = Vec::new();
     let mut messages = Vec::new();
-    let abbrev_len = rebase_abbrev_len(repo);
 
     for cid in all_in_range {
         let commit = load_commit(odb, &cid)?;
@@ -1614,7 +1583,7 @@ fn generate_todo_list(
             odb,
             cid,
             &commit.subject(),
-            abbrev_len,
+            &abbrev_config,
             commit_is_empty(odb, &cid)?,
         ));
 
@@ -1675,15 +1644,14 @@ fn discover_update_refs(
 /// Generates a `--rebase-merges` DAG replay todo list using `label`, `reset`, `pick`,
 /// `merge -C`, and optional `update-ref` instructions matching Git 2.39.5.
 fn generate_rebase_merges_todo(
-    repo: &RepoPaths,
     odb: &Odb,
     refs: &RefStore,
     head_name: &str,
     orig_head: ObjectId,
     plan: &RebasePlan,
     options: &RebaseOptions,
+    abbrev_config: &Config,
 ) -> Result<(Vec<TodoItem>, Vec<UpdateRefEntry>, Vec<String>)> {
-    let abbrev_len = rebase_abbrev_len(repo);
     let mut walk = RevWalk::new(odb);
     walk.push(orig_head);
     if let Some(base) = plan.range_base {
@@ -1811,7 +1779,7 @@ fn generate_rebase_merges_todo(
     fn emit_commit(
         cid: ObjectId,
         odb: &Odb,
-        abbrev_len: usize,
+        abbrev_config: &Config,
         in_range: &HashSet<ObjectId>,
         commits: &HashMap<ObjectId, Commit>,
         empty_flags: &HashMap<ObjectId, bool>,
@@ -1834,7 +1802,7 @@ fn generate_rebase_merges_todo(
                 emit_commit(
                     p,
                     odb,
-                    abbrev_len,
+                    abbrev_config,
                     in_range,
                     commits,
                     empty_flags,
@@ -1855,7 +1823,7 @@ fn generate_rebase_merges_todo(
                     emit_commit(
                         p1,
                         odb,
-                        abbrev_len,
+                        abbrev_config,
                         in_range,
                         commits,
                         empty_flags,
@@ -1900,7 +1868,7 @@ fn generate_rebase_merges_todo(
                 odb,
                 cid,
                 &commit.subject(),
-                abbrev_len,
+                abbrev_config,
                 empty_flags.get(&cid).copied().unwrap_or(false),
             ));
         } else {
@@ -1916,7 +1884,7 @@ fn generate_rebase_merges_todo(
             let heads_str = heads.join(" ");
             let subj = commit.subject();
             let subj_opt = (!subj.is_empty()).then_some(subj.as_str());
-            let display = abbreviate_object(odb, &cid, abbrev_len);
+            let display = odb.unique_abbrev(abbrev_config, &cid, None);
             todo.push(TodoItem::merge_display(
                 Some(TodoFlag::KeepMessage),
                 Some(cid),
@@ -1943,7 +1911,7 @@ fn generate_rebase_merges_todo(
     emit_commit(
         orig_head,
         odb,
-        abbrev_len,
+        abbrev_config,
         &in_range,
         &commits,
         &empty_flags,
@@ -2077,9 +2045,9 @@ fn strip_one_autosquash_prefix(s: &str) -> Option<(AutosquashKind, &str)> {
 ///   same base commit (each inserted at the end of that target's existing fixup/squash chain).
 ///
 /// Uses Git's default 7-character abbreviation for rewritten todo lines; callers that resolve
-/// `core.abbrev` should use [`apply_autosquash_with_abbrev`].
+/// `core.abbrev` should use the config-aware variant.
 pub fn apply_autosquash(odb: &Odb, items: Vec<TodoItem>) -> Result<Vec<TodoItem>> {
-    apply_autosquash_with_abbrev(odb, items, DEFAULT_ABBREV_LEN)
+    apply_autosquash_with_config(odb, items, &Config::new(), None)
 }
 
 /// Like [`apply_autosquash`], but generates commit ids with `abbrev_len` minimum hex chars.
@@ -2087,6 +2055,16 @@ pub fn apply_autosquash_with_abbrev(
     odb: &Odb,
     items: Vec<TodoItem>,
     abbrev_len: usize,
+) -> Result<Vec<TodoItem>> {
+    apply_autosquash_with_config(odb, items, &Config::new(), Some(abbrev_len))
+}
+
+/// Autosquash implementation honoring one resolved `core.abbrev` policy.
+fn apply_autosquash_with_config(
+    odb: &Odb,
+    items: Vec<TodoItem>,
+    abbrev_config: &Config,
+    requested_len: Option<usize>,
 ) -> Result<Vec<TodoItem>> {
     let mut entries: Vec<AutosquashEntry> = Vec::with_capacity(items.len());
     for item in items {
@@ -2141,7 +2119,7 @@ pub fn apply_autosquash_with_abbrev(
         }
 
         let mut moved = entries.remove(i);
-        let display = abbreviate_object(odb, &oid, abbrev_len);
+        let display = odb.unique_abbrev(abbrev_config, &oid, requested_len);
         let mut subj = moved.orig_subject.trim().to_string();
         if commit_is_empty(odb, &oid)? {
             if subj.is_empty() {
@@ -5651,7 +5629,7 @@ mod tests {
         // pick c1 -> fixup c3 -> fixup c4 -> fixup -C c5 -> pick c2 -> squash c6
         let lines: Vec<&str> = captured_todo.lines().collect();
         assert_eq!(lines.len(), 6);
-        let short = |oid: &ObjectId| abbreviate_object(&r.odb, oid, DEFAULT_ABBREV_LEN);
+        let short = |oid: &ObjectId| r.odb.unique_abbrev(&Config::new(), oid, None);
         assert!(lines[0].starts_with(&format!("pick {}", short(&c1))));
         assert!(lines[1].starts_with(&format!("fixup {}", short(&c3))));
         assert!(lines[2].starts_with(&format!("fixup {}", short(&c4))));
@@ -6358,12 +6336,12 @@ mod tests {
             &r.odb,
             base,
             &base_commit.subject(),
-            DEFAULT_ABBREV_LEN,
+            &Config::new(),
             commit_is_empty(&r.odb, &base).unwrap(),
         );
         assert_eq!(
             format_todo(&[base_item]),
-            format!("pick {} base\n", abbreviate_object(&r.odb, &base, 7))
+            format!("pick {} base\n", r.odb.unique_abbrev(&Config::new(), &base, None))
         );
 
         let empty_commit = load_commit(&r.odb, &empty).unwrap();
@@ -6371,7 +6349,7 @@ mod tests {
             &r.odb,
             empty,
             &empty_commit.subject(),
-            DEFAULT_ABBREV_LEN,
+            &Config::new(),
             commit_is_empty(&r.odb, &empty).unwrap(),
         );
         let text = format_todo(&[empty_item]);
@@ -6379,7 +6357,7 @@ mod tests {
             text,
             format!(
                 "pick {} fixup! self-cycle # empty\n",
-                abbreviate_object(&r.odb, &empty, 7)
+                r.odb.unique_abbrev(&Config::new(), &empty, None)
             )
         );
         assert!(!text.contains(&empty.to_hex()));
@@ -6394,19 +6372,19 @@ mod tests {
             &r.odb,
             first,
             "first",
-            DEFAULT_ABBREV_LEN,
+            &Config::new(),
             commit_is_empty(&r.odb, &first).unwrap(),
         );
         let items = vec![first_item, TodoItem::pick(empty_fix, "fixup! first")];
 
-        let rewritten = apply_autosquash_with_abbrev(&r.odb, items, DEFAULT_ABBREV_LEN).unwrap();
+        let rewritten = apply_autosquash_with_abbrev(&r.odb, items, 7).unwrap();
         let text = format_todo(&rewritten);
         assert_eq!(
             text,
             format!(
                 "pick {} first\nfixup {} fixup! first # empty\n",
-                abbreviate_object(&r.odb, &first, 7),
-                abbreviate_object(&r.odb, &empty_fix, 7)
+                r.odb.unique_abbrev(&Config::new(), &first, None),
+                r.odb.unique_abbrev(&Config::new(), &empty_fix, None)
             )
         );
         assert!(!text.contains(&first.to_hex()));
@@ -6451,8 +6429,8 @@ mod tests {
 
         let expected = format!(
             "pick {} second commit\npick {} fixup! self-cycle # empty\n",
-            abbreviate_object(&r.odb, &second, 7),
-            abbreviate_object(&r.odb, &cycle, 7)
+            r.odb.unique_abbrev(&Config::new(), &second, None),
+            r.odb.unique_abbrev(&Config::new(), &cycle, None)
         );
         assert_eq!(*captured.borrow(), expected);
     }

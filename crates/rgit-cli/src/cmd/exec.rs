@@ -12,9 +12,10 @@
 //!   caller's cwd (`""` at the top level), matching Git aliases and hooks.
 //! - Editor invocation follows `prepare_shell_cmd()`: the configured command line is parsed by
 //!   `/bin/sh` and the edited path is appended as `"$@"`, so paths with spaces/quotes are safe.
-//! - `GIT_EDITOR` / `core.editor` win; `VISUAL` is consulted only on a non-dumb terminal
-//!   (`TERM` unset or `dumb`); `EDITOR` is the last user value; a dumb terminal without any of
-//!   them resolves to `None` and callers must emit "Terminal is dumb, but EDITOR unset".
+//! - `GIT_EDITOR` / `core.editor` win; `VISUAL` is consulted only on a non-dumb terminal (both
+//!   an unset `TERM` and `TERM=dumb` are dumb); `EDITOR` is the last user value; a dumb terminal
+//!   without any of them resolves to `None` and callers must emit
+//!   "Terminal is dumb, but EDITOR unset".
 //! - Set-but-empty editor values are preserved (they suppress lower-precedence sources); only
 //!   an actually unset variable/config key falls through.
 //! - `resolve_editor`/`resolve_sequence_editor` are the only editor policy in the workspace;

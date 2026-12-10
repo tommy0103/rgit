@@ -13,7 +13,9 @@ The engine is split into deep, independently testable crates:
 - `crates/rgit-object` — zero-copy object parsing and canonical serialization (`blob`, `tree`,
   `commit`, `tag`, identities/timestamps).
 - `crates/rgit-odb-pack` — loose object store, packfile v2 reader/writer, delta chains, and
-  whole-database operations (`repack`, `gc`, `fsck`, `prune`, ...).
+  whole-database operations (`repack`, `gc`, `fsck`, `prune`, ...). `Odb::unique_abbrev` is the
+  only `core.abbrev`/unique-prefix policy in the workspace; `cli_util::abbrev_oid` and every
+  rebase todo/autosquash/`merge -C` generator delegate to it.
 - `crates/rgit-refs-config` — layered `gitconfig`, atomic lock protocol, loose/packed/symbolic
   refs, reflogs, ignore/attributes/pathspec matching.
 - `crates/rgit-index-worktree` — `.git/index` codec, stat cache, racy-Git handling, worktree

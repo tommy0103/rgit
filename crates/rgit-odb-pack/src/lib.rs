@@ -25,7 +25,10 @@ pub mod writer;
 pub use delta::{apply_delta, parse_delta_header, DeltaHeader};
 pub use error::{Error, Result};
 pub use loose::LooseStore;
-pub use odb::{ObjectData, ObjectSource, Odb};
+pub use odb::{
+    core_abbrev_len, ObjectData, ObjectSource, Odb, DEFAULT_ABBREV_LEN, MAX_ABBREV_LEN,
+    MIN_ABBREV_LEN,
+};
 pub use ops::{
     fsck, gc, index_pack, prune, repack, unpack_objects, FsckOptions, FsckReport, GcOptions,
     IndexPackOptions, PruneOptions, RepackOptions, UnpackObjectsOptions,

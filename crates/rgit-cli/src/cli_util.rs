@@ -2748,52 +2748,19 @@ pub fn peel_to_tree(odb: &Odb, id: &ObjectId) -> Result<ObjectId, CliError> {
 /// Returns a uniquely abbreviated hex object id matching Git's `core.abbrev` and minimum-length
 /// collision-avoidance rules.
 ///
-/// - If `requested_len` is `Some(n)`: uses `n.clamp(4, 40)` as the starting length and grows
-///   until unique in `odb` (or 40).
-/// - Otherwise consults `core.abbrev` (`no`/`false` -> 40, integer -> clamped `4..=40`,
-///   `auto`/unset -> default minimum 7) and grows until unique in `odb`.
+/// This is a thin wrapper over [`Odb::unique_abbrev`], which owns the policy:
+/// - If `requested_len` is `Some(0)`: returns the full 40-hex hash.
+/// - Otherwise an explicit `requested_len` is clamped to `4..=40` as the starting length and
+///   grown until unique in `odb` (or 40).
+/// - Without `requested_len`, consults `core.abbrev` (`no`/`false` -> 40, integer -> clamped
+///   `4..=40`, `auto`/unset/empty/garbage -> default minimum 7) and grows until unique.
 pub fn abbrev_oid(
     odb: &Odb,
     config: &Config,
     id: &ObjectId,
     requested_len: Option<usize>,
 ) -> String {
-    let min_len = if let Some(n) = requested_len {
-        if n == 0 {
-            return id.to_hex();
-        }
-        n.clamp(4, 40)
-    } else if let Some(cfg_val) = config.get("core.abbrev") {
-        let lower = cfg_val.trim().to_ascii_lowercase();
-        if lower == "no" || lower == "false" {
-            return id.to_hex();
-        } else if lower == "auto" || lower.is_empty() {
-            7
-        } else if let Ok(n) = lower.parse::<usize>() {
-            n.clamp(4, 40)
-        } else {
-            7
-        }
-    } else {
-        7
-    };
-
-    if min_len >= 40 {
-        return id.to_hex();
-    }
-
-    let full = id.to_hex();
-    let mut len = min_len;
-    while len < 40 {
-        match odb.resolve_prefix(&full[..len]) {
-            Ok(matches) if matches.len() <= 1 && matches.iter().all(|m| m == id) => {
-                return full[..len].to_string();
-            }
-            Ok(_) => len += 1,
-            Err(_) => return full[..len].to_string(),
-        }
-    }
-    full
+    odb.unique_abbrev(config, id, requested_len)
 }
 
 // ---------------------------------------------------------------------------
