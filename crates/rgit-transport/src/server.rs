@@ -1,14 +1,19 @@
 //! Server side: `git-upload-pack`, `git-receive-pack`, `git-upload-archive`, plus shared
 //! pack/reachability helpers reused by the client-side transport and operations modules.
+//!
+//! Optional partial-clone filtering is negotiated through `uploadpack.allowFilter`
+//! (`UploadPackOptions::allow_filter`): when enabled the server advertises `filter` and honors
+//! a client `filter <spec>` line on protocol v1 and v2, normalizing and applying the single
+//! [`crate::filter`] parser. Shallow/deepen requests remain refused.
 
 use crate::error::{Error, Result};
+use crate::filter::{parse as parse_filter, ObjectFilter};
 use crate::pktline::{
     strip_pkt_lf, Packet, PktLineReader, PktLineWriter, SidebandWriter, SIDEBAND_SMALL_MAX_LEN,
 };
 use crate::protocol::{
-    check_unsupported_capabilities, check_unsupported_request_line, parse_ls_refs_args,
-    write_v1_advertisement, write_v2_advertisement, write_v2_ls_refs_response, AdvertisedRef,
-    Capabilities,
+    check_unsupported_request_line, parse_ls_refs_args, write_v1_advertisement,
+    write_v2_advertisement, write_v2_ls_refs_response, AdvertisedRef, Capabilities,
 };
 use rgit_hash_zlib::{crc32, deflate_raw, CompressionLevel, InflateStream, Sha1};
 use rgit_object::{Commit, FileMode, ObjectId, ObjectKind, Tag, Tree};
@@ -47,7 +52,7 @@ pub struct UploadPackOptions {
     pub protocol_v2: bool,
     /// Allow uploading from a repository with `uploadpack.allowReachableSHA1InWant`.
     pub allow_reachable_sha1_in_want: bool,
-    /// Allow `filter` (partial clone) — out of scope, must be refused.
+    /// Allow `filter` (partial clone / partial fetch) and advertise the capability.
     pub allow_filter: bool,
     /// Enable sideband progress.
     pub sideband: bool,
@@ -266,7 +271,25 @@ fn mark_reachable(
     stop_set: Option<&HashSet<ObjectId>>,
     ignore_missing: bool,
 ) -> Result<()> {
-    let mut stack: Vec<ObjectId> = Vec::with_capacity(roots.len());
+    mark_reachable_filtered(odb, roots, out, ordered, stop_set, ignore_missing, None)
+}
+
+/// Filter-aware core of [`mark_reachable`].
+///
+/// `filter` is applied to every non-root object (roots are explicit `want`s and are always
+/// included). Omitted commits/trees/tags are still traversed so that filters like
+/// `object:type=blob` can discover matching descendants; only omitted objects are left out
+/// of `out`/`ordered`. `tree:<n>` depth is tracked per tree root (root tree depth 0).
+fn mark_reachable_filtered(
+    odb: &Odb,
+    roots: &[ObjectId],
+    out: &mut HashSet<ObjectId>,
+    ordered: Option<&mut Vec<ObjectId>>,
+    stop_set: Option<&HashSet<ObjectId>>,
+    ignore_missing: bool,
+    filter: Option<&ObjectFilter>,
+) -> Result<()> {
+    let mut stack: Vec<(ObjectId, u64, bool)> = Vec::with_capacity(roots.len());
     let mut ordered = ordered;
 
     for &root in roots {
@@ -274,11 +297,11 @@ fn mark_reachable(
             continue;
         }
         if out.insert(root) {
-            stack.push(root);
+            stack.push((root, 0, true));
         }
     }
 
-    while let Some(id) = stack.pop() {
+    while let Some((id, depth, explicit)) = stack.pop() {
         let Some(obj) = odb.read(&id)? else {
             if is_empty_tree_oid(&id) {
                 out.remove(&id);
@@ -291,25 +314,31 @@ fn mark_reachable(
             return Err(Error::Other(format!("missing object {}", id.to_hex())));
         };
 
-        if let Some(vec) = ordered.as_deref_mut() {
+        let kind = obj.kind();
+        let omitted = !explicit
+            && filter.is_some_and(|f| f.omits_object_at_depth(kind, obj.data(), depth));
+        if omitted {
+            out.remove(&id);
+        } else if let Some(vec) = ordered.as_deref_mut() {
             vec.push(id);
         }
 
-        match obj.kind() {
+        match kind {
             ObjectKind::Blob => {}
             ObjectKind::Commit => {
                 let (tree_id, parents) = match Commit::parse(obj.data()) {
                     Ok(commit) => (Some(*commit.tree()), commit.parents().to_vec()),
                     Err(_) => parse_commit_links_lenient(obj.data()),
                 };
+                // Tree filters are rooted at the commit's tree, not at the commit itself.
                 if let Some(tree_id) = tree_id {
                     if !stop_set.is_some_and(|s| s.contains(&tree_id)) && out.insert(tree_id) {
-                        stack.push(tree_id);
+                        stack.push((tree_id, 0, false));
                     }
                 }
                 for parent in parents {
                     if !stop_set.is_some_and(|s| s.contains(&parent)) && out.insert(parent) {
-                        stack.push(parent);
+                        stack.push((parent, 0, false));
                     }
                 }
             }
@@ -321,7 +350,7 @@ fn mark_reachable(
                     }
                     let entry_id = *entry.id();
                     if !stop_set.is_some_and(|s| s.contains(&entry_id)) && out.insert(entry_id) {
-                        stack.push(entry_id);
+                        stack.push((entry_id, depth + 1, false));
                     }
                 }
             }
@@ -329,7 +358,7 @@ fn mark_reachable(
                 let tag = Tag::parse(obj.data())?;
                 let target_id = *tag.object();
                 if !stop_set.is_some_and(|s| s.contains(&target_id)) && out.insert(target_id) {
-                    stack.push(target_id);
+                    stack.push((target_id, 0, false));
                 }
             }
         }
@@ -345,6 +374,20 @@ pub(crate) fn collect_objects_to_send(
     wants: &[ObjectId],
     haves: &[ObjectId],
 ) -> Result<Vec<ObjectId>> {
+    collect_objects_to_send_filtered(odb, wants, haves, None)
+}
+
+/// Filter-aware variant of [`collect_objects_to_send`].
+///
+/// Explicit `wants` are always included; `filter` only affects objects reached by graph
+/// traversal. Haves/exclusion walks are never filtered (the client's existing objects must
+/// be excluded exactly as before).
+pub(crate) fn collect_objects_to_send_filtered(
+    odb: &Odb,
+    wants: &[ObjectId],
+    haves: &[ObjectId],
+    filter: Option<&ObjectFilter>,
+) -> Result<Vec<ObjectId>> {
     let mut excluded: HashSet<ObjectId> = HashSet::new();
     if !haves.is_empty() {
         mark_reachable(odb, haves, &mut excluded, None, None, true)?;
@@ -352,13 +395,14 @@ pub(crate) fn collect_objects_to_send(
 
     let mut seen: HashSet<ObjectId> = HashSet::new();
     let mut result: Vec<ObjectId> = Vec::new();
-    mark_reachable(
+    mark_reachable_filtered(
         odb,
         wants,
         &mut seen,
         Some(&mut result),
         Some(&excluded),
         false,
+        filter,
     )?;
 
     Ok(result)
@@ -851,11 +895,16 @@ fn append_included_tags(
 }
 
 /// Validates that every wanted OID exists in `odb` and is allowed to be fetched.
+///
+/// `allow_any_existing` covers both `uploadpack.allowAnySHA1InWant` and
+/// `uploadpack.allowFilter` (host Git permits arbitrary existing blob/tree OIDs during a
+/// filtered partial clone checkout even without `allowAnySHA1InWant`).
 fn validate_wants(
     odb: &Odb,
     adv_refs: &[AdvertisedRef],
     wants: &[ObjectId],
     allow_reachable: bool,
+    allow_any_existing: bool,
 ) -> Result<()> {
     let mut advertised_oids: HashSet<ObjectId> = HashSet::new();
     let mut tip_roots: Vec<ObjectId> = Vec::new();
@@ -880,6 +929,9 @@ fn validate_wants(
             )));
         }
         if advertised_oids.contains(&want) {
+            continue;
+        }
+        if allow_any_existing {
             continue;
         }
         if allow_reachable {
@@ -940,6 +992,9 @@ fn build_v1_upload_pack_caps(options: &UploadPackOptions) -> Capabilities {
     if options.allow_reachable_sha1_in_want {
         caps.push("allow-reachable-sha1-in-want");
     }
+    if options.allow_filter {
+        caps.push("filter");
+    }
     caps.push_kv("object-format", "sha1");
     caps.push_kv("agent", AGENT_STRING);
     caps
@@ -969,14 +1024,19 @@ fn upload_pack_v1<R: BufRead, W: Write>(
         writer.flush()?;
     }
 
-    // Phase 1: Read `want` lines until flush (or clean EOF if client disconnects).
+    // Phase 1: Read `want`/`filter` lines until flush (or clean EOF if client disconnects).
     let mut wants: Vec<ObjectId> = Vec::new();
     let mut client_caps = Capabilities::new();
+    let mut filter_spec: Option<ObjectFilter> = None;
 
     match reader.read_packet_opt()? {
         None | Some(Packet::Flush) => return Ok(()),
         Some(Packet::Data(first)) => {
-            parse_v1_want_line(&first, true, &mut wants, &mut client_caps)?;
+            if let Some(spec) = parse_v1_filter_line(&first, options.allow_filter)? {
+                filter_spec = Some(spec);
+            } else {
+                parse_v1_want_line(&first, true, &mut wants, &mut client_caps)?;
+            }
         }
         Some(Packet::Delim | Packet::ResponseEnd) => {
             return Err(Error::Protocol(
@@ -989,7 +1049,11 @@ fn upload_pack_v1<R: BufRead, W: Write>(
         match reader.read_packet()? {
             Packet::Flush => break,
             Packet::Data(raw) => {
-                parse_v1_want_line(&raw, false, &mut wants, &mut client_caps)?;
+                if let Some(spec) = parse_v1_filter_line(&raw, options.allow_filter)? {
+                    filter_spec = Some(spec);
+                } else {
+                    parse_v1_want_line(&raw, false, &mut wants, &mut client_caps)?;
+                }
             }
             Packet::Delim | Packet::ResponseEnd => {
                 return Err(Error::Protocol(
@@ -1003,8 +1067,8 @@ fn upload_pack_v1<R: BufRead, W: Write>(
         return Ok(());
     }
 
-    // Explicitly refuse out-of-scope shallow/filter capabilities.
-    check_unsupported_capabilities(&client_caps)?;
+    // Refuse out-of-scope shallow capabilities, but accept `filter` when allow_filter is set.
+    check_server_capabilities(&client_caps, options.allow_filter)?;
     if let Some(fmt) = client_caps.get("object-format") {
         if fmt != "sha1" {
             return Err(Error::Unsupported(format!(
@@ -1014,7 +1078,13 @@ fn upload_pack_v1<R: BufRead, W: Write>(
         }
     }
 
-    if let Err(err) = validate_wants(odb, &adv_refs, &wants, options.allow_reachable_sha1_in_want) {
+    if let Err(err) = validate_wants(
+        odb,
+        &adv_refs,
+        &wants,
+        options.allow_reachable_sha1_in_want,
+        options.allow_reachable_sha1_in_want || options.allow_filter,
+    ) {
         let _ = writer.write_text(&format!("ERR {}", err));
         let _ = writer.flush();
         return Err(err);
@@ -1119,7 +1189,7 @@ fn upload_pack_v1<R: BufRead, W: Write>(
     }
 
     // Phase 3: Compute object closure and stream packfile.
-    let mut oids = collect_objects_to_send(odb, &wants, &haves)?;
+    let mut oids = collect_objects_to_send_filtered(odb, &wants, &haves, filter_spec.as_ref())?;
     if include_tag {
         append_included_tags(odb, refs, &mut oids, &haves)?;
     }
@@ -1151,6 +1221,30 @@ fn upload_pack_v1<R: BufRead, W: Write>(
         raw_out.flush()?;
     }
 
+    Ok(())
+}
+
+fn parse_v1_filter_line(raw: &[u8], allow_filter: bool) -> Result<Option<ObjectFilter>> {
+    let line = std::str::from_utf8(strip_pkt_lf(raw))
+        .map_err(|_| Error::Protocol("non-UTF-8 filter line".into()))?;
+    let Some(spec) = line.strip_prefix("filter ") else {
+        return Ok(None);
+    };
+    if !allow_filter {
+        return Err(Error::Unsupported(
+            "partial clone 'filter' feature is not supported".into(),
+        ));
+    }
+    Ok(Some(parse_filter(spec.trim())))
+}
+
+fn check_server_capabilities(caps: &Capabilities, allow_filter: bool) -> Result<()> {
+    for cap in caps.iter() {
+        if allow_filter && cap.name == "filter" {
+            continue;
+        }
+        crate::protocol::check_unsupported_feature_token(&cap.name)?;
+    }
     Ok(())
 }
 
@@ -1195,11 +1289,16 @@ fn parse_v1_want_line(
     Ok(())
 }
 
-fn build_v2_upload_pack_caps() -> Capabilities {
+fn build_v2_upload_pack_caps(options: &UploadPackOptions) -> Capabilities {
     let mut caps = Capabilities::new();
     caps.push_kv("agent", AGENT_STRING);
     caps.push_kv("ls-refs", "unborn");
-    caps.push_kv("fetch", "wait-for-done");
+    let fetch_features = if options.allow_filter {
+        "wait-for-done filter"
+    } else {
+        "wait-for-done"
+    };
+    caps.push_kv("fetch", fetch_features);
     caps.push_kv("object-format", "sha1");
     caps
 }
@@ -1211,7 +1310,7 @@ fn upload_pack_v2<R: BufRead, W: Write>(
     output: &mut W,
     options: &UploadPackOptions,
 ) -> Result<()> {
-    let server_caps = build_v2_upload_pack_caps();
+    let server_caps = build_v2_upload_pack_caps(options);
     let mut reader = PktLineReader::new(input);
     let mut writer = PktLineWriter::new(output);
 
@@ -1270,7 +1369,7 @@ fn upload_pack_v2<R: BufRead, W: Write>(
                 }
             }
         }
-        check_unsupported_capabilities(&client_caps)?;
+        check_server_capabilities(&client_caps, options.allow_filter)?;
         if let Some(fmt) = client_caps.get("object-format") {
             if !fmt.is_empty() && fmt != "sha1" {
                 return Err(Error::Unsupported(format!(
@@ -1329,6 +1428,7 @@ fn handle_v2_fetch<W: Write>(
     let mut ofs_delta = false;
     let mut include_tag = false;
     let mut no_progress = false;
+    let mut filter_spec: Option<ObjectFilter> = None;
 
     for raw in args {
         let line = std::str::from_utf8(strip_pkt_lf(raw))
@@ -1336,7 +1436,16 @@ fn handle_v2_fetch<W: Write>(
         if line.is_empty() {
             continue;
         }
-        // Explicitly refuse shallow / deepen* / filter.
+        if let Some(spec) = line.strip_prefix("filter ") {
+            if !options.allow_filter {
+                return Err(Error::Unsupported(
+                    "partial clone 'filter' feature is not supported".into(),
+                ));
+            }
+            filter_spec = Some(parse_filter(spec.trim()));
+            continue;
+        }
+        // Explicitly refuse shallow / deepen* arguments; `filter` is handled above.
         check_unsupported_request_line(line)?;
 
         if line == "done" {
@@ -1380,7 +1489,13 @@ fn handle_v2_fetch<W: Write>(
     }
 
     let adv_refs = collect_advertised_refs(odb, refs, true, false, true)?;
-    if let Err(err) = validate_wants(odb, &adv_refs, &wants, options.allow_reachable_sha1_in_want) {
+    if let Err(err) = validate_wants(
+        odb,
+        &adv_refs,
+        &wants,
+        options.allow_reachable_sha1_in_want,
+        options.allow_reachable_sha1_in_want || options.allow_filter,
+    ) {
         let _ = writer.write_text(&format!("ERR {}", err));
         let _ = writer.flush();
         return Err(err);
@@ -1429,7 +1544,7 @@ fn handle_v2_fetch<W: Write>(
         writer.write_delim()?;
     }
 
-    let mut oids = collect_objects_to_send(odb, &wants, &common_haves)?;
+    let mut oids = collect_objects_to_send_filtered(odb, &wants, &common_haves, filter_spec.as_ref())?;
     if include_tag {
         append_included_tags(odb, refs, &mut oids, &common_haves)?;
     }
@@ -2799,7 +2914,7 @@ mod tests {
     };
     use rgit_hash_zlib::{deflate_zlib, inflate_raw};
     use rgit_object::{Signature, Timestamp, TreeEntry};
-    use rgit_odb_pack::{fsck, FsckOptions};
+    use rgit_odb_pack::{fsck, FsckOptions, PackFile, PackIndex};
     use std::io::{BufReader, Cursor, Read};
 
     struct TestRepo {
@@ -2913,6 +3028,23 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// Materializes a pack and returns every contained `(id, kind, payload)` triple.
+    fn pack_objects(pack_bytes: &[u8]) -> Vec<(ObjectId, ObjectKind, Vec<u8>)> {
+        let dir = TempDirGuard::create("read-pack").unwrap();
+        let pack_path = dir.path().join("filter.pack");
+        fs::write(&pack_path, pack_bytes).unwrap();
+        let idx_path = index_pack(&pack_path, &IndexPackOptions::default()).unwrap();
+        let index = PackIndex::open(&idx_path).unwrap();
+        let pack = PackFile::open(&pack_path).unwrap();
+        let mut objects = Vec::new();
+        for n in 0..index.object_count() {
+            let id = index.id_at(n).unwrap();
+            let (kind, data) = pack.read(&id).unwrap().unwrap();
+            objects.push((id, kind, data));
+        }
+        objects
     }
 
     /// Populates a sample repository with 2 linear commits, an annotated tag on c1,
@@ -3528,11 +3660,11 @@ mod tests {
     }
 
     #[test]
-    fn upload_pack_v1_refuses_shallow_deepen_and_filter() {
+    fn upload_pack_v1_gates_filter_and_refuses_shallow_deepen() {
         let tr = TestRepo::new(true);
         let h = populate_sample(&tr);
 
-        // 1. Refuses `filter` capability on want line.
+        // 1. Refuses `filter` capability on want line when allow_filter is off.
         let mut in1 = Vec::new();
         {
             let mut w = PktLineWriter::new(&mut in1);
@@ -3548,7 +3680,6 @@ mod tests {
             &mut Vec::new(),
             &UploadPackOptions {
                 stateless_rpc: true,
-                allow_filter: true, // Still refused as out of scope!
                 ..UploadPackOptions::default()
             },
         )
@@ -3734,7 +3865,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_pack_v2_refuses_filter_and_deepen() {
+    fn upload_pack_v2_refuses_filter_without_allow_and_refuses_deepen() {
         let tr = TestRepo::new(true);
         let h = populate_sample(&tr);
 
@@ -3769,6 +3900,97 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn upload_pack_filter_is_allowed_and_omits_blobs_on_v1_and_v2() {
+        let tr = TestRepo::new(true);
+        let small = tr.write_blob(b"small blob\n");
+        let large = tr.write_blob(&vec![b'x'; 2048]);
+        let tree = tr.write_tree(vec![
+            TreeEntry::new(FileMode::Regular, b"small.txt", small),
+            TreeEntry::new(FileMode::Regular, b"large.bin", large),
+        ]);
+        let commit = tr.write_commit(tree, vec![], "filtered\n", 1700000900);
+        tr.set_ref("refs/heads/main", commit);
+
+        // Protocol v2: filter is advertised and honored.
+        let mut req = Vec::new();
+        {
+            let mut w = PktLineWriter::new(&mut req);
+            w.write_text("command=fetch").unwrap();
+            w.write_delim().unwrap();
+            w.write_text("ofs-delta").unwrap();
+            w.write_text("filter blob:limit=1k").unwrap();
+            w.write_text(&format!("want {}", commit.to_hex())).unwrap();
+            w.write_text("done").unwrap();
+            w.write_flush().unwrap();
+        }
+        let mut resp = Vec::new();
+        upload_pack(
+            &tr.repo,
+            &tr.odb,
+            &tr.refs,
+            &mut Cursor::new(req),
+            &mut resp,
+            &UploadPackOptions {
+                protocol_v2: true,
+                allow_filter: true,
+                ..UploadPackOptions::default()
+            },
+        )
+        .unwrap();
+
+        let mut rr = PktLineReader::new(Cursor::new(resp));
+        let adv = parse_v2_advertisement(&rr.read_until_flush().unwrap()).unwrap();
+        assert!(adv.capabilities.has_subfeature("fetch", "filter"));
+        assert_eq!(rr.read_packet().unwrap(), Packet::Data(b"packfile\n".to_vec()));
+        let mut sb = SidebandReader::new(rr);
+        let mut pack_bytes = Vec::new();
+        sb.demux_to(&mut pack_bytes, &mut Vec::new()).unwrap();
+        let v2_objects = pack_objects(&pack_bytes);
+        let v2_ids: Vec<ObjectId> = v2_objects.iter().map(|(id, _, _)| *id).collect();
+        assert!(v2_ids.contains(&commit));
+        assert!(v2_ids.contains(&tree));
+        assert!(v2_ids.contains(&small));
+        assert!(!v2_ids.contains(&large), "blob >= 1024 bytes must be omitted");
+        assert!(tr.odb.exists(&large).unwrap());
+
+        // Protocol v1: filter capability + `filter` line are accepted when allowed.
+        let mut req1 = Vec::new();
+        {
+            let mut w = PktLineWriter::new(&mut req1);
+            w.write_text(&format!("want {} multi_ack_detailed filter", commit.to_hex()))
+                .unwrap();
+            w.write_text("filter blob:none").unwrap();
+            w.write_flush().unwrap();
+            w.write_text("done").unwrap();
+        }
+        let mut resp1 = Vec::new();
+        upload_pack(
+            &tr.repo,
+            &tr.odb,
+            &tr.refs,
+            &mut Cursor::new(req1),
+            &mut resp1,
+            &UploadPackOptions {
+                stateless_rpc: true,
+                allow_filter: true,
+                ..UploadPackOptions::default()
+            },
+        )
+        .unwrap();
+
+        let mut r1 = PktLineReader::new(Cursor::new(resp1));
+        assert_eq!(r1.read_packet().unwrap(), Packet::Data(b"NAK\n".to_vec()));
+        let mut raw_pack = Vec::new();
+        r1.into_inner().read_to_end(&mut raw_pack).unwrap();
+        let v1_objects = pack_objects(&raw_pack);
+        let v1_ids: Vec<ObjectId> = v1_objects.iter().map(|(id, _, _)| *id).collect();
+        assert!(v1_ids.contains(&commit));
+        assert!(v1_ids.contains(&tree));
+        assert!(!v1_ids.contains(&small));
+        assert!(!v1_ids.contains(&large));
     }
 
     fn read_report_lines(raw_resp: Vec<u8>, sideband: bool, skip_adv: bool) -> Vec<String> {

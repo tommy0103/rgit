@@ -2044,6 +2044,7 @@ pub(crate) fn cmd_fetch(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         no_write_fetch_head: !write_fetch_head,
         merge_heads: Vec::new(),
         protocol: protocol_from_config(repo.config()),
+        filter: None,
     };
 
     let jobs = match jobs {

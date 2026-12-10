@@ -115,6 +115,22 @@ pub trait Transport {
     /// Negotiates and receives a pack containing `wants` (empty for a full fetch).
     fn fetch_pack(&mut self, wants: &[ObjectId], haves: &[ObjectId]) -> Result<Vec<u8>>;
 
+    /// Negotiates and receives a pack, requesting the optional partial-clone
+    /// `--filter=<spec>` object filter.
+    ///
+    /// The default implementation ignores `filter` and calls [`Self::fetch_pack`], preserving
+    /// the existing behaviour for every implementation that does not override it. Transports
+    /// that speak the filter wire feature override this method.
+    fn fetch_pack_with_filter(
+        &mut self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        filter: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let _ = filter;
+        self.fetch_pack(wants, haves)
+    }
+
     /// Sends a pack for `updates` (`(refname, old, new)` triples) and returns per-ref status.
     fn push_pack(
         &mut self,
@@ -207,6 +223,11 @@ fn dedup_oids(oids: &[ObjectId]) -> Vec<ObjectId> {
     out
 }
 
+/// Normalizes a caller-supplied filter spec for the wire using the single shared parser.
+fn normalize_filter_spec(filter: Option<&str>) -> Option<String> {
+    filter.map(|spec| crate::filter::parse(spec).normalized())
+}
+
 /// Resolves `wants`: when empty ("full fetch"), collects all deduplicated non-null OIDs from
 /// `cached_refs`.
 fn resolve_effective_wants(wants: &[ObjectId], cached_refs: &[RemoteRef]) -> Vec<ObjectId> {
@@ -266,6 +287,7 @@ fn write_v2_fetch_request<W: Write>(
     server_caps: &Capabilities,
     wants: &[ObjectId],
     haves: &[ObjectId],
+    filter: Option<&str>,
 ) -> Result<()> {
     writer.write_text("command=fetch")?;
     for cap in build_v2_client_caps(server_caps).iter() {
@@ -273,6 +295,12 @@ fn write_v2_fetch_request<W: Write>(
     }
     writer.write_delim()?;
     writer.write_text("ofs-delta")?;
+    if let Some(spec) = filter {
+        if server_caps.has_subfeature("fetch", "filter") {
+            let spec = crate::filter::parse(spec).normalized();
+            writer.write_text(&format!("filter {spec}"))?;
+        }
+    }
     for want in wants {
         writer.write_text(&format!("want {}", want.to_hex()))?;
     }
@@ -699,6 +727,15 @@ impl<R: BufRead, W: Write> WireSession<R, W> {
     }
 
     fn fetch_pack(&mut self, wants: &[ObjectId], haves: &[ObjectId]) -> Result<Vec<u8>> {
+        self.fetch_pack_with_filter(wants, haves, None)
+    }
+
+    fn fetch_pack_with_filter(
+        &mut self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        filter: Option<&str>,
+    ) -> Result<Vec<u8>> {
         if self.service != Service::UploadPack {
             return Err(Error::Protocol(
                 "cannot fetch_pack on a receive-pack session".into(),
@@ -707,6 +744,8 @@ impl<R: BufRead, W: Write> WireSession<R, W> {
         if self.finished {
             return Err(Error::Protocol("wire session has already finished".into()));
         }
+
+        let filter = normalize_filter_spec(filter);
 
         if wants.is_empty() && self.cached_refs.is_none() {
             let _ = self.refs()?;
@@ -731,20 +770,30 @@ impl<R: BufRead, W: Write> WireSession<R, W> {
                     &self.server_caps,
                     &effective_wants,
                     &dedup_haves,
+                    filter.as_deref(),
                 )?;
                 self.writer.flush()?;
                 read_v2_fetch_response(&mut self.reader)
             }
             ProtocolVersion::V1 => {
-                let res = self.fetch_pack_v1(&effective_wants, &dedup_haves);
+                let res = self.fetch_pack_v1(&effective_wants, &dedup_haves, filter.as_deref());
                 self.finished = true;
                 res
             }
         }
     }
 
-    fn fetch_pack_v1(&mut self, wants: &[ObjectId], haves: &[ObjectId]) -> Result<Vec<u8>> {
-        let client_caps = build_v1_upload_pack_client_caps(&self.server_caps, false);
+    fn fetch_pack_v1(
+        &mut self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        filter: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let mut client_caps = build_v1_upload_pack_client_caps(&self.server_caps, false);
+        let filter_supported = self.server_caps.has("filter");
+        if filter.is_some() && filter_supported {
+            client_caps.push("filter");
+        }
         let multi_ack_detailed = client_caps.has("multi_ack_detailed");
         let multi_ack = !multi_ack_detailed && client_caps.has("multi_ack");
         let use_sideband =
@@ -757,6 +806,11 @@ impl<R: BufRead, W: Write> WireSession<R, W> {
                     .write_text(&format!("want {} {}", want.to_hex(), cap_str))?;
             } else {
                 self.writer.write_text(&format!("want {}", want.to_hex()))?;
+            }
+        }
+        if let Some(spec) = filter {
+            if filter_supported {
+                self.writer.write_text(&format!("filter {spec}"))?;
             }
         }
         self.writer.write_flush()?;
@@ -1250,9 +1304,14 @@ impl LocalTransport {
                             .get_bool("uploadpack.allowanysha1inwant")
                             .and_then(|r| r.ok())
                             .unwrap_or(false);
+                    let allow_filter = config
+                        .get_bool("uploadpack.allowfilter")
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false);
                     let opts = UploadPackOptions {
                         protocol_v2: protocol == ProtocolVersion::V2,
                         allow_reachable_sha1_in_want: allow_reachable,
+                        allow_filter,
                         sideband: true,
                         ..UploadPackOptions::default()
                     };
@@ -1332,13 +1391,22 @@ impl Transport for LocalTransport {
     }
 
     fn fetch_pack(&mut self, wants: &[ObjectId], haves: &[ObjectId]) -> Result<Vec<u8>> {
+        self.fetch_pack_with_filter(wants, haves, None)
+    }
+
+    fn fetch_pack_with_filter(
+        &mut self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        filter: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let res = {
             let session = self.ensure_session(Service::UploadPack)?;
             session
                 .wire
                 .as_mut()
                 .expect("wire active")
-                .fetch_pack(wants, haves)
+                .fetch_pack_with_filter(wants, haves, filter)
         };
 
         let should_close = self
@@ -2110,10 +2178,20 @@ impl Transport for HttpTransport {
     }
 
     fn fetch_pack(&mut self, wants: &[ObjectId], haves: &[ObjectId]) -> Result<Vec<u8>> {
+        self.fetch_pack_with_filter(wants, haves, None)
+    }
+
+    fn fetch_pack_with_filter(
+        &mut self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        filter: Option<&str>,
+    ) -> Result<Vec<u8>> {
         if self.discovered_service != Some(Service::UploadPack) {
             self.discover(Service::UploadPack)?;
         }
 
+        let filter = normalize_filter_spec(filter);
         let effective_wants =
             resolve_effective_wants(wants, self.cached_refs.as_deref().unwrap_or(&[]));
         let dedup_haves = dedup_oids(haves);
@@ -2134,6 +2212,7 @@ impl Transport for HttpTransport {
                         &self.server_caps,
                         &effective_wants,
                         &dedup_haves,
+                        filter.as_deref(),
                     )?;
                 }
                 let headers = [
@@ -2146,7 +2225,11 @@ impl Transport for HttpTransport {
                 read_v2_fetch_response(&mut reader)
             }
             ProtocolVersion::V1 => {
-                let client_caps = build_v1_upload_pack_client_caps(&self.server_caps, true);
+                let mut client_caps = build_v1_upload_pack_client_caps(&self.server_caps, true);
+                let filter_supported = self.server_caps.has("filter");
+                if filter.is_some() && filter_supported {
+                    client_caps.push("filter");
+                }
                 let use_sideband =
                     client_caps.has("side-band-64k") || client_caps.has("side-band");
                 let cap_str = client_caps.to_v1_string();
@@ -2159,6 +2242,11 @@ impl Transport for HttpTransport {
                             w.write_text(&format!("want {} {}", want.to_hex(), cap_str))?;
                         } else {
                             w.write_text(&format!("want {}", want.to_hex()))?;
+                        }
+                    }
+                    if let Some(spec) = filter.as_deref() {
+                        if filter_supported {
+                            w.write_text(&format!("filter {spec}"))?;
                         }
                     }
                     w.write_flush()?;
@@ -2427,13 +2515,22 @@ impl Transport for SshTransport {
     }
 
     fn fetch_pack(&mut self, wants: &[ObjectId], haves: &[ObjectId]) -> Result<Vec<u8>> {
+        self.fetch_pack_with_filter(wants, haves, None)
+    }
+
+    fn fetch_pack_with_filter(
+        &mut self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        filter: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let res = {
             let session = self.ensure_session(Service::UploadPack)?;
             session
                 .wire
                 .as_mut()
                 .expect("wire active")
-                .fetch_pack(wants, haves)
+                .fetch_pack_with_filter(wants, haves, filter)
         };
 
         let should_close = self
@@ -2721,6 +2818,61 @@ mod tests {
             "repo fsck reported problems: {:?}",
             report.problems
         );
+    }
+
+    #[test]
+    fn v2_fetch_request_emits_only_normalized_advertised_filter() {
+        let oid = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let mut server_caps = Capabilities::new();
+        server_caps.push_kv("fetch", "wait-for-done filter");
+
+        let mut buf = Vec::new();
+        {
+            let mut w = PktLineWriter::new(&mut buf);
+            write_v2_fetch_request(
+                &mut w,
+                &server_caps,
+                &[oid],
+                &[],
+                Some("blob:limit=1k"),
+            )
+            .unwrap();
+        }
+        let mut r = PktLineReader::new(Cursor::new(buf));
+        let mut texts = Vec::new();
+        loop {
+            match r.read_packet().unwrap() {
+                Packet::Data(line) => {
+                    texts.push(String::from_utf8(strip_pkt_lf(&line).to_vec()).unwrap())
+                }
+                Packet::Delim => {}
+                Packet::Flush => break,
+                Packet::ResponseEnd => panic!("unexpected response-end"),
+            }
+        }
+        assert!(texts.iter().any(|line| line == "filter blob:limit=1024"));
+        assert!(!texts.iter().any(|line| line.contains("1k")));
+
+        // A server that does not advertise the feature must not receive a filter line.
+        let mut buf = Vec::new();
+        {
+            let mut w = PktLineWriter::new(&mut buf);
+            write_v2_fetch_request(&mut w, &Capabilities::new(), &[oid], &[], Some("blob:none"))
+                .unwrap();
+        }
+        let mut r = PktLineReader::new(Cursor::new(buf));
+        loop {
+            match r.read_packet().unwrap() {
+                Packet::Data(line) => assert!(
+                    !std::str::from_utf8(strip_pkt_lf(&line))
+                        .map(|text| text.starts_with("filter "))
+                        .unwrap_or(false)
+                ),
+                Packet::Delim => {}
+                Packet::Flush => break,
+                Packet::ResponseEnd => panic!("unexpected response-end"),
+            }
+        }
     }
 
     // ------------------------------------------------------------------------

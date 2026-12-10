@@ -1021,6 +1021,7 @@ pub(crate) fn cmd_pull(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliErr
         no_write_fetch_head: false,
         merge_heads: Vec::new(),
         protocol: crate::cmd::transport::protocol_from_config(repo.config()),
+        filter: None,
     };
 
     if plan.all {

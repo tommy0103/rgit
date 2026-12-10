@@ -16,7 +16,10 @@
 //!   editors, `!alias`, external diff / merge drivers). It never spawns a `git` implementation.
 //! - [`filter`] is pure: it parses and canonicalizes object-filter specs (`blob:none`,
 //!   `blob:limit=<n>`, `tree:<depth>`, `object:type=<t>`) and answers object predicates
-//!   without touching the repository, filesystem, or process table.
+//!   without touching the repository, filesystem, or process table. The wire client and
+//!   `upload-pack` server share it to negotiate a normalized `filter <spec>`; serving a
+//!   filter is gated by [`UploadPackOptions::allow_filter`](server::UploadPackOptions::allow_filter)
+//!   (`uploadpack.allowFilter`).
 
 #![forbid(unsafe_code)]
 #![allow(dead_code)]

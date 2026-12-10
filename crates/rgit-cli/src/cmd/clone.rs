@@ -812,6 +812,7 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
         origin: Some(origin_name.clone()),
         local: local && !no_local,
         protocol: protocol_from_config(&cfg),
+        filter: filter_spec.clone(),
     };
 
     with_builtin_pack_command(upload_pack_cmd.as_ref(), || {
@@ -1084,10 +1085,14 @@ pub(crate) fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliEr
     // Populate working tree and index for non-bare clones unless `-n` / `--no-checkout`.
     // Matches upstream Git's `JUNK_LEAVE_REPO`: once repository cloning has succeeded,
     // an error during post-clone checkout leaves `<dest>/.git` intact (`t1060.12`).
+    //
+    // A filtered / partial clone intentionally omits blobs server-side; materializing the
+    // worktree therefore needs promisor lazy-fetch (a later child issue). Until then skip
+    // checkout so `git clone --filter=...` still succeeds and leaves a usable repository.
     if !bare {
         match refs.read_head()? {
             Head::Attached { id: oid, .. } | Head::Detached { id: oid } => {
-                if !no_checkout {
+                if !no_checkout && filter_spec.is_none() {
                     let fresh_odb = Odb::open_repo(&paths)?;
                     let mut index = Index::new();
                     checkout_tree(

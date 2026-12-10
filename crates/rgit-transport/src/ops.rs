@@ -51,6 +51,8 @@ pub struct CloneOptions {
     pub local: bool,
     /// Protocol version to request.
     pub protocol: Option<ProtocolVersion>,
+    /// Partial-clone object filter (`--filter=<spec>`), normalized by the transport.
+    pub filter: Option<String>,
 }
 
 /// Options for `git fetch`.
@@ -73,6 +75,8 @@ pub struct FetchOptions {
     pub merge_heads: Vec<String>,
     /// Protocol version to request.
     pub protocol: Option<ProtocolVersion>,
+    /// Partial-clone/partial-fetch object filter (`--filter=<spec>`).
+    pub filter: Option<String>,
 }
 
 /// Options for `git push`.
@@ -433,7 +437,8 @@ pub fn clone(url: &str, destination: &Path, options: &CloneOptions) -> Result<()
         .collect();
 
     if !missing_wants.is_empty() {
-        let pack_bytes = transport.fetch_pack(&missing_wants, &haves)?;
+        let pack_bytes =
+            transport.fetch_pack_with_filter(&missing_wants, &haves, options.filter.as_deref())?;
         let unpack_limit = config_unpack_limit(&global_config);
         ingest_pack_bytes(&odb, &pack_bytes, unpack_limit)?;
     }
@@ -822,7 +827,8 @@ pub fn fetch_with_report(
     let unpack_limit = config_unpack_limit(config);
 
     if !wants.is_empty() {
-        let pack_bytes = transport.fetch_pack(&wants, &haves)?;
+        let pack_bytes =
+            transport.fetch_pack_with_filter(&wants, &haves, options.filter.as_deref())?;
         if options.dry_run {
             let guard = DryRunOdbGuard::create(odb.objects_dir())?;
             let staging_odb = Odb::open(guard.objects_dir())?;
@@ -883,11 +889,19 @@ pub fn fetch_with_report(
                 }
             }
             let tag_pack = if transport.protocol_version() == ProtocolVersion::V2 {
-                transport.fetch_pack(&missing_tag_oids, &phase2_haves)?
+                transport.fetch_pack_with_filter(
+                    &missing_tag_oids,
+                    &phase2_haves,
+                    options.filter.as_deref(),
+                )?
             } else {
                 let mut t2 = connect_for_service(&parsed_url, Service::UploadPack, protocol)?;
                 let _ = t2.refs()?;
-                t2.fetch_pack(&missing_tag_oids, &phase2_haves)?
+                t2.fetch_pack_with_filter(
+                    &missing_tag_oids,
+                    &phase2_haves,
+                    options.filter.as_deref(),
+                )?
             };
 
             if options.dry_run {
@@ -2651,6 +2665,75 @@ mod tests {
         .unwrap();
         let names: Vec<&str> = filtered.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["refs/heads/dev", "refs/tags/v1.0"]);
+    }
+
+    #[test]
+    fn clone_with_filter_omits_blobs_when_server_allows_filter() {
+        let td = TestDir::new("clone-filter");
+        let upstream = td.path().join("upstream.git");
+        let (_repo, odb, refs) = make_bare_repo(&upstream, "main");
+        Config::set_in_file(
+            &upstream.join("config"),
+            "uploadpack.allowFilter",
+            "true",
+            true,
+        )
+        .unwrap();
+
+        let small = odb.write(ObjectKind::Blob, b"small\n").unwrap();
+        let large = odb.write(ObjectKind::Blob, &vec![b'x'; 4096]).unwrap();
+        let mut tree = Tree::new();
+        tree.insert(TreeEntry::new(FileMode::Regular, b"small.txt", small));
+        tree.insert(TreeEntry::new(FileMode::Regular, b"large.bin", large));
+        let tree_id = odb.write(ObjectKind::Tree, &tree.serialize()).unwrap();
+        let signature = sig(1700000300);
+        let filtered_commit = Commit::new(
+            tree_id,
+            vec![],
+            signature.clone(),
+            signature,
+            Vec::new(),
+            "filtered\n".to_string(),
+        );
+        let commit_id = odb
+            .write(ObjectKind::Commit, &filtered_commit.serialize())
+            .unwrap();
+        refs.update_no_deref(&RefName::new("refs/heads/main").unwrap(), &commit_id, None, None)
+            .unwrap();
+
+        let dest = td.path().join("limited");
+        clone(
+            upstream.to_str().unwrap(),
+            &dest,
+            &CloneOptions {
+                filter: Some("blob:limit=1k".into()),
+                ..CloneOptions::default()
+            },
+        )
+        .unwrap();
+        let (_r, cloned_odb, cloned_refs, _) = open_cloned_non_bare(&dest);
+        assert_eq!(cloned_refs.resolve("refs/heads/main").unwrap(), Some(commit_id));
+        assert!(cloned_odb.exists(&commit_id).unwrap());
+        assert!(cloned_odb.exists(&tree_id).unwrap());
+        assert!(cloned_odb.exists(&small).unwrap());
+        assert!(!cloned_odb.exists(&large).unwrap());
+
+        let none_dest = td.path().join("none");
+        clone(
+            upstream.to_str().unwrap(),
+            &none_dest,
+            &CloneOptions {
+                filter: Some("blob:none".into()),
+                ..CloneOptions::default()
+            },
+        )
+        .unwrap();
+        let (_r, none_odb, none_refs, _) = open_cloned_non_bare(&none_dest);
+        assert_eq!(none_refs.resolve("refs/heads/main").unwrap(), Some(commit_id));
+        assert!(none_odb.exists(&commit_id).unwrap());
+        assert!(none_odb.exists(&tree_id).unwrap());
+        assert!(!none_odb.exists(&small).unwrap());
+        assert!(!none_odb.exists(&large).unwrap());
     }
 
     #[test]

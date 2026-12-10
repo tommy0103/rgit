@@ -523,11 +523,12 @@ pub(crate) fn cmd_upload_pack(opts: &GlobalOpts, args: &[String]) -> Result<i32,
 
     let allow_reachable = config_bool(&config, "uploadpack.allowreachablesha1inwant", false)
         || config_bool(&config, "uploadpack.allowanysha1inwant", false);
+    let allow_filter = config_bool(&config, "uploadpack.allowfilter", false);
 
     let up_opts = UploadPackOptions {
         protocol_v2,
         allow_reachable_sha1_in_want: allow_reachable,
-        allow_filter: false,
+        allow_filter,
         sideband: true,
         advertise_capabilities: true,
         stateless_rpc,
