@@ -9,7 +9,7 @@ use crate::cli_util::{
 use crate::cmd::ls_files::{load_repo_attributes, matches_opt_ps};
 use crate::global::GlobalOpts;
 use crate::repo::{relative_to_prefix, Repo};
-use rgit_index_worktree::entry::canonical_mode_from_metadata;
+use rgit_index_worktree::entry::{canonical_mode_from_metadata, canonical_mode_from_posix};
 use rgit_index_worktree::{EntryFlags, Index, IndexEntry, IndexWriteOptions, StatData};
 use rgit_object::{hash_object, FileMode, ObjectId, ObjectKind, Tree};
 use rgit_odb_pack::Odb;
@@ -812,21 +812,22 @@ struct UpdateIndexState {
     verbose: bool,
 }
 
+/// Parses an octal mode accepted by `update-index` and returns its canonical Git mode.
+///
+/// Bare permission bits (for example `0644` / `0755` from `--cacheinfo 0644`) are interpreted
+/// as regular-file permissions and canonicalized through
+/// [`rgit_index_worktree::entry::canonical_mode_from_posix`], the single mode rule shared with
+/// worktree stat handling. `0` (remove) and `040000` (tree) are preserved verbatim because the
+/// callers distinguish them before writing index entries.
 fn parse_mode_octal(s: &str) -> Result<u32, CliError> {
     let mode = u32::from_str_radix(s.trim(), 8)
         .map_err(|_| CliError::fatal(format!("invalid mode '{}'", s)))?;
-    match mode {
-        0 | 0o100644 | 0o100755 | 0o120000 | 0o160000 | 0o040000 | 0o100664 | 0o100775 => Ok(mode),
-        _ => {
-            // Canonicalize regular modes like 100640 -> 100644 / 100755 matching Git's canon_mode
-            match mode & 0o170000 {
-                0o100000 => Ok(if mode & 0o100 != 0 { 0o100755 } else { 0o100644 }),
-                0o120000 => Ok(0o120000),
-                0o160000 => Ok(0o160000),
-                _ => Err(CliError::fatal(format!("invalid mode '{}'", s))),
-            }
-        }
-    }
+    let canonical = match mode {
+        0 | 0o040000 => Some(mode),
+        _ if mode & 0o170000 == 0 => canonical_mode_from_posix(0o100000 | mode),
+        _ => canonical_mode_from_posix(mode),
+    };
+    canonical.ok_or_else(|| CliError::fatal(format!("invalid mode '{}'", s)))
 }
 
 fn parse_cacheinfo_triple(mode_s: &str, oid_s: &str, path_s: &str) -> Result<(u32, ObjectId, String), CliError> {
@@ -2595,7 +2596,7 @@ mod tests {
                 format!("100644,{},c.txt", blob_hex),
                 "--cacheinfo".into(),
                 "100755".into(),
-                blob_hex,
+                blob_hex.clone(),
                 "d.txt".into(),
             ],
         )
@@ -2606,6 +2607,34 @@ mod tests {
         assert_eq!(idx.entries().len(), 4);
         assert_eq!(idx.get(b"c.txt", 0).unwrap().mode(), 0o100644);
         assert_eq!(idx.get(b"d.txt", 0).unwrap().mode(), 0o100755);
+
+        // Bare permission modes (as used by `--cacheinfo 0644`) canonicalize through the
+        // shared index-entry mode rule instead of a parallel local mapping.
+        let code = cmd_update_index(
+            &opts,
+            &[
+                "--add".into(),
+                "--cacheinfo".into(),
+                "0644".into(),
+                blob_hex.clone(),
+                "e.txt".into(),
+                "--cacheinfo".into(),
+                "0755".into(),
+                blob_hex.clone(),
+                "f.txt".into(),
+            ],
+        )
+        .expect("cacheinfo bare permission modes");
+        assert_eq!(code, 0);
+        let idx = Index::read(&root.join(".git/index")).unwrap();
+        assert_eq!(idx.get(b"e.txt", 0).unwrap().mode(), 0o100644);
+        assert_eq!(idx.get(b"f.txt", 0).unwrap().mode(), 0o100755);
+        assert_eq!(parse_mode_octal("0644").unwrap(), 0o100644);
+        assert_eq!(parse_mode_octal("0755").unwrap(), 0o100755);
+        assert_eq!(parse_mode_octal("0").unwrap(), 0);
+        assert_eq!(parse_mode_octal("040000").unwrap(), 0o040000);
+        assert!(parse_mode_octal("020000").is_err());
+        assert!(parse_mode_octal("not-a-mode").is_err());
 
         // --force-remove
         let code = cmd_update_index(&opts, &["--force-remove".into(), "c.txt".into()]).unwrap();

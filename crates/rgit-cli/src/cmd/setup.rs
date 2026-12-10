@@ -628,23 +628,7 @@ fn cmd_init(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
         }
     } else {
         // Default built-in template (only when no explicit `--template` / `GIT_TEMPLATE_DIR`).
-        for sub in ["branches", "hooks", "info"] {
-            create_dir_if_missing(&git_dir.join(sub))?;
-        }
-        let desc_path = git_dir.join("description");
-        if !desc_path.exists() {
-            fs::write(
-                &desc_path,
-                "Unnamed repository; edit this file 'description' to name the repository.\n",
-            )?;
-        }
-        let exclude_path = git_dir.join("info/exclude");
-        if !exclude_path.exists() {
-            fs::write(
-                &exclude_path,
-                "# git ls-files --others --exclude-from=.git/info/exclude\n",
-            )?;
-        }
+        create_default_repo_template(&git_dir)?;
     }
 
     // Emit default-branch-name advice when falling back to built-in "master".
@@ -943,6 +927,33 @@ fn create_dir_if_missing(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Creates the built-in default repository template inside `git_dir`.
+///
+/// This is the fallback used when `git init` / `git clone` has no explicit `--template`,
+/// `GIT_TEMPLATE_DIR`, or `init.templateDir`: it materializes the empty `branches/`, `hooks/`,
+/// and `info/` directories plus the seeded `description` and `info/exclude` files. Existing
+/// files are never overwritten, so re-initializing or layering a template on top is safe.
+pub(crate) fn create_default_repo_template(git_dir: &Path) -> Result<(), CliError> {
+    for sub in ["branches", "hooks", "info"] {
+        create_dir_if_missing(&git_dir.join(sub))?;
+    }
+    let desc_path = git_dir.join("description");
+    if !desc_path.exists() {
+        fs::write(
+            &desc_path,
+            "Unnamed repository; edit this file 'description' to name the repository.\n",
+        )?;
+    }
+    let exclude_path = git_dir.join("info/exclude");
+    if !exclude_path.exists() {
+        fs::write(
+            &exclude_path,
+            "# git ls-files --others --exclude-from=.git/info/exclude\n",
+        )?;
+    }
+    Ok(())
 }
 
 fn copy_template_dir(src: &Path, dst: &Path) -> Result<(), CliError> {

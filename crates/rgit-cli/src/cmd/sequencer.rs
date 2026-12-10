@@ -1,5 +1,5 @@
 //! Sequencer dispatcher (`cherry-pick`, `revert`, `rebase`, `am`), shared sequencer
-//! helpers, `am` implementation, and `rebase_after_fetch` re-exports.
+//! helpers, and `am` implementation. Rebase execution lives in [`crate::cmd::rebase`].
 
 use crate::cli_util::{
     current_unix_seconds, local_tz_offset_minutes, parse_git_date, CliError, IdentResolver,

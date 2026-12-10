@@ -1450,8 +1450,22 @@ fn cmd_clone(opts: &GlobalOpts, args: &[String]) -> Result<i32, CliError> {
             }
         }
 
-        if let Some(ref tpl) = template_dir {
-            copy_template_dir(tpl, &initial_git_dir)?;
+        // Template selection mirrors `git init`: explicit `--template` wins, then
+        // `GIT_TEMPLATE_DIR`, then `init.templateDir`. Only when none is configured do we
+        // materialize the built-in default template (`branches/`, `hooks/`, `info/`,
+        // `description`, `info/exclude`) so hooks and excludes work in fresh clones.
+        let effective_template = match template_dir.as_ref() {
+            Some(tpl) => Some(tpl.clone()),
+            None => env::var_os("GIT_TEMPLATE_DIR")
+                .map(PathBuf::from)
+                .or_else(|| cfg.get("init.templatedir").map(PathBuf::from)),
+        };
+        match effective_template {
+            Some(ref tpl) if !tpl.as_os_str().is_empty() => {
+                copy_template_dir(tpl, &initial_git_dir)?;
+            }
+            Some(_) => {}
+            None => crate::cmd::setup::create_default_repo_template(&initial_git_dir)?,
         }
 
         let cfg_path = initial_git_dir.join("config");
@@ -2207,6 +2221,38 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(wt.join("README.md")).unwrap(), "clone payload\n");
         assert!(wt.join(".git/index").exists());
+        // A no-template clone materializes the built-in repository template so hooks,
+        // excludes, and ancillary metadata work out of the box (t5521 #21).
+        assert!(wt.join(".git/branches").is_dir());
+        assert!(wt.join(".git/hooks").is_dir());
+        assert!(wt.join(".git/info").is_dir());
+        assert!(wt.join(".git/description").is_file());
+        assert!(wt.join(".git/info/exclude").is_file());
+
+        // Explicit `--template` keeps its historical behavior: only template contents are
+        // copied, with no built-in defaults layered on top.
+        let tpl = root.join("template-src");
+        fs::create_dir_all(tpl.join("hooks")).unwrap();
+        fs::write(tpl.join("hooks/custom-hook"), "# custom\n").unwrap();
+        let tpl_wt = root.join("tpl_wt");
+        assert_eq!(
+            run(
+                &opts,
+                "clone",
+                &s(&[
+                    "-q",
+                    "--template",
+                    tpl.to_str().unwrap(),
+                    &src_url,
+                    tpl_wt.to_str().unwrap()
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert!(tpl_wt.join(".git/hooks/custom-hook").is_file());
+        assert!(!tpl_wt.join(".git/branches").exists());
+        assert!(!tpl_wt.join(".git/info/exclude").exists());
 
         // Bare clone + separate-git-dir clone + single-branch --no-tags clone.
         let bare = root.join("bare.git");
